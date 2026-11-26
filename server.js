@@ -126,29 +126,157 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   console.error(`Invalid port: ${rawPort}`);
   process.exit(1);
 }
+const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
+const MAX_SAVED_KEYS = 50;
 const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
-let TOKEN = process.env.EASY_MCP_TOKEN || argValue('--token', '');
-// Fail closed: never run unauthenticated. If no token was passed in (direct
-// `node server.js` run), load or create the persistent one the launcher uses.
-if (!TOKEN) {
-  const tokenFile = path.join(easyMcpHome, 'token');
-  try { TOKEN = fs.readFileSync(tokenFile, 'utf8').trim(); } catch {}
-  if (!TOKEN) {
-    TOKEN = crypto.randomBytes(24).toString('hex');
-    try {
-      fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-      const tmp = tokenFile + '.tmp';
-      fs.writeFileSync(tmp, TOKEN + '\n', { mode: 0o600 });
-      fs.renameSync(tmp, tokenFile);
-      if (process.platform !== 'win32') fs.chmodSync(tokenFile, 0o600);
-    } catch {}
+const configFile = path.join(easyMcpHome, 'config.json');
+const pidFile = path.join(easyMcpHome, 'server.pid');
+const keysFile = path.join(easyMcpHome, 'keys.json');
+const tokenFile = path.join(easyMcpHome, 'token');
+function loadConfig() { try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; } }
+function saveConfig(patch) {
+  try {
+    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+    const tmp = configFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, configFile);
+  } catch {}
+}
+function writePrivateFile(filePath, content) {
+  fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+  const tmp = filePath + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+  if (process.platform !== 'win32') fs.chmodSync(filePath, 0o600);
+}
+function registerRedactSecret(secret) {
+  if (typeof secret === 'string' && secret.length >= 8 && !REDACT_SECRETS.includes(secret)) {
+    REDACT_SECRETS.push(secret);
   }
+}
+
+const TOKEN_EXPLICIT_OVERRIDE = process.env.EASY_MCP_TOKEN_EXPLICIT === '1' || !!argValue('--token', '');
+let TOKEN = process.env.EASY_MCP_TOKEN || argValue('--token', '');
+let keyStore = { activeKeyId: null, keys: [] };
+let tokenSource = 'saved'; // 'saved' | 'ephemeral' | 'cli'
+let activeKeyId = null;
+
+function getPersistentActiveKey() {
+  return keyStore.keys.find(k => k.id === keyStore.activeKeyId) || keyStore.keys[0] || null;
+}
+function saveKeyStore() {
+  try {
+    writePrivateFile(keysFile, JSON.stringify(keyStore, null, 2) + '\n');
+    const active = getPersistentActiveKey();
+    if (active && active.token) writePrivateFile(tokenFile, active.token + '\n');
+  } catch {}
+}
+function applyRuntimeToken(nextToken, source, keyId) {
+  TOKEN = nextToken;
+  tokenSource = source;
+  activeKeyId = keyId || null;
+  registerRedactSecret(nextToken);
+}
+function restorePersistentToken() {
+  const k = getPersistentActiveKey();
+  if (k) applyRuntimeToken(k.token, 'saved', k.id);
+}
+function loadKeyStore(fallbackToken) {
+  let raw = null;
+  try { raw = JSON.parse(fs.readFileSync(keysFile, 'utf8')); } catch {}
+  const cleaned = [];
+  const seenTokens = new Set();
+  if (raw && Array.isArray(raw.keys)) {
+    for (const item of raw.keys) {
+      if (!item || typeof item !== 'object') continue;
+      const tok = String(item.token || '').trim();
+      if (!VALID_TOKEN_RE.test(tok) || seenTokens.has(tok)) continue;
+      seenTokens.add(tok);
+      const id = (typeof item.id === 'string' && item.id.trim()) ? item.id.trim() : ('key_' + crypto.randomBytes(6).toString('hex'));
+      const name = String(item.name || 'Saved Key').trim().slice(0, 60) || 'Saved Key';
+      const createdAt = (typeof item.createdAt === 'string' && item.createdAt) ? item.createdAt : new Date().toISOString();
+      cleaned.push({ id, name, token: tok, createdAt });
+      if (cleaned.length >= MAX_SAVED_KEYS) break;
+    }
+  }
+  if (!cleaned.length) {
+    let initial = VALID_TOKEN_RE.test(String(fallbackToken || '').trim()) ? String(fallbackToken).trim() : '';
+    if (!initial) {
+      try {
+        const fromDisk = fs.readFileSync(tokenFile, 'utf8').trim();
+        if (VALID_TOKEN_RE.test(fromDisk)) initial = fromDisk;
+      } catch {}
+    }
+    if (!initial) initial = crypto.randomBytes(24).toString('hex');
+    cleaned.push({ id: 'key_default', name: 'Default Token', token: initial, createdAt: new Date().toISOString() });
+    keyStore = { activeKeyId: 'key_default', keys: cleaned };
+    saveKeyStore();
+  } else {
+    const requestedActive = raw && typeof raw.activeKeyId === 'string' && cleaned.some(k => k.id === raw.activeKeyId)
+      ? raw.activeKeyId
+      : cleaned[0].id;
+    keyStore = { activeKeyId: requestedActive, keys: cleaned };
+  }
+  for (const k of keyStore.keys) registerRedactSecret(k.token);
+}
+
+loadKeyStore(!TOKEN_EXPLICIT_OVERRIDE ? TOKEN : '');
+if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
+  applyRuntimeToken(TOKEN, 'cli', null);
+} else {
+  restorePersistentToken();
 }
 // Per-process secret for the local dashboard control plane (/api/*). Embedded
 // in the dashboard HTML, which is only served to loopback requests.
 const ADMIN_SECRET = crypto.randomBytes(32).toString('hex');
-if (TOKEN) REDACT_SECRETS.push(TOKEN);
-REDACT_SECRETS.push(ADMIN_SECRET);
+registerRedactSecret(ADMIN_SECRET);
+
+let INCLUDE_TOKEN_IN_LINK = loadConfig().includeTokenInLink === true;
+let CLOUDFLARE_ROTATE_TOKEN = loadConfig().cloudflareRotateToken === true;
+
+function revokeAllOAuthState() {
+  const revokedTokens = oauthTokens.size;
+  const revokedClients = oauthClients.size;
+  oauthTokens.clear();
+  oauthClients.clear();
+  oauthCodes.clear();
+  pendingOAuthRequests.clear();
+  saveOAuth();
+  return { revokedClients, revokedTokens };
+}
+
+function rotateMasterToken({ revokeOAuthAndSessions = true, saveToActiveKey = true, ephemeral = false } = {}) {
+  const fresh = crypto.randomBytes(24).toString('hex');
+  if (ephemeral) {
+    applyRuntimeToken(fresh, 'ephemeral', null);
+  } else if (saveToActiveKey) {
+    const current = getPersistentActiveKey();
+    if (current) {
+      current.token = fresh;
+      current.createdAt = new Date().toISOString();
+      keyStore.activeKeyId = current.id;
+      saveKeyStore();
+      applyRuntimeToken(fresh, 'saved', current.id);
+    } else {
+      const entry = { id: 'key_' + crypto.randomBytes(6).toString('hex'), name: 'Default Token', token: fresh, createdAt: new Date().toISOString() };
+      keyStore.keys.push(entry);
+      keyStore.activeKeyId = entry.id;
+      saveKeyStore();
+      applyRuntimeToken(fresh, 'saved', entry.id);
+    }
+  } else {
+    applyRuntimeToken(fresh, 'ephemeral', null);
+  }
+  let closedSessions = 0;
+  let revokedClients = 0;
+  let revokedTokens = 0;
+  if (revokeOAuthAndSessions) {
+    closedSessions = clearTrackedSessions();
+    ({ revokedClients, revokedTokens } = revokeAllOAuthState());
+  }
+  console.log(`Security: master token rotated (${ephemeral ? 'ephemeral' : 'persistent'}; closed ${closedSessions} session(s), revoked ${revokedClients} OAuth client(s) / ${revokedTokens} token(s))`);
+  return { closedSessions, revokedClients, revokedTokens };
+}
 function sha256hex(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
 function safeEqual(a, b) {
   const ba = Buffer.from(String(a || ''));
@@ -170,17 +298,6 @@ let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
 // Tunnel manager — Cloudflare quick tunnel (default) or Tailscale Funnel
 // (persistent link). Mode persists in ~/.easy-mcp/config.json.
 // ---------------------------------------------------------------------------
-const configFile = path.join(easyMcpHome, 'config.json');
-const pidFile = path.join(easyMcpHome, 'server.pid');
-function loadConfig() { try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; } }
-function saveConfig(patch) {
-  try {
-    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-    const tmp = configFile + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, configFile);
-  } catch {}
-}
 function loadPresets() {
   const raw = loadConfig().presets;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -226,8 +343,26 @@ if (!publicUrl && tunnelMode === 'funnel') {
 }
 let tunnelProc = null;
 let tunnelError = '';
+let tunnelErrorSeverity = ''; // '' | 'warn' | 'error'
 let tunnelGen = 0;
 let cloudflaredDownloadPromise = null;
+
+function setTunnelStatus(msg, severity = 'error') {
+  tunnelError = msg ? String(msg) : '';
+  tunnelErrorSeverity = tunnelError ? (severity === 'warn' ? 'warn' : 'error') : '';
+}
+
+function friendlyCloudflareMessage(raw, { exitedAfterReady = false, launchError = false } = {}) {
+  const s = String(raw || '');
+  if (launchError) return "Couldn't start cloudflared — check Console.";
+  if (/cloudflared (download|SHA-256|extract|binary)/i.test(s)) return 'Failed to download cloudflared — check Console.';
+  if (/\b429\b|too many requests|rate.?limit/i.test(s)) return 'Cloudflare rate-limited — wait a minute or switch to Tailscale.';
+  if (/connection refused/i.test(s) && /127\.0\.0\.1|localhost|origin/i.test(s)) return 'Local server not responding — try Quick Restart.';
+  if (/quic|failed to dial.*udp|\budp\b/i.test(s)) return 'Cloudflare blocked by network/VPN — try Tailscale.';
+  if (/no such host|network is unreachable|i\/o timeout|dial tcp|no route to host/i.test(s)) return "Can't reach Cloudflare — check internet or firewall.";
+  if (exitedAfterReady) return 'Cloudflare tunnel dropped — reconnect for a new link.';
+  return 'Cloudflare tunnel error — check Console.';
+}
 
 function execFileAsync(file, fargs, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -501,14 +636,16 @@ function stopTunnel() {
 
 async function startTunnel(mode) {
   const gen = ++tunnelGen;
-  tunnelError = '';
+  setTunnelStatus('', '');
   if (mode === 'none') {
     tunnelMode = 'none';
+    if (tokenSource === 'ephemeral' && !TOKEN_EXPLICIT_OVERRIDE) restorePersistentToken();
     pushServerLog('info', 'tunnel', 'Tunnel disabled (--no-tunnel / local only)');
     return;
   }
   if (mode === 'funnel') {
     tunnelMode = 'funnel';
+    if (tokenSource === 'ephemeral' && !TOKEN_EXPLICIT_OVERRIDE) restorePersistentToken();
     pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${PORT}...`);
     let funnelStartErr = '';
     try {
@@ -527,24 +664,31 @@ async function startTunnel(mode) {
     if (gen !== tunnelGen) return;
     dnsName = dnsName || process.env.EASY_MCP_FUNNEL_HOST || '';
     if (!dnsName) {
-      tunnelError = funnelStartErr
+      const msg = funnelStartErr
         ? `Tailscale Funnel failed: ${funnelStartErr}`
         : 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
-      pushServerLog('error', 'tunnel', tunnelError);
-      origConsoleError(tunnelError);
+      setTunnelStatus(msg, 'error');
+      pushServerLog('error', 'tunnel', msg);
+      origConsoleError(msg);
       return;
     }
     publicUrl = 'https://' + dnsName;
     saveConfig({ lastFunnelHost: dnsName });
     if (funnelStartErr) {
-      tunnelError = `Tailscale Funnel warning: ${funnelStartErr}`;
+      setTunnelStatus(`Tailscale Funnel warning: ${funnelStartErr}`, 'warn');
     }
     pushServerLog('ok', 'tunnel', `Tailscale Funnel ready: ${publicUrl}`);
-    console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
+    console.log(`MCP link:  ${publicUrl}/mcp${INCLUDE_TOKEN_IN_LINK && TOKEN ? '/' + TOKEN : ''}`);
     return;
   }
   // cloudflare
   tunnelMode = 'cloudflare';
+  if (CLOUDFLARE_ROTATE_TOKEN && !TOKEN_EXPLICIT_OVERRIDE) {
+    rotateMasterToken({ revokeOAuthAndSessions: false, saveToActiveKey: false, ephemeral: true });
+    pushServerLog('info', 'tunnel', 'Generated fresh ephemeral master token for Cloudflare tunnel');
+  } else if (tokenSource === 'ephemeral' && !TOKEN_EXPLICIT_OVERRIDE) {
+    restorePersistentToken();
+  }
   pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel to 127.0.0.1:${PORT}...`);
   const bin = await ensureCloudflared();
   if (gen !== tunnelGen) return;
@@ -560,17 +704,28 @@ async function startTunnel(mode) {
     for (const rawLine of chunk.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
+      if (/Registered tunnel connection/i.test(line)) {
+        if (tunnelErrorSeverity === 'warn') setTunnelStatus('', '');
+      }
       if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line)) {
         lastErrLine = line.slice(0, 260);
         pushServerLog(/\b(ERR|error|failed)\b/i.test(line) ? 'error' : 'warn', 'tunnel', `[cloudflared] ${lastErrLine}`);
+        if (publicUrl) {
+          if (/connection refused/i.test(line) && /127\.0\.0\.1|localhost|origin/i.test(line)) {
+            setTunnelStatus('Local server not responding — try Quick Restart.', 'error');
+          } else if (/unregistered|connection reset|context canceled|EOF|broken pipe|retrying|failed to serve quic/i.test(line)) {
+            setTunnelStatus('Cloudflare reconnecting — active sessions may briefly drop.', 'warn');
+          }
+        }
       }
     }
     if (!publicUrl) {
       const m = outputBuf.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
       if (m) {
         publicUrl = m[0];
+        if (tunnelErrorSeverity === 'warn') setTunnelStatus('', '');
         pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${publicUrl}`);
-        console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
+        console.log(`MCP link:  ${publicUrl}/mcp${INCLUDE_TOKEN_IN_LINK && TOKEN ? '/' + TOKEN : ''}`);
       }
     }
   };
@@ -580,21 +735,25 @@ async function startTunnel(mode) {
     if (gen !== tunnelGen || tunnelProc !== proc) return;
     tunnelProc = null;
     writePidFile();
-    tunnelError = `Cloudflare tunnel failed to launch: ${err.message}`;
-    pushServerLog('error', 'tunnel', tunnelError);
-    origConsoleError(tunnelError);
+    const rawMsg = `Cloudflare tunnel failed to launch: ${err.message}`;
+    setTunnelStatus(friendlyCloudflareMessage(err.message, { launchError: true }), 'error');
+    pushServerLog('error', 'tunnel', rawMsg);
+    origConsoleError(rawMsg);
   });
   proc.on('exit', (code, signal) => {
     if (gen !== tunnelGen || tunnelProc !== proc) return;
     tunnelProc = null;
     writePidFile();
     if (!publicUrl) {
-      tunnelError = lastErrLine
+      const rawMsg = lastErrLine
         ? `Cloudflare tunnel exited (${code ?? signal}): ${lastErrLine}`
         : `Cloudflare tunnel failed to start (exit ${code ?? signal}, no internet route?)`;
-      pushServerLog('error', 'tunnel', tunnelError);
-      origConsoleError(tunnelError);
+      setTunnelStatus(friendlyCloudflareMessage(lastErrLine || rawMsg), 'error');
+      pushServerLog('error', 'tunnel', rawMsg);
+      origConsoleError(rawMsg);
     } else {
+      publicUrl = '';
+      setTunnelStatus(friendlyCloudflareMessage(lastErrLine, { exitedAfterReady: true }), 'error');
       pushServerLog('warn', 'tunnel', `Cloudflare tunnel exited (code ${code ?? signal})`);
     }
   });
@@ -626,7 +785,7 @@ async function setTunnel(mode) {
   }
   saveConfig({ tunnel: mode });
   await startTunnel(mode);
-  if (funnelOffWarning && !tunnelError) tunnelError = funnelOffWarning;
+  if (funnelOffWarning && !tunnelError) setTunnelStatus(funnelOffWarning, 'warn');
 }
 let startedAt = Date.now();
 const recentFile = path.join(easyMcpHome, 'recent-projects.json');
@@ -639,10 +798,10 @@ function loadRecents() {
 function saveRecents() {
   try {
     fs.mkdirSync(path.dirname(recentFile), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(recentFile, JSON.stringify(recentProjects.slice(0, 10), null, 2), { mode: 0o600 });
+    fs.writeFileSync(recentFile, JSON.stringify(recentProjects.slice(0, 12), null, 2), { mode: 0o600 });
   } catch {}
 }
-const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 10);
+const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 12);
 
 // ---------------------------------------------------------------------------
 // Stats / activity
@@ -3188,6 +3347,53 @@ const FRIENDLY_TOOL_NAMES = {
   project_summary: 'Project Summary'
 };
 
+const TOOL_SUMMARIES = {
+  read_file: 'Read a UTF-8 text file or a specific 1-based line slice with line numbers.',
+  read_files: 'Batch-read up to 20 files or targeted line ranges in a single call.',
+  file_outline: 'Extract functions, classes, exports, or headings with line numbers.',
+  write_file: 'Create or overwrite a single text file inside the project folder.',
+  write_files: 'Create or overwrite multiple text files atomically in one call.',
+  edit_file: 'Apply search/replace or line-range edits (with optional batch edits).',
+  list_directory: 'List files and subdirectories in a folder with compact sizes.',
+  search_files: 'Search file contents across the project with optional regex and filters.',
+  get_file_info: 'Get size, file/directory type, and timestamps for a path.',
+  delete_file: 'Delete a single file inside the project folder (reversible via Undo).',
+  move_file: 'Move or rename a file or folder inside the project directory.',
+  create_directory: 'Create a folder and any missing parent directories.',
+  find_files: 'Find files by filename or wildcard path pattern.',
+  execute_command: 'Run a shell command inside the project folder (requires Shell ON).',
+  start_job: 'Start a long-running background shell command and return a job id.',
+  job_status: 'Check a background job status and view its recent output.',
+  stop_job: 'Stop a running background job by job id.',
+  list_jobs: 'List active and recent background jobs.',
+  git_status: 'Show short git working tree status and current branch.',
+  git_diff: 'Show git diff for the workspace or a path (supports staged & stat-only).',
+  git_log: 'Show recent git commits with branch decorations.',
+  git_show: 'Show a git commit message and diffstat (or full patch).',
+  git_branches: 'List local and remote git branches.',
+  fetch_url: 'Fetch a public HTTPS URL and extract readable text or raw content.',
+  run_preset: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json.',
+  get_current_project: 'Return the active project workspace folder path.',
+  set_project: 'Switch the active project folder (available only when jail is off).',
+  project_summary: 'Get a one-shot overview: file counts, stack manifests, tree, and git status.'
+};
+function toolSummaryOf(t) {
+  if (TOOL_SUMMARIES[t.name]) return TOOL_SUMMARIES[t.name];
+  const first = String(t.description || '').split(/(?<=\.)\s+/)[0] || '';
+  return first.length > 110 ? first.slice(0, 107) + '…' : first;
+}
+function toolParamsOf(t) {
+  const props = t.inputSchema && t.inputSchema.properties;
+  if (!props || typeof props !== 'object') return [];
+  const reqSet = new Set(Array.isArray(t.inputSchema.required) ? t.inputSchema.required : []);
+  return Object.entries(props).map(([name, spec]) => ({
+    name,
+    type: (spec && spec.type) ? String(spec.type) : 'any',
+    required: reqSet.has(name),
+    description: (spec && spec.description) ? String(spec.description) : ''
+  }));
+}
+
 function setProject(p) {
   const abs = path.resolve(String(p));
   if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`Not a folder: ${p}`);
@@ -3195,8 +3401,27 @@ function setProject(p) {
   const i = recentProjects.indexOf(abs);
   if (i >= 0) recentProjects.splice(i, 1);
   recentProjects.unshift(abs);
-  if (recentProjects.length > 10) recentProjects.length = 10;
+  if (recentProjects.length > 12) recentProjects.length = 12;
   saveRecents();
+}
+
+function removeRecentProject(p) {
+  const target = String(p || '');
+  if (!target) throw new Error('Missing workspace path');
+  const abs = path.resolve(target);
+  if (abs === projectRoot || target === projectRoot) {
+    throw new Error('Cannot remove the currently active workspace');
+  }
+  const before = recentProjects.length;
+  for (let i = recentProjects.length - 1; i >= 0; i--) {
+    const entry = recentProjects[i];
+    if (entry === target || path.resolve(entry) === abs) {
+      recentProjects.splice(i, 1);
+    }
+  }
+  const removed = recentProjects.length !== before;
+  if (removed) saveRecents();
+  return { removed, recentProjects };
 }
 
 const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'file_outline', 'list_directory', 'search_files', 'get_file_info', 'find_files', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'git_log', 'git_show', 'git_branches', 'project_summary', 'fetch_url', 'get_current_project']);
@@ -3403,6 +3628,10 @@ function scheduleFullRestart() {
     : [process.execPath, __filename, ...process.argv.slice(2)];
   const restartEnv = { ...process.env };
   delete restartEnv.EASY_MCP_TUNNEL; // Respect ~/.easy-mcp/config.json (or --no-tunnel flag above)
+  if (!TOKEN_EXPLICIT_OVERRIDE) {
+    delete restartEnv.EASY_MCP_TOKEN;
+    delete restartEnv.EASY_MCP_TOKEN_EXPLICIT;
+  }
   const helper = [
     "const cp=require('child_process');",
     "setTimeout(()=>{ try {",
@@ -3705,6 +3934,8 @@ const PUBLIC_PATHS = new Set([
   '/.well-known/oauth-protected-resource',
   '/oauth/register',
   '/oauth/authorize',
+  '/oauth/authorize/status',
+  '/oauth/authorize/complete',
   '/oauth/token'
 ]);
 function isPublicPath(p) {
@@ -3760,6 +3991,7 @@ function hostAllowed(req) {
 function dashboardData() {
   pruneIdleSessions();
   pruneOAuthTokens();
+  prunePendingOAuthRequests();
   const exposedTools = toolList();
   const exposedNames = new Set(exposedTools.map(t => t.name));
   const sessions = [
@@ -3782,10 +4014,20 @@ function dashboardData() {
   const now = Date.now();
   let oauthActiveAccessTokens = 0;
   let oauthActiveRefreshTokens = 0;
+  const clientAccessExp = new Map();
+  const clientHasRefresh = new Set();
   for (const rec of oauthTokens.values()) {
     if (!rec || (rec.exp && rec.exp <= now)) continue;
-    if (rec.type === 'access') oauthActiveAccessTokens++;
-    else if (rec.type === 'refresh') oauthActiveRefreshTokens++;
+    if (rec.type === 'access') {
+      oauthActiveAccessTokens++;
+      if (rec.clientId && rec.exp) {
+        const prev = clientAccessExp.get(rec.clientId) || 0;
+        if (rec.exp > prev) clientAccessExp.set(rec.clientId, rec.exp);
+      }
+    } else if (rec.type === 'refresh') {
+      oauthActiveRefreshTokens++;
+      if (rec.clientId) clientHasRefresh.add(rec.clientId);
+    }
   }
   const approvedClients = [...oauthClients.entries()]
     .filter(([, c]) => c && c.authorizedAt)
@@ -3795,9 +4037,29 @@ function dashboardData() {
       clientUri: c.clientUri || '',
       redirectHosts: Array.isArray(c.redirectHosts) ? c.redirectHosts : [],
       authorizedAt: new Date(c.authorizedAt).toISOString(),
-      lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt).toISOString() : null
+      lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt).toISOString() : null,
+      accessTokenExpiresAt: clientAccessExp.has(id) ? new Date(clientAccessExp.get(id)).toISOString() : null,
+      hasRefreshToken: clientHasRefresh.has(id)
     }))
     .sort((a, b) => new Date(b.authorizedAt).getTime() - new Date(a.authorizedAt).getTime());
+
+  const pendingApprovals = [...pendingOAuthRequests.entries()]
+    .filter(([, p]) => p && p.status === 'pending' && p.exp > now)
+    .map(([reqId, p]) => ({
+      reqId,
+      verifyCode: p.verifyCode,
+      clientId: p.clientId,
+      clientName: p.clientName || p.redirectHost || 'Unnamed MCP Client',
+      clientUri: p.clientUri || '',
+      redirectHost: p.redirectHost || '',
+      redirectUri: p.redirectUri,
+      isLoopback: !!p.isLoopback,
+      createdAt: new Date(p.createdAt || now).toISOString(),
+      expiresAt: new Date(p.exp).toISOString()
+    }))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  const activeKeyObj = activeKeyId ? keyStore.keys.find(k => k.id === activeKeyId) : null;
 
   return {
     status: 'online',
@@ -3814,7 +4076,11 @@ function dashboardData() {
     allTools: TOOLS.map(t => ({
       name: t.name,
       category: t.category || 'Other',
+      summary: toolSummaryOf(t),
       description: t.description,
+      write: !!t.write,
+      shell: !!t.shell,
+      params: toolParamsOf(t),
       disabled: disabledTools.has(t.name),
       hidden: !exposedNames.has(t.name)
     })),
@@ -3837,7 +4103,24 @@ function dashboardData() {
     jobs: [...jobs.values()].map(j => ({ id: j.id, command: j.command, status: j.status, startedAt: j.startedAt })),
     tunnelMode,
     tunnelError: tunnelError || null,
+    tunnelErrorSeverity: tunnelError ? (tunnelErrorSeverity || 'error') : null,
+    mcpBaseUrl: publicUrl ? `${publicUrl}/mcp` : null,
     mcpUrl: publicUrl ? `${publicUrl}/mcp${TOKEN ? '/' + TOKEN : ''}` : null,
+    includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
+    cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
+    tokenSource,
+    activeKeyId,
+    activeKeyName: activeKeyObj ? activeKeyObj.name : null,
+    persistentKeyId: keyStore.activeKeyId,
+    savedKeys: keyStore.keys.map(k => ({
+      id: k.id,
+      name: k.name,
+      token: k.token,
+      createdAt: k.createdAt,
+      isPersistentActive: k.id === keyStore.activeKeyId,
+      isRuntimeActive: safeEqual(k.token, TOKEN)
+    })),
+    pendingOAuthRequests: pendingApprovals,
     oauthApprovedClients: approvedClients.length,
     oauthClients: approvedClients,
     oauthActiveAccessTokens,
@@ -4015,6 +4298,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .grid { grid-template-columns: 1fr; }
     .span-full { grid-column: auto; }
     .logo-mk { font-size: 32px; letter-spacing: 0.12em; }
+    .oauth-clients-list { min-height: 0; }
+  }
+  .workspace-card, .security-card {
+    display: flex;
+    flex-direction: column;
+  }
+  .security-card .telemetry-row {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
   }
 
   /* Cards */
@@ -4199,9 +4492,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .recent-item {
     display: flex;
     align-items: center;
+    gap: 6px;
     width: 100%;
-    text-align: left;
-    padding: 9px 12px;
+    padding: 0 8px 0 0;
     margin-bottom: 5px;
     background: var(--input-bg);
     border: 1px solid var(--border);
@@ -4209,8 +4502,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     color: var(--text);
     font-family: 'JetBrains Mono', monospace;
     font-size: 11.5px;
-    cursor: pointer;
     transition: all 0.15s;
+    overflow: hidden;
+  }
+  .recent-select {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    text-align: left;
+    padding: 9px 12px;
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
     overflow: hidden;
   }
   .recent-item .recent-path {
@@ -4218,6 +4524,29 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .recent-del {
+    flex-shrink: 0;
+    width: 22px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: all 0.15s;
+  }
+  .recent-item:hover .recent-del { opacity: 1; }
+  .recent-del:hover {
+    color: #f07174;
+    border-color: rgba(229,72,77,.45);
+    background: rgba(229,72,77,.12);
   }
   .recent-item:hover {
     background: var(--card-elevated);
@@ -4396,7 +4725,37 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .telemetry-clickable { cursor: pointer; border-radius: 6px; }
   .telemetry-clickable:hover { background: rgba(245,158,11,.08); }
   .telemetry-clickable:hover .telemetry-val { color: var(--gold); }
-  .tool-desc { color: var(--muted); font-size: 11px; line-height: 1.5; margin-top: 4px; }
+  .tool-info-area { flex: 1; min-width: 0; cursor: default; padding-right: 10px; }
+  .tool-desc {
+    color: var(--muted); font-size: 11px; line-height: 1.45; margin-top: 4px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #toolHoverCard {
+    display: none; position: fixed; z-index: 2050;
+    right: calc(min(540px, 94vw) + 14px);
+    width: min(390px, calc(100vw - min(540px, 94vw) - 30px));
+    max-height: min(74vh, 520px); overflow: auto; overscroll-behavior: contain;
+    background: var(--card); border: 1px solid rgba(245,158,11,.5);
+    border-radius: 14px; padding: 16px 18px;
+    box-shadow: 0 14px 40px rgba(0,0,0,.58);
+    opacity: 0;
+    transition: top 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+  }
+  #toolHoverCard.visible { opacity: 1; }
+  @media (max-width: 860px) {
+    #toolHoverCard { right: 16px; width: min(360px, calc(100vw - 32px)); }
+  }
+  .thc-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
+  .thc-title { font-size: 14px; font-weight: 700; color: var(--text); }
+  .thc-desc { font-size: 12px; line-height: 1.55; color: var(--text); opacity: .92; margin-bottom: 12px; }
+  .thc-sec { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); margin-bottom: 6px; }
+  .thc-params { display: flex; flex-direction: column; gap: 6px; }
+  .thc-param {
+    background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 10px; font-size: 11px;
+  }
+  .thc-param-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: 'JetBrains Mono', monospace; }
+  .thc-param-desc { color: var(--muted); margin-top: 3px; line-height: 1.4; }
 
   /* Background jobs */
   .jobs-panel {
@@ -4438,15 +4797,34 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   tr:hover td { background: rgba(245,158,11,.04); }
 
   /* OAuth approved clients list */
-  .oauth-clients-list { display: flex; flex-direction: column; gap: 6px; margin-top: -6px; margin-bottom: 4px; }
+  .oauth-clients-list { display: flex; flex-direction: column; gap: 6px; min-height: 138px; margin-top: -4px; margin-bottom: 10px; }
+  .oauth-client-compact {
+    display: flex; align-items: center; width: 100%; text-align: left;
+    padding: 7px 11px; border-radius: 8px; background: var(--input-bg);
+    border: 1px solid var(--border); color: var(--text);
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .oauth-client-compact:hover { border-color: var(--gold); background: var(--card-elevated); }
+  .oauth-client-more {
+    align-self: flex-start; background: none; border: none; padding: 2px 4px;
+    font-family: inherit; font-size: 11.5px; font-weight: 600; color: var(--gold); cursor: pointer;
+  }
+  .oauth-client-more:hover { text-decoration: underline; }
+  .oauth-clients-empty { font-size: 11.5px; color: var(--muted); padding: 8px 2px; }
+  #oauthDrawerBody .oauth-drawer-list { display: flex; flex-direction: column; gap: 10px; }
   .oauth-client-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 10px; border-radius: 8px; background: var(--input-bg);
+    display: flex; flex-direction: column; gap: 7px;
+    padding: 10px 12px; border-radius: 10px; background: var(--input-bg);
     border: 1px solid var(--border); font-size: 11.5px;
   }
-  .oauth-client-meta { min-width: 0; }
-  .oauth-client-name { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .oauth-client-sub { font-size: 10.5px; color: var(--muted); font-family: 'JetBrains Mono', monospace; margin-top: 2px; }
+  .oauth-client-item.focused { border-color: var(--gold); box-shadow: 0 0 0 1px rgba(245,158,11,.35); }
+  .oauth-client-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .oauth-client-title { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
+  .oauth-client-name { font-weight: 600; font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .oauth-client-id { font-family: 'JetBrains Mono', monospace; font-size: 10px; color: var(--muted); background: var(--card); border: 1px solid var(--border); padding: 1px 6px; border-radius: 5px; }
+  .oauth-client-hosts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: var(--muted); }
+  .oauth-host-chip { background: rgba(255,255,255,.03); border: 1px solid var(--border); padding: 2px 7px; border-radius: 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .oauth-client-stats { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 10.5px; color: var(--muted); font-family: 'JetBrains Mono', monospace; }
 
   /* Category chips & tool toggles in drawer */
   .cat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
@@ -4483,14 +4861,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     font: inherit; text-decoration: underline dotted; text-underline-offset: 2px;
   }
   .tool-link:hover { color: var(--flame); }
-  #callDrawerOverlay, #toolDrawerOverlay, #consoleDrawerOverlay { display: none; position: fixed; inset: 0; z-index: 1999; background: rgba(0,0,0,.5); }
-  #callDrawer, #toolDrawer, #consoleDrawer {
+  body.scroll-locked { overflow: hidden; }
+  #callDrawerOverlay, #toolDrawerOverlay, #consoleDrawerOverlay, #securityDrawerOverlay, #oauthDrawerOverlay { display: none; position: fixed; inset: 0; z-index: 1999; background: rgba(0,0,0,.5); }
+  #callDrawer, #toolDrawer, #consoleDrawer, #securityDrawer, #oauthDrawer {
     position: fixed; top: 0; left: 0; bottom: 0; z-index: 2000;
     width: min(540px, 94vw); background: var(--card); border-right: 1px solid var(--border);
     box-shadow: 8px 0 32px rgba(0,0,0,.45); padding: 24px;
     transform: translateX(-105%); transition: transform .22s ease; overflow: auto;
+    overscroll-behavior: contain;
   }
-  #toolDrawer, #consoleDrawer {
+  #toolDrawer, #consoleDrawer, #securityDrawer, #oauthDrawer {
     left: auto; right: 0; border-right: none; border-left: 1px solid var(--border);
     box-shadow: -8px 0 32px rgba(0,0,0,.45); transform: translateX(105%);
   }
@@ -4500,11 +4880,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: #0b0a09; color: #ece7df;
     padding: 18px 20px; overflow: hidden;
   }
-  #callDrawer.open, #toolDrawer.open, #consoleDrawer.open { transform: translateX(0); }
+  #callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open { transform: translateX(0); }
 
-  /* Top-right floating shell console trigger */
-  .shell-fab {
+  /* Top-right floating action stack (Console + Security) */
+  .fab-stack {
     position: fixed; top: 18px; right: 20px; z-index: 1200;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  }
+  .shell-fab {
     display: inline-flex; align-items: center; gap: 8px;
     padding: 8px 13px; border-radius: 999px;
     background: var(--card); color: var(--text);
@@ -4520,12 +4903,67 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   .shell-fab .shell-badge {
     display: inline-flex; align-items: center; justify-content: center;
-    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    min-width: 18px; height: 18px; padding: 0 6px; border-radius: 999px;
     font-size: 10px; font-weight: 700;
     background: rgba(245,158,11,.16); color: var(--gold);
+    max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .shell-fab .shell-badge.has-err {
     background: rgba(239,68,68,.22); color: #fca5a5;
+  }
+
+  /* Security Sidepanel & Modals */
+  .sec-section { margin-bottom: 18px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+  .sec-section:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+  .sec-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--muted); margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .key-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+  .key-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; border-radius: 10px; background: var(--input-bg); border: 1px solid var(--border);
+  }
+  .key-item.active { border-color: var(--gold); background: rgba(245,158,11,.08); }
+  .key-meta { min-width: 0; flex: 1; }
+  .key-name { font-size: 12.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .key-preview { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .key-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .key-form {
+    background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .key-form .input-text { padding: 9px 12px; font-size: 12px; }
+  .key-form .input-row { align-items: stretch; }
+  .key-form-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-top: 2px; }
+  #keyFormMsg { font-size: 11.5px; line-height: 1.4; }
+  #keyFormMsg:empty { display: none; }
+  .lifetime-list { display: flex; flex-direction: column; gap: 7px; font-size: 11.5px; color: var(--muted); }
+  .lifetime-row { display: flex; justify-content: space-between; gap: 10px; padding: 6px 9px; border-radius: 7px; background: var(--input-bg); border: 1px solid var(--border); }
+  .lifetime-row strong { color: var(--text); font-weight: 600; }
+
+  #oauthApprovalOverlay, #rotateTokenOverlay {
+    position: fixed; inset: 0; z-index: 2500;
+    background: rgba(0,0,0,.65); display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-card {
+    max-width: 490px; width: 100%; background: var(--card);
+    border: 1px solid rgba(245,158,11,.55); border-radius: 16px;
+    padding: 22px 24px; box-shadow: 0 18px 54px rgba(0,0,0,.6);
+  }
+  .modal-card h2 { font-size: 17px; margin: 0 0 10px; color: var(--text); }
+  .modal-card p { font-size: 12.5px; line-height: 1.5; color: var(--muted); margin: 0 0 12px; }
+  .verify-code-box {
+    text-align: center; background: var(--input-bg); border: 1px solid rgba(245,158,11,.45);
+    border-radius: 10px; padding: 10px 14px; margin: 10px 0 14px;
+  }
+  .verify-code-val {
+    font-family: 'JetBrains Mono', monospace; font-size: 24px; font-weight: 800;
+    letter-spacing: .18em; color: var(--gold); margin-top: 3px;
+  }
+  .modal-warn {
+    background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.5); color: #fca5a5;
+    border-radius: 9px; padding: 10px 12px; font-size: 12px; line-height: 1.45; margin-bottom: 12px;
   }
 
   /* Terminal console internals */
@@ -4576,7 +5014,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     font-family: 'JetBrains Mono', monospace;
   }
   @media (max-width: 720px) {
-    .shell-fab { top: 10px; right: 10px; padding: 6px 10px; font-size: 11px; }
+    .fab-stack { top: 10px; right: 10px; }
+    .shell-fab { padding: 6px 10px; font-size: 11px; }
   }
   .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
   .drawer-head h2 { font-size: 15px; }
@@ -4598,11 +5037,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 </style>
 </head>
 <body>
-<button type="button" class="shell-fab" id="consoleFab" onclick="openConsoleDrawer()" title="Open live server & tool execution shell console">
-  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-  <span>Console</span>
-  <span class="shell-badge" id="consoleBadge">0</span>
-</button>
+<div class="fab-stack">
+  <button type="button" class="shell-fab" id="consoleFab" onclick="openConsoleDrawer()" title="Open live server & tool execution shell console">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+    <span>Console</span>
+    <span class="shell-badge" id="consoleBadge">0</span>
+  </button>
+  <button type="button" class="shell-fab" id="securityFab" onclick="openSecurityDrawer()" title="Manage master tokens, saved tokens, and link security">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    <span>Security</span>
+    <span class="shell-badge" id="securityBadge">Token</span>
+  </button>
+</div>
 <div class="container">
   
   <!-- Hero Section -->
@@ -4637,25 +5083,35 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
       <div class="input-row">
         <input type="text" class="input-text" id="mcpUrl" readonly value="(establishing tunnel...)">
-        <button class="btn btn-primary" onclick="copyEl('mcpUrl', this)">
+        <button class="btn btn-primary" id="copyLinkBtn" onclick="copyEl('mcpUrl', this)" title="Copy the active endpoint link shown in the field">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           Copy Link
         </button>
       </div>
 
       <div style="display:flex; align-items:center; gap:10px; margin-top:12px; flex-wrap:wrap;">
+        <span style="font-size:12px; color:var(--muted);">Link:</span>
+        <div class="tun-group">
+          <button id="linkModeUrlOnly" class="tun-btn" onclick="setLinkMode(false)" title="Copy bare /mcp URL — AI clients authenticate via OAuth 2.1 Yes/No approval on this dashboard">URL Only · OAuth 2.1</button>
+          <button id="linkModeWithToken" class="tun-btn" onclick="setLinkMode(true)" title="Append master token to URL for instant access without OAuth">URL + Token · Instant</button>
+        </div>
+        <button type="button" class="btn btn-danger-ghost" style="padding:7px 12px; font-size:12px;" onclick="openRotateModal()" title="Generate a new master token immediately">Rotate Token</button>
+      </div>
+
+      <div style="display:flex; align-items:center; gap:10px; margin-top:10px; flex-wrap:wrap;">
         <span style="font-size:12px; color:var(--muted);">Tunnel:</span>
         <div class="tun-group">
           <button id="tunCloudflare" class="tun-btn" onclick="setTunnel('cloudflare')">Cloudflare</button>
           <button id="tunFunnel" class="tun-btn" onclick="setTunnel('funnel')">Tailscale · persistent link</button>
         </div>
         <span id="tunError" style="font-size:12px; color:#e5484d;"></span>
+        <button type="button" class="btn" id="tunReconnectBtn" style="display:none; padding:5px 10px; font-size:11.5px;" onclick="setTunnel('cloudflare')">Reconnect</button>
       </div>
 
       <div style="display:flex; align-items:center; gap:10px; margin-top:12px; flex-wrap:wrap;">
         <span style="font-size:12px; color:var(--muted);">Server:</span>
-        <button class="btn" id="restartQuickBtn" onclick="restartServer('soft')" title="Keep this link. Clear sessions, call history and jobs, then reload.">Quick Restart</button>
-        <button class="btn btn-danger-ghost" id="restartFullBtn" onclick="confirmFullRestart()" title="Reload code from disk. The tunnel URL will change.">Full Restart</button>
+        <button type="button" class="btn" id="restartQuickBtn" style="padding:7px 12px; font-size:12px;" onclick="restartServer('soft')" title="Keep this link. Clear sessions, call history and jobs, then reload.">Quick Restart</button>
+        <button type="button" class="btn btn-danger-ghost" id="restartFullBtn" style="padding:7px 12px; font-size:12px;" onclick="confirmFullRestart()" title="Reload code from disk. The tunnel URL will change.">Full Restart</button>
         <span id="restartMsg" style="font-size:12px; color:var(--muted);"></span>
       </div>
 
@@ -4690,7 +5146,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <!-- Card 2: Active Workspace (Left Column) -->
-    <div class="card">
+    <div class="card workspace-card">
       <div class="card-header">
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
@@ -4713,7 +5169,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <!-- Card 3: Security & Policies (Right Column) -->
-    <div class="card">
+    <div class="card security-card">
       <div class="card-header">
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
@@ -4766,13 +5222,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           </label>
         </div>
 
-        <div class="toggle-item" data-tip="OAuth clients must be approved with your master token before receiving access tokens. Copy the token for the OAuth consent page, or revoke individual/all OAuth sessions immediately.">
+        <div class="toggle-item" data-tip="OAuth clients ask for Yes/No approval on this dashboard (or master token fallback). Access tokens expire in 24h; refresh tokens persist until revoked.">
           <div class="toggle-meta">
             <div class="t-title">OAuth Access &amp; Consent</div>
-            <div class="t-desc" id="oauthSummary">0 approved clients · 0 access · 0 refresh</div>
+            <div class="t-desc" id="oauthSummary"><div>0 approved clients</div><div>0 access · 0 refresh</div></div>
           </div>
-          <div style="display:flex; gap:6px; flex-shrink:0; margin-left:14px;">
-            <button class="btn" type="button" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Token</button>
+          <div style="display:flex; gap:6px; flex-shrink:0; margin-left:14px; flex-wrap:wrap;">
+            <button class="btn" type="button" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Master Token</button>
             <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:6px 10px; font-size:11px;" onclick="revokeOAuth(this)">Revoke All</button>
           </div>
         </div>
@@ -4824,9 +5280,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <!-- Card: Active sessions + session event history -->
     <div class="card span-full">
       <div class="card-header">
-        <div class="card-title">Active Sessions <span class="muted mono" id="sessionsCount">(0)</span></div>
+        <div class="card-title">Active Sessions <span class="muted mono" id="sessionsCount">(0)</span><span style="font-size:11px;color:var(--muted);text-transform:none;letter-spacing:0;font-weight:400;">· auto-expires after 45m idle</span></div>
         <div class="session-controls">
-          <span style="font-size:11px;color:var(--muted);">auto-expires after 45m idle</span>
           <label class="check-pill" title="Hide 0-call initialize handshakes and health probes">
             <input type="checkbox" id="hideZeroCall" onchange="renderSessions(lastDashboard)">
             Hide 0-call
@@ -4863,7 +5318,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   </div>
 
-  <p class="disclaimer">Logos identify connection destinations only. Claude is a trademark of Anthropic PBC; ChatGPT / OpenAI marks are trademarks of OpenAI OpCo, LLC; Gemini is a trademark of Google LLC. Easy MCP is not affiliated with, endorsed by, sponsored by, or approved by Anthropic, OpenAI or Google. No advertisement or endorsement is implied.</p>
+  <p class="disclaimer">Logos identify connection destinations only. Claude is a trademark of Anthropic PBC; ChatGPT / OpenAI marks are trademarks of OpenAI OpCo, LLC; Gemini is a trademark of Google LLC.<br>Easy MCP is not affiliated with, endorsed by, sponsored by, or approved by Anthropic, OpenAI or Google.</p>
 </div>
 
 <!-- First-visit intro -->
@@ -5004,6 +5459,14 @@ async function revertCall(id, btn){
     if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
   }
 }
+function syncBodyScrollLock(){
+  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open');
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'introOverlay'].some(id => {
+    const el = document.getElementById(id);
+    return el && el.style.display && el.style.display !== 'none';
+  });
+  document.body.classList.toggle('scroll-locked', anyDrawer || anyModal);
+}
 async function openCallDetail(id){
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
@@ -5012,6 +5475,7 @@ async function openCallDetail(id){
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   overlay.style.display = 'block';
+  syncBodyScrollLock();
   try {
     const r = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
@@ -5049,6 +5513,7 @@ function closeCallDetail(){
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
   document.getElementById('callDrawerOverlay').style.display = 'none';
+  syncBodyScrollLock();
 }
 let lastDashboard = null;
 async function toggleSingleTool(name, enabled){
@@ -5095,13 +5560,82 @@ function renderToolList(d){
   body.innerHTML = '<div class="muted mono" style="margin-bottom:10px">' + list.length + ' registered · ' + d.toolsCount + ' exposed to AI</div>' +
     chipsHtml +
     (list.length ? list.map(t =>
-      '<div class="detail-row"><div class="tool-row-head"><div class="v"><strong>' + esc(labels[t.name] || t.name) + '</strong> ' +
+      '<div class="detail-row" data-tool-hover="' + esc(t.name) + '"><div class="tool-row-head">' +
+      '<div class="tool-info-area">' +
+      '<div class="v"><strong>' + esc(labels[t.name] || t.name) + '</strong> ' +
       '<span class="pill info">' + esc(t.name) + '</span>' +
       (t.disabled ? ' <span class="pill err">disabled</span>' : (t.hidden ? ' <span class="pill err">hidden from AI</span>' : '')) +
-      '</div><label class="switch" style="transform:scale(0.84);transform-origin:right center;" title="Enable or disable ' + esc(t.name) + '">' +
+      '</div><div class="tool-desc">' + esc(t.summary || t.description || '') + '</div></div>' +
+      '<label class="switch" style="transform:scale(0.84);transform-origin:right center;" title="Enable or disable ' + esc(t.name) + '">' +
       '<input type="checkbox"' + (!t.disabled ? ' checked' : '') + ' data-toggle-tool="' + esc(t.name) + '">' +
-      '<span class="slider"></span></label></div><div class="tool-desc">' + esc(t.description || '') + '</div></div>'
+      '<span class="slider"></span></label></div></div>'
     ).join('') : '<div class="muted">No tools registered.</div>');
+}
+let toolHoverTimer = null;
+let toolHideTimer = null;
+let hoveredToolName = '';
+let shownToolName = '';
+function showToolHoverCard(name, anchorEl){
+  const list = (lastDashboard && lastDashboard.allTools) || [];
+  const t = list.find(x => x.name === name);
+  const card = document.getElementById('toolHoverCard');
+  if (!t || !card || !anchorEl) return;
+  const wasOpen = !!shownToolName && card.style.display === 'block';
+  const labels = (lastDashboard && lastDashboard.toolLabels) || {};
+  const params = Array.isArray(t.params) ? t.params : [];
+  const pills = '<span class="pill info">' + esc(t.name) + '</span>' +
+    '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">' + esc(t.category || 'Other') + '</span>' +
+    (t.write ? '<span class="pill info">Write</span>' : '') +
+    (t.shell ? '<span class="pill err">Shell</span>' : '') +
+    (t.disabled ? '<span class="pill err">Disabled</span>' : (t.hidden ? '<span class="pill err">Hidden from AI</span>' : ''));
+  const paramsHtml = params.length
+    ? '<div class="thc-sec">Parameters</div><div class="thc-params">' + params.map(p =>
+        '<div class="thc-param"><div class="thc-param-top">' +
+        '<strong>' + esc(p.name) + '</strong>' +
+        '<span class="muted">' + esc(p.type || 'any') + '</span>' +
+        (p.required ? '<span class="pill info">required</span>' : '<span class="muted">optional</span>') +
+        '</div>' + (p.description ? '<div class="thc-param-desc">' + esc(p.description) + '</div>' : '') + '</div>'
+      ).join('') + '</div>'
+    : '<div class="thc-sec">Parameters</div><div class="muted" style="font-size:11px;">No parameters required.</div>';
+  card.innerHTML =
+    '<div class="thc-head"><span class="thc-title">' + esc(labels[t.name] || t.name) + '</span>' + pills + '</div>' +
+    '<div class="thc-desc">' + esc(t.description || '') + '</div>' +
+    paramsHtml;
+  card.scrollTop = 0;
+  const rect = anchorEl.getBoundingClientRect();
+  if (!wasOpen) {
+    card.style.transition = 'none';
+    card.style.visibility = 'hidden';
+    card.style.display = 'block';
+    const h = card.offsetHeight || 240;
+    const top = Math.max(16, Math.min(rect.top, window.innerHeight - h - 16));
+    card.style.top = top + 'px';
+    void card.offsetHeight;
+    card.style.transition = '';
+    card.style.visibility = 'visible';
+    card.classList.add('visible');
+  } else {
+    card.style.display = 'block';
+    card.style.visibility = 'visible';
+    card.classList.add('visible');
+    const h = card.offsetHeight || 240;
+    const top = Math.max(16, Math.min(rect.top, window.innerHeight - h - 16));
+    card.style.top = top + 'px';
+  }
+  card.setAttribute('aria-hidden', 'false');
+  shownToolName = name;
+}
+function hideToolHoverCard(){
+  if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+  if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+  hoveredToolName = '';
+  shownToolName = '';
+  const card = document.getElementById('toolHoverCard');
+  if (card) {
+    card.classList.remove('visible');
+    card.style.display = 'none';
+    card.setAttribute('aria-hidden', 'true');
+  }
 }
 function openToolList(){
   renderToolList(lastDashboard);
@@ -5109,12 +5643,15 @@ function openToolList(){
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   document.getElementById('toolDrawerOverlay').style.display = 'block';
+  syncBodyScrollLock();
 }
 function closeToolList(){
+  hideToolHoverCard();
   const drawer = document.getElementById('toolDrawer');
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
   document.getElementById('toolDrawerOverlay').style.display = 'none';
+  syncBodyScrollLock();
 }
 let consoleFilter = 'all';
 let prevConsoleKey = '';
@@ -5125,12 +5662,14 @@ function openConsoleDrawer(){
   document.getElementById('consoleDrawerOverlay').style.display = 'block';
   prevConsoleKey = '';
   renderConsole(lastDashboard);
+  syncBodyScrollLock();
 }
 function closeConsoleDrawer(){
   const drawer = document.getElementById('consoleDrawer');
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
   document.getElementById('consoleDrawerOverlay').style.display = 'none';
+  syncBodyScrollLock();
 }
 function setConsoleFilter(mode){
   consoleFilter = mode || 'all';
@@ -5215,8 +5754,63 @@ async function clearConsoleLog(btn){
   }
 }
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeCallDetail(); closeToolList(); closeConsoleDrawer(); }
+  if (e.key === 'Escape') { hideToolHoverCard(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closeRotateModal(); }
 });
+document.addEventListener('mouseover', (e) => {
+  const card = e.target.closest('#toolHoverCard');
+  if (card) {
+    if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+    return;
+  }
+  const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
+  if (!area) return;
+  if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+  const name = area.dataset.toolHover;
+  if (!name) return;
+  if (shownToolName === name) {
+    hoveredToolName = name;
+    return;
+  }
+  if (shownToolName) {
+    if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+    hoveredToolName = name;
+    showToolHoverCard(name, area);
+    return;
+  }
+  if (hoveredToolName === name && toolHoverTimer) return;
+  if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+  hoveredToolName = name;
+  toolHoverTimer = setTimeout(() => {
+    toolHoverTimer = null;
+    if (hoveredToolName === name) showToolHoverCard(name, area);
+  }, 1000);
+});
+document.addEventListener('mouseout', (e) => {
+  const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
+  if (area && (!e.relatedTarget || !area.contains(e.relatedTarget))) {
+    if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+    hoveredToolName = '';
+    if (shownToolName) {
+      if (toolHideTimer) clearTimeout(toolHideTimer);
+      toolHideTimer = setTimeout(() => {
+        toolHideTimer = null;
+        hideToolHoverCard();
+      }, 260);
+    }
+    return;
+  }
+  const card = e.target.closest('#toolHoverCard');
+  if (card && (!e.relatedTarget || !card.contains(e.relatedTarget))) {
+    if (toolHideTimer) clearTimeout(toolHideTimer);
+    toolHideTimer = setTimeout(() => {
+      toolHideTimer = null;
+      hideToolHoverCard();
+    }, 180);
+  }
+});
+document.addEventListener('scroll', (e) => {
+  if (e.target && e.target.id === 'toolDrawer') hideToolHoverCard();
+}, true);
 
 function clock(iso){ try { return new Date(iso).toLocaleTimeString(); } catch (e) { return String(iso); } }
 function timeAgo(iso){
@@ -5237,8 +5831,334 @@ function copyEl(id, btn){
   });
 }
 
+async function setLinkMode(includeToken){
+  await saveSetting('includeTokenInLink', !!includeToken);
+}
+
+function openSecurityDrawer(){
+  renderSecurity(lastDashboard);
+  const drawer = document.getElementById('securityDrawer');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  document.getElementById('securityDrawerOverlay').style.display = 'block';
+  syncBodyScrollLock();
+}
+function closeSecurityDrawer(){
+  const drawer = document.getElementById('securityDrawer');
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  document.getElementById('securityDrawerOverlay').style.display = 'none';
+  syncBodyScrollLock();
+}
+function renderOAuthDrawer(d, focusClientId){
+  const body = document.getElementById('oauthDrawerBody');
+  if (!body) return;
+  const list = (d && d.oauthClients) || [];
+  const oc = (d && d.oauthApprovedClients) || list.length;
+  const at = (d && d.oauthActiveAccessTokens) ?? 0;
+  const rt = (d && d.oauthActiveRefreshTokens) ?? 0;
+  const summaryHtml = '<div class="muted mono" style="margin-bottom:12px;">' +
+    oc + ' approved client' + (oc === 1 ? '' : 's') + ' · ' + at + ' access · ' + rt + ' refresh</div>';
+  if (!list.length) {
+    body.innerHTML = summaryHtml + '<div class="muted" style="font-size:12px;">No approved OAuth clients.</div>';
+    return;
+  }
+  const itemsHtml = list.map(c => {
+    const hosts = Array.isArray(c.redirectHosts) ? c.redirectHosts.filter(Boolean) : [];
+    const hostsHtml = hosts.length
+      ? '<div class="oauth-client-hosts">' + hosts.map(h => '<span class="oauth-host-chip">' + esc(h) + '</span>').join('') + '</div>'
+      : '';
+    const stats = ['Approved ' + timeAgo(c.authorizedAt)];
+    if (c.lastUsedAt) stats.push('Used ' + timeAgo(c.lastUsedAt));
+    if (c.accessTokenExpiresAt) {
+      const remMs = new Date(c.accessTokenExpiresAt).getTime() - Date.now();
+      if (remMs > 0) stats.push('Access expires in ' + Math.max(1, Math.round(remMs / 3600000)) + 'h');
+    } else if (c.hasRefreshToken) {
+      stats.push('Refresh active');
+    }
+    const isFocused = focusClientId && c.id === focusClientId;
+    return '<div class="oauth-client-item' + (isFocused ? ' focused' : '') + '" data-oauth-drawer-id="' + esc(c.id) + '">' +
+      '<div class="oauth-client-head">' +
+      '<div class="oauth-client-title"><span class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</span>' +
+      '<span class="oauth-client-id" title="' + esc(c.id) + '">' + esc(c.id.slice(0, 12) + '…') + '</span></div>' +
+      '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;flex-shrink:0;" data-revoke-client="' + esc(c.id) + '">Revoke</button>' +
+      '</div>' +
+      hostsHtml +
+      '<div class="oauth-client-stats">' + stats.map(s => '<span>' + esc(s) + '</span>').join('<span>·</span>') + '</div>' +
+      '</div>';
+  }).join('');
+  body.innerHTML = summaryHtml + '<div class="oauth-drawer-list">' + itemsHtml + '</div>';
+  if (focusClientId) {
+    const focusedEl = [...body.querySelectorAll('[data-oauth-drawer-id]')].find(el => el.dataset.oauthDrawerId === focusClientId);
+    if (focusedEl && focusedEl.scrollIntoView) focusedEl.scrollIntoView({ block: 'nearest' });
+  }
+}
+function openOAuthDrawer(focusClientId){
+  renderOAuthDrawer(lastDashboard, focusClientId);
+  const drawer = document.getElementById('oauthDrawer');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  document.getElementById('oauthDrawerOverlay').style.display = 'block';
+  syncBodyScrollLock();
+}
+function closeOAuthDrawer(){
+  const drawer = document.getElementById('oauthDrawer');
+  if (!drawer) return;
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  const ov = document.getElementById('oauthDrawerOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+function toggleMaskMasterToken(btn){
+  const inp = document.getElementById('secMasterToken');
+  if (!inp) return;
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  if (btn) btn.textContent = show ? 'Hide' : 'Show';
+}
+function maskPreview(tok){
+  const s = String(tok || '');
+  if (s.length <= 10) return '••••••••';
+  return s.slice(0, 6) + '…' + s.slice(-4);
+}
+function generateRandomKeyInput(){
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+  const el = document.getElementById('newKeyValue');
+  if (el) el.value = hex;
+}
+function setKeyFormMsg(text, isOk){
+  const el = document.getElementById('keyFormMsg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.style.color = isOk ? 'var(--ok)' : 'var(--err)';
+}
+async function addSavedKey(btn){
+  const nameEl = document.getElementById('newKeyName');
+  const valEl = document.getElementById('newKeyValue');
+  const actEl = document.getElementById('newKeyActivate');
+  const name = (nameEl?.value || '').trim();
+  const token = (valEl?.value || '').trim();
+  if (!name) return setKeyFormMsg('Enter a token name first.');
+  if (btn) btn.disabled = true;
+  setKeyFormMsg('');
+  try {
+    const res = await fetch('/api/keys/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ name, token, activate: actEl ? actEl.checked : true })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) return setKeyFormMsg(d.error || 'Failed to save token');
+    if (nameEl) nameEl.value = '';
+    if (valEl) valEl.value = '';
+    setKeyFormMsg('Stored "' + name + '"' + (d.active ? ' and activated.' : '.'), true);
+    tick();
+  } catch (e) {
+    setKeyFormMsg('Error: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function selectSavedKey(id, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/keys/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ id })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) setKeyFormMsg(d.error || 'Failed to select token');
+    else {
+      const dispName = (id === 'key_default' || String(d.activeKeyName || '').toLowerCase() === 'default key') ? 'Default Token' : d.activeKeyName;
+      setKeyFormMsg('Active master token switched to "' + dispName + '".', true);
+    }
+    tick();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function deleteSavedKey(id, btn){
+  if (!confirm('Delete this stored master token?')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/keys/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ id })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) setKeyFormMsg(d.error || 'Failed to delete token');
+    else setKeyFormMsg('Token deleted.', true);
+    tick();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function copySavedKey(id, btn){
+  const keys = (lastDashboard && lastDashboard.savedKeys) || [];
+  const k = keys.find(x => x.id === id);
+  if (!k || !k.token) return;
+  try {
+    await navigator.clipboard.writeText(k.token);
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = orig; }, 1200);
+    }
+  } catch (e) {}
+}
+
+function openRotateModal(){
+  const cb = document.getElementById('rotSeverAll');
+  if (cb) cb.checked = true;
+  const msg = document.getElementById('rotateModalMsg');
+  if (msg) msg.textContent = '';
+  document.getElementById('rotateTokenOverlay').style.display = 'flex';
+  syncBodyScrollLock();
+}
+function closeRotateModal(){
+  const ov = document.getElementById('rotateTokenOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+async function confirmRotateToken(btn){
+  const sever = !!document.getElementById('rotSeverAll')?.checked;
+  if (btn) { btn.disabled = true; btn.textContent = 'Rotating…'; }
+  try {
+    const res = await fetch('/api/keys/rotate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ revokeOAuthAndSessions: sever, saveToActiveKey: true })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      const msg = document.getElementById('rotateModalMsg');
+      if (msg) msg.textContent = d.error || 'Rotation failed';
+      return;
+    }
+    closeRotateModal();
+    setKeyFormMsg(sever ? 'Master token rotated; active sessions & OAuth clients severed.' : 'Master token rotated.', true);
+    tick();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Rotate Master Token Now'; }
+  }
+}
+
+let prevKeysKey = '';
+function renderSecurity(d){
+  if (!d) return;
+  const isDefaultTok = d.activeKeyId === 'key_default' || String(d.activeKeyName || '').toLowerCase() === 'default key';
+  const activeDispName = isDefaultTok ? 'Default Token' : (d.activeKeyName || 'Token');
+  const badge = document.getElementById('securityBadge');
+  if (badge) {
+    badge.textContent = d.tokenSource === 'ephemeral' ? 'Ephemeral' : (d.tokenSource === 'cli' ? 'CLI' : activeDispName);
+  }
+  const srcEl = document.getElementById('secTokenSource');
+  if (srcEl) {
+    if (d.tokenSource === 'ephemeral') srcEl.innerHTML = '<span class="pill info">Ephemeral · Cloudflare</span>';
+    else if (d.tokenSource === 'cli') srcEl.innerHTML = '<span class="pill info">CLI --token override</span>';
+    else if (isDefaultTok) srcEl.innerHTML = '<span class="pill ok">Default Saved Token</span>';
+    else srcEl.innerHTML = '<span class="pill ok">Saved Token: ' + esc(activeDispName) + '</span>';
+  }
+  const tokInp = document.getElementById('secMasterToken');
+  if (tokInp && d.masterToken) tokInp.value = d.masterToken;
+  const togInc = document.getElementById('togSecIncludeToken');
+  if (togInc) togInc.checked = !!d.includeTokenInLink;
+  const togCf = document.getElementById('togSecCfRotate');
+  if (togCf) togCf.checked = !!d.cloudflareRotateToken;
+
+  const keys = d.savedKeys || [];
+  const kKey = JSON.stringify(keys.map(k => [k.id, k.name, k.isPersistentActive, k.isRuntimeActive, k.createdAt]));
+  if (kKey !== prevKeysKey) {
+    prevKeysKey = kKey;
+    const listEl = document.getElementById('savedKeysList');
+    if (listEl) {
+      listEl.innerHTML = keys.length ? keys.map(k => {
+        const dispName = (k.id === 'key_default' || String(k.name || '').toLowerCase() === 'default key') ? 'Default Token' : k.name;
+        const badges = (k.isRuntimeActive ? '<span class="pill ok">active</span>' : '') +
+          (!k.isRuntimeActive && k.isPersistentActive ? '<span class="pill info">persistent default</span>' : '');
+        const disableDel = keys.length <= 1 || k.isRuntimeActive || k.isPersistentActive;
+        return '<div class="key-item' + (k.isRuntimeActive ? ' active' : '') + '">' +
+          '<div class="key-meta">' +
+          '<div class="key-name">' + esc(dispName) + ' ' + badges + '</div>' +
+          '<div class="key-preview">Added ' + timeAgo(k.createdAt) + '</div>' +
+          '</div>' +
+          '<div class="key-actions">' +
+          (!k.isRuntimeActive ? '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;" data-key-select="' + esc(k.id) + '">Use</button>' : '') +
+          '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;" data-key-copy="' + esc(k.id) + '">Copy</button>' +
+          '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:11px;"' + (disableDel ? ' disabled title="Switch to another token before deleting"' : '') + ' data-key-delete="' + esc(k.id) + '">Delete</button>' +
+          '</div></div>';
+      }).join('') : '<div class="muted">No saved tokens.</div>';
+    }
+  }
+}
+
+let prevPendingOAuthKey = '';
+function renderPendingOAuth(d){
+  const list = (d && d.pendingOAuthRequests) || [];
+  const ov = document.getElementById('oauthApprovalOverlay');
+  if (!ov) return;
+  if (!list.length) {
+    if (ov.style.display !== 'none') ov.style.display = 'none';
+    prevPendingOAuthKey = '';
+    if (document.title !== 'Easy MCP') document.title = 'Easy MCP';
+    syncBodyScrollLock();
+    return;
+  }
+  const req = list[0];
+  document.title = 'Approval Needed (' + req.verifyCode + ') — Easy MCP';
+  const remSec = Math.max(0, Math.floor((new Date(req.expiresAt).getTime() - Date.now()) / 1000));
+  const timerEl = document.getElementById('oauthPopTimer');
+  if (timerEl) timerEl.textContent = 'Expires in ' + Math.floor(remSec / 60) + 'm ' + (remSec % 60) + 's' + (list.length > 1 ? ' · +' + (list.length - 1) + ' more queued' : '');
+  const key = req.reqId + '|' + req.verifyCode + '|' + list.length;
+  if (key !== prevPendingOAuthKey) {
+    prevPendingOAuthKey = key;
+    document.getElementById('oauthPopCode').textContent = req.verifyCode || '------';
+    document.getElementById('oauthPopClient').textContent = req.clientName || req.redirectHost || 'Unnamed MCP Client';
+    document.getElementById('oauthPopHost').textContent = req.redirectHost || '';
+    document.getElementById('oauthPopUri').textContent = req.redirectUri || '';
+    const warnEl = document.getElementById('oauthPopLoopback');
+    if (warnEl) warnEl.style.display = req.isLoopback ? 'block' : 'none';
+    const yesBtn = document.getElementById('oauthPopYes');
+    const noBtn = document.getElementById('oauthPopNo');
+    if (yesBtn) { yesBtn.dataset.reqId = req.reqId; yesBtn.disabled = false; yesBtn.textContent = 'Yes — Approve Access'; }
+    if (noBtn) { noBtn.dataset.reqId = req.reqId; noBtn.disabled = false; noBtn.textContent = 'No — Deny'; }
+  }
+  ov.style.display = 'flex';
+  syncBodyScrollLock();
+}
+async function decideOAuth(decision, btn){
+  const reqId = btn && btn.dataset ? btn.dataset.reqId : '';
+  if (!reqId) return;
+  const yesBtn = document.getElementById('oauthPopYes');
+  const noBtn = document.getElementById('oauthPopNo');
+  if (yesBtn) yesBtn.disabled = true;
+  if (noBtn) noBtn.disabled = true;
+  try {
+    await fetch('/api/oauth/decide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ reqId, decision })
+    });
+    prevPendingOAuthKey = '';
+    await tick();
+  } catch (e) {
+    if (yesBtn) yesBtn.disabled = false;
+    if (noBtn) noBtn.disabled = false;
+  }
+}
+
 async function setTunnel(mode){
   document.getElementById('mcpUrl').value = '(switching tunnel...)';
+  const te = document.getElementById('tunError');
+  const rb = document.getElementById('tunReconnectBtn');
+  if (te) te.textContent = '';
+  if (rb) rb.style.display = 'none';
   await fetch('/api/set-tunnel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
@@ -5463,7 +6383,31 @@ async function clearTransportErrors(btn){
   }
 }
 
+async function removeRecentProject(p, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/remove-recent-project', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ path: p })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      const msgEl = document.getElementById('msg');
+      if (msgEl) msgEl.textContent = d.error || 'Could not remove workspace';
+      return;
+    }
+    tick();
+  } catch (e) {
+    const msgEl = document.getElementById('msg');
+    if (msgEl) msgEl.textContent = e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
 document.getElementById('recent').addEventListener('click', (e) => {
+  const rem = e.target.closest('button[data-remove-recent]');
+  if (rem) return removeRecentProject(rem.dataset.removeRecent, rem);
   const btn = e.target.closest('button[data-path]');
   if (btn) setProject(btn.dataset.path);
 });
@@ -5471,11 +6415,19 @@ document.getElementById('jobsBody').addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-job-id]');
   if (btn) stopJob(btn.dataset.jobId);
 });
-document.getElementById('oauthClientsList').addEventListener('click', (e) => {
-  const btn = e.target.closest('button[data-revoke-client]');
-  if (btn) revokeOAuthClient(btn.dataset.revokeClient, btn);
-});
 document.addEventListener('click', (e) => {
+  const openClientBtn = e.target.closest('#oauthClientsList [data-open-oauth-client]');
+  if (openClientBtn) return openOAuthDrawer(openClientBtn.dataset.openOauthClient);
+  const moreClientsBtn = e.target.closest('#oauthClientsList [data-open-oauth-drawer]');
+  if (moreClientsBtn) return openOAuthDrawer();
+  const revokeDrawerBtn = e.target.closest('#oauthDrawerBody button[data-revoke-client]');
+  if (revokeDrawerBtn) return revokeOAuthClient(revokeDrawerBtn.dataset.revokeClient, revokeDrawerBtn);
+  const sel = e.target.closest('#savedKeysList button[data-key-select]');
+  if (sel) return selectSavedKey(sel.dataset.keySelect, sel);
+  const cp = e.target.closest('#savedKeysList button[data-key-copy]');
+  if (cp) return copySavedKey(cp.dataset.keyCopy, cp);
+  const del = e.target.closest('#savedKeysList button[data-key-delete]');
+  if (del) return deleteSavedKey(del.dataset.keyDelete, del);
   const chip = e.target.closest('#toolDrawerBody button[data-tool-cat]');
   if (chip) return toggleToolCategory(chip.dataset.toolCat, chip.dataset.catNext === '1');
   const row = e.target.closest('#consoleViewport [data-console-call]');
@@ -5565,51 +6517,71 @@ async function tick(){
     document.getElementById('togSkipJail').checked = d.skipJail;
     const osEl = document.getElementById('oauthSummary');
     if (osEl) {
-      const oc = d.oauthApprovedClients || 0;
-      const at = d.oauthActiveAccessTokens ?? 0;
-      const rt = d.oauthActiveRefreshTokens ?? 0;
-      osEl.textContent = oc + ' approved client' + (oc === 1 ? '' : 's') + ' · ' + at + ' access · ' + rt + ' refresh';
+      const oc = Number(d.oauthApprovedClients) || 0;
+      const at = Number(d.oauthActiveAccessTokens) || 0;
+      const rt = Number(d.oauthActiveRefreshTokens) || 0;
+      osEl.innerHTML = '<div>' + oc + ' approved client' + (oc === 1 ? '' : 's') + '</div><div>' + at + ' access · ' + rt + ' refresh</div>';
     }
     const clientsList = d.oauthClients || [];
-    const oauthKey = JSON.stringify(clientsList);
+    const oauthKey = JSON.stringify([d.oauthApprovedClients || 0, d.oauthActiveAccessTokens ?? 0, d.oauthActiveRefreshTokens ?? 0, clientsList]);
     if (oauthKey !== prevOAuthKey) {
       prevOAuthKey = oauthKey;
       const ocl = document.getElementById('oauthClientsList');
       if (ocl) {
-        ocl.innerHTML = clientsList.map(c => {
-          const hostStr = (c.redirectHosts || []).join(', ');
-          const subParts = [hostStr, c.id.slice(0, 12) + '…', 'approved ' + timeAgo(c.authorizedAt)];
-          if (c.lastUsedAt) subParts.push('used ' + timeAgo(c.lastUsedAt));
-          return '<div class="oauth-client-item"><div class="oauth-client-meta">' +
-            '<div class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</div>' +
-            '<div class="oauth-client-sub" title="' + esc(c.id) + '">' + esc(subParts.filter(Boolean).join(' · ')) + '</div>' +
-            '</div><button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;" data-revoke-client="' + esc(c.id) + '">Revoke</button></div>';
-        }).join('');
+        if (!clientsList.length) {
+          ocl.innerHTML = '<div class="oauth-clients-empty">No approved OAuth clients</div>';
+        } else {
+          const visibleClients = clientsList.slice(0, 3);
+          const overflowCount = Math.max(0, clientsList.length - 3);
+          ocl.innerHTML = visibleClients.map(c =>
+            '<button type="button" class="oauth-client-compact" data-open-oauth-client="' + esc(c.id) + '" title="View details for ' + esc(c.name) + '">' +
+            '<span class="oauth-client-name">' + esc(c.name) + '</span></button>'
+          ).join('') + (overflowCount > 0
+            ? '<button type="button" class="oauth-client-more" data-open-oauth-drawer="1" title="View all ' + clientsList.length + ' approved clients">...more</button>'
+            : '');
+        }
       }
+      const oauthDrawerEl = document.getElementById('oauthDrawer');
+      if (oauthDrawerEl && oauthDrawerEl.classList.contains('open')) renderOAuthDrawer(d);
     }
 
-    document.getElementById('mcpUrl').value = d.mcpUrl || '(tunnel starting...)';
+    const displayedEndpoint = d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl;
+    document.getElementById('mcpUrl').value = displayedEndpoint || '(tunnel starting...)';
+    const lmUrl = document.getElementById('linkModeUrlOnly'), lmTok = document.getElementById('linkModeWithToken');
+    if (lmUrl && lmTok) {
+      lmUrl.classList.toggle('active', !d.includeTokenInLink);
+      lmTok.classList.toggle('active', !!d.includeTokenInLink);
+    }
     const tc = document.getElementById('tunCloudflare'), tf = document.getElementById('tunFunnel');
     if (tc && tf) {
       tc.classList.toggle('active', d.tunnelMode === 'cloudflare');
       tf.classList.toggle('active', d.tunnelMode === 'funnel');
     }
     const te = document.getElementById('tunError');
-    if (te) te.textContent = d.tunnelError || '';
+    if (te) {
+      te.textContent = d.tunnelError || '';
+      te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
+    }
+    const rb = document.getElementById('tunReconnectBtn');
+    if (rb) rb.style.display = (d.tunnelMode === 'cloudflare' && d.tunnelError && d.tunnelErrorSeverity === 'error') ? 'inline-flex' : 'none';
 
     const pp = document.getElementById('projectPath');
     if (document.activeElement !== pp) pp.value = d.project;
 
     // Recents (safe data-path attribute + click delegation; no inline JS string concat)
-    const recentsSlice = d.recentProjects.slice(0, 5);
+    const recentsSlice = d.recentProjects.slice(0, 12);
     const recentsKey = d.project + '|' + recentsSlice.join('\\0');
     if (recentsKey !== prevRecentsKey) {
       prevRecentsKey = recentsKey;
       document.getElementById('recent').innerHTML = recentsSlice.map(p =>
-        '<button type="button" class="recent-item' + (p === d.project ? ' active' : '') + '" title="' + esc(p) + '" data-path="' + esc(p) + '">' +
+        '<div class="recent-item' + (p === d.project ? ' active' : '') + '">' +
+        '<button type="button" class="recent-select" title="' + esc(p) + '" data-path="' + esc(p) + '">' +
         '<span class="recent-path" title="' + esc(p) + '">' + esc(folderNameOf(p)) + '</span>' +
-        (p === d.project ? '<span class="tag">CURRENT</span>' : '') +
-        '</button>'
+        '</button>' +
+        (p === d.project
+          ? '<span class="tag">CURRENT</span>'
+          : '<button type="button" class="recent-del" data-remove-recent="' + esc(p) + '" title="Remove from recent workspaces" aria-label="Remove from recent workspaces">×</button>') +
+        '</div>'
       ).join('');
     }
 
@@ -5691,6 +6663,8 @@ async function tick(){
 
     // Live shell console drawer & badge
     renderConsole(d);
+    renderSecurity(d);
+    renderPendingOAuth(d);
 
     // Background jobs
     const jobsCard = document.getElementById('jobsCard');
@@ -5715,9 +6689,13 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) tick
 function closeIntro(){
   try { localStorage.setItem('emcp-intro-seen', '1'); } catch (e) {}
   document.getElementById('introOverlay').style.display = 'none';
+  syncBodyScrollLock();
 }
 try {
-  if (!localStorage.getItem('emcp-intro-seen')) document.getElementById('introOverlay').style.display = 'flex';
+  if (!localStorage.getItem('emcp-intro-seen')) {
+    document.getElementById('introOverlay').style.display = 'flex';
+    syncBodyScrollLock();
+  }
 } catch (e) {}
 
 tick();
@@ -5743,6 +6721,7 @@ setInterval(tickUptime, 1000);
   </div>
   <div id="toolDrawerBody"></div>
 </aside>
+<div id="toolHoverCard" aria-hidden="true"></div>
 
 <div id="consoleDrawerOverlay" onclick="closeConsoleDrawer()"></div>
 <aside id="consoleDrawer" aria-hidden="true">
@@ -5776,6 +6755,144 @@ setInterval(tickUptime, 1000);
     <span>Click any tool line for full arguments &amp; diff</span>
   </div>
 </aside>
+
+<div id="securityDrawerOverlay" onclick="closeSecurityDrawer()"></div>
+<aside id="securityDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>Security &amp; Master Tokens</h2>
+    <button class="btn" type="button" onclick="closeSecurityDrawer()">Close</button>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title">
+      <span>Active Master Token</span>
+      <span id="secTokenSource"><span class="pill ok">Saved Token</span></span>
+    </div>
+    <div class="input-row">
+      <input type="password" class="input-text" id="secMasterToken" readonly value="">
+      <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="toggleMaskMasterToken(this)">Show</button>
+      <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap;">
+      <span class="muted" style="font-size:11px;">Persists across runs until rotated or switched.</span>
+      <button class="btn btn-danger-ghost" type="button" style="padding:7px 12px;font-size:11.5px;" onclick="openRotateModal()">Rotate Token</button>
+    </div>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title"><span>Link &amp; Tunnel Settings</span></div>
+    <div class="toggle-group">
+      <div class="toggle-item" style="padding:6px 0;" data-tip="When OFF, Copy Link copies only /mcp so AI clients use the OAuth 2.1 Yes/No dashboard popup. When ON, appends /<token> for instant access.">
+        <div class="toggle-meta">
+          <div class="t-title">Include Master Token in MCP Link</div>
+          <div class="t-desc">OFF = Triggers OAuth 2.1 · ON = Instant</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="togSecIncludeToken" onchange="saveSetting('includeTokenInLink', this.checked)">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="toggle-item" style="padding:6px 0;" data-tip="Optional: mint a fresh ephemeral master token whenever a Cloudflare quick tunnel URL is created/renewed without overwriting your saved tokens.">
+        <div class="toggle-meta">
+          <div class="t-title">Auto-Rotate on Cloudflare Renewal</div>
+          <div class="t-desc">Generates a transient master token that rotates every Cloudflare tunnel run</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="togSecCfRotate" onchange="saveSetting('cloudflareRotateToken', this.checked)">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title">
+      <span>Stored Master Tokens</span>
+      <span class="mono muted" style="font-size:10px;">~/.easy-mcp/keys.json</span>
+    </div>
+    <div id="savedKeysList" class="key-list"></div>
+    <div class="key-form">
+      <div style="font-size:12px;font-weight:600;color:var(--text);">Store New Token</div>
+      <input type="text" class="input-text" id="newKeyName" maxlength="60" placeholder="Token name (e.g. Tailscale Permanent, Work Token)">
+      <div class="input-row">
+        <input type="text" class="input-text" id="newKeyValue" placeholder="Paste token (12–256 URL-safe chars) or Generate">
+        <button class="btn" type="button" style="padding:0 14px;font-size:12px;" onclick="generateRandomKeyInput()">Generate</button>
+      </div>
+      <div class="key-form-foot">
+        <label class="check-pill" style="font-size:11.5px;">
+          <input type="checkbox" id="newKeyActivate" checked>
+          Set as active master token immediately
+        </label>
+        <button class="btn btn-primary" type="button" style="padding:8px 16px;font-size:12px;" onclick="addSavedKey(this)">Store Token</button>
+      </div>
+      <div id="keyFormMsg"></div>
+    </div>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title"><span>Token Lifetimes</span></div>
+    <div class="lifetime-list">
+      <div class="lifetime-row"><strong>Master Token</strong><span>Persistent until rotated / switched</span></div>
+      <div class="lifetime-row"><strong>OAuth Access Token</strong><span>Expires in 24 hours (auto-renewed)</span></div>
+      <div class="lifetime-row"><strong>OAuth Refresh Token</strong><span>Persists until revoked</span></div>
+      <div class="lifetime-row"><strong>SSE Session Token</strong><span>Ephemeral per stream (RAM only)</span></div>
+    </div>
+  </div>
+</aside>
+
+<div id="oauthDrawerOverlay" onclick="closeOAuthDrawer()"></div>
+<aside id="oauthDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>Approved OAuth Clients</h2>
+    <div style="display:flex;gap:6px;">
+      <button class="btn btn-danger-ghost" type="button" style="padding:6px 10px;font-size:11px;" onclick="revokeOAuth(this)">Revoke All</button>
+      <button class="btn" type="button" onclick="closeOAuthDrawer()">Close</button>
+    </div>
+  </div>
+  <div id="oauthDrawerBody"></div>
+</aside>
+
+<div id="oauthApprovalOverlay">
+  <div class="modal-card">
+    <h2>Approve MCP Client Access?</h2>
+    <p>An AI client is requesting OAuth 2.1 access to your Easy MCP server. Confirm the details and verification code match your browser tab:</p>
+    <div class="verify-code-box">
+      <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);">Verification Code</div>
+      <div class="verify-code-val" id="oauthPopCode">------</div>
+    </div>
+    <div style="background:var(--input-bg);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font-size:12px;margin-bottom:10px;word-break:break-all;">
+      <div><strong>Client:</strong> <span id="oauthPopClient">—</span></div>
+      <div style="margin-top:4px;"><strong>Redirect Host:</strong> <code id="oauthPopHost">—</code></div>
+      <div style="margin-top:4px;"><strong>Callback URI:</strong> <code id="oauthPopUri">—</code></div>
+    </div>
+    <div class="modal-warn" id="oauthPopLoopback" style="display:none;">
+      <strong>Localhost callback:</strong> Only approve if you just started this login yourself on this machine.
+    </div>
+    <div id="oauthPopTimer" class="mono muted" style="font-size:11px;margin-bottom:12px;"></div>
+    <div style="display:flex;gap:10px;">
+      <button type="button" class="btn" id="oauthPopNo" style="flex:1;" onclick="decideOAuth('deny', this)">No — Deny</button>
+      <button type="button" class="btn btn-primary" id="oauthPopYes" style="flex:1;" onclick="decideOAuth('approve', this)">Yes — Approve Access</button>
+    </div>
+  </div>
+</div>
+
+<div id="rotateTokenOverlay" onclick="if(event.target===this) closeRotateModal()">
+  <div class="modal-card">
+    <h2 style="color:var(--err);">Rotate Master Token?</h2>
+    <div class="modal-warn">
+      <strong>Warning:</strong> Rotating immediately replaces your active Master Token. All existing <strong>Tailscale Funnel</strong> and <strong>Cloudflare</strong> direct token links (<code>/mcp/&lt;token&gt;</code>) will stop working and require updating.
+    </div>
+    <label class="check-pill" style="color:var(--text);font-size:12px;align-items:flex-start;margin-bottom:14px;">
+      <input type="checkbox" id="rotSeverAll" checked style="margin-top:2px;">
+      <span>Sever all active connections &amp; revoke all OAuth clients/tokens (all connected Tailscale &amp; Cloudflare clients must re-login)</span>
+    </label>
+    <div id="rotateModalMsg" style="font-size:12px;color:var(--err);margin-bottom:8px;"></div>
+    <div style="display:flex;gap:10px;">
+      <button type="button" class="btn" style="flex:1;" onclick="closeRotateModal()">Cancel</button>
+      <button type="button" class="btn btn-danger-ghost" style="flex:1;background:rgba(239,68,68,.16);" onclick="confirmRotateToken(this)">Rotate Master Token Now</button>
+    </div>
+  </div>
+</div>
 </body>
 </html>`;
 
@@ -5889,7 +7006,7 @@ function redirectUriMatches(registered, candidate) {
   } catch { return false; }
 }
 const oauthCodes = new Map(); // code -> { exp, challenge, method, clientId, redirectUri }
-const pendingOAuthRequests = new Map(); // reqId -> { clientId, redirectUri, state, challenge, method, exp }
+const pendingOAuthRequests = new Map(); // reqId -> { verifyCode, clientId, clientName, clientUri, redirectUri, redirectHost, isLoopback, state, challenge, method, status, code, createdAt, exp }
 const authFailHits = [];
 function authAttemptAllowed() {
   const now = Date.now();
@@ -5899,18 +7016,47 @@ function authAttemptAllowed() {
 function noteAuthFailure() {
   authFailHits.push(Date.now());
 }
-function renderAuthorizePage(res, statusCode, { reqId, clientId, clientName, clientUri, redirectUri, error }) {
+function generateVerifyCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(6);
+  let raw = '';
+  for (let i = 0; i < 6; i++) raw += alphabet[bytes[i] % alphabet.length];
+  return raw.slice(0, 3) + '-' + raw.slice(3, 6);
+}
+function prunePendingOAuthRequests() {
+  const now = Date.now();
+  for (const [k, v] of pendingOAuthRequests) {
+    if (!v || v.exp <= now) pendingOAuthRequests.delete(k);
+  }
+}
+function buildOAuthRedirectUrl(pending, req, { code, error }) {
+  const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
+  const target = new URL(pending.redirectUri);
+  if (pending.state) target.searchParams.set('state', pending.state);
+  target.searchParams.set('iss', issBase);
+  if (code) target.searchParams.set('code', code);
+  else if (error) target.searchParams.set('error', error);
+  return target.toString();
+}
+function renderAuthorizePage(res, statusCode, { reqId, verifyCode, clientId, clientName, clientUri, redirectUri, error, showFallbackOpen }) {
   const parsed = new URL(redirectUri);
   const isLoopback = parsed.protocol === 'http:' && isLoopbackRedirectHost(parsed.hostname);
   const displayName = clientName || parsed.host || 'Unnamed MCP Client';
+  const nonce = crypto.randomBytes(16).toString('base64');
   const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Easy MCP</title>
 <style>body{font-family:system-ui,-apple-system,sans-serif;background:#0d0c0a;color:#f5f0eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
-.box{max-width:460px;width:100%;background:#151311;border:1px solid #29241f;border-radius:14px;padding:24px;box-sizing:border-box}
+.box{max-width:480px;width:100%;background:#151311;border:1px solid #29241f;border-radius:14px;padding:24px;box-sizing:border-box}
 h1{font-size:18px;margin:0 0 12px}p{font-size:13px;color:#96897b;line-height:1.5;margin:0 0 12px}code{color:#f59e0b;word-break:break-all;font-family:monospace}
 .meta{background:#100f0d;border:1px solid #29241f;border-radius:8px;padding:10px 12px;margin:0 0 14px;font-size:12px;color:#d6cdc2;word-break:break-all}
 .meta div+div{margin-top:6px}.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.45);color:#fcd34d;border-radius:8px;padding:9px 11px;font-size:12px;margin:0 0 14px;line-height:1.45}
 .err{background:rgba(239,68,68,.12);border:1px solid #ef4444;color:#fca5a5;border-radius:8px;padding:9px 11px;font-size:12px;margin:0 0 14px;line-height:1.45}
-input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #29241f;background:#100f0d;color:#f5f0eb;font-family:monospace;font-size:13px;margin:6px 0 16px}
+.dash-wait{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:14px;margin:0 0 14px;text-align:center}
+.dash-wait-title{font-size:13px;font-weight:700;color:#f5f0eb;margin-bottom:6px}
+.verify-code{display:inline-block;font-family:monospace;font-size:24px;font-weight:800;letter-spacing:.18em;color:#f59e0b;background:#0d0c0a;border:1px solid rgba(245,158,11,.45);border-radius:8px;padding:8px 16px;margin:8px 0}
+.dash-status{font-size:12px;color:#d6cdc2;margin-top:6px}
+details{margin-top:12px;border-top:1px solid #29241f;padding-top:12px}
+summary{cursor:pointer;font-size:12px;color:#96897b;user-select:none}summary:hover{color:#f59e0b}
+input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #29241f;background:#100f0d;color:#f5f0eb;font-family:monospace;font-size:13px;margin:8px 0 12px}
 .row{display:flex;gap:10px}button{flex:1;padding:10px;border-radius:8px;border:1px solid #29241f;cursor:pointer;font-weight:600;font-size:13px}
 .ok{background:#d9480f;border-color:#d9480f;color:#fff}.no{background:#1a1715;color:#f5f0eb}</style></head>
 <body><div class="box">
@@ -5925,20 +7071,51 @@ ${clientUri ? `<div><strong>Client URI:</strong> <code>${escapeHtml(clientUri)}<
 </div>
 ${isLoopback ? '<div class="warn"><strong>Localhost callback:</strong> This client redirects to a local loopback address. Only approve if you just started this authorization yourself on this machine.</div>' : ''}
 ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
-<p>Paste your Easy MCP master token (available via <strong>Copy Token</strong> in the local Easy MCP dashboard or <code>~/.easy-mcp/token</code>):</p>
+<div class="dash-wait">
+<div class="dash-wait-title">Confirm in your local Easy MCP Dashboard</div>
+<p style="margin:0 0 4px;">Match this verification code in the popup on <code>http://127.0.0.1:${PORT}/</code> and click <strong>Yes</strong>:</p>
+<div class="verify-code">${escapeHtml(verifyCode || '------')}</div>
+<div class="dash-status" id="authStatus">Waiting for Yes / No confirmation in your Easy MCP dashboard…</div>
+<noscript><p class="warn" style="margin-top:10px;">JavaScript is disabled. After confirming in the dashboard, <a style="color:#f59e0b" href="/oauth/authorize/complete?req_id=${encodeURIComponent(reqId)}">click here to continue</a>.</p></noscript>
+</div>
+<details${showFallbackOpen ? ' open' : ''}>
+<summary>Can't access local dashboard? Approve with Master Token instead</summary>
+<p style="margin-top:10px;">Paste your Easy MCP master token (from the Security sidepanel or <code>~/.easy-mcp/token</code>):</p>
 <form method="POST" action="/oauth/authorize">
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
-<input type="password" name="token" placeholder="Paste Easy MCP master token" autocomplete="off" required autofocus>
+<input type="password" name="token" placeholder="Paste Easy MCP master token" autocomplete="off" required>
 <div class="row">
 <button type="submit" name="decision" value="deny" class="no" formnovalidate>Deny</button>
 <button type="submit" name="decision" value="approve" class="ok">Approve Access</button>
-</div></form></div></body></html>`;
+</div></form></details>
+<script nonce="${nonce}">
+(function(){
+  var reqId = ${JSON.stringify(reqId)};
+  var statusEl = document.getElementById('authStatus');
+  var timer = setInterval(function(){
+    fetch('/oauth/authorize/status?req_id=' + encodeURIComponent(reqId), { cache: 'no-store' })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if (!d || d.status === 'pending') return;
+        clearInterval(timer);
+        if (d.status === 'approved' || d.status === 'denied') {
+          if (statusEl) statusEl.textContent = d.status === 'approved' ? 'Approved — redirecting back to client…' : 'Denied — redirecting back to client…';
+          window.location.replace('/oauth/authorize/complete?req_id=' + encodeURIComponent(reqId));
+        } else if (d.status === 'expired') {
+          if (statusEl) statusEl.textContent = 'Authorization request expired. Please restart from your AI client.';
+        }
+      })
+      .catch(function(){});
+  }, 1500);
+})();
+</script>
+</div></body></html>`;
   res.writeHead(statusCode, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
     'Pragma': 'no-cache',
     'X-Frame-Options': 'DENY',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'`
   });
   return res.end(html);
 }
@@ -6085,30 +7262,41 @@ const server = http.createServer(async (req, res) => {
         }
 
         const now = Date.now();
-        for (const [k, v] of pendingOAuthRequests) { if (v.exp < now) pendingOAuthRequests.delete(k); }
+        prunePendingOAuthRequests();
         while (pendingOAuthRequests.size >= 100) {
           const oldestKey = pendingOAuthRequests.keys().next().value;
           pendingOAuthRequests.delete(oldestKey);
         }
 
+        const parsedRedirect = new URL(redirectUri);
         const reqId = crypto.randomBytes(24).toString('hex');
+        const verifyCode = generateVerifyCode();
         pendingOAuthRequests.set(reqId, {
+          verifyCode,
           clientId,
           clientName: client.name || '',
           clientUri: client.clientUri || '',
           redirectUri,
+          redirectHost: parsedRedirect.host,
+          isLoopback: parsedRedirect.protocol === 'http:' && isLoopbackRedirectHost(parsedRedirect.hostname),
           state,
           challenge,
           method: 'S256',
+          status: 'pending',
+          code: null,
+          createdAt: now,
           exp: now + 300000
         });
+        pushServerLog('info', 'server', `OAuth approval requested by ${client.name || parsedRedirect.host} (code ${verifyCode})`);
         return renderAuthorizePage(res, 200, {
           reqId,
+          verifyCode,
           clientId,
           clientName: client.name || '',
           clientUri: client.clientUri || '',
           redirectUri,
-          error: ''
+          error: '',
+          showFallbackOpen: false
         });
       }
 
@@ -6122,20 +7310,14 @@ const server = http.createServer(async (req, res) => {
         const submittedToken = (form.get('token') || '').trim();
 
         const pending = pendingOAuthRequests.get(reqId);
-        if (!pending || pending.exp < Date.now()) {
+        if (!pending || pending.exp < Date.now() || pending.status !== 'pending') {
           pendingOAuthRequests.delete(reqId);
           return sendJson(res, 400, { error: 'invalid_request', error_description: 'Authorization session expired; please restart from your AI client' });
         }
 
-        const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
-        const target = new URL(pending.redirectUri);
-        if (pending.state) target.searchParams.set('state', pending.state);
-        target.searchParams.set('iss', issBase);
-
         if (decision !== 'approve') {
           pendingOAuthRequests.delete(reqId);
-          target.searchParams.set('error', 'access_denied');
-          res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+          res.writeHead(302, { Location: buildOAuthRedirectUrl(pending, req, { error: 'access_denied' }), 'Cache-Control': 'no-store' });
           return res.end();
         }
 
@@ -6147,11 +7329,13 @@ const server = http.createServer(async (req, res) => {
           }
           return renderAuthorizePage(res, 403, {
             reqId,
+            verifyCode: pending.verifyCode,
             clientId: pending.clientId,
             clientName: pending.clientName || oauthClients.get(pending.clientId)?.name || '',
             clientUri: pending.clientUri || oauthClients.get(pending.clientId)?.clientUri || '',
             redirectUri: pending.redirectUri,
-            error: 'Invalid Easy MCP token. Copy the master token from your local Easy MCP dashboard and try again.'
+            error: 'Invalid Easy MCP token. Copy the master token from the Security sidepanel and try again.',
+            showFallbackOpen: true
           });
         }
 
@@ -6171,12 +7355,40 @@ const server = http.createServer(async (req, res) => {
         });
         if (oauthCodes.size > 100) { for (const [k, v] of oauthCodes) { if (v.exp < Date.now()) oauthCodes.delete(k); } }
 
-        target.searchParams.set('code', code);
-        res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+        res.writeHead(302, { Location: buildOAuthRedirectUrl(pending, req, { code }), 'Cache-Control': 'no-store' });
         return res.end();
       }
 
       return sendJson(res, 405, { error: 'method_not_allowed' });
+    }
+
+    if (url.pathname === '/oauth/authorize/status' && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      const reqId = url.searchParams.get('req_id') || '';
+      const pending = pendingOAuthRequests.get(reqId);
+      if (!pending || pending.exp <= Date.now()) {
+        if (pending) pendingOAuthRequests.delete(reqId);
+        return sendJson(res, 200, { status: 'expired' });
+      }
+      return sendJson(res, 200, { status: pending.status });
+    }
+
+    if (url.pathname === '/oauth/authorize/complete' && req.method === 'GET') {
+      const reqId = url.searchParams.get('req_id') || '';
+      const pending = pendingOAuthRequests.get(reqId);
+      if (!pending || pending.exp <= Date.now()) {
+        if (pending) pendingOAuthRequests.delete(reqId);
+        return sendJson(res, 400, { error: 'invalid_request', error_description: 'Authorization request expired or already completed' });
+      }
+      if (pending.status === 'pending') {
+        return sendJson(res, 409, { error: 'authorization_pending', error_description: 'Still waiting for dashboard approval' });
+      }
+      pendingOAuthRequests.delete(reqId);
+      const loc = pending.status === 'approved' && pending.code
+        ? buildOAuthRedirectUrl(pending, req, { code: pending.code })
+        : buildOAuthRedirectUrl(pending, req, { error: 'access_denied' });
+      res.writeHead(302, { Location: loc, 'Cache-Control': 'no-store' });
+      return res.end();
     }
 
     if (url.pathname === '/oauth/token' && req.method === 'POST') {
@@ -6329,6 +7541,11 @@ const server = http.createServer(async (req, res) => {
       try { setProject(p); return sendJson(res, 200, { success: true, project: projectRoot }); }
       catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
+    if (req.method === 'POST' && url.pathname === '/api/remove-recent-project') {
+      const { path: p } = await readJsonBody(req);
+      try { return sendJson(res, 200, { success: true, ...removeRecentProject(p) }); }
+      catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
+    }
     if (req.method === 'POST' && url.pathname === '/api/pick-folder') {
       const ac = new AbortController();
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
@@ -6355,6 +7572,14 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.disableShell === 'boolean') { DISABLE_SHELL = body.disableShell; toolsChanged = true; }
       if (typeof body.skipJail === 'boolean') { SKIP_JAIL = body.skipJail; toolsChanged = true; }
       if (typeof body.protectSecrets === 'boolean') { PROTECT_SECRETS = body.protectSecrets; }
+      if (typeof body.includeTokenInLink === 'boolean') {
+        INCLUDE_TOKEN_IN_LINK = body.includeTokenInLink;
+        saveConfig({ includeTokenInLink: INCLUDE_TOKEN_IN_LINK });
+      }
+      if (typeof body.cloudflareRotateToken === 'boolean') {
+        CLOUDFLARE_ROTATE_TOKEN = body.cloudflareRotateToken;
+        saveConfig({ cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN });
+      }
       if (Array.isArray(body.disabledTools)) {
         const validNames = new Set(TOOLS.map(t => t.name));
         disabledTools.clear();
@@ -6365,7 +7590,16 @@ const server = http.createServer(async (req, res) => {
         toolsChanged = true;
       }
       if (toolsChanged) broadcastToolsListChanged();
-      return sendJson(res, 200, { success: true, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL, protectSecrets: PROTECT_SECRETS, disabledTools: [...disabledTools] });
+      return sendJson(res, 200, {
+        success: true,
+        readOnly: READ_ONLY,
+        disableShell: DISABLE_SHELL,
+        skipJail: SKIP_JAIL,
+        protectSecrets: PROTECT_SECRETS,
+        includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
+        cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
+        disabledTools: [...disabledTools]
+      });
     }
     if (req.method === 'POST' && url.pathname === '/api/tools') {
       const body = await readJsonBody(req);
@@ -6421,15 +7655,114 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, cleared });
     }
     if (req.method === 'POST' && url.pathname === '/api/revoke-oauth') {
-      const revokedTokens = oauthTokens.size;
-      const revokedClients = oauthClients.size;
-      oauthTokens.clear();
-      oauthClients.clear();
-      oauthCodes.clear();
-      pendingOAuthRequests.clear();
-      saveOAuth();
+      const { revokedClients, revokedTokens } = revokeAllOAuthState();
       console.log(`Dashboard: revoked OAuth state (${revokedClients} clients, ${revokedTokens} tokens)`);
       return sendJson(res, 200, { success: true, revokedClients, revokedTokens });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/oauth/decide') {
+      const { reqId, decision } = await readJsonBody(req);
+      if (!reqId || typeof reqId !== 'string' || (decision !== 'approve' && decision !== 'deny')) {
+        return sendJson(res, 400, { success: false, error: 'reqId and decision (approve|deny) are required' });
+      }
+      prunePendingOAuthRequests();
+      const pending = pendingOAuthRequests.get(reqId);
+      if (!pending || pending.exp <= Date.now() || pending.status !== 'pending') {
+        if (pending && pending.exp <= Date.now()) pendingOAuthRequests.delete(reqId);
+        return sendJson(res, 404, { success: false, error: 'Authorization request expired or already handled' });
+      }
+      if (decision === 'deny') {
+        pending.status = 'denied';
+        pending.exp = Date.now() + 60000;
+        console.log(`Dashboard: denied OAuth request from ${pending.clientName || pending.redirectHost}`);
+        return sendJson(res, 200, { success: true, status: 'denied' });
+      }
+      const client = oauthClients.get(pending.clientId);
+      if (!client) {
+        pendingOAuthRequests.delete(reqId);
+        return sendJson(res, 400, { success: false, error: 'Client registration no longer exists' });
+      }
+      client.authorizedAt = Date.now();
+      const code = crypto.randomBytes(32).toString('hex');
+      oauthCodes.set(code, {
+        exp: Date.now() + 60000,
+        challenge: pending.challenge,
+        method: 'S256',
+        clientId: pending.clientId,
+        redirectUri: pending.redirectUri
+      });
+      if (oauthCodes.size > 100) { for (const [k, v] of oauthCodes) { if (v.exp < Date.now()) oauthCodes.delete(k); } }
+      pending.status = 'approved';
+      pending.code = code;
+      pending.exp = Date.now() + 60000;
+      saveOAuth();
+      console.log(`Dashboard: approved OAuth client ${client.name || pending.clientId} (${pending.redirectHost})`);
+      return sendJson(res, 200, { success: true, status: 'approved' });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/keys/add') {
+      const { name, token, activate } = await readJsonBody(req);
+      const cleanName = String(name || '').trim().slice(0, 60);
+      if (!cleanName) return sendJson(res, 400, { success: false, error: 'Key name is required' });
+      const cleanToken = String(token || '').trim() || crypto.randomBytes(24).toString('hex');
+      if (!VALID_TOKEN_RE.test(cleanToken)) {
+        return sendJson(res, 400, { success: false, error: 'Key must be 12–256 URL-safe characters (A-Z, a-z, 0-9, ., _, ~, -)' });
+      }
+      if (keyStore.keys.length >= MAX_SAVED_KEYS) {
+        return sendJson(res, 400, { success: false, error: `Maximum of ${MAX_SAVED_KEYS} saved keys reached` });
+      }
+      if (keyStore.keys.some(k => safeEqual(k.token, cleanToken))) {
+        return sendJson(res, 409, { success: false, error: 'That key value is already stored in your keyring' });
+      }
+      const entry = {
+        id: 'key_' + crypto.randomBytes(6).toString('hex'),
+        name: cleanName,
+        token: cleanToken,
+        createdAt: new Date().toISOString()
+      };
+      keyStore.keys.push(entry);
+      registerRedactSecret(entry.token);
+      const shouldActivate = activate !== false;
+      if (shouldActivate) {
+        keyStore.activeKeyId = entry.id;
+        applyRuntimeToken(entry.token, 'saved', entry.id);
+      }
+      saveKeyStore();
+      console.log(`Dashboard: stored master key "${entry.name}"${shouldActivate ? ' (set active)' : ''}`);
+      return sendJson(res, 200, { success: true, key: { id: entry.id, name: entry.name, createdAt: entry.createdAt }, active: shouldActivate });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/keys/select') {
+      const { id } = await readJsonBody(req);
+      const key = typeof id === 'string' ? keyStore.keys.find(k => k.id === id) : null;
+      if (!key) return sendJson(res, 404, { success: false, error: 'Saved key not found' });
+      keyStore.activeKeyId = key.id;
+      applyRuntimeToken(key.token, 'saved', key.id);
+      saveKeyStore();
+      console.log(`Dashboard: switched active master key to "${key.name}"`);
+      return sendJson(res, 200, { success: true, activeKeyId: key.id, activeKeyName: key.name });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/keys/delete') {
+      const { id } = await readJsonBody(req);
+      const idx = typeof id === 'string' ? keyStore.keys.findIndex(k => k.id === id) : -1;
+      if (idx < 0) return sendJson(res, 404, { success: false, error: 'Saved key not found' });
+      if (keyStore.keys.length <= 1) {
+        return sendJson(res, 400, { success: false, error: 'Cannot delete the only saved master key' });
+      }
+      const key = keyStore.keys[idx];
+      if (safeEqual(key.token, TOKEN) || key.id === keyStore.activeKeyId) {
+        return sendJson(res, 400, { success: false, error: 'Select another key as active before deleting this key' });
+      }
+      keyStore.keys.splice(idx, 1);
+      saveKeyStore();
+      console.log(`Dashboard: deleted saved master key "${key.name}"`);
+      return sendJson(res, 200, { success: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/keys/rotate') {
+      const body = await readJsonBody(req);
+      const stats = rotateMasterToken({
+        revokeOAuthAndSessions: body.revokeOAuthAndSessions !== false,
+        saveToActiveKey: body.saveToActiveKey !== false,
+        ephemeral: false
+      });
+      return sendJson(res, 200, { success: true, ...stats });
     }
     if (req.method === 'POST' && url.pathname === '/api/revoke-oauth-client') {
       const { clientId } = await readJsonBody(req);
@@ -6640,6 +7973,7 @@ function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, e
 const cleanupTimer = setInterval(() => {
   pruneIdleSessions();
   pruneOAuthTokens();
+  prunePendingOAuthRequests();
 }, 60000);
 cleanupTimer.unref();
 
@@ -6681,7 +8015,7 @@ server.listen(PORT, '127.0.0.1', () => {
   writePidFile();
   console.log(`Easy MCP server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
   startTunnel(tunnelMode).catch(err => {
-    tunnelError = err.message;
+    setTunnelStatus(tunnelMode === 'cloudflare' ? friendlyCloudflareMessage(err.message) : err.message, 'error');
     console.error(`Tunnel startup failed: ${err.message}`);
   });
   if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');

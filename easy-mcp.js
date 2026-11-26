@@ -107,6 +107,16 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   process.exit(1);
 }
 
+const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
+
+function writeSecretFile(filePath, content) {
+  fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+  const tmp = filePath + '.tmp';
+  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+  if (process.platform !== 'win32') fs.chmodSync(filePath, 0o600);
+}
+
 function loadToken() {
   const rotate = args.includes('--rotate-token');
   if (rotate) {
@@ -114,26 +124,50 @@ function loadToken() {
       try { fs.unlinkSync(path.join(easyMcpHome, f)); } catch {}
     }
   }
-  const fromArg = argValue('--token', process.env.EASY_MCP_TOKEN || '');
-  if (fromArg) return fromArg;
+  const fromCli = argValue('--token', '');
+  const fromEnv = process.env.EASY_MCP_TOKEN || '';
+  if (fromCli || fromEnv) return { token: fromCli || fromEnv, explicit: true };
+
   const tokenFile = path.join(easyMcpHome, 'token');
+  const keysFile = path.join(easyMcpHome, 'keys.json');
+  let keyStore = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
+    if (parsed && Array.isArray(parsed.keys)) keyStore = parsed;
+  } catch {}
+
   if (!rotate) {
+    if (keyStore) {
+      const activeKey = keyStore.keys.find(k => k && k.id === keyStore.activeKeyId && VALID_TOKEN_RE.test(String(k.token || '').trim()))
+        || keyStore.keys.find(k => k && VALID_TOKEN_RE.test(String(k.token || '').trim()));
+      if (activeKey) return { token: String(activeKey.token).trim(), explicit: false };
+    }
     try {
       const saved = fs.readFileSync(tokenFile, 'utf8').trim();
-      if (/^[0-9a-f]{32,}$/.test(saved)) return saved;
+      if (VALID_TOKEN_RE.test(saved)) return { token: saved, explicit: false };
     } catch {}
   }
+
   const fresh = crypto.randomBytes(24).toString('hex');
-  try {
-    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-    const tmp = tokenFile + '.tmp';
-    fs.writeFileSync(tmp, fresh + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, tokenFile);
-    if (process.platform !== 'win32') fs.chmodSync(tokenFile, 0o600);
-  } catch {}
-  return fresh;
+  try { writeSecretFile(tokenFile, fresh + '\n'); } catch {}
+  if (rotate && keyStore) {
+    try {
+      const nowIso = new Date().toISOString();
+      const idx = keyStore.keys.findIndex(k => k && k.id === keyStore.activeKeyId);
+      if (idx >= 0) {
+        keyStore.keys[idx].token = fresh;
+        keyStore.keys[idx].createdAt = nowIso;
+      } else {
+        const newId = 'key_' + crypto.randomBytes(6).toString('hex');
+        keyStore.keys.push({ id: newId, name: 'Rotated Key', token: fresh, createdAt: nowIso });
+        keyStore.activeKeyId = newId;
+      }
+      writeSecretFile(keysFile, JSON.stringify(keyStore, null, 2) + '\n');
+    } catch {}
+  }
+  return { token: fresh, explicit: false };
 }
-const TOKEN = loadToken();
+const { token: TOKEN, explicit: TOKEN_EXPLICIT } = loadToken();
 const NO_TUNNEL = args.includes('--no-tunnel');
 const TUNNEL_MODE = NO_TUNNEL ? 'none' : args.includes('--funnel') ? 'funnel' : args.includes('--cloudflare') ? 'cloudflare' : '';
 const NO_OPEN = args.includes('--no-open');
@@ -242,6 +276,7 @@ async function main() {
   const launchCmd = [process.execPath, __filename, ...buildRestartArgs(args, PORT)];
   const server = spawn(process.execPath, serverArgs, {
     env: { ...process.env, EASY_MCP_PORT: String(PORT), EASY_MCP_TOKEN: TOKEN, EASY_MCP_PROJECT: projectDir,
+           ...(TOKEN_EXPLICIT ? { EASY_MCP_TOKEN_EXPLICIT: '1' } : {}),
            ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}),
            EASY_MCP_LAUNCH_CMD: JSON.stringify(launchCmd) },
     stdio: ['ignore', 'pipe', 'pipe']
