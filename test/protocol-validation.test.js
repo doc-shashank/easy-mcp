@@ -1,0 +1,241 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const net = require('net');
+const { spawn, execFileSync } = require('child_process');
+
+const { countLineDiff, validateSchemaValue } = require('../server/tools');
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForServer(baseUrl) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${baseUrl}/`);
+      if (r.ok) return r.text();
+    } catch {}
+    await new Promise(r => setTimeout(r, 80));
+  }
+  throw new Error('Timed out waiting for Easy MCP server');
+}
+
+test('countLineDiff computes net additions and removals accurately', () => {
+  const same = countLineDiff('a\nb\nc', 'a\nb\nc');
+  assert.deepEqual(same, { addedLines: 0, removedLines: 0 });
+
+  const mixed = countLineDiff('line1\nline2\nline3', 'line1\nchanged\nline3\nadded');
+  assert.deepEqual(mixed, { addedLines: 2, removedLines: 1 });
+
+  const pureAdd = countLineDiff('', 'one\ntwo');
+  assert.deepEqual(pureAdd, { addedLines: 2, removedLines: 0 });
+
+  const pureDel = countLineDiff('one\ntwo', '');
+  assert.deepEqual(pureDel, { addedLines: 0, removedLines: 2 });
+});
+
+test('validateSchemaValue rejects type coercion, missing required args, and unknown keys', () => {
+  const schema = {
+    type: 'object',
+    properties: {
+      path: { type: 'string', minLength: 1 },
+      count: { type: 'number' }
+    },
+    required: ['path']
+  };
+  assert.doesNotThrow(() => validateSchemaValue({ path: 'ok.txt', count: 2 }, schema, 'arguments'));
+  assert.throws(() => validateSchemaValue({ path: ['package.json'] }, schema, 'arguments'), /expected string/);
+  assert.throws(() => validateSchemaValue({}, schema, 'arguments'), /Missing required argument: path/);
+  assert.throws(() => validateSchemaValue({ path: 'ok.txt', extra: 1 }, schema, 'arguments'), /Unexpected argument "extra"/);
+});
+
+test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation hardening', async (t) => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-proto-home-'));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-proto-work-'));
+
+  fs.writeFileSync(path.join(workDir, 'package.json'), JSON.stringify({ name: 'proto-test', version: '1.0.0' }));
+  fs.writeFileSync(path.join(workDir, 'safe_sibling.txt'), 'safe content\n');
+  fs.writeFileSync(path.join(workDir, '.env'), 'SECRET_KEY=top_secret\n');
+  fs.writeFileSync(path.join(workDir, 'private.key'), 'KEYDATA\n');
+  fs.mkdirSync(path.join(workDir, 'subdir'), { recursive: true });
+  fs.writeFileSync(path.join(workDir, 'subdir', 'nested.txt'), 'nested\n');
+
+  execFileSync('git', ['init'], { cwd: workDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir, stdio: 'pipe' });
+  execFileSync('git', ['add', 'package.json', 'safe_sibling.txt'], { cwd: workDir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'pipe' });
+
+  const port = await getFreePort();
+  const masterToken = 'test_proto_master_token_123456';
+  const serverEntry = path.resolve(__dirname, '..', 'server', 'index.js');
+  const child = spawn(process.execPath, [serverEntry, workDir, '--port', String(port), '--no-tunnel', '--enable-shell'], {
+    env: {
+      ...process.env,
+      EASY_MCP_HOME: homeDir,
+      EASY_MCP_PORT: String(port),
+      EASY_MCP_TOKEN: masterToken,
+      EASY_MCP_TOKEN_EXPLICIT: '1',
+      EASY_MCP_TUNNEL: 'none'
+    },
+    stdio: 'ignore'
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        child.once('exit', () => { clearTimeout(timer); resolve(); });
+        try { child.kill(); } catch { clearTimeout(timer); resolve(); }
+      });
+    }
+    try { fs.rmSync(homeDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  await waitForServer(baseUrl);
+
+  const postMcp = async (body, sessionId = null) => {
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${masterToken}` };
+    if (sessionId !== null) headers['Mcp-Session-Id'] = sessionId;
+    const res = await fetch(`${baseUrl}/mcp`, { method: 'POST', headers, body: JSON.stringify(body) });
+    return { status: res.status, headers: res.headers, json: await res.json() };
+  };
+
+  // 1. protocolVersion validation (unsupported & missing rejected, valid mints session)
+  const badVer = await postMcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
+  assert.equal(badVer.status, 200);
+  assert.equal(badVer.json.error.code, -32602);
+  assert.equal(badVer.headers.get('mcp-session-id'), null);
+
+  const missingParams = await postMcp({ jsonrpc: '2.0', id: 2, method: 'initialize' });
+  assert.equal(missingParams.json.error.code, -32602);
+  assert.equal(missingParams.headers.get('mcp-session-id'), null);
+
+  const goodInit = await postMcp({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+  assert.equal(goodInit.status, 200);
+  assert.equal(goodInit.json.result.protocolVersion, '2025-03-26');
+  const validSid = goodInit.headers.get('mcp-session-id');
+  assert.ok(validSid && validSid.length >= 16);
+
+  // 2. Mcp-Session-Id enforcement
+  const withValidSid = await postMcp({ jsonrpc: '2.0', id: 4, method: 'tools/list' }, validSid);
+  assert.equal(withValidSid.status, 200);
+  assert.ok(Array.isArray(withValidSid.json.result.tools));
+
+  const withBogusSid = await postMcp({ jsonrpc: '2.0', id: 5, method: 'tools/list' }, 'bogus_session_id_xyz');
+  assert.equal(withBogusSid.status, 404);
+  assert.equal(withBogusSid.json.error.code, -32001);
+
+  const delBogus = await fetch(`${baseUrl}/mcp`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${masterToken}`, 'Mcp-Session-Id': 'bogus_session_id_xyz' }
+  });
+  assert.equal(delBogus.status, 404);
+
+  const delValid = await fetch(`${baseUrl}/mcp`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${masterToken}`, 'Mcp-Session-Id': validSid }
+  });
+  assert.equal(delValid.status, 200);
+
+  const afterDel = await postMcp({ jsonrpc: '2.0', id: 6, method: 'ping' }, validSid);
+  assert.equal(afterDel.status, 404);
+
+  // 3. tools/list param validation & tools/call schema validation
+  const badList = await postMcp({ jsonrpc: '2.0', id: 7, method: 'tools/list', params: { unknown: true } });
+  assert.equal(badList.json.error.code, -32602);
+
+  const callToolRpc = async (name, args) => {
+    const r = await postMcp({ jsonrpc: '2.0', id: 100, method: 'tools/call', params: { name, arguments: args } });
+    assert.equal(r.status, 200);
+    return r.json.result;
+  };
+
+  // Array coercion blocked on read_file
+  const coercedPath = await callToolRpc('read_file', { path: ['package.json'] });
+  assert.equal(coercedPath.isError, true);
+  assert.match(coercedPath.content[0].text, /expected string/);
+
+  // Unexpected args blocked on zero-arg tools
+  const extraGitArg = await callToolRpc('git_status', { foo: 'bar' });
+  assert.equal(extraGitArg.isError, true);
+  assert.match(extraGitArg.content[0].text, /Unexpected argument/);
+
+  // 4. isError consistency
+  const rfMissing = await callToolRpc('read_files', { paths: ['package.json', 'missing_xyz.txt'] });
+  assert.equal(rfMissing.isError, true);
+  assert.match(rfMissing.content[0].text, /Not found: missing_xyz\.txt/);
+  assert.equal(rfMissing.content[0].text.includes(workDir), false);
+
+  const cmdFail = await callToolRpc('execute_command', { command: 'node -e "process.exit(7)"' });
+  assert.equal(cmdFail.isError, true);
+  assert.match(cmdFail.content[0].text, /Exit code: 7/);
+
+  const badRef = await callToolRpc('git_show', { ref: 'no_such_ref_999' });
+  assert.equal(badRef.isError, true);
+
+  // 5. Input validation & path-leak / secret-hint hardening
+  const emptyCmd = await callToolRpc('execute_command', { command: '   ' });
+  assert.equal(emptyCmd.isError, true);
+  const nonStrCmd = await callToolRpc('execute_command', { command: 123 });
+  assert.equal(nonStrCmd.isError, true);
+  const negTimeout = await callToolRpc('execute_command', { command: 'echo hi', timeout_ms: -10 });
+  assert.equal(negTimeout.isError, true);
+
+  const emptyJob = await callToolRpc('start_job', { command: '' });
+  assert.equal(emptyJob.isError, true);
+  const badJob = await callToolRpc('start_job', { command: 'no_such_command_xyz_9999' });
+  assert.equal(badJob.isError, true);
+  const jobListAfterBad = await callToolRpc('list_jobs', {});
+  assert.equal(jobListAfterBad.content[0].text, 'No jobs.');
+
+  const zeroLimit = await callToolRpc('find_files', { pattern: '*.txt', limit: 0 });
+  assert.equal(zeroLimit.isError, true);
+  const negDepth = await callToolRpc('list_directory', { depth: -1 });
+  assert.equal(negDepth.isError, true);
+  const hugeDepth = await callToolRpc('list_directory', { depth: 99 });
+  assert.equal(hugeDepth.isError, true);
+
+  const emptyWriteFiles = await callToolRpc('write_files', { files: [] });
+  assert.equal(emptyWriteFiles.isError, true);
+
+  const dotMkdir = await callToolRpc('create_directory', { path: '.' });
+  assert.equal(dotMkdir.isError, true);
+  const mk1 = await callToolRpc('create_directory', { path: 'fresh_dir' });
+  assert.equal(mk1.isError, false);
+  assert.match(mk1.content[0].text, /Created directory fresh_dir/);
+  const mk2 = await callToolRpc('create_directory', { path: 'fresh_dir' });
+  assert.equal(mk2.isError, false);
+  assert.match(mk2.content[0].text, /Directory already exists: fresh_dir/);
+
+  // fetch_url rejects embedded credentials and never echoes them
+  const credFetch = await callToolRpc('fetch_url', { url: 'https://alice:secretpass@example.com/' });
+  assert.equal(credFetch.isError, true);
+  assert.match(credFetch.content[0].text, /embedded credentials/);
+  assert.equal(credFetch.content[0].text.includes('secretpass'), false);
+
+  // move_file nonexistent source reports Not found (not root self-move), redacts workDir, excludes secrets from nearby hints
+  const moveMissing = await callToolRpc('move_file', { from: 'safe_missing.txt', to: 'dest.txt' });
+  assert.equal(moveMissing.isError, true);
+  assert.doesNotMatch(moveMissing.content[0].text, /Cannot move the project folder itself/);
+  assert.match(moveMissing.content[0].text, /Not found: safe_missing\.txt/);
+  assert.match(moveMissing.content[0].text, /safe_sibling\.txt/);
+  assert.equal(moveMissing.content[0].text.includes('.env'), false);
+  assert.equal(moveMissing.content[0].text.includes('private.key'), false);
+  assert.equal(moveMissing.content[0].text.includes('.git'), false);
+  assert.equal(moveMissing.content[0].text.includes(workDir), false);
+});

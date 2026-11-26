@@ -2,9 +2,9 @@
 
 **Your web AI, working on your files. Nothing else.**
 
-Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). One command and you're in — zero dependencies, single-file server, and a local-only web dashboard.
+Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). One command and you're in — zero dependencies, modular Node.js server (`server/` + `dashboard/`), and a local-only web dashboard.
 
-> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.4.1) with hybrid line-range editing, `.env`/secret guard, token-efficient output hygiene, structural file outlines, 1-click undo/revert, modern native folder picker, per-tool toggles, and a live console drawer.
+> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.4.2) with hybrid line-range editing, `.env`/secret guard, token-efficient output hygiene, structural file outlines, 1-click undo/revert, modern native folder picker, per-tool toggles, and a live console drawer.
 
 ▶️ **Watch the v2.3.1 (Original) Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
 
@@ -37,13 +37,13 @@ stays identical across restarts. Run with `--rotate-token` to mint a new one.
 One command — paste into cmd, PowerShell, or terminal (needs Node.js 18+):
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.1.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.2.tar.gz
 ```
 
 That runs Easy MCP on the current folder and opens the dashboard in your browser. To point it at another folder:
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.1.tar.gz /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.2.tar.gz /path/to/your/project
 ```
 
 Or clone the repository directly:
@@ -58,7 +58,7 @@ On Windows you can also double-click `easy-mcp.bat`.
 
 ### Updating
 
-`npx` caches each downloaded tarball URL, so pinning to a release tag guarantees a fresh install whenever you bump the tag to a newer [GitHub Release](https://github.com/doc-shashank/easy-mcp/releases) (replace `v2.4.1` in the Quickstart command with the newer tag).
+`npx` caches each downloaded tarball URL, so pinning to a release tag guarantees a fresh install whenever you bump the tag to a newer [GitHub Release](https://github.com/doc-shashank/easy-mcp/releases) (replace `v2.4.2` in the Quickstart command with the newer tag).
 
 The launcher automatically checks GitHub Releases on startup and prints the exact update command when a newer release is available. If you cloned the repo instead, run `git pull`.
 
@@ -114,11 +114,11 @@ node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
 
 ## Security model
 
-- **Authentication & OAuth 2.1:** Every MCP request requires either your master token (`Authorization: Bearer <token>`, `x-easy-mcp-token`, `?token=<token>`, `/mcp/<token>`) or an approved OAuth 2.1 Bearer token. A persistent random master token is generated once and stored in `~/.easy-mcp/keys.json` (synced to `~/.easy-mcp/token`), and you can store and switch between named keys in the **Security** sidepanel. By default, **Copy Link** uses **URL Only** (`/mcp`) so AI clients authenticate via OAuth 2.1: `/oauth/authorize` triggers a **Yes / No Verification Popup** on your local dashboard (with a matching 6-character code and a master-token fallback), enforces `S256` PKCE, uses 60s single-use auth codes, issues **24-hour** access tokens + persistent refresh tokens, and supports individual, global, or full-severance **Rotate Token** revocation.
-- **Local-only control plane:** The dashboard (`/` and `/api/*`) only accepts loopback requests without proxy/tunnel headers, requires a per-process `X-Easy-Mcp-Admin` secret, and sets `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
+- **Authentication, Scoped OAuth 2.1 & Rate Limiting:** Every MCP request requires either your master token (`Authorization: Bearer <token>`, `x-easy-mcp-token`, `?token=<token>`, `/mcp/<token>`) or an approved OAuth 2.1 Bearer token. OAuth 2.1 supports 4 enforced scope tiers (`mcp`, `mcp:read`, `mcp:write`, `mcp:shell`) across discovery metadata, consent approval, token issuance, refresh narrowing, MCP `tools/list` & `tools/call`, `/call`, and SSE sessions (`mcp:read` and `mcp:write` block shell tools; `mcp:shell` permits shell/job execution only). Sliding-window rate limiters with `Retry-After` protect `/oauth/register`, `/oauth/authorize`, `/oauth/token`, and Bearer authentication failures on `/mcp`, `/sse`, `/messages`, and `/call`. A persistent random master token is generated once and stored in `~/.easy-mcp/keys.json` (synced to `~/.easy-mcp/token`), and you can store and switch between named keys in the **Security** sidepanel. By default, **Copy Link** uses **URL Only** (`/mcp`) so AI clients authenticate via OAuth 2.1: `/oauth/authorize` triggers a **Yes / No Verification Popup** on your local dashboard (with a matching 6-character code, requested scope display, and a master-token fallback), enforces `S256` PKCE, uses 60s single-use auth codes, issues **24-hour** access tokens + persistent refresh tokens, and supports individual, global, or full-severance **Rotate Token** revocation.
+- **Local-only control plane:** The dashboard (`/`, `/dashboard/*`, and `/api/*`) only accepts loopback requests without proxy/tunnel headers, requires a per-process `X-Easy-Mcp-Admin` secret, and sets `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
 - **Folder jail:** File operations cannot escape the project folder — path traversal, absolute paths outside the root, existing or dangling symlinks escaping the root, and Windows NTFS trailing dots/spaces or alternate data streams are rejected.
-- **Secret Guard (ON by default):** Blocks `read_file`, `read_files`, `file_outline`, `edit_file`, and `search_files` from accessing `.env` / `.env.*`, private keys/certs (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_rsa`, `id_ed25519`, etc.), `.ssh/*`, `.aws/credentials`, `.npmrc`, `.netrc`, and similar secret files, while allowing safe templates (`.env.example`, `.env.sample`, `.env.template`, `*.pub`). Toggleable live in the dashboard or via `--allow-secrets`.
-- **Safe defaults & git protection:** Shell is off by default, and Read-Only mode blocks both file writes and shell/preset execution. While Shell is off, writes to `.git` internals (including normalized Windows variants), `.gitmodules`, and `.gitattributes`, as well as moving directories containing `.git`, are blocked.
+- **Secret Guard (ON by default):** Blocks all file read/search/write/edit/delete/move/mkdir tools (`read_file`, `read_files`, `file_outline`, `search_files`, `write_file`, `write_files`, `edit_file`, `delete_file`, `move_file`, `create_directory`, including moving folders containing secrets) as well as `git_diff` and `git_show` (omitting touched secret files from diffstat/patches and blocking secret `<rev>:<path>` specs or raw blob/tree hashes) from accessing `.env` / `.env.*`, private keys/certs (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_rsa`, `id_ed25519`, etc.), `.ssh/*`, `.aws/credentials`, `.npmrc`, `.netrc`, and similar secret files, while allowing safe templates (`.env.example`, `.env.sample`, `.env.template`, `*.pub`). Toggleable live in the dashboard or via `--allow-secrets`.
+- **Safe defaults & git protection:** Shell is off by default, and Read-Only mode blocks both file writes and shell/preset execution. While Shell is off (or an OAuth token lacks `mcp:shell`), writes to `.git` internals (including normalized Windows variants), `.gitmodules`, and `.gitattributes`, as well as moving directories containing `.git`, are blocked.
 - **SSRF protection:** `fetch_url` only fetches public `https://` addresses — private, loopback, link-local, CGNAT/Tailscale (`100.64.0.0/10`), multicast, and IPv6-mapped private addresses are blocked, DNS failures fail closed, validated IPs are pinned against DNS rebinding, and redirects are capped.
 - **Resource bounds & Undo safety:** File reads, batch reads, search outputs, JSON-RPC batches, concurrent SSE/HTTP sessions, background jobs, and undo snapshots are bounded to prevent memory/context exhaustion.
 - **The link is the key:** Anyone holding your MCP link or master token has the same access as the AI. Keep both private.
