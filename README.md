@@ -37,13 +37,13 @@ stays identical across restarts. Run with `--rotate-token` to mint a new one.
 One command — paste into cmd, PowerShell, or terminal (needs Node.js 18+):
 
 ```bash
-npx -y @doc-shashank/easy-mcp@latest
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.0.tar.gz
 ```
 
 That runs Easy MCP on the current folder and opens the dashboard in your browser. To point it at another folder:
 
 ```bash
-npx -y @doc-shashank/easy-mcp@latest /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.0.tar.gz /path/to/your/project
 ```
 
 Or clone the repository directly:
@@ -58,13 +58,9 @@ On Windows you can also double-click `easy-mcp.bat`.
 
 ### Updating
 
-Running with `@latest` pulls the newest published npm release automatically:
+`npx` caches each downloaded tarball URL, so pinning to a release tag guarantees a fresh install whenever you bump the tag to a newer [GitHub Release](https://github.com/doc-shashank/easy-mcp/releases) (replace `v2.4.0` in the Quickstart command with the newer tag).
 
-```bash
-npx -y @doc-shashank/easy-mcp@latest
-```
-
-If you cloned the repo instead, run `git pull`. The launcher also checks GitHub Releases on startup and prints a notice when a newer version is available.
+The launcher automatically checks GitHub Releases on startup and prints the exact update command when a newer release is available. If you cloned the repo instead, run `git pull`.
 
 What happens on startup:
 
