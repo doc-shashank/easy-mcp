@@ -50,13 +50,16 @@ function checkForUpdate() {
     res.on('end', () => {
       try {
         const rel = JSON.parse(body);
-        const latest = String(rel.tag_name || '').replace(/^v/i, '');
+        const rawTag = String(rel.tag_name || '').trim();
+        const latest = rawTag.replace(/^v/i, '');
+        const tag = rawTag || `v${latest}`;
         const relId = rel.id;
         const seenId = cfg.lastSeenReleaseId;
         const newer = latest && (isNewerSemver(latest, VERSION) || (latest === VERSION && seenId && relId && relId !== seenId));
         if (newer) {
+          const repoUrl = 'https://github.com/doc-shashank/easy-mcp';
           console.log(`\nUpdate available: v${latest} (you have v${VERSION}).`);
-          console.log('To update via npm, run: npx -y @doc-shashank/easy-mcp@latest');
+          console.log(`To update, run: npx -y ${repoUrl}/archive/refs/tags/${tag}.tar.gz`);
           console.log('Or if running from a cloned repo, run: git pull');
         }
         if (relId && relId !== seenId) {
