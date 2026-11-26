@@ -1,0 +1,539 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
+const crypto = require('crypto');
+
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+class ScopeError extends HttpError {
+  constructor(requiredScope, message) {
+    super(403, message);
+    this.name = 'ScopeError';
+    this.requiredScope = requiredScope || 'mcp';
+  }
+}
+
+function sha256hex(s) {
+  return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
+
+function sha256Buf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ''));
+  const bb = Buffer.from(String(b || ''));
+  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
+}
+
+// ---------------------------------------------------------------------------
+// Secret Guard constants & pure path matching
+// ---------------------------------------------------------------------------
+
+const SAFE_SECRET_ALLOWLIST = new Set([
+  '.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', '.env.schema'
+]);
+const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
+const SENSITIVE_BASENAMES = new Set([
+  'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+  '.npmrc', '.pypirc', '.netrc', '.htpasswd', '.pgpass',
+  'master.key', 'credentials.yml.enc'
+]);
+
+function normalizeSecretSegments(relPosix) {
+  return String(relPosix || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .map(s => s.split(':')[0].toLowerCase().replace(/[. ]+$/, ''));
+}
+
+/**
+ * Pure Secret Guard path classifier on a slash-delimited relative (or arbitrary) path.
+ * Normalizes Windows NTFS alternate data streams (`:stream`) and trailing dots/spaces.
+ */
+function isSensitiveRelPath(relPosix) {
+  const segs = normalizeSecretSegments(relPosix);
+  if (!segs.length) return false;
+  const base = segs[segs.length - 1];
+  // Safe allowlist: templates and public keys are never blocked
+  if (SAFE_SECRET_ALLOWLIST.has(base) || base.endsWith('.pub')) return false;
+  // Subpaths: .ssh/... or .aws/credentials
+  if (segs.includes('.ssh')) return true;
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (segs[i] === '.aws' && segs[i + 1] === 'credentials') return true;
+  }
+  // Exact sensitive basenames
+  if (SENSITIVE_BASENAMES.has(base)) return true;
+  // .env or .env.*
+  if (base === '.env' || base.startsWith('.env.')) return true;
+  // Sensitive extensions
+  const ext = path.posix.extname(base);
+  if (ext && SENSITIVE_EXTS.has(ext)) return true;
+  return false;
+}
+
+function hasGitInternalSegment(relPosix) {
+  const segs = String(relPosix || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  for (const seg of segs) {
+    if (process.platform === 'win32' && seg.includes(':')) return true;
+    const norm = seg.split(':')[0].toLowerCase().replace(/[. ]+$/, '');
+    if (norm === '.git' || norm === '.gitmodules' || norm === '.gitattributes') return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Path jail & Secret Guard factory
+// ---------------------------------------------------------------------------
+
+function realpathOrAncestor(abs) {
+  let cur = abs;
+  for (;;) {
+    try { return fs.realpathSync(cur); } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return cur;
+    cur = parent;
+  }
+}
+
+/**
+ * Resolves symlinks along every path component — including dangling symlinks
+ * whose targets do not exist yet — so a symlink inside the project cannot
+ * smuggle writes outside the folder jail.
+ */
+function resolveCanonicalPath(absPath) {
+  try { return fs.realpathSync(absPath); } catch {}
+  let parsed = path.parse(absPath);
+  let cur = parsed.root;
+  let queue = absPath.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    const next = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(next);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return path.join(next, ...queue);
+      }
+      cur = next;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (++hops > 40) throw new Error('Too many levels of symbolic links');
+      const target = fs.readlinkSync(next);
+      const resolved = path.resolve(cur, target);
+      parsed = path.parse(resolved);
+      cur = parsed.root;
+      const rSegs = resolved.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+      queue = [...rSegs, ...queue];
+    } else if (process.platform === 'win32' && typeof fs.realpathSync.native === 'function') {
+      try { cur = fs.realpathSync.native(next); } catch { cur = next; }
+    } else {
+      cur = next;
+    }
+  }
+  return cur;
+}
+
+function isOutsideRoot(root, target) {
+  const rel = process.platform === 'win32'
+    ? path.relative(root.toLowerCase(), target.toLowerCase())
+    : path.relative(root, target);
+  return rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
+function assertSafeWin32Path(candidate, raw) {
+  if (process.platform !== 'win32') return;
+  const afterRoot = candidate.slice(path.parse(candidate).root.length);
+  if (afterRoot.includes(':')) {
+    throw new Error('Invalid path: alternate data streams are not allowed');
+  }
+  const rawSegs = raw.replace(/^[a-zA-Z]:/, '').split(/[\\/]+/).filter(Boolean);
+  for (const seg of rawSegs) {
+    if (seg !== '.' && seg !== '..' && /[. ]+$/.test(seg)) {
+      throw new Error('Invalid path: trailing dots or spaces are not allowed on Windows');
+    }
+  }
+}
+
+function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtectSecrets }) {
+  function relOf(abs) {
+    const projectRoot = getProjectRoot();
+    const root = realpathOrAncestor(projectRoot);
+    const r = path.relative(root, abs);
+    if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
+      const r2 = path.relative(projectRoot, abs);
+      if (r2 === '..' || r2.startsWith('..' + path.sep) || path.isAbsolute(r2)) return abs.split(path.sep).join('/');
+      return r2 === '' ? '.' : r2.split(path.sep).join('/');
+    }
+    return r === '' ? '.' : r.split(path.sep).join('/');
+  }
+
+  function resolveInProject(p) {
+    const raw = String(p || '.');
+    if (raw.includes('\0')) throw new Error('Invalid path');
+    const projectRoot = getProjectRoot();
+    if (isSkipJail()) return path.resolve(projectRoot, raw);
+    const root = realpathOrAncestor(projectRoot);
+    // Resolve relative paths against canonical root (fixes symlinked projectRoot
+    // such as /tmp -> /private/tmp on macOS or junctions on Windows).
+    const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+    assertSafeWin32Path(candidate, raw);
+    const canonical = resolveCanonicalPath(candidate);
+    if (isOutsideRoot(root, canonical)) {
+      throw new Error(`Path escapes project folder: ${p}`);
+    }
+    return canonical;
+  }
+
+  function resolveGitPath(p) {
+    if (String(p).includes('\0')) throw new Error('Invalid path');
+    const abs = resolveInProject(p);
+    const root = realpathOrAncestor(getProjectRoot());
+    const rel = path.relative(root, abs).split(path.sep).join('/');
+    if (rel === '' || rel === '.') return '.';
+    if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) || rel.startsWith(':')) {
+      throw new Error(`Path escapes project folder: ${p}`);
+    }
+    return rel;
+  }
+
+  function isSensitivePath(abs) {
+    const root = realpathOrAncestor(getProjectRoot());
+    const relInput = path.relative(root, abs).split(path.sep).join('/');
+    if (isSensitiveRelPath(relInput)) return true;
+    const canonical = resolveCanonicalPath(abs);
+    const relCanonical = path.relative(root, canonical).split(path.sep).join('/');
+    return isSensitiveRelPath(relCanonical);
+  }
+
+  function secretGuardError(relLabel) {
+    return new Error(`Access to sensitive file "${relLabel}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+  }
+
+  function assertNotSensitive(abs) {
+    if (!isProtectSecrets()) return;
+    if (isSensitivePath(abs)) {
+      throw secretGuardError(relOf(abs));
+    }
+  }
+
+  /**
+   * Recursively checks a directory for sensitive files/subpaths before moving it,
+   * preventing directory-rename smuggling (e.g. moving `.aws/` -> `aws_bak/`).
+   */
+  async function assertDirHasNoSensitiveFiles(dirAbs, { maxDepth = 12, maxEntries = 5000 } = {}) {
+    if (!isProtectSecrets()) return;
+    assertNotSensitive(dirAbs);
+    const root = realpathOrAncestor(getProjectRoot());
+    let seen = 0;
+
+    async function walk(cur, depth) {
+      if (depth > maxDepth) {
+        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: directory exceeds depth limit (${maxDepth}) for secret inspection`);
+      }
+      let entries;
+      try {
+        entries = await fs.promises.readdir(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (++seen > maxEntries) {
+          throw new Error(`Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: directory exceeds entry limit (${maxEntries}) for secret inspection`);
+        }
+        const full = path.join(cur, e.name);
+        const relPosix = path.relative(root, full).split(path.sep).join('/');
+        if (isSensitiveRelPath(relPosix) || isSensitivePath(full)) {
+          throw secretGuardError(relOf(full));
+        }
+        if (e.isDirectory()) {
+          await walk(full, depth + 1);
+        }
+      }
+    }
+
+    await walk(dirAbs, 0);
+  }
+
+  function assertNotGitInternal(abs, { forceBlock = false } = {}) {
+    if (!isDisableShell() && !forceBlock) return;
+    const root = realpathOrAncestor(getProjectRoot());
+    const relInput = path.relative(root, abs).split(path.sep).join('/');
+    const canonical = resolveCanonicalPath(abs);
+    const relCanonical = path.relative(root, canonical).split(path.sep).join('/');
+    if (hasGitInternalSegment(relInput) || hasGitInternalSegment(relCanonical)) {
+      throw new Error('Writing git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+    }
+  }
+
+  async function assertDirHasNoGitInternal(dirAbs, { forceBlock = false } = {}) {
+    if (!isDisableShell() && !forceBlock) return;
+    assertNotGitInternal(dirAbs, { forceBlock });
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (hasGitInternalSegment(e.name)) {
+        throw new Error('Moving a directory containing .git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+      }
+    }
+  }
+
+  return {
+    realpathOrAncestor,
+    resolveCanonicalPath,
+    resolveInProject,
+    resolveGitPath,
+    relOf,
+    isSensitivePath,
+    assertNotSensitive,
+    assertDirHasNoSensitiveFiles,
+    assertNotGitInternal,
+    assertDirHasNoGitInternal
+  };
+}
+
+// ---------------------------------------------------------------------------
+// SSRF protection helpers
+// ---------------------------------------------------------------------------
+
+function isPrivateIpv4(ip) {
+  const m = String(ip).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale 100.64.0.0/10
+  if (a === 169 && b === 254) return true;           // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;  // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;           // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;                         // multicast (224+) & reserved (240+)
+  return false;
+}
+
+function expandIpv6(ip) {
+  let s = String(ip).toLowerCase().split('%')[0];
+  const v4 = s.match(/:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (v4) {
+    const parts = v4[1].split('.').map(Number);
+    if (parts.some(n => n > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    s = s.slice(0, s.length - v4[1].length) + `${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || missing < 0) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return nums.some(Number.isNaN) ? null : nums;
+}
+
+function isPrivateIpv6(ip) {
+  const g = expandIpv6(ip);
+  if (!g) return true; // fail closed on unparseable IPv6
+  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+  if (allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
+  if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
+  return false;
+}
+
+function isPrivateHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const ipVer = net.isIP(h);
+  if (ipVer === 4) return isPrivateIpv4(h);
+  if (ipVer === 6) return isPrivateIpv6(h);
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Sliding-window rate limiter
+// ---------------------------------------------------------------------------
+
+function getClientRateKey(req) {
+  const h = (req && req.headers) || {};
+  const cfIp = String(h['cf-connecting-ip'] || '').trim();
+  if (cfIp) return 'cf:' + cfIp.slice(0, 128);
+  const tsUser = String(h['tailscale-user-login'] || '').trim();
+  if (tsUser) return 'ts:' + tsUser.slice(0, 128);
+  const xff = String(h['x-forwarded-for'] || '').trim();
+  if (xff) {
+    const first = xff.split(',')[0].trim();
+    if (first) return 'xff:' + first.slice(0, 128);
+  }
+  const sock = String(req?.socket?.remoteAddress || 'unknown').trim();
+  return 'ip:' + sock.slice(0, 128);
+}
+
+/**
+ * Sliding-window rate limiter tracking both per-key and global buckets so
+ * rotating spoofed X-Forwarded-For headers cannot bypass global protection.
+ */
+function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, maxKeys = 1000 } = {}) {
+  const buckets = new Map(); // key -> number[]
+  const globalHits = [];
+
+  function pruneHits(arr, cutoff) {
+    while (arr.length && arr[0] <= cutoff) arr.shift();
+  }
+
+  function retryAfterFor(arr, now, limit) {
+    if (!arr || arr.length < limit || limit <= 0) return 0;
+    const oldestRelevant = arr[arr.length - limit];
+    const waitMs = (oldestRelevant + windowMs) - now;
+    return Math.max(1, Math.ceil(waitMs / 1000));
+  }
+
+  function prune(now = Date.now()) {
+    const cutoff = now - windowMs;
+    pruneHits(globalHits, cutoff);
+    for (const [k, arr] of buckets.entries()) {
+      pruneHits(arr, cutoff);
+      if (!arr.length) buckets.delete(k);
+    }
+  }
+
+  function check(key, now = Date.now()) {
+    const k = String(key || 'unknown');
+    const cutoff = now - windowMs;
+    pruneHits(globalHits, cutoff);
+    const arr = buckets.get(k);
+    if (arr) {
+      pruneHits(arr, cutoff);
+      if (!arr.length) buckets.delete(k);
+    }
+    const keyRetry = retryAfterFor(buckets.get(k), now, maxPerKey);
+    const globalRetry = retryAfterFor(globalHits, now, maxGlobal);
+    const retryAfterSec = Math.max(keyRetry, globalRetry);
+    return { allowed: retryAfterSec === 0, retryAfterSec };
+  }
+
+  function appendHit(key, now) {
+    const k = String(key || 'unknown');
+    let arr = buckets.get(k);
+    if (!arr) {
+      if (buckets.size >= maxKeys) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
+      arr = [];
+    } else {
+      buckets.delete(k); // refresh insertion order
+    }
+    arr.push(now);
+    buckets.set(k, arr);
+    globalHits.push(now);
+  }
+
+  function record(key, now = Date.now()) {
+    const cutoff = now - windowMs;
+    pruneHits(globalHits, cutoff);
+    const existing = buckets.get(String(key || 'unknown'));
+    if (existing) pruneHits(existing, cutoff);
+    appendHit(key, now);
+    return check(key, now);
+  }
+
+  function consume(key, now = Date.now()) {
+    const pre = check(key, now);
+    if (!pre.allowed) return pre;
+    appendHit(key, now);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  return { check, record, consume, prune, _size: () => buckets.size };
+}
+
+// ---------------------------------------------------------------------------
+// Host / loopback / tunnel header guards
+// ---------------------------------------------------------------------------
+
+function isLoopbackHost(host, port) {
+  const h = String(host || '').toLowerCase();
+  const p = Number(port);
+  return h === `127.0.0.1:${p}` || h === `localhost:${p}` || h === `[::1]:${p}`
+    || h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+}
+
+function hasTunnelHeaders(req) {
+  const h = (req && req.headers) || {};
+  return !!(h['cf-connecting-ip'] || h['cf-ray'] || h['x-forwarded-for'] || h['x-forwarded-host'] || h['forwarded'] || h['tailscale-user-login']);
+}
+
+function isLocalAdminRequest(req, port) {
+  return isLoopbackHost(req?.headers?.host, port) && !hasTunnelHeaders(req);
+}
+
+function hostAllowed(req, port, publicUrl) {
+  if (isLoopbackHost(req?.headers?.host, port)) return true;
+  if (publicUrl) {
+    try {
+      return String(req?.headers?.host || '').toLowerCase() === new URL(publicUrl).host.toLowerCase();
+    } catch {}
+  }
+  return false;
+}
+
+module.exports = {
+  HttpError,
+  ScopeError,
+  sha256hex,
+  sha256Buf,
+  safeEqual,
+  SAFE_SECRET_ALLOWLIST,
+  SENSITIVE_EXTS,
+  SENSITIVE_BASENAMES,
+  isSensitiveRelPath,
+  hasGitInternalSegment,
+  realpathOrAncestor,
+  resolveCanonicalPath,
+  isOutsideRoot,
+  assertSafeWin32Path,
+  createPathGuard,
+  isPrivateIpv4,
+  expandIpv6,
+  isPrivateIpv6,
+  isPrivateHost,
+  getClientRateKey,
+  createRateLimiter,
+  isLoopbackHost,
+  hasTunnelHeaders,
+  isLocalAdminRequest,
+  hostAllowed
+};

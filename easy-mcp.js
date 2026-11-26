@@ -22,7 +22,7 @@ const https = require('https');
 let VERSION = '0.0.0';
 try { VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || VERSION; } catch {}
 
-const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
+const easyMcpHome = process.env.EASY_MCP_HOME || path.join(os.homedir(), '.easy-mcp');
 
 function isNewerSemver(latest, current) {
   const parse = (v) => String(v || '').replace(/^v/i, '').split('-')[0].split('.').map(n => Number.parseInt(n, 10) || 0);
@@ -265,7 +265,7 @@ async function main() {
     process.exit(1);
   }
 
-  const serverArgs = [path.join(__dirname, 'server.js')];
+  const serverArgs = [path.join(__dirname, 'server', 'index.js')];
   if (args.includes('--read-only')) serverArgs.push('--read-only');
   if (args.includes('--enable-shell')) serverArgs.push('--enable-shell');
   if (args.includes('--disable-shell')) serverArgs.push('--disable-shell');
