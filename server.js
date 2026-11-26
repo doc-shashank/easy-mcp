@@ -3,26 +3,46 @@
  * Easy MCP — server
  *
  * A small, dependency-free MCP server that exposes one local project folder
- * to web AI clients, plus a plain web dashboard for the human running it.
+ * to web AI clients, plus a local-only web dashboard for the human running it.
  *
- * Routes (all token-gated except none):
- *   POST /mcp            JSON-RPC 2.0 (initialize, tools/list, tools/call, ping)
- *   GET  /sse            MCP SSE transport (endpoint event -> /messages)
- *   POST /messages       MCP SSE transport messages
- *   POST /call           { name, arguments } convenience tool call
- *   GET  /               dashboard page
- *   GET  /api/dashboard  dashboard JSON
- *   POST /api/set-project { path }
- *   POST /api/set-public-url { url }   (called by the launcher)
- *   POST /api/stop-job   { id }
+ * Routes:
+ *   MCP / Tool routes (token or OAuth Bearer gated):
+ *     POST/GET/DELETE /mcp      Streamable HTTP & SSE MCP transport (also /mcp/<token>)
+ *     GET  /sse                 Legacy MCP SSE transport (endpoint event -> /messages)
+ *     POST /messages            Legacy MCP SSE transport messages
+ *     POST /call                { name, arguments } convenience tool call
+ *   OAuth 2.1 routes (discovery + master-token-gated consent):
+ *     GET  /.well-known/oauth-authorization-server, /.well-known/openid-configuration
+ *     GET  /.well-known/oauth-protected-resource[/*]
+ *     POST /oauth/register
+ *     GET/POST /oauth/authorize (requires master TOKEN approval)
+ *     POST /oauth/token
+ *   Local dashboard routes (loopback only + per-process X-Easy-Mcp-Admin):
+ *     GET  /, /dashboard        Dashboard HTML
+ *     GET  /api/dashboard       Dashboard telemetry JSON
+ *     GET  /api/call-details    Full call arguments & error details by id
+ *     POST /api/set-project     Switch active project folder
+ *     POST /api/pick-folder     Native OS folder picker
+ *     POST /api/set-tunnel      Switch tunnel mode (cloudflare / funnel / none)
+ *     POST /api/settings        Toggle readOnly / disableShell / skipJail / protectSecrets / disabledTools
+ *     POST /api/tools           Toggle individual tools or tool categories
+ *     POST /api/revert-call     Revert a recent file mutation using its in-memory snapshot
+ *     POST /api/stop-job        Stop a background job
+ *     POST /api/clear-sessions  Clear tracked sessions & session event log
+ *     POST /api/clear-transport-errors Clear recorded HTTP/transport errors
+ *     POST /api/clear-console   Clear live server/tool shell console history
+ *     POST /api/revoke-oauth    Revoke all OAuth clients & tokens
+ *     POST /api/revoke-oauth-client Revoke a single OAuth client & its tokens
+ *     POST /api/restart         Soft or hard server restart
  *
- * Auth: Authorization: Bearer <token>, x-easy-mcp-token header, or ?token=.
+ * Auth: Authorization: Bearer <token>, x-easy-mcp-token header, ?token=, or /mcp/<token>.
  * Binds 127.0.0.1 only; remote access goes through the tunnel.
  */
 'use strict';
 
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync, execFile } = require('child_process');
@@ -30,33 +50,105 @@ const os = require('os');
 const crypto = require('crypto');
 const dns = require('dns');
 
+let VERSION = '0.0.0';
+try { VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || VERSION; } catch {}
+
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live server/tool shell console ring buffer (surfaced in dashboard drawer)
+// ---------------------------------------------------------------------------
+const MAX_SERVER_LOGS = 300;
+let logSeq = 0;
+const serverLogs = []; // { id, ts, level, source, text, callId? }
+const REDACT_SECRETS = [];
+function redactLogSecrets(text) {
+  let out = String(text ?? '');
+  for (const secret of REDACT_SECRETS) {
+    if (secret && out.includes(secret)) out = out.split(secret).join('<redacted>');
+  }
+  return out;
+}
+function pushServerLog(level, source, text, extra = {}) {
+  const clean = redactLogSecrets(text).replace(/\r\n/g, '\n').trimEnd();
+  if (!clean) return;
+  serverLogs.push({
+    id: ++logSeq,
+    ts: new Date().toISOString(),
+    level: level || 'info',
+    source: source || 'server',
+    text: clean.slice(0, 2000),
+    ...(extra.callId ? { callId: extra.callId } : {})
+  });
+  if (serverLogs.length > MAX_SERVER_LOGS) serverLogs.splice(0, serverLogs.length - MAX_SERVER_LOGS);
+}
+const origConsoleLog = console.log.bind(console);
+const origConsoleWarn = console.warn.bind(console);
+const origConsoleError = console.error.bind(console);
+function formatConsoleArgs(parts) {
+  return parts.map(p => (typeof p === 'string' ? p : (() => { try { return JSON.stringify(p); } catch { return String(p); } })())).join(' ');
+}
+console.log = (...parts) => { origConsoleLog(...parts); pushServerLog('info', 'server', formatConsoleArgs(parts)); };
+console.warn = (...parts) => { origConsoleWarn(...parts); pushServerLog('warn', 'server', formatConsoleArgs(parts)); };
+console.error = (...parts) => { origConsoleError(...parts); pushServerLog('error', 'server', formatConsoleArgs(parts)); };
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
 const args = process.argv.slice(2);
+const VALUE_FLAGS = new Set(['--port', '--token']);
 function argValue(name, fallback) {
   const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+  if (i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--')) return args[i + 1];
+  return fallback;
 }
-const PORT = Number(process.env.EASY_MCP_PORT || argValue('--port', '9494'));
+function findPositionalArg(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (VALUE_FLAGS.has(a)) {
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) i++;
+      continue;
+    }
+    if (a.startsWith('--')) continue;
+    return a;
+  }
+  return '';
+}
+const rawPort = process.env.EASY_MCP_PORT || argValue('--port', '9494');
+const PORT = Number(rawPort);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  console.error(`Invalid port: ${rawPort}`);
+  process.exit(1);
+}
+const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
 let TOKEN = process.env.EASY_MCP_TOKEN || argValue('--token', '');
 // Fail closed: never run unauthenticated. If no token was passed in (direct
 // `node server.js` run), load or create the persistent one the launcher uses.
 if (!TOKEN) {
-  const tokenFile = path.join(os.homedir(), '.easy-mcp', 'token');
+  const tokenFile = path.join(easyMcpHome, 'token');
   try { TOKEN = fs.readFileSync(tokenFile, 'utf8').trim(); } catch {}
   if (!TOKEN) {
     TOKEN = crypto.randomBytes(24).toString('hex');
     try {
-      fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(tokenFile, TOKEN + '\n', { mode: 0o600 });
+      fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+      const tmp = tokenFile + '.tmp';
+      fs.writeFileSync(tmp, TOKEN + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, tokenFile);
+      if (process.platform !== 'win32') fs.chmodSync(tokenFile, 0o600);
     } catch {}
   }
 }
 // Per-process secret for the local dashboard control plane (/api/*). Embedded
 // in the dashboard HTML, which is only served to loopback requests.
 const ADMIN_SECRET = crypto.randomBytes(32).toString('hex');
+if (TOKEN) REDACT_SECRETS.push(TOKEN);
+REDACT_SECRETS.push(ADMIN_SECRET);
 function sha256hex(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
 function safeEqual(a, b) {
   const ba = Buffer.from(String(a || ''));
@@ -70,120 +162,474 @@ function safeEqual(a, b) {
 let DISABLE_SHELL = !args.includes('--enable-shell') && process.env.EASY_MCP_ENABLE_SHELL !== '1';
 let READ_ONLY = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY === '1';
 let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP_SKIP_JAIL === '1';
-let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || args.find(a => !a.startsWith('--')) || process.cwd());
+let PROTECT_SECRETS = !args.includes('--allow-secrets') && process.env.EASY_MCP_PROTECT_SECRETS !== '0';
+let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || findPositionalArg(args) || process.cwd());
 let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
 
 // ---------------------------------------------------------------------------
 // Tunnel manager — Cloudflare quick tunnel (default) or Tailscale Funnel
 // (persistent link). Mode persists in ~/.easy-mcp/config.json.
 // ---------------------------------------------------------------------------
-const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
 const configFile = path.join(easyMcpHome, 'config.json');
+const pidFile = path.join(easyMcpHome, 'server.pid');
 function loadConfig() { try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; } }
 function saveConfig(patch) {
   try {
-    fs.mkdirSync(easyMcpHome, { recursive: true });
-    fs.writeFileSync(configFile, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n');
+    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+    const tmp = configFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, configFile);
+  } catch {}
+}
+function loadPresets() {
+  const raw = loadConfig().presets;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || typeof k !== 'string') continue;
+    if (Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string' && x.length > 0)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+function loadDisabledTools() {
+  const raw = loadConfig().disabledTools;
+  if (!Array.isArray(raw)) return new Set();
+  return new Set(raw.filter(x => typeof x === 'string' && x.length > 0));
+}
+const disabledTools = loadDisabledTools();
+function saveDisabledTools() {
+  saveConfig({ disabledTools: [...disabledTools].sort() });
+}
+function writePidFile() {
+  try {
+    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+    const tmp = pidFile + '.tmp.' + process.pid;
+    const payload = { serverPid: process.pid, tunnelPid: tunnelProc?.pid || null, port: PORT };
+    fs.writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, pidFile);
+    if (process.platform !== 'win32') fs.chmodSync(pidFile, 0o600);
+  } catch {}
+}
+function clearPidFile() {
+  try {
+    const rec = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    if (rec && rec.serverPid === process.pid) fs.unlinkSync(pidFile);
   } catch {}
 }
 let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
 if (!['cloudflare', 'funnel', 'none'].includes(tunnelMode)) tunnelMode = 'cloudflare';
+if (!publicUrl && tunnelMode === 'funnel') {
+  const cachedHost = String(process.env.EASY_MCP_FUNNEL_HOST || loadConfig().lastFunnelHost || '').trim().replace(/\.$/, '');
+  if (cachedHost) publicUrl = 'https://' + cachedHost;
+}
 let tunnelProc = null;
 let tunnelError = '';
+let tunnelGen = 0;
+let cloudflaredDownloadPromise = null;
+
+function execFileAsync(file, fargs, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(file, fargs, opts, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return reject(err);
+      }
+      resolve({ stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
 
 function cloudflaredPath() {
   return path.join(easyMcpHome, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
 }
+function findSystemCloudflared() {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  if (!pathEnv) return '';
+  const exeName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  // Never execute a binary from CWD or the project folder (prevents Windows CWD hijacking).
+  const blockedDirs = [];
+  for (const d of [process.cwd(), projectRoot]) {
+    try {
+      const rp = realpathOrAncestor(path.resolve(d));
+      blockedDirs.push(norm(rp));
+    } catch {}
+  }
+  const isBlocked = (dir) => {
+    const nd = norm(dir);
+    return blockedDirs.some(b => nd === b || nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep));
+  };
+  const seen = new Set();
+  for (const rawEntry of pathEnv.split(path.delimiter)) {
+    const entry = rawEntry.trim().replace(/^"|"$/g, '');
+    if (!entry || !path.isAbsolute(entry)) continue;
+    let dirReal;
+    try { dirReal = fs.realpathSync(entry); } catch { continue; }
+    const key = norm(dirReal);
+    if (seen.has(key) || isBlocked(dirReal)) continue;
+    seen.add(key);
+    const candidate = path.join(dirReal, exeName);
+    try {
+      const st = fs.statSync(candidate);
+      if (!st.isFile() || st.size <= 100000) continue;
+      const binReal = fs.realpathSync(candidate);
+      if (isBlocked(path.dirname(binReal))) continue;
+      const r = spawnSync(binReal, ['--version'], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 });
+      if (r && r.status === 0) return binReal;
+    } catch {}
+  }
+  return '';
+}
+function fetchTextHttpsGitHub(startUrl, timeoutMs = 15000, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const get = (url, hops) => {
+      if (hops > 5) return reject(new Error('Too many redirects'));
+      let parsed;
+      try { parsed = new URL(url); } catch { return reject(new Error('Invalid URL')); }
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com') {
+        return reject(new Error('Unexpected host in GitHub release lookup'));
+      }
+      const req = https.get(url, { headers: { 'User-Agent': 'easy-mcp' }, timeout: timeoutMs }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          return get(new URL(res.headers.location, url).toString(), hops + 1);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`HTTP ${res.statusCode}`));
+        }
+        const chunks = [];
+        let total = 0;
+        res.on('data', d => {
+          total += d.length;
+          if (total > maxBytes) { res.destroy(); return reject(new Error('Release page too large')); }
+          chunks.push(d);
+        });
+        res.on('end', () => resolve({ finalUrl: url, body: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', reject);
+      });
+      req.on('timeout', () => { req.destroy(); reject(new Error('Release page request timed out')); });
+      req.on('error', reject);
+    };
+    get(startUrl, 0);
+  });
+}
+function fetchJsonHttps(url, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'User-Agent': 'easy-mcp', Accept: 'application/vnd.github+json' }, timeout: timeoutMs }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', d => {
+        total += d.length;
+        if (total > 2 * 1024 * 1024) { res.destroy(); return reject(new Error('Release metadata too large')); }
+        chunks.push(d);
+      });
+      res.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (e) { reject(e); }
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('Metadata request timed out')); });
+    req.on('error', reject);
+  });
+}
+function extractCloudflaredSha256(release, assetName) {
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const asset = assets.find(a => a && a.name === assetName);
+  if (asset && typeof asset.digest === 'string') {
+    const m = asset.digest.match(/^sha256:([0-9a-f]{64})$/i);
+    if (m) return { url: asset.browser_download_url, sha256: m[1].toLowerCase() };
+  }
+  const body = String(release?.body || '');
+  const escaped = assetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m1 = body.match(new RegExp(escaped + '\\s*[:\\-|\\s]+([0-9a-f]{64})\\b', 'i'));
+  const m2 = body.match(new RegExp('\\b([0-9a-f]{64})\\s+[\\*\\s]*' + escaped + '\\b', 'i'));
+  const sha = (m1 && m1[1]) || (m2 && m2[1]) || '';
+  return { url: asset?.browser_download_url || '', sha256: sha.toLowerCase() };
+}
 function ensureCloudflared() {
   const bin = cloudflaredPath();
-  if (fs.existsSync(bin)) return Promise.resolve(bin);
-  const base = 'https://github.com/cloudflare/cloudflared/releases/latest/download/';
+  if (fs.existsSync(bin)) {
+    try {
+      if (fs.statSync(bin).size > 100000) return Promise.resolve(bin);
+      fs.unlinkSync(bin);
+    } catch {}
+  }
+  const sysBin = findSystemCloudflared();
+  if (sysBin) {
+    pushServerLog('info', 'tunnel', `Using system cloudflared: ${sysBin}`);
+    return Promise.resolve(sysBin);
+  }
+  if (cloudflaredDownloadPromise) return cloudflaredDownloadPromise;
   const name = process.platform === 'win32' ? 'cloudflared-windows-amd64.exe'
     : process.platform === 'darwin' ? (process.arch === 'arm64' ? 'cloudflared-darwin-arm64.tgz' : 'cloudflared-darwin-amd64.tgz')
     : (process.arch === 'arm64' ? 'cloudflared-linux-arm64' : 'cloudflared-linux-amd64');
-  fs.mkdirSync(path.dirname(bin), { recursive: true });
-  const tmp = bin + '.tmp';
-  return new Promise((resolve, reject) => {
-    const get = (url) => https.get(url, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) return get(res.headers.location);
-      if (res.statusCode !== 200) return reject(new Error('cloudflared download failed: HTTP ' + res.statusCode));
-      const out = fs.createWriteStream(tmp);
-      res.pipe(out);
-      out.on('finish', () => {
-        try {
-          if (name.endsWith('.tgz')) {
-            // macOS builds ship as a tarball containing the cloudflared binary.
-            const dir = path.dirname(bin);
-            const r = spawnSync('tar', ['-xzf', tmp, '-C', dir], { stdio: 'ignore' });
-            if (r.status !== 0) return reject(new Error('cloudflared extract failed'));
-            const extracted = path.join(dir, 'cloudflared');
-            if (extracted !== bin && fs.existsSync(extracted)) fs.renameSync(extracted, bin);
-            try { fs.unlinkSync(tmp); } catch {}
-          } else {
-            fs.renameSync(tmp, bin);
+  fs.mkdirSync(path.dirname(bin), { recursive: true, mode: 0o700 });
+  const tmp = bin + '.tmp.' + process.pid;
+  const extractDir = tmp + '.dir';
+
+  cloudflaredDownloadPromise = (async () => {
+    let downloadUrl = '';
+    let expectedSha = '';
+    try {
+      const release = await fetchJsonHttps('https://api.github.com/repos/cloudflare/cloudflared/releases/latest', 15000);
+      const parsed = extractCloudflaredSha256(release, name);
+      downloadUrl = parsed.url;
+      expectedSha = parsed.sha256;
+    } catch (metaErr) {
+      pushServerLog('warn', 'tunnel', `GitHub release API unavailable (${metaErr.message}); checking GitHub web release page for checksum...`);
+    }
+    if (!downloadUrl || !expectedSha) {
+      const web = await fetchTextHttpsGitHub('https://github.com/cloudflare/cloudflared/releases/latest', 15000);
+      const tagMatch = web.finalUrl.match(/^https:\/\/github\.com\/cloudflare\/cloudflared\/releases\/tag\/([A-Za-z0-9._-]+)$/);
+      const parsedWeb = extractCloudflaredSha256({ body: web.body }, name);
+      if (tagMatch && parsedWeb.sha256) {
+        downloadUrl = `https://github.com/cloudflare/cloudflared/releases/download/${encodeURIComponent(tagMatch[1])}/${name}`;
+        expectedSha = parsedWeb.sha256;
+      }
+    }
+    if (!downloadUrl || !expectedSha) {
+      throw new Error(`Could not verify SHA-256 checksum for ${name} from Cloudflare GitHub release`);
+    }
+    pushServerLog('info', 'tunnel', `Downloading ${name}...`);
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        if (err) {
+          try { fs.unlinkSync(tmp); } catch {}
+          try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch {}
+          return reject(err);
+        }
+        resolve();
+      };
+      const get = (url, hops) => {
+        if (hops > 5) return done(new Error('cloudflared download: too many redirects'));
+        if (!/^https:\/\//.test(url)) return done(new Error('cloudflared download: non-HTTPS URL blocked'));
+        const req = https.get(url, { headers: { 'User-Agent': 'easy-mcp' }, timeout: 60000 }, (res) => {
+          if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+            res.resume();
+            return get(new URL(res.headers.location, url).toString(), hops + 1);
           }
-          if (process.platform !== 'win32') fs.chmodSync(bin, 0o755);
-          resolve(bin);
-        } catch (e) { reject(e); }
-      });
-      out.on('error', reject);
-    }).on('error', reject);
-    get(base + name);
-  });
+          if (res.statusCode !== 200) {
+            res.resume();
+            return done(new Error('cloudflared download failed: HTTP ' + res.statusCode));
+          }
+          const hash = crypto.createHash('sha256');
+          const out = fs.createWriteStream(tmp, { mode: 0o600 });
+          let writeFinished = false;
+          res.on('data', chunk => hash.update(chunk));
+          res.pipe(out);
+          out.on('finish', () => { writeFinished = true; });
+          // Wait for 'close' (not 'finish') so the OS file handle is fully released
+          // before renaming on Windows, and retry briefly on AV/Defender EBUSY/EPERM.
+          out.on('close', () => {
+            if (!writeFinished || settled) return;
+            const actualSha = hash.digest('hex').toLowerCase();
+            if (!expectedSha || !safeEqual(actualSha, expectedSha)) {
+              return done(new Error(`cloudflared SHA-256 mismatch (expected ${expectedSha.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…)`));
+            }
+            const finalize = (attemptsLeft) => {
+              try {
+                if (name.endsWith('.tgz')) {
+                  fs.mkdirSync(extractDir, { recursive: true, mode: 0o700 });
+                  const r = spawnSync('tar', ['-xzf', tmp, '-C', extractDir], { stdio: 'ignore' });
+                  if (r.status !== 0) return done(new Error('cloudflared extract failed'));
+                  const extracted = path.join(extractDir, 'cloudflared');
+                  if (!fs.existsSync(extracted)) return done(new Error('cloudflared binary missing in archive'));
+                  if (process.platform !== 'win32') fs.chmodSync(extracted, 0o755);
+                  fs.renameSync(extracted, bin);
+                  try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch {}
+                  try { fs.unlinkSync(tmp); } catch {}
+                } else {
+                  if (process.platform !== 'win32') fs.chmodSync(tmp, 0o755);
+                  fs.renameSync(tmp, bin);
+                }
+                pushServerLog('ok', 'tunnel', `cloudflared ready (${bin})`);
+                done();
+              } catch (e) {
+                if (attemptsLeft > 0 && (e.code === 'EBUSY' || e.code === 'EPERM' || e.code === 'EACCES')) {
+                  return setTimeout(() => finalize(attemptsLeft - 1), 250);
+                }
+                done(e);
+              }
+            };
+            finalize(8);
+          });
+          out.on('error', done);
+          res.on('error', done);
+        });
+        req.on('timeout', () => { req.destroy(); done(new Error('cloudflared download timed out')); });
+        req.on('error', done);
+      };
+      get(downloadUrl, 0);
+    });
+    return bin;
+  })().finally(() => { cloudflaredDownloadPromise = null; });
+
+  return cloudflaredDownloadPromise;
 }
 
 function stopTunnel() {
-  if (tunnelProc) { try { tunnelProc.kill(); } catch {} tunnelProc = null; }
-  // Note: Funnel is left ON in tailscaled when switching away — turning it off
-  // requires the Tailscale owner's session, and it proxies the same port anyway.
+  tunnelGen++;
+  const proc = tunnelProc;
+  tunnelProc = null;
+  if (proc) {
+    try {
+      if (process.platform === 'win32' && proc.pid) {
+        execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true }, () => {});
+      } else {
+        proc.kill();
+      }
+    } catch {}
+  }
+  writePidFile();
+  // Note: On normal process exit, Funnel is left ON in tailscaled so the
+  // persistent link survives restarts; switching away from Funnel via
+  // setTunnel() actively disables it.
   publicUrl = '';
 }
 
 async function startTunnel(mode) {
+  const gen = ++tunnelGen;
   tunnelError = '';
-  if (mode === 'none') { tunnelMode = 'none'; return; }
+  if (mode === 'none') {
+    tunnelMode = 'none';
+    pushServerLog('info', 'tunnel', 'Tunnel disabled (--no-tunnel / local only)');
+    return;
+  }
   if (mode === 'funnel') {
-    try { spawnSync('tailscale', ['funnel', '--bg', String(PORT)], { stdio: 'ignore', timeout: 20000 }); } catch {}
-    let dns = '';
+    tunnelMode = 'funnel';
+    pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${PORT}...`);
+    let funnelStartErr = '';
     try {
-      const st = spawnSync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000 });
-      dns = JSON.parse(st.stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
+      await execFileAsync('tailscale', ['funnel', '--bg', String(PORT)], { timeout: 20000, windowsHide: true });
+    } catch (err) {
+      funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0];
+      pushServerLog('warn', 'tunnel', `tailscale funnel --bg ${PORT} failed: ${funnelStartErr}`);
+      origConsoleWarn(`Tailscale Funnel warning: ${funnelStartErr}`);
+    }
+    if (gen !== tunnelGen) return;
+    let dnsName = '';
+    try {
+      const { stdout } = await execFileAsync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+      dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
     } catch {}
-    dns = dns || process.env.EASY_MCP_FUNNEL_HOST || '';
-    if (!dns) {
-      tunnelError = 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
-      tunnelMode = 'funnel';
+    if (gen !== tunnelGen) return;
+    dnsName = dnsName || process.env.EASY_MCP_FUNNEL_HOST || '';
+    if (!dnsName) {
+      tunnelError = funnelStartErr
+        ? `Tailscale Funnel failed: ${funnelStartErr}`
+        : 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
+      pushServerLog('error', 'tunnel', tunnelError);
+      origConsoleError(tunnelError);
       return;
     }
-    tunnelMode = 'funnel';
-    publicUrl = 'https://' + dns;
+    publicUrl = 'https://' + dnsName;
+    saveConfig({ lastFunnelHost: dnsName });
+    if (funnelStartErr) {
+      tunnelError = `Tailscale Funnel warning: ${funnelStartErr}`;
+    }
+    pushServerLog('ok', 'tunnel', `Tailscale Funnel ready: ${publicUrl}`);
     console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
     return;
   }
   // cloudflare
   tunnelMode = 'cloudflare';
+  pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel to 127.0.0.1:${PORT}...`);
   const bin = await ensureCloudflared();
-  tunnelProc = spawn(bin, ['tunnel', '--url', `http://127.0.0.1:${PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  if (gen !== tunnelGen) return;
+  const proc = spawn(bin, ['tunnel', '--url', `http://127.0.0.1:${PORT}`], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  tunnelProc = proc;
+  writePidFile();
+  let outputBuf = '';
+  let lastErrLine = '';
   const onData = (d) => {
-    const m = String(d).match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
-    if (m && !publicUrl) {
-      publicUrl = m[0];
-      console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
+    if (gen !== tunnelGen || tunnelProc !== proc) return;
+    const chunk = String(d);
+    outputBuf = (outputBuf + chunk).slice(-16384);
+    for (const rawLine of chunk.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line)) {
+        lastErrLine = line.slice(0, 260);
+        pushServerLog(/\b(ERR|error|failed)\b/i.test(line) ? 'error' : 'warn', 'tunnel', `[cloudflared] ${lastErrLine}`);
+      }
+    }
+    if (!publicUrl) {
+      const m = outputBuf.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
+      if (m) {
+        publicUrl = m[0];
+        pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${publicUrl}`);
+        console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
+      }
     }
   };
-  tunnelProc.stdout.on('data', onData);
-  tunnelProc.stderr.on('data', onData);
-  tunnelProc.on('exit', () => { tunnelProc = null; if (!publicUrl) tunnelError = 'Cloudflare tunnel failed to start (no internet route?)'; });
+  proc.stdout.on('data', onData);
+  proc.stderr.on('data', onData);
+  proc.on('error', (err) => {
+    if (gen !== tunnelGen || tunnelProc !== proc) return;
+    tunnelProc = null;
+    writePidFile();
+    tunnelError = `Cloudflare tunnel failed to launch: ${err.message}`;
+    pushServerLog('error', 'tunnel', tunnelError);
+    origConsoleError(tunnelError);
+  });
+  proc.on('exit', (code, signal) => {
+    if (gen !== tunnelGen || tunnelProc !== proc) return;
+    tunnelProc = null;
+    writePidFile();
+    if (!publicUrl) {
+      tunnelError = lastErrLine
+        ? `Cloudflare tunnel exited (${code ?? signal}): ${lastErrLine}`
+        : `Cloudflare tunnel failed to start (exit ${code ?? signal}, no internet route?)`;
+      pushServerLog('error', 'tunnel', tunnelError);
+      origConsoleError(tunnelError);
+    } else {
+      pushServerLog('warn', 'tunnel', `Cloudflare tunnel exited (code ${code ?? signal})`);
+    }
+  });
+}
+
+async function disableTailscaleFunnel() {
+  try {
+    await execFileAsync('tailscale', ['funnel', '--https=443', 'off'], { timeout: 15000, windowsHide: true });
+    return '';
+  } catch {
+    try {
+      await execFileAsync('tailscale', ['funnel', 'off'], { timeout: 15000, windowsHide: true });
+      return '';
+    } catch {
+      const msg = `Could not disable Tailscale Funnel automatically — port ${PORT} may still be publicly routed. Run "tailscale funnel off" manually.`;
+      console.warn(msg);
+      return msg;
+    }
+  }
 }
 
 async function setTunnel(mode) {
   if (!['cloudflare', 'funnel', 'none'].includes(mode)) throw new Error('Unknown tunnel mode: ' + mode);
+  const prevMode = tunnelMode;
   stopTunnel();
+  let funnelOffWarning = '';
+  if (prevMode === 'funnel' && mode !== 'funnel') {
+    funnelOffWarning = await disableTailscaleFunnel();
+  }
   saveConfig({ tunnel: mode });
   await startTunnel(mode);
+  if (funnelOffWarning && !tunnelError) tunnelError = funnelOffWarning;
 }
-const startedAt = Date.now();
-const recentFile = path.join(require('os').homedir(), '.easy-mcp', 'recent-projects.json');
+let startedAt = Date.now();
+const recentFile = path.join(easyMcpHome, 'recent-projects.json');
 function loadRecents() {
   try {
     const list = JSON.parse(fs.readFileSync(recentFile, 'utf8'));
@@ -192,8 +638,8 @@ function loadRecents() {
 }
 function saveRecents() {
   try {
-    fs.mkdirSync(path.dirname(recentFile), { recursive: true });
-    fs.writeFileSync(recentFile, JSON.stringify(recentProjects.slice(0, 10), null, 2));
+    fs.mkdirSync(path.dirname(recentFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(recentFile, JSON.stringify(recentProjects.slice(0, 10), null, 2), { mode: 0o600 });
   } catch {}
 }
 const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 10);
@@ -204,12 +650,361 @@ const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 10
 
 let totalCalls = 0;
 let totalErrors = 0;
-const recentCalls = []; // { ts, tool, ok, ms }
-function recordCall(tool, ok, ms) {
+let callSeq = 0;
+const recentCalls = []; // { id, ts, tool, ok, ms, args, summary, meta, error, sessionId }
+const inFlightCalls = new Map(); // id -> { id, ts, startedAt, tool, summary, args, sessionId, source, ua }
+const transportErrors = []; // { ts, method, path, status, message, bytes, host, ua }
+
+// In-memory snapshot ring buffer for 1-click Undo / Revert in the Call Detail Drawer.
+const MAX_SNAPSHOTS = 30;
+const MAX_SNAPSHOT_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_SINGLE_SNAPSHOT_BYTES = 5 * 1024 * 1024;
+const callSnapshots = new Map(); // callId -> { callId, ts, tool, projectRoot, totalBytes, reverted, revertedAt, unavailableReason, entries }
+
+function sha256Buf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+function snapshotTotalBytes() {
+  let sum = 0;
+  for (const s of callSnapshots.values()) sum += s.totalBytes || 0;
+  return sum;
+}
+function pruneCallSnapshots() {
+  while (callSnapshots.size > MAX_SNAPSHOTS || snapshotTotalBytes() > MAX_SNAPSHOT_TOTAL_BYTES) {
+    const oldestKey = callSnapshots.keys().next().value;
+    if (oldestKey === undefined) break;
+    callSnapshots.delete(oldestKey);
+  }
+}
+function recordCallSnapshot(callId, tool, entries, unavailableReason = '') {
+  if (!callId) return;
+  const list = Array.isArray(entries) ? entries : [];
+  let bytes = 0;
+  for (const e of list) {
+    if (e && Buffer.isBuffer(e.prevBuf)) bytes += e.prevBuf.length;
+    if (e && Buffer.isBuffer(e.dstPrevBuf)) bytes += e.dstPrevBuf.length;
+  }
+  if (!unavailableReason && bytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+    unavailableReason = `Snapshot skipped (${formatBytesShort(bytes)} exceeds ${formatBytesShort(MAX_SNAPSHOT_TOTAL_BYTES)} ring buffer limit)`;
+  }
+  callSnapshots.set(callId, {
+    callId,
+    ts: new Date().toISOString(),
+    tool,
+    projectRoot,
+    totalBytes: unavailableReason ? 0 : bytes,
+    reverted: false,
+    revertedAt: null,
+    unavailableReason: unavailableReason || '',
+    entries: unavailableReason ? [] : list
+  });
+  pruneCallSnapshots();
+}
+function getSnapshotMeta(callId) {
+  const s = callSnapshots.get(callId);
+  if (!s) return { canRevert: false, reverted: false, revertedAt: null, revertNote: '' };
+  return {
+    canRevert: !s.reverted && Array.isArray(s.entries) && s.entries.length > 0 && !s.unavailableReason,
+    reverted: !!s.reverted,
+    revertedAt: s.revertedAt || null,
+    revertNote: s.unavailableReason || ''
+  };
+}
+function revertCallSnapshot(callId, force = false) {
+  const snap = callSnapshots.get(callId);
+  if (!snap) throw new HttpError(404, 'No snapshot available for this call (it may have been evicted or is read-only)');
+  if (snap.reverted) throw new HttpError(400, `Call #${callId} was already reverted at ${snap.revertedAt}`);
+  if (snap.unavailableReason || !snap.entries || !snap.entries.length) {
+    throw new HttpError(400, snap.unavailableReason || 'Snapshot is not revertible');
+  }
+  if (snap.projectRoot !== projectRoot) {
+    throw new HttpError(400, `Cannot revert call #${callId}: active project folder changed (was "${snap.projectRoot}")`);
+  }
+
+  // Re-validate every target path against jail & git-internal guards
+  for (const e of snap.entries) {
+    if (e.kind === 'file') {
+      resolveInProject(e.abs);
+      assertNotGitInternal(e.abs);
+    } else if (e.kind === 'move') {
+      resolveInProject(e.srcAbs);
+      resolveInProject(e.dstAbs);
+      assertNotGitInternal(e.srcAbs);
+      assertNotGitInternal(e.dstAbs);
+    }
+  }
+
+  // Conflict detection: verify file(s) on disk match the post-call state unless force === true
+  if (!force) {
+    const conflicts = [];
+    for (const e of snap.entries) {
+      if (e.kind === 'file') {
+        const existsNow = fs.existsSync(e.abs);
+        if (e.postHash === null) {
+          // Call deleted this file; conflict if something recreated it
+          if (existsNow) conflicts.push(e.rel);
+        } else {
+          if (!existsNow) {
+            conflicts.push(e.rel);
+          } else {
+            try {
+              const curHash = sha256Buf(fs.readFileSync(e.abs));
+              if (curHash !== e.postHash) conflicts.push(e.rel);
+            } catch {
+              conflicts.push(e.rel);
+            }
+          }
+        }
+      } else if (e.kind === 'move') {
+        if (!fs.existsSync(e.dstAbs) || fs.existsSync(e.srcAbs)) {
+          conflicts.push(`${e.srcRel} → ${e.dstRel}`);
+        } else if (e.postHash) {
+          try {
+            const curHash = sha256Buf(fs.readFileSync(e.dstAbs));
+            if (curHash !== e.postHash) conflicts.push(e.dstRel);
+          } catch {
+            conflicts.push(e.dstRel);
+          }
+        }
+      }
+    }
+    if (conflicts.length) {
+      const err = new HttpError(409, `File(s) modified after call #${callId}: ${conflicts.join(', ')}. Force revert?`);
+      err.conflict = true;
+      throw err;
+    }
+  }
+
+  // Apply revert in reverse order
+  const revertedPaths = [];
+  for (let i = snap.entries.length - 1; i >= 0; i--) {
+    const e = snap.entries[i];
+    if (e.kind === 'file') {
+      if (e.existed) {
+        fs.mkdirSync(path.dirname(e.abs), { recursive: true });
+        fs.writeFileSync(e.abs, e.prevBuf);
+        revertedPaths.push(`restored ${e.rel}`);
+      } else {
+        if (fs.existsSync(e.abs)) {
+          fs.unlinkSync(e.abs);
+          revertedPaths.push(`removed ${e.rel}`);
+        } else {
+          revertedPaths.push(`${e.rel} (already absent)`);
+        }
+      }
+    } else if (e.kind === 'move') {
+      if (fs.existsSync(e.dstAbs)) {
+        fs.mkdirSync(path.dirname(e.srcAbs), { recursive: true });
+        fs.renameSync(e.dstAbs, e.srcAbs);
+      }
+      if (e.dstExisted && Buffer.isBuffer(e.dstPrevBuf)) {
+        fs.mkdirSync(path.dirname(e.dstAbs), { recursive: true });
+        fs.writeFileSync(e.dstAbs, e.dstPrevBuf);
+      }
+      revertedPaths.push(`moved back ${e.dstRel} → ${e.srcRel}`);
+    }
+  }
+
+  snap.reverted = true;
+  snap.revertedAt = new Date().toISOString();
+  pushServerLog('warn', 'server', `Reverted call #${callId} (${snap.tool}${force ? ', forced' : ''}): ${revertedPaths.join(', ')}`, { callId });
+  return { callId, revertedAt: snap.revertedAt, details: revertedPaths };
+}
+
+function recordTransportError(req, status, message, extra = {}) {
+  let cleanPath = '';
+  try {
+    const rawUrl = String(req?.url || '');
+    cleanPath = rawUrl.split('?')[0].replace(/^(\/mcp)\/[^/]+$/, '$1/<token>');
+  } catch {}
+  transportErrors.unshift({
+    ts: new Date().toISOString(),
+    method: String(req?.method || ''),
+    path: cleanPath || '/',
+    status: Number(status) || 0,
+    message: String(message || 'Transport error').slice(0, 400),
+    bytes: Number(extra.bytes ?? req?.headers?.['content-length'] ?? 0) || 0,
+    host: String(req?.headers?.host || '').slice(0, 120),
+    ua: String(req?.headers?.['user-agent'] || '').slice(0, 120)
+  });
+  if (transportErrors.length > 60) transportErrors.length = 60;
+  pushServerLog('error', 'http', `${String(req?.method || 'REQ')} ${cleanPath || '/'} -> HTTP ${Number(status) || 0}: ${String(message || 'Transport error').slice(0, 240)}`);
+}
+
+function formatBytesShort(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatCallSummary(tool, toolArgs, meta) {
+  const a = (toolArgs && typeof toolArgs === 'object') ? toolArgs : {};
+  const m = (meta && typeof meta === 'object') ? meta : {};
+  switch (tool) {
+    case 'read_file': {
+      const p = m.path || a.path || '(unknown)';
+      if (m.ranged || a.start_line !== undefined || a.end_line !== undefined) {
+        const s = m.startLine ?? a.start_line ?? 1;
+        const e = m.endLine ?? a.end_line ?? m.totalLines ?? 'end';
+        return `Read: ${p} (lines ${s}–${e})`;
+      }
+      return m.totalLines != null ? `Read: ${p} (${m.totalLines} lines)` : `Read: ${p}`;
+    }
+    case 'read_files': {
+      const list = Array.isArray(m.paths)
+        ? m.paths
+        : (Array.isArray(a.ranges)
+          ? a.ranges.map(r => r?.path).filter(Boolean)
+          : (Array.isArray(a.paths) ? a.paths : []));
+      const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
+      return `Read ${list.length} file${list.length === 1 ? '' : 's'}${preview ? ': ' + preview : ''}`;
+    }
+    case 'file_outline': {
+      const p = m.path || a.path || '(unknown)';
+      return m.symbolCount != null ? `Outline: ${p} (${m.symbolCount} symbol${m.symbolCount === 1 ? '' : 's'})` : `Outline: ${p}`;
+    }
+    case 'write_file': {
+      const p = m.path || a.path || '(unknown)';
+      const verb = m.created === true ? 'Created' : 'Wrote';
+      if (m.lines != null && m.bytes != null) {
+        return `${verb}: ${p} (${m.lines} lines · ${formatBytesShort(m.bytes)})`;
+      }
+      return `${verb}: ${p}`;
+    }
+    case 'write_files': {
+      const list = Array.isArray(m.files)
+        ? m.files.map(x => x.path)
+        : (Array.isArray(a.files) ? a.files.map(x => x?.path).filter(Boolean) : []);
+      const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
+      return `Wrote ${list.length} file${list.length === 1 ? '' : 's'}${preview ? ': ' + preview : ''}`;
+    }
+    case 'edit_file': {
+      const p = m.path || a.path || '(unknown)';
+      if (Array.isArray(m.edits) && m.edits.length === 1) {
+        const e = m.edits[0];
+        if (e.mode === 'insert-after') return `Inserted in ${p} (after line ${e.afterLine})`;
+        if (e.occurrences > 1) return `Edited: ${p} (${e.occurrences} replacements)`;
+        return `Edited: ${p} (lines ${e.startLine}–${e.endLine})`;
+      }
+      if (Array.isArray(m.edits) && m.edits.length > 1) {
+        return `Edited: ${p} (${m.edits.length} edits)`;
+      }
+      const n = Array.isArray(a.edits) ? a.edits.length : 1;
+      return n > 1 ? `Edited: ${p} (${n} edits)` : `Edited: ${p}`;
+    }
+    case 'delete_file':
+      return `Deleted: ${m.path || a.path || '(unknown)'}`;
+    case 'move_file':
+      return `Moved: ${m.from || a.from || '?'} → ${m.to || a.to || '?'}`;
+    case 'create_directory':
+      return `Created folder: ${m.path || a.path || '(unknown)'}`;
+    case 'list_directory': {
+      const p = m.path || a.path || '.';
+      const d = m.depth || a.depth;
+      const dirDisp = p === '.' ? './' : (p.endsWith('/') ? p : p + '/');
+      return `Listed folder: ${dirDisp}${d && d > 1 ? ` (depth ${d})` : ''}`;
+    }
+    case 'search_files': {
+      const q = String(m.query ?? a.query ?? '').slice(0, 60);
+      const p = m.path || a.path || '.';
+      const cnt = m.matchCount != null ? ` (${m.matchCount} match${m.matchCount === 1 ? '' : 'es'})` : '';
+      return `Searched: "${q}" in ${p}${cnt}`;
+    }
+    case 'find_files': {
+      const pat = String(m.pattern ?? a.pattern ?? '').slice(0, 60);
+      const p = m.path || a.path || '.';
+      const cnt = m.matchCount != null ? ` (${m.matchCount} match${m.matchCount === 1 ? '' : 'es'})` : '';
+      return `Found files: ${pat} in ${p}${cnt}`;
+    }
+    case 'get_file_info':
+      return `File info: ${m.path || a.path || '(unknown)'}`;
+    case 'execute_command': {
+      const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
+      const ex = m.exitCode != null ? ` (exit ${m.exitCode})` : '';
+      return `Ran command: ${cmd}${ex}`;
+    }
+    case 'start_job': {
+      const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
+      return `Started job: ${cmd}${m.id ? ` (${m.id})` : ''}`;
+    }
+    case 'stop_job':
+      return `Stopped: ${m.id || a.id || '(unknown)'}`;
+    case 'job_status':
+      return `Job status: ${m.id || a.id || '(unknown)'}${m.status ? ` (${m.status})` : ''}`;
+    case 'list_jobs':
+      return `Listed jobs${m.count != null ? ` (${m.count})` : ''}`;
+    case 'git_status':
+      return 'Git status';
+    case 'git_diff': {
+      const p = m.path || a.path || '';
+      const flags = [((m.staged ?? a.staged) ? 'staged' : ''), ((m.stat_only ?? a.stat_only) ? 'stat' : '')].filter(Boolean);
+      return `Git diff${p ? ': ' + p : ''}${flags.length ? ` (${flags.join(', ')})` : ''}`;
+    }
+    case 'git_log': {
+      const p = m.path || a.path || '';
+      const lim = m.limit || a.limit;
+      return `Git log${p ? ': ' + p : ''}${lim ? ` (last ${lim})` : ''}`;
+    }
+    case 'git_show': {
+      const ref = m.ref || a.ref || 'HEAD';
+      return `Git show: ${ref}${(m.patch ?? a.patch) ? ' (patch)' : ''}`;
+    }
+    case 'git_branches':
+      return 'Git branches';
+    case 'project_summary':
+      return `Project summary${m.fileCount != null ? ` (${m.fileCount} files)` : ''}`;
+    case 'fetch_url': {
+      const raw = String(m.url || a.url || '');
+      let disp = raw;
+      try { const u = new URL(raw); disp = u.host + (u.pathname === '/' ? '' : u.pathname); } catch {}
+      return `Fetched URL: ${disp.slice(0, 90)}`;
+    }
+    case 'run_preset': {
+      const name = m.name || a.name || '(unknown)';
+      const ex = m.exitCode != null ? ` (exit ${m.exitCode})` : '';
+      return `Ran preset: ${name}${ex}`;
+    }
+    case 'get_current_project':
+      return 'Get current project';
+    case 'set_project':
+      return `Switched project: ${m.project || a.path || ''}`;
+    default:
+      return String(tool || 'tool');
+  }
+}
+
+function recordCall(tool, ok, ms, extra = {}) {
   totalCalls++;
   if (!ok) totalErrors++;
-  recentCalls.unshift({ ts: new Date().toISOString(), tool, ok, ms });
-  if (recentCalls.length > 100) recentCalls.length = 100;
+  let args = '';
+  try { args = JSON.stringify(extra.args ?? {}); } catch { args = String(extra.args); }
+  const fullArgs = args.slice(0, 20000);
+  const fullError = extra.error ? String(extra.error).slice(0, 20000) : '';
+  const summary = extra.summary || formatCallSummary(tool, extra.args, extra.meta);
+  const callId = extra.id || ++callSeq;
+  recentCalls.unshift({
+    id: callId,
+    ts: extra.ts || new Date().toISOString(),
+    tool,
+    ok,
+    ms,
+    summary: String(summary || '').slice(0, 300),
+    meta: extra.meta || null,
+    args: fullArgs.slice(0, 400),
+    error: fullError.slice(0, 600),
+    argsFull: fullArgs,
+    errorFull: fullError,
+    sessionId: extra.sessionId ? String(extra.sessionId).slice(0, 8) : '',
+    source: extra.source || 'MCP',
+    ua: String(extra.userAgent || '').slice(0, 200)
+  });
+  if (recentCalls.length > 150) recentCalls.length = 150;
+  const logText = ok
+    ? `$ ${tool} — ${String(summary || tool).slice(0, 220)} (${ms} ms)`
+    : `$ ${tool} — FAILED (${ms} ms): ${fullError.split(/\r?\n/)[0].slice(0, 240)}`;
+  pushServerLog(ok ? 'ok' : 'error', 'tool', logText, { callId });
+  noteSessionActivity(extra.sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -225,34 +1020,154 @@ function realpathOrAncestor(abs) {
     cur = parent;
   }
 }
-function resolveInProject(p) {
-  const abs = path.resolve(projectRoot, String(p || '.'));
-  if (SKIP_JAIL) return abs; // --dangerously-skip-jail: any path on the machine
-  const root = realpathOrAncestor(projectRoot);
-  const rel = path.relative(root, abs);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Path escapes project folder: ${p}`);
+
+// Resolves symlinks along every path component — including dangling symlinks
+// whose targets do not exist yet — so a symlink inside the project cannot
+// smuggle writes outside the folder jail.
+function resolveCanonicalPath(absPath) {
+  try { return fs.realpathSync(absPath); } catch {}
+  let parsed = path.parse(absPath);
+  let cur = parsed.root;
+  let queue = absPath.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    const next = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(next);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return path.join(next, ...queue);
+      }
+      cur = next;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      if (++hops > 40) throw new Error('Too many levels of symbolic links');
+      const target = fs.readlinkSync(next);
+      const resolved = path.resolve(cur, target);
+      parsed = path.parse(resolved);
+      cur = parsed.root;
+      const rSegs = resolved.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+      queue = [...rSegs, ...queue];
+    } else if (process.platform === 'win32' && typeof fs.realpathSync.native === 'function') {
+      try { cur = fs.realpathSync.native(next); } catch { cur = next; }
+    } else {
+      cur = next;
+    }
   }
-  // Symlink escape: the real location must also stay inside the project.
-  const real = realpathOrAncestor(abs);
-  const realRel = path.relative(root, real);
-  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-    throw new Error(`Path escapes project folder: ${p}`);
-  }
-  return abs;
+  return cur;
 }
+
+function isOutsideRoot(root, target) {
+  const rel = process.platform === 'win32'
+    ? path.relative(root.toLowerCase(), target.toLowerCase())
+    : path.relative(root, target);
+  return rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
+function assertSafeWin32Path(candidate, raw) {
+  if (process.platform !== 'win32') return;
+  const afterRoot = candidate.slice(path.parse(candidate).root.length);
+  if (afterRoot.includes(':')) {
+    throw new Error('Invalid path: alternate data streams are not allowed');
+  }
+  const rawSegs = raw.replace(/^[a-zA-Z]:/, '').split(/[\\/]+/).filter(Boolean);
+  for (const seg of rawSegs) {
+    if (seg !== '.' && seg !== '..' && /[. ]+$/.test(seg)) {
+      throw new Error('Invalid path: trailing dots or spaces are not allowed on Windows');
+    }
+  }
+}
+
+function resolveInProject(p) {
+  const raw = String(p || '.');
+  if (raw.includes('\0')) throw new Error('Invalid path');
+  if (SKIP_JAIL) return path.resolve(projectRoot, raw); // --dangerously-skip-jail: any path on the machine
+  const root = realpathOrAncestor(projectRoot);
+  // Resolve relative paths against canonical root (fixes symlinked projectRoot
+  // such as /tmp -> /private/tmp on macOS or junctions on Windows).
+  const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+  assertSafeWin32Path(candidate, raw);
+  const canonical = resolveCanonicalPath(candidate);
+  if (isOutsideRoot(root, canonical)) {
+    throw new Error(`Path escapes project folder: ${p}`);
+  }
+  return canonical;
+}
+
 // When the shell is disabled, writes into .git internals could smuggle command
-// execution back in through git itself (config keys, hooks). Block those.
+// execution back in through git itself (config keys, hooks, attributes, gitdir).
+// Block .git and any file inside it (case-insensitively, normalizing Windows
+// trailing dots/spaces and ADS) plus .gitmodules/.gitattributes.
 function assertNotGitInternal(abs) {
   if (!DISABLE_SHELL) return;
-  const rel = path.relative(realpathOrAncestor(projectRoot), realpathOrAncestor(abs)).split(path.sep).join('/');
-  if (rel === '.gitmodules' || rel === '.git/config' || rel.startsWith('.git/hooks/')) {
-    throw new Error('Writing git internals is blocked while the shell is disabled');
+  const root = realpathOrAncestor(projectRoot);
+  const canonical = resolveCanonicalPath(abs);
+  const rel = path.relative(root, canonical).split(path.sep).join('/');
+  const segments = rel.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (process.platform === 'win32' && seg.includes(':')) {
+      throw new Error('Writing git internals is blocked while the shell is disabled');
+    }
+    const norm = seg.split(':')[0].toLowerCase().replace(/[. ]+$/, '');
+    if (norm === '.git' || norm === '.gitmodules' || norm === '.gitattributes') {
+      throw new Error('Writing git internals is blocked while the shell is disabled');
+    }
   }
 }
+
+// Sensitive file / .env Secret Guard (ON by default; --allow-secrets or dashboard toggle to override).
+const SAFE_SECRET_ALLOWLIST = new Set([
+  '.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', '.env.schema'
+]);
+const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
+const SENSITIVE_BASENAMES = new Set([
+  'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+  '.npmrc', '.pypirc', '.netrc', '.htpasswd', '.pgpass',
+  'master.key', 'credentials.yml.enc'
+]);
+
+function isSensitivePath(abs) {
+  const root = realpathOrAncestor(projectRoot);
+  const canonical = resolveCanonicalPath(abs);
+  const relRaw = path.relative(root, canonical).split(path.sep).join('/');
+  const segs = relRaw.split('/').filter(Boolean).map(s => s.split(':')[0].toLowerCase().replace(/[. ]+$/, ''));
+  if (!segs.length) return false;
+  const base = segs[segs.length - 1];
+  // Safe allowlist: templates and public keys are never blocked
+  if (SAFE_SECRET_ALLOWLIST.has(base) || base.endsWith('.pub')) return false;
+  // Subpaths: .ssh/... or .aws/credentials
+  if (segs.includes('.ssh')) return true;
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (segs[i] === '.aws' && segs[i + 1] === 'credentials') return true;
+  }
+  // Exact sensitive basenames
+  if (SENSITIVE_BASENAMES.has(base)) return true;
+  // .env or .env.*
+  if (base === '.env' || base.startsWith('.env.')) return true;
+  // Sensitive extensions
+  const ext = path.extname(base);
+  if (ext && SENSITIVE_EXTS.has(ext)) return true;
+  return false;
+}
+
+function assertNotSensitive(abs) {
+  if (!PROTECT_SECRETS) return;
+  if (isSensitivePath(abs)) {
+    throw new Error(`Access to sensitive file "${relOf(abs)}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+  }
+}
+
 function relOf(abs) {
-  const r = path.relative(projectRoot, abs);
-  if (r.startsWith('..') || path.isAbsolute(r)) return abs.split(path.sep).join('/');
+  const root = realpathOrAncestor(projectRoot);
+  const r = path.relative(root, abs);
+  if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
+    const r2 = path.relative(projectRoot, abs);
+    if (r2 === '..' || r2.startsWith('..' + path.sep) || path.isAbsolute(r2)) return abs.split(path.sep).join('/');
+    return r2 === '' ? '.' : r2.split(path.sep).join('/');
+  }
   return r === '' ? '.' : r.split(path.sep).join('/');
 }
 
@@ -261,16 +1176,32 @@ function relOf(abs) {
 // ---------------------------------------------------------------------------
 
 const jobs = new Map(); // id -> { id, command, pid, startedAt, status, exitCode, log }
+const MAX_FINISHED_JOBS = 20;
+const MAX_RUNNING_JOBS = 10;
 
-// Kill the whole process tree: on Windows a job often runs through cmd.exe
-// (npm run dev -> node), and killing only the parent leaves the dev server
-// alive holding its port.
+function pruneFinishedJobs() {
+  const finished = [...jobs.values()].filter(j => j.status !== 'running');
+  if (finished.length <= MAX_FINISHED_JOBS) return;
+  for (const j of finished.slice(0, finished.length - MAX_FINISHED_JOBS)) {
+    jobs.delete(j.id);
+  }
+}
+
+// Kill the whole process tree: on Windows via taskkill /T, on Unix via negative
+// PID process group (requires spawning with detached: true).
 function killJob(job) {
   if (!job || !job.pid) return;
   if (process.platform === 'win32') {
     try { execFile('taskkill', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true }, () => {}); return; } catch {}
   }
-  try { process.kill(job.pid); } catch {}
+  try { process.kill(-job.pid, 'SIGTERM'); } catch {
+    try { process.kill(job.pid, 'SIGTERM'); } catch {}
+  }
+  setTimeout(() => {
+    try { process.kill(-job.pid, 'SIGKILL'); } catch {
+      try { process.kill(job.pid, 'SIGKILL'); } catch {}
+    }
+  }, 1500).unref();
 }
 let jobSeq = 0;
 
@@ -281,15 +1212,28 @@ function shellCommand(command) {
 }
 
 function startJob(command) {
+  let running = 0;
+  for (const j of jobs.values()) { if (j.status === 'running') running++; }
+  if (running >= MAX_RUNNING_JOBS) {
+    throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
+  }
   const id = `job-${++jobSeq}`;
   const { file, args: sargs } = shellCommand(command);
-  const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true });
+  const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true, detached: process.platform !== 'win32' });
   const job = { id, command, pid: child.pid, startedAt: new Date().toISOString(), status: 'running', exitCode: null, log: '' };
   const push = d => { job.log += d.toString(); if (job.log.length > 200000) job.log = job.log.slice(-200000); };
   child.stdout.on('data', push);
   child.stderr.on('data', push);
-  child.on('close', code => { job.status = 'exited'; job.exitCode = code; });
-  child.on('error', err => { job.status = 'error'; job.log += `\n${err.message}`; });
+  child.on('close', code => {
+    if (job.status === 'running') job.status = 'exited';
+    job.exitCode = code;
+    pruneFinishedJobs();
+  });
+  child.on('error', err => {
+    if (job.status === 'running') job.status = 'error';
+    job.log += `\n${err.message}`;
+    pruneFinishedJobs();
+  });
   jobs.set(id, job);
   return job;
 }
@@ -298,34 +1242,200 @@ function startJob(command) {
 // Tools
 // ---------------------------------------------------------------------------
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', '__pycache__']);
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', '.next', '.nuxt', 'dist', 'build', 'out',
+  '__pycache__', '.venv', 'venv', 'target', 'vendor', 'coverage',
+  '.cache', '.turbo', '.svelte-kit', '.parcel-cache'
+]);
+const MAX_WALK_FILES = 5000;
+const MAX_WALK_DEPTH = 12;
 
-function walkFiles(dir, out = [], depth = 0) {
-  if (depth > 12 || out.length > 5000) return out;
+const NOISY_SEARCH_BASENAMES = new Set([
+  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'cargo.lock',
+  'poetry.lock', 'gemfile.lock', 'composer.lock', 'go.sum'
+]);
+function isNoisySearchFile(rel) {
+  const low = String(rel || '').toLowerCase();
+  const base = path.posix.basename(low.replace(/\\/g, '/'));
+  if (NOISY_SEARCH_BASENAMES.has(base)) return true;
+  if (base.endsWith('.min.js') || base.endsWith('.min.css') || base.endsWith('.map') || base.endsWith('.bundle.js')) return true;
+  return false;
+}
+
+function loadGitignoreMatcher(root) {
+  let raw = '';
+  try { raw = fs.readFileSync(path.join(root, '.gitignore'), 'utf8'); } catch { return null; }
+  const rules = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('!')) continue;
+    const dirOnly = line.endsWith('/');
+    if (dirOnly) line = line.slice(0, -1);
+    const anchored = line.startsWith('/');
+    if (anchored) line = line.slice(1);
+    if (!line) continue;
+    const hasSlash = line.includes('/');
+    const reSrc = line
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*\//g, '(?:.+/)?')
+      .replace(/\*\*/g, '.*')
+      .replace(/\*/g, '[^/]*')
+      .replace(/\?/g, '[^/]');
+    const re = (anchored || hasSlash)
+      ? new RegExp('^' + reSrc + '(?:/.*)?$')
+      : new RegExp('(?:^|/)' + reSrc + '(?:/.*)?$');
+    rules.push({ dirOnly, re });
+  }
+  if (!rules.length) return null;
+  return (relPosix, isDir) => {
+    const clean = relPosix.replace(/^\/+/, '');
+    for (const r of rules) {
+      if (r.dirOnly && !isDir) continue;
+      if (r.re.test(clean)) return true;
+    }
+    return false;
+  };
+}
+
+async function walkFiles(dir, state = null, depth = 0, useGitignore = true) {
+  if (!state) {
+    const root = realpathOrAncestor(projectRoot);
+    state = {
+      files: [],
+      truncated: false,
+      root,
+      ignore: useGitignore ? loadGitignoreMatcher(root) : null
+    };
+  }
+  if (depth > MAX_WALK_DEPTH || state.files.length >= MAX_WALK_FILES) {
+    state.truncated = true;
+    return state;
+  }
   let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return state; }
   for (const e of entries) {
+    if (state.files.length >= MAX_WALK_FILES) { state.truncated = true; break; }
     if (e.isDirectory() && SKIP_DIRS.has(e.name)) continue;
     const full = path.join(dir, e.name);
-    if (e.isDirectory()) walkFiles(full, out, depth + 1);
-    else if (e.isFile()) out.push(full);
+    const isDir = e.isDirectory();
+    if (state.ignore) {
+      const relPosix = path.relative(state.root, full).split(path.sep).join('/');
+      if (relPosix && !relPosix.startsWith('..') && state.ignore(relPosix, isDir)) continue;
+    }
+    if (isDir) await walkFiles(full, state, depth + 1, useGitignore);
+    else if (e.isFile()) state.files.push(full);
   }
-  return out;
+  return state;
+}
+
+// Output hygiene helpers
+const LOCKFILE_EXCLUDES = [
+  ':!package-lock.json', ':!yarn.lock', ':!pnpm-lock.yaml', ':!Cargo.lock',
+  ':!poetry.lock', ':!Gemfile.lock', ':!composer.lock', ':!go.sum',
+  ':!*.min.js', ':!*.min.css', ':!*.map'
+];
+
+function stripAnsi(str) {
+  return String(str ?? '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
+function sliceHeadTail(str, headChars = 3000, tailChars = 12000) {
+  const clean = stripAnsi(str);
+  if (clean.length <= headChars + tailChars + 200) return clean;
+  const omitted = clean.slice(headChars, clean.length - tailChars);
+  const omittedLines = omitted.split('\n').length;
+  return `${clean.slice(0, headChars)}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLines.toLocaleString('en-US')} lines) ...]\n\n${clean.slice(clean.length - tailChars)}`;
+}
+
+function decodeHtmlEntities(str) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', copy: '©' };
+  return String(str).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, code) => {
+    const low = code.toLowerCase();
+    if (named[low] !== undefined) return named[low];
+    if (low.startsWith('#x')) {
+      const n = parseInt(low.slice(2), 16);
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    }
+    if (low.startsWith('#')) {
+      const n = parseInt(low.slice(1), 10);
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    }
+    return m;
+  });
+}
+
+function htmlToReadableText(html) {
+  let s = String(html ?? '');
+  s = s.replace(/<!--[\s\S]*?-->/g, ' ');
+  s = s.replace(/<(script|style|svg|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n');
+  s = s.replace(/<br\s*\/?>/gi, '\n');
+  s = s.replace(/<\/(p|div|li|tr|h[1-6]|section|article|header|footer|nav|main|aside|blockquote|pre|dt|dd|table)>/gi, '\n');
+  s = s.replace(/<(li|h[1-6]|p|div|tr)\b[^>]*>/gi, '\n');
+  s = s.replace(/<[^>]+>/g, '');
+  s = decodeHtmlEntities(s);
+  const lines = s.split(/\r?\n/).map(l => l.replace(/[ \t]+/g, ' ').trim());
+  const out = [];
+  let blankRun = 0;
+  for (const l of lines) {
+    if (!l) {
+      blankRun++;
+      if (blankRun <= 2) out.push('');
+    } else {
+      blankRun = 0;
+      out.push(l);
+    }
+  }
+  return out.join('\n').trim();
+}
+
+// Simple wildcard matcher for find_files (* = any run, ? = one char).
+function globToRegExp(pattern) {
+  const escaped = String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp('^' + escaped + '$', 'i');
 }
 
 const MAX_READ_BYTES = 10 * 1024 * 1024;
+function bufferToUtf8Text(buf) {
+  if (buf.subarray(0, 8192).includes(0)) throw new Error('Binary file, cannot read as text');
+  return buf.toString('utf8');
+}
 function readTextFile(abs) {
   const size = fs.statSync(abs).size;
   if (size > MAX_READ_BYTES) throw new Error(`File too large to read as text (${(size / 1048576).toFixed(1)} MB, limit 10 MB)`);
-  const buf = fs.readFileSync(abs);
-  if (buf.includes(0)) throw new Error('Binary file, cannot read as text');
-  return buf.toString('utf8');
+  return bufferToUtf8Text(fs.readFileSync(abs));
+}
+async function readTextFileAsync(abs, maxBytes = MAX_READ_BYTES) {
+  const st = await fs.promises.stat(abs);
+  if (st.size > maxBytes) throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB)`);
+  return bufferToUtf8Text(await fs.promises.readFile(abs));
 }
 
 function runCommand(command, timeoutMs = 120000) {
   return new Promise((resolve) => {
     const { file, args: sargs } = shellCommand(command);
-    const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true });
+    const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true, detached: process.platform !== 'win32' });
+    let out = '';
+    const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
+    child.stdout.on('data', push);
+    child.stderr.on('data', push);
+    const timer = setTimeout(() => { killJob({ pid: child.pid }); out += '\n[timed out]'; }, timeoutMs);
+    child.on('close', code => { clearTimeout(timer); resolve({ exitCode: code, output: out.trim() }); });
+    child.on('error', err => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
+  });
+}
+
+// Runs a human-allowlisted command from ~/.easy-mcp/config.json ("presets")
+// with shell: false, allowing safe test/build runs while Shell stays OFF.
+function runPreset(presetName, timeoutMs = 120000) {
+  const presets = loadPresets();
+  const names = Object.keys(presets);
+  if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
+  const argv = presets[presetName];
+  if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
+  const [file, ...pargs] = argv;
+  return new Promise((resolve) => {
+    const child = spawn(file, pargs, { cwd: projectRoot, shell: false, windowsHide: true, detached: process.platform !== 'win32' });
     let out = '';
     const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
     child.stdout.on('data', push);
@@ -351,245 +1461,1732 @@ function runGit(gitArgs, timeoutMs = 30000) {
   });
 }
 
-// fetch_url runs on this machine, so it must never reach private addresses
-// (loopback, LAN, link-local) — the model only ever needs public docs.
-function isPrivateHost(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '::' || h === '0.0.0.0') return true;
-  if (h.includes(':')) {
-    if (h.startsWith('::ffff:')) return isPrivateHost(h.slice(7));
-    return h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb') || h.startsWith('fc') || h.startsWith('fd');
+function resolveGitPath(p) {
+  if (String(p).includes('\0')) throw new Error('Invalid path');
+  const abs = resolveInProject(p);
+  const root = realpathOrAncestor(projectRoot);
+  const rel = path.relative(root, abs).split(path.sep).join('/');
+  if (rel === '' || rel === '.') return '.';
+  if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) || rel.startsWith(':')) {
+    throw new Error(`Path escapes project folder: ${p}`);
   }
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  return a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  return rel;
 }
 
-function fetchUrl(url, hops = 0) {
+// fetch_url runs on this machine, so it must never reach private addresses
+// (loopback, LAN, CGNAT/Tailscale, link-local, multicast, reserved).
+function isPrivateIpv4(ip) {
+  const m = String(ip).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale 100.64.0.0/10
+  if (a === 169 && b === 254) return true;           // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;  // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;           // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;                         // multicast (224+) & reserved (240+)
+  return false;
+}
+
+function expandIpv6(ip) {
+  let s = String(ip).toLowerCase().split('%')[0];
+  // Convert trailing dotted-quad IPv4 to two hex groups
+  const v4 = s.match(/:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (v4) {
+    const parts = v4[1].split('.').map(Number);
+    if (parts.some(n => n > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    s = s.slice(0, s.length - v4[1].length) + `${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || missing < 0) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return nums.some(Number.isNaN) ? null : nums;
+}
+
+function isPrivateIpv6(ip) {
+  const g = expandIpv6(ip);
+  if (!g) return true; // fail closed on unparseable IPv6
+  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  // Unspecified (::) and loopback (::1)
+  if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+  // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+  if (allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
+  if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
+  return false;
+}
+
+function isPrivateHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const ipVer = net.isIP(h);
+  if (ipVer === 4) return isPrivateIpv4(h);
+  if (ipVer === 6) return isPrivateIpv6(h);
+  return false;
+}
+
+function fetchUrl(url, hops = 0, maxDownloadBytes = 500000) {
   return new Promise((resolve, reject) => {
     if (!/^https:\/\//.test(url)) return reject(new Error('Only https:// URLs are allowed'));
-    let host;
-    try { host = new URL(url).hostname; } catch { return reject(new Error('Invalid URL')); }
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch { return reject(new Error('Invalid URL')); }
+    const host = parsedUrl.hostname.replace(/^\[|\]$/g, '');
     if (isPrivateHost(host)) return reject(new Error('Blocked: private/loopback addresses are not allowed'));
     if (hops > 5) return reject(new Error('Too many redirects (limit 5)'));
-    // A public name can still resolve to a private address — check DNS too.
-    dns.promises.lookup(host, { all: true }).then(addrs => {
-      if (addrs.some(a => isPrivateHost(a.address))) return reject(new Error('Blocked: host resolves to a private/loopback address'));
-      doFetch();
-    }).catch(() => doFetch());
-    function doFetch() {
-    https.get(url, { headers: { 'User-Agent': 'easy-mcp' }, timeout: 20000 }, (res) => {
-      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-        res.resume();
-        return resolve(fetchUrl(new URL(res.headers.location, url).toString(), hops + 1));
+
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    // Resolve DNS once, fail closed on lookup error, and pin the validated IP
+    // in https.get's lookup option to prevent DNS-rebinding (TOCTOU) attacks.
+    const resolveTarget = net.isIP(host)
+      ? Promise.resolve([{ address: host, family: net.isIP(host) }])
+      : dns.promises.lookup(host, { all: true });
+
+    resolveTarget.then(addrs => {
+      if (!addrs || !addrs.length) return finish(new Error('DNS lookup returned no addresses'));
+      if (addrs.some(a => isPrivateHost(a.address))) {
+        return finish(new Error('Blocked: host resolves to a private/loopback address'));
       }
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', d => { body += d; if (body.length > 300000) res.destroy(); });
-      res.on('end', () => resolve(body.slice(0, 300000)));
-    }).on('error', reject);
-    }
+      const pinned = addrs[0];
+      const pinnedLookup = (_hostname, options, cb) => {
+        if (typeof options === 'function') return options(null, pinned.address, pinned.family);
+        if (options && options.all) return cb(null, [{ address: pinned.address, family: pinned.family }]);
+        return cb(null, pinned.address, pinned.family);
+      };
+      const req = https.get(url, { headers: { 'User-Agent': 'easy-mcp' }, timeout: 20000, lookup: pinnedLookup }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          let nextUrl;
+          try { nextUrl = new URL(res.headers.location, url).toString(); }
+          catch { return finish(new Error('Invalid redirect URL')); }
+          return fetchUrl(nextUrl, hops + 1, maxDownloadBytes).then(v => finish(null, v), e => finish(e));
+        }
+        const statusCode = res.statusCode || 0;
+        const contentType = String(res.headers['content-type'] || '').split(';')[0].trim();
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', d => {
+          body += d;
+          if (body.length >= maxDownloadBytes) {
+            const clipped = body.slice(0, maxDownloadBytes);
+            res.destroy();
+            finish(null, { statusCode, contentType, finalUrl: url, body: clipped });
+          }
+        });
+        res.on('end', () => finish(null, { statusCode, contentType, finalUrl: url, body: body.slice(0, maxDownloadBytes) }));
+        res.on('error', err => finish(err));
+      });
+      req.on('timeout', () => { req.destroy(); finish(new Error('Request timed out')); });
+      req.on('error', err => finish(err));
+    }).catch(err => finish(new Error(`DNS lookup failed: ${err.message}`)));
   });
+}
+
+const MAX_READ_FILES_BATCH = 20;
+const MAX_READ_FILES_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_TREE_ENTRIES = 500;
+
+function listDirectoryTree(rootDir, maxDepth, maxEntries = MAX_TREE_ENTRIES) {
+  const lines = [];
+  let count = 0;
+  let truncated = false;
+  const walk = (dir, depth) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => {
+      const ad = a.isDirectory() ? 0 : 1;
+      const bd = b.isDirectory() ? 0 : 1;
+      return ad - bd || a.name.localeCompare(b.name);
+    });
+    const indent = '  '.repeat(depth);
+    for (const e of entries) {
+      if (count >= maxEntries) { truncated = true; return; }
+      count++;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (SKIP_DIRS.has(e.name)) {
+          lines.push(`${indent}${e.name}/ (skipped)`);
+          continue;
+        }
+        lines.push(`${indent}${e.name}/`);
+        if (depth + 1 < maxDepth) walk(full, depth + 1);
+      } else {
+        let size = 0; try { size = fs.statSync(full).size; } catch {}
+        lines.push(`${indent}${e.name} (${formatBytesShort(size)})`);
+      }
+    }
+  };
+  walk(rootDir, 0);
+  if (truncated) lines.push(`\n[note: output capped at ${maxEntries} entries]`);
+  return lines;
+}
+
+function extractFileOutline(text, absPath) {
+  const ext = path.extname(absPath).toLowerCase();
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const symbols = [];
+  const MAX_SYMBOLS = 200;
+  const MAX_OUTLINE_CHARS = 15000;
+  let chars = 0;
+  let truncated = false;
+  const push = (lineNum, label) => {
+    if (symbols.length >= MAX_SYMBOLS || chars >= MAX_OUTLINE_CHARS) {
+      truncated = true;
+      return false;
+    }
+    const clean = label.trim().replace(/\s+/g, ' ').slice(0, 140);
+    const entry = `${lineNum}: ${clean}`;
+    symbols.push(entry);
+    chars += entry.length + 1;
+    return true;
+  };
+
+  if (ext === '.json') {
+    let depth = 0;
+    let inStr = false;
+    let escNext = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (depth === 1) {
+        const m = line.match(/^\s*"([^"]+)"\s*:/);
+        if (m && !push(i + 1, `"${m[1]}"`)) break;
+      }
+      for (let j = 0; j < line.length; j++) {
+        const ch = line[j];
+        if (escNext) { escNext = false; continue; }
+        if (ch === '\\' && inStr) { escNext = true; continue; }
+        if (ch === '"') { inStr = !inStr; continue; }
+        if (!inStr) {
+          if (ch === '{') depth++;
+          else if (ch === '}') depth = Math.max(0, depth - 1);
+        }
+      }
+    }
+  } else if (ext === '.md' || ext === '.mdx') {
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^\s*```/.test(l)) { inFence = !inFence; continue; }
+      if (!inFence && /^#{1,4}\s+\S/.test(l)) {
+        if (!push(i + 1, l)) break;
+      }
+    }
+  } else if (ext === '.py') {
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/.test(l)) {
+        if (!push(i + 1, l.replace(/:\s*$/, ''))) break;
+      }
+    }
+  } else if (ext === '.go') {
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^\s*(?:func\s+|type\s+[A-Za-z_]\w*\s+(?:struct|interface)\b)/.test(l)) {
+        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  } else if (ext === '.rs') {
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\b/.test(l)) {
+        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  } else if (['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'].includes(ext)) {
+    const jsSkip = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'return', 'new', 'throw', 'await']);
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const trimmed = l.trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+      let matched = false;
+      if (/^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*|class\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|type\s+[A-Za-z_$][\w$]*\s*=|enum\s+[A-Za-z_$][\w$]*)/.test(trimmed)) {
+        matched = true;
+      } else if (/^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(l)) {
+        matched = true;
+      } else if (/^export\s+(?:const|let|var)\s+[A-Za-z_$][\w$]*/.test(trimmed)) {
+        matched = true;
+      } else if (/^(?:  |\t)(?:public|private|protected|static|readonly|async|get|set|\s)*([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?::[^{;]+)?\{/.test(l)) {
+        const m = l.match(/([A-Za-z_$][\w$]*)\s*\(/);
+        if (m && !jsSkip.has(m[1])) matched = true;
+      }
+      if (matched) {
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  } else {
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^(?:export\s+)?(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?(?:class|function|def|func|fn|struct|interface|enum|trait|module)\s+[A-Za-z_$][\w$]*/.test(trimmed)) {
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  }
+  return { symbols, truncated, totalLines: lines.length };
+}
+
+function detectProjectManifests(rootDir) {
+  const notes = [];
+  try {
+    const pkgPath = path.join(rootDir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? Object.keys(pkg.scripts) : [];
+      notes.push(`Node.js (package.json): ${pkg.name || '(unnamed)'}${pkg.version ? '@' + pkg.version : ''}${scripts.length ? ' · Scripts: ' + scripts.join(', ') : ''}`);
+    }
+  } catch {}
+  try {
+    const pyPath = path.join(rootDir, 'pyproject.toml');
+    if (fs.existsSync(pyPath)) {
+      const txt = fs.readFileSync(pyPath, 'utf8').slice(0, 8192);
+      const m = txt.match(/^\s*name\s*=\s*["']([^"']+)["']/m);
+      notes.push(`Python (pyproject.toml)${m ? ': ' + m[1] : ''}`);
+    }
+  } catch {}
+  try {
+    const cargoPath = path.join(rootDir, 'Cargo.toml');
+    if (fs.existsSync(cargoPath)) {
+      const txt = fs.readFileSync(cargoPath, 'utf8').slice(0, 8192);
+      const m = txt.match(/^\s*name\s*=\s*["']([^"']+)["']/m);
+      notes.push(`Rust (Cargo.toml)${m ? ': ' + m[1] : ''}`);
+    }
+  } catch {}
+  try {
+    const goPath = path.join(rootDir, 'go.mod');
+    if (fs.existsSync(goPath)) {
+      const txt = fs.readFileSync(goPath, 'utf8').slice(0, 2048);
+      const m = txt.match(/^\s*module\s+(\S+)/m);
+      notes.push(`Go (go.mod)${m ? ': ' + m[1] : ''}`);
+    }
+  } catch {}
+  try {
+    const makePath = path.join(rootDir, 'Makefile');
+    if (fs.existsSync(makePath)) {
+      const txt = fs.readFileSync(makePath, 'utf8').slice(0, 16384);
+      const targets = [...txt.matchAll(/^([A-Za-z0-9_.-]+)\s*:/gm)].map(m => m[1]).filter(t => !t.startsWith('.')).slice(0, 12);
+      notes.push(`Makefile${targets.length ? ' · Targets: ' + targets.join(', ') : ''}`);
+    }
+  } catch {}
+  return notes;
+}
+
+function suggestNearbyFiles(absTarget) {
+  try {
+    const dir = path.dirname(absTarget);
+    const base = path.basename(absTarget).toLowerCase();
+    const baseStem = path.parse(base).name;
+    const baseExt = path.extname(base);
+    const entries = fs.readdirSync(dir);
+    if (!entries.length) return '';
+    const scored = entries.map(name => {
+      const low = name.toLowerCase();
+      const stem = path.parse(low).name;
+      let score = 0;
+      if (low === base) score += 100;
+      if (base.length >= 3 && (low.startsWith(base.slice(0, 3)) || base.startsWith(low.slice(0, 3)))) score += 30;
+      if (baseStem && stem && (low.includes(baseStem) || baseStem.includes(stem))) score += 25;
+      if (baseExt && path.extname(low) === baseExt) score += 10;
+      return { name, score };
+    }).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    const top = scored.slice(0, 5).map(x => x.name);
+    const relDir = relOf(dir);
+    return ` Nearby files in ${relDir === '.' ? '.' : relDir + '/'}: ${top.join(', ')}`;
+  } catch {
+    return '';
+  }
+}
+
+function lineSpanAt(text, index, length) {
+  const startLine = text.slice(0, index).split('\n').length;
+  const spanLines = text.slice(index, index + length).split('\n').length;
+  return { startLine, endLine: startLine + spanLines - 1 };
+}
+
+function findAllOccurrences(haystack, needle) {
+  const positions = [];
+  let idx = haystack.indexOf(needle);
+  while (idx >= 0) {
+    positions.push(idx);
+    idx = haystack.indexOf(needle, idx + needle.length);
+  }
+  return positions;
+}
+
+function findClosestRegion(normText, normOld) {
+  const fileLines = normText.split('\n');
+  if (!fileLines.length || (fileLines.length === 1 && fileLines[0] === '')) return null;
+  const oldLines = normOld.split('\n');
+  const trimmedOldSet = new Set(oldLines.map(l => l.trim()).filter(Boolean));
+  const trimmedOldArr = [...trimmedOldSet];
+  const tokens = new Set((normOld.match(/[A-Za-z0-9_$-]{3,}/g) || []).map(t => t.toLowerCase()));
+  if (!trimmedOldArr.length && !tokens.size) return null;
+
+  const scores = new Float64Array(fileLines.length);
+  for (let i = 0; i < fileLines.length; i++) {
+    const trimmed = fileLines[i].trim();
+    if (!trimmed) continue;
+    let s = 0;
+    if (trimmedOldSet.has(trimmed)) s += 12;
+    else {
+      for (const ol of trimmedOldArr) {
+        if (ol.length >= 4 && (trimmed.includes(ol) || ol.includes(trimmed))) {
+          s += 6;
+          break;
+        }
+      }
+    }
+    if (tokens.size) {
+      const lineToks = trimmed.match(/[A-Za-z0-9_$-]{3,}/g) || [];
+      let hits = 0;
+      for (const t of lineToks) {
+        if (tokens.has(t.toLowerCase())) hits++;
+      }
+      s += Math.min(hits, 6);
+    }
+    scores[i] = s;
+  }
+
+  const winSize = Math.min(fileLines.length, Math.max(Math.min(oldLines.length + 4, 14), 6));
+  let curSum = 0;
+  for (let i = 0; i < winSize; i++) curSum += scores[i];
+  let bestSum = curSum;
+  let bestStart = 0;
+  for (let i = winSize; i < fileLines.length; i++) {
+    curSum += scores[i] - scores[i - winSize];
+    if (curSum > bestSum) {
+      bestSum = curSum;
+      bestStart = i - winSize + 1;
+    }
+  }
+  if (bestSum <= 0) return null;
+  const startLine = bestStart + 1;
+  const endLine = Math.min(fileLines.length, bestStart + winSize);
+  const snippet = fileLines
+    .slice(bestStart, endLine)
+    .map((l, idx) => `  ${String(startLine + idx).padStart(4)} | ${l.length > 160 ? l.slice(0, 157) + '...' : l}`)
+    .join('\n');
+  return { startLine, endLine, snippet };
+}
+
+function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
+  const hadCrlf = /\r\n/.test(text);
+
+  // Pass 1: Exact match
+  const exactPos = findAllOccurrences(text, o);
+  if (exactPos.length > 0) {
+    if (!replaceAll && exactPos.length > 1) {
+      const lines = exactPos.map(pos => text.slice(0, pos).split('\n').length);
+      throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+    }
+    const { startLine, endLine } = lineSpanAt(text, exactPos[0], o.length);
+    const updated = replaceAll ? text.split(o).join(n) : (text.slice(0, exactPos[0]) + n + text.slice(exactPos[0] + o.length));
+    return {
+      text: updated,
+      info: {
+        startLine, endLine, oldLines: o.split('\n').length, newLines: n.split('\n').length,
+        occurrences: exactPos.length, mode: 'exact',
+        removedText: o.slice(0, 8000), insertedText: n.slice(0, 8000)
+      }
+    };
+  }
+
+  // Pass 2: Line-ending normalization (\r\n vs \n)
+  const normText = text.replace(/\r\n/g, '\n');
+  const normOld = o.replace(/\r\n/g, '\n');
+  const normNew = n.replace(/\r\n/g, '\n');
+  const normPos = findAllOccurrences(normText, normOld);
+  if (normPos.length > 0) {
+    if (!replaceAll && normPos.length > 1) {
+      const lines = normPos.map(pos => normText.slice(0, pos).split('\n').length);
+      throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+    }
+    const { startLine, endLine } = lineSpanAt(normText, normPos[0], normOld.length);
+    let updated = replaceAll ? normText.split(normOld).join(normNew) : (normText.slice(0, normPos[0]) + normNew + normText.slice(normPos[0] + normOld.length));
+    if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
+    return {
+      text: updated,
+      info: {
+        startLine, endLine, oldLines: normOld.split('\n').length, newLines: normNew.split('\n').length,
+        occurrences: normPos.length, mode: 'eol-normalized',
+        removedText: normOld.slice(0, 8000), insertedText: normNew.slice(0, 8000)
+      }
+    };
+  }
+
+  // Pass 3: Trailing-whitespace tolerance (line-by-line trimEnd)
+  const fileLines = normText.split('\n');
+  const oldLines = normOld.split('\n');
+  const trimmedFileLines = fileLines.map(l => l.replace(/[ \t]+$/g, ''));
+  const trimmedOldLines = oldLines.map(l => l.replace(/[ \t]+$/g, ''));
+  const matchedStarts = [];
+  if (trimmedOldLines.length > 0 && trimmedOldLines.length <= trimmedFileLines.length) {
+    for (let i = 0; i <= trimmedFileLines.length - trimmedOldLines.length; i++) {
+      let ok = true;
+      for (let j = 0; j < trimmedOldLines.length; j++) {
+        if (trimmedFileLines[i + j] !== trimmedOldLines[j]) { ok = false; break; }
+      }
+      if (ok) {
+        matchedStarts.push(i);
+        i += trimmedOldLines.length - 1;
+      }
+    }
+  }
+  if (matchedStarts.length > 0) {
+    if (!replaceAll && matchedStarts.length > 1) {
+      const lines = matchedStarts.map(idx => idx + 1);
+      throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+    }
+    const newLinesArr = normNew.split('\n');
+    const outLines = [];
+    let cursor = 0;
+    for (const st of matchedStarts) {
+      outLines.push(...fileLines.slice(cursor, st), ...newLinesArr);
+      cursor = st + trimmedOldLines.length;
+    }
+    outLines.push(...fileLines.slice(cursor));
+    let updated = outLines.join('\n');
+    if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
+    return {
+      text: updated,
+      info: {
+        startLine: matchedStarts[0] + 1,
+        endLine: matchedStarts[0] + trimmedOldLines.length,
+        oldLines: trimmedOldLines.length,
+        newLines: newLinesArr.length,
+        occurrences: matchedStarts.length,
+        mode: 'trailing-ws-trimmed',
+        removedText: fileLines.slice(matchedStarts[0], matchedStarts[0] + trimmedOldLines.length).join('\n').slice(0, 8000),
+        insertedText: normNew.slice(0, 8000)
+      }
+    };
+  }
+
+  // Not found in any pass: build self-healing diagnostic error
+  const closest = findClosestRegion(normText, normOld);
+  if (closest) {
+    throw new Error(
+      `${prefix}old_text not found in ${relPath} (${fileLines.length} lines). Closest region on disk (lines ${closest.startLine}–${closest.endLine}):\n` +
+      `${closest.snippet}\n` +
+      `Hint: The file may have changed or never been written. Call read_file to inspect the current content, or retry edit_file using the exact lines above.`
+    );
+  }
+  throw new Error(
+    `${prefix}old_text not found in ${relPath} (${fileLines.length} lines).\n` +
+    `Hint: The file may have changed or never been written. Call read_file to inspect the current content before retrying edit_file.`
+  );
+}
+
+function formatLineContext(lines, startLine, endLine) {
+  const from = Math.max(1, startLine - 2);
+  const to = Math.min(lines.length, endLine + 2);
+  const out = [];
+  for (let ln = from; ln <= to; ln++) {
+    out.push(`${ln}|${lines[ln - 1]}`);
+  }
+  return out.join('\n');
+}
+
+function parseLineRangeItem(lines, item, prefix, relPath) {
+  const total = lines.length;
+  const hasInsertAfter = item.insert_after_line !== undefined && item.insert_after_line !== null;
+  const hasStart = item.start_line !== undefined && item.start_line !== null;
+  if (!hasInsertAfter && !hasStart) {
+    throw new Error(`${prefix}Provide either old_text + new_text (search/replace mode) OR start_line[/end_line] or insert_after_line + new_text (line-range mode).`);
+  }
+  if (typeof item.new_text !== 'string') {
+    throw new Error(`${prefix}new_text must be a string`);
+  }
+  const expectedStart = item.expected_start !== undefined && item.expected_start !== null ? String(item.expected_start).trim() : '';
+  const expectedEnd = item.expected_end !== undefined && item.expected_end !== null ? String(item.expected_end).trim() : '';
+
+  if (hasInsertAfter) {
+    const after = Math.floor(Number(item.insert_after_line));
+    if (!Number.isFinite(after) || after < 0 || after > total) {
+      throw new Error(`${prefix}insert_after_line (${item.insert_after_line}) is out of bounds for ${relPath} (0..${total}).`);
+    }
+    if (expectedStart) {
+      if (after === 0) {
+        const firstLine = lines[0] ?? '';
+        if (firstLine.trim() !== expectedStart && !firstLine.trim().includes(expectedStart)) {
+          throw new Error(`${prefix}expected_start mismatch at top of ${relPath}:\nExpected: ${expectedStart}\nActual:\n${formatLineContext(lines, 1, 2)}`);
+        }
+      } else {
+        const anchor = lines[after - 1] ?? '';
+        if (anchor.trim() !== expectedStart && !anchor.trim().includes(expectedStart)) {
+          throw new Error(`${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
+        }
+      }
+    }
+    return {
+      mode: 'insert-after',
+      afterLine: after,
+      spliceIndex: after,
+      deleteCount: 0,
+      rangeStart: after,
+      rangeEnd: after,
+      sortKey: after + 0.5,
+      newText: item.new_text
+    };
+  }
+
+  const start = Math.floor(Number(item.start_line));
+  const end = (item.end_line !== undefined && item.end_line !== null) ? Math.floor(Number(item.end_line)) : start;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    throw new Error(`${prefix}start_line and end_line must be integers`);
+  }
+  // Support end_line === start_line - 1 as insertion before start_line
+  if (end === start - 1) {
+    if (start < 1 || start > total + 1) {
+      throw new Error(`${prefix}start_line (${start}) is out of bounds for ${relPath} (1..${total + 1}).`);
+    }
+    const after = start - 1;
+    if (expectedStart && after > 0) {
+      const anchor = lines[after - 1] ?? '';
+      if (anchor.trim() !== expectedStart && !anchor.trim().includes(expectedStart)) {
+        throw new Error(`${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
+      }
+    }
+    return {
+      mode: 'insert-after',
+      afterLine: after,
+      spliceIndex: after,
+      deleteCount: 0,
+      rangeStart: after,
+      rangeEnd: after,
+      sortKey: after + 0.5,
+      newText: item.new_text
+    };
+  }
+  if (start < 1 || end < start || end > total) {
+    throw new Error(`${prefix}Line range ${start}..${end} is out of bounds for ${relPath} (1..${total}).`);
+  }
+  if (expectedStart) {
+    const actualStart = lines[start - 1] ?? '';
+    if (actualStart.trim() !== expectedStart && !actualStart.trim().includes(expectedStart)) {
+      throw new Error(`${prefix}expected_start mismatch at line ${start} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, start, end)}`);
+    }
+  }
+  if (expectedEnd) {
+    const actualEnd = lines[end - 1] ?? '';
+    if (actualEnd.trim() !== expectedEnd && !actualEnd.trim().includes(expectedEnd)) {
+      throw new Error(`${prefix}expected_end mismatch at line ${end} of ${relPath}:\nExpected: ${expectedEnd}\nActual context:\n${formatLineContext(lines, start, end)}`);
+    }
+  }
+  return {
+    mode: 'line-range',
+    startLine: start,
+    endLine: end,
+    spliceIndex: start - 1,
+    deleteCount: end - start + 1,
+    rangeStart: start,
+    rangeEnd: end,
+    sortKey: start,
+    newText: item.new_text
+  };
+}
+
+function applyParsedLineEdit(lines, spec) {
+  const normNew = spec.newText.replace(/\r\n/g, '\n');
+  const removedSlice = lines.slice(spec.spliceIndex, spec.spliceIndex + spec.deleteCount);
+  let insertLines;
+  if (spec.mode === 'line-range' && normNew === '') {
+    // Clean deletion: splice out lines without leaving a blank line
+    insertLines = [];
+  } else {
+    insertLines = normNew.split('\n');
+  }
+  const nextLines = [...lines.slice(0, spec.spliceIndex), ...insertLines, ...lines.slice(spec.spliceIndex + spec.deleteCount)];
+  return {
+    lines: nextLines,
+    info: {
+      startLine: spec.mode === 'insert-after' ? spec.afterLine + 1 : spec.startLine,
+      endLine: spec.mode === 'insert-after' ? spec.afterLine + insertLines.length : spec.endLine,
+      afterLine: spec.mode === 'insert-after' ? spec.afterLine : undefined,
+      oldLines: spec.deleteCount,
+      newLines: insertLines.length,
+      occurrences: 1,
+      mode: spec.mode,
+      removedText: removedSlice.join('\n').slice(0, 8000),
+      insertedText: insertLines.join('\n').slice(0, 8000)
+    }
+  };
+}
+
+function applyLineRangeEdit(text, item, prefix, relPath) {
+  const hadCrlf = /\r\n/.test(text);
+  const normText = text.replace(/\r\n/g, '\n');
+  const lines = normText.split('\n');
+  const spec = parseLineRangeItem(lines, item, prefix, relPath);
+  const res = applyParsedLineEdit(lines, spec);
+  let updated = res.lines.join('\n');
+  if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
+  return { text: updated, info: res.info };
 }
 
 const TOOLS = [
   {
     name: 'read_file',
-    description: 'Read a UTF-8 text file from the project folder. Returns line-numbered content.',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-    run: ({ path: p }) => {
+    category: 'File Read',
+    description: 'Read a UTF-8 text file from the project folder. Returns compact line-numbered content (N|line). Full reads soft-cap at 350 lines / 25 KB; pass start_line and end_line (1-based inclusive) to read specific slices (capped at 1,000 lines / 60 KB per call).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        start_line: { type: 'number' },
+        end_line: { type: 'number' }
+      },
+      required: ['path']
+    },
+    run: ({ path: p, start_line, end_line }) => {
       const abs = resolveInProject(p);
-      const lines = readTextFile(abs).split('\n');
-      return `File: ${relOf(abs)} (${lines.length} lines)\n\n` + lines.map((l, i) => `${String(i + 1).padStart(4)} | ${l}`).join('\n');
+      assertNotSensitive(abs);
+      let rawText;
+      try {
+        rawText = readTextFile(abs);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          throw new Error(`Not found: ${p}.${suggestNearbyFiles(abs)}`);
+        }
+        throw err;
+      }
+      const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+      const total = lines.length;
+      const parseLineNum = (v, fallback) => {
+        if (v === undefined || v === null) return fallback;
+        const n = Math.floor(Number(v));
+        if (!Number.isFinite(n) || n < 1) throw new Error('start_line and end_line must be positive integers');
+        return n;
+      };
+      const ranged = start_line !== undefined || end_line !== undefined;
+      const start = parseLineNum(start_line, 1);
+      const rawEnd = parseLineNum(end_line, total);
+      if (rawEnd < start) throw new Error('end_line must be >= start_line');
+      const rel = relOf(abs);
+      if (start > total) {
+        return {
+          text: `File: ${rel} (${total} lines — requested start_line ${start} is past end of file)`,
+          meta: { path: rel, startLine: start, endLine: total, totalLines: total, ranged }
+        };
+      }
+      const maxLines = ranged ? 1000 : 350;
+      const maxChars = ranged ? 60000 : 25000;
+      const requestedEnd = Math.min(total, rawEnd);
+      const outLines = [];
+      let charCount = 0;
+      let actualEnd = start - 1;
+      let capped = false;
+      for (let ln = start; ln <= requestedEnd; ln++) {
+        if (outLines.length >= maxLines) { capped = true; break; }
+        const formatted = `${ln}|${lines[ln - 1]}`;
+        if (outLines.length > 0 && charCount + formatted.length + 1 > maxChars) { capped = true; break; }
+        outLines.push(formatted);
+        charCount += formatted.length + 1;
+        actualEnd = ln;
+      }
+      const header = (ranged || capped)
+        ? `File: ${rel} (lines ${start}-${actualEnd} of ${total})`
+        : `File: ${rel} (${total} lines)`;
+      let footer = '';
+      if (capped) {
+        footer = ranged
+          ? `\n\n[Showing lines ${start}-${actualEnd} of ${total} (capped at ${maxLines} lines / ${(maxChars / 1000).toFixed(0)} KB). Pass start_line=${actualEnd + 1} to continue.]`
+          : `\n\n[Showing lines ${start}-${actualEnd} of ${total}. Pass start_line/end_line to read more, or use file_outline / search_files to jump to a specific symbol.]`;
+      }
+      return {
+        text: `${header}\n\n${outLines.join('\n')}${footer}`,
+        meta: { path: rel, startLine: start, endLine: actualEnd, totalLines: total, ranged }
+      };
     }
   },
   {
     name: 'read_files',
-    description: 'Read several text files at once.',
-    inputSchema: { type: 'object', properties: { paths: { type: 'array', items: { type: 'string' } } }, required: ['paths'] },
-    run: ({ paths }) => paths.map(p => {
-      try { return `===== ${p} =====\n${readTextFile(resolveInProject(p))}`; }
-      catch (e) { return `===== ${p} =====\n[error] ${e.message}`; }
-    }).join('\n\n')
+    category: 'File Read',
+    description: 'Read several text files at once (up to 20 files). Pass paths: [string] for whole files or ranges: [{ path, start_line?, end_line? }] for targeted slices. Compact N| line numbers; soft-capped at 15 KB/file and 60 KB total.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paths: { type: 'array', items: { type: 'string' } },
+        ranges: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              start_line: { type: 'number' },
+              end_line: { type: 'number' }
+            },
+            required: ['path']
+          }
+        }
+      }
+    },
+    run: async ({ paths, ranges }) => {
+      const items = [];
+      if (Array.isArray(ranges) && ranges.length) {
+        for (const r of ranges) {
+          if (!r || typeof r.path !== 'string') throw new Error('Each entry in ranges must have a string path');
+          items.push({ path: r.path, start_line: r.start_line, end_line: r.end_line });
+        }
+      } else if (Array.isArray(paths) && paths.length) {
+        for (const p of paths) items.push({ path: p });
+      } else {
+        throw new Error('Provide a non-empty paths array or ranges array');
+      }
+      if (items.length > MAX_READ_FILES_BATCH) {
+        throw new Error(`Too many files in read_files (limit ${MAX_READ_FILES_BATCH} per call)`);
+      }
+      const PER_FILE_CHARS = 15000;
+      const CUMULATIVE_CHARS = 60000;
+      let totalBytes = 0;
+      let totalChars = 0;
+      const out = [];
+      const readPaths = [];
+      for (const item of items) {
+        const p = item.path;
+        if (totalChars >= CUMULATIVE_CHARS) {
+          out.push(`===== ${p} =====\n[skipped: cumulative 60 KB output limit reached]`);
+          continue;
+        }
+        try {
+          const abs = resolveInProject(p);
+          assertNotSensitive(abs);
+          const st = await fs.promises.stat(abs);
+          if (st.size > MAX_READ_BYTES) {
+            throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB, limit 10 MB)`);
+          }
+          if (totalBytes + st.size > MAX_READ_FILES_TOTAL_BYTES) {
+            throw new Error(`Cumulative read_files size limit (${MAX_READ_FILES_TOTAL_BYTES / 1048576} MB) exceeded`);
+          }
+          totalBytes += st.size;
+          const text = bufferToUtf8Text(await fs.promises.readFile(abs));
+          const lines = text.replace(/\r\n/g, '\n').split('\n');
+          const total = lines.length;
+          const start = item.start_line != null ? Math.max(1, Math.floor(Number(item.start_line)) || 1) : 1;
+          const rawEnd = item.end_line != null ? Math.floor(Number(item.end_line)) : total;
+          if (!Number.isFinite(rawEnd) || rawEnd < start) throw new Error('end_line must be >= start_line');
+          const end = Math.min(total, rawEnd);
+          const rel = relOf(abs);
+          readPaths.push(rel);
+          const budget = Math.min(PER_FILE_CHARS, CUMULATIVE_CHARS - totalChars);
+          const formatted = [];
+          let fileChars = 0;
+          let actualEnd = start - 1;
+          let capped = false;
+          for (let ln = start; ln <= end; ln++) {
+            const lineStr = `${ln}|${lines[ln - 1]}`;
+            if (formatted.length > 0 && fileChars + lineStr.length + 1 > budget) { capped = true; break; }
+            formatted.push(lineStr);
+            fileChars += lineStr.length + 1;
+            actualEnd = ln;
+          }
+          const rangeLabel = (item.start_line != null || item.end_line != null || capped)
+            ? ` (lines ${start}-${actualEnd} of ${total})`
+            : ` (${total} lines)`;
+          const note = capped ? `\n[truncated at ${formatBytesShort(fileChars)} — use read_file with start_line=${actualEnd + 1}]` : '';
+          const block = `===== ${rel}${rangeLabel} =====\n${formatted.join('\n')}${note}`;
+          out.push(block);
+          totalChars += block.length + 2;
+        } catch (e) {
+          const block = `===== ${p} =====\n[error] ${e.message}`;
+          out.push(block);
+          totalChars += block.length + 2;
+        }
+      }
+      return {
+        text: out.join('\n\n'),
+        meta: { paths: readPaths.length ? readPaths : items.map(x => String(x.path)), totalBytes }
+      };
+    }
+  },
+  {
+    name: 'file_outline',
+    category: 'File Read',
+    description: 'Extract structural symbols (functions, classes, methods, exports, headings, or top-level JSON keys) with 1-based line numbers from a file without reading the entire body. Supports JS/TS, Python, Go, Rust, Markdown, JSON, and generic source files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' }
+      },
+      required: ['path']
+    },
+    run: ({ path: p }) => {
+      const abs = resolveInProject(p);
+      assertNotSensitive(abs);
+      let rawText;
+      try {
+        rawText = readTextFile(abs);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${suggestNearbyFiles(abs)}`);
+        throw err;
+      }
+      const rel = relOf(abs);
+      const { symbols, truncated, totalLines } = extractFileOutline(rawText, abs);
+      const header = `Outline: ${rel} (${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, ${totalLines} lines)`;
+      const body = symbols.length ? symbols.join('\n') : '(no top-level symbols detected)';
+      const note = truncated ? '\n\n[note: outline capped at 200 symbols / 15 KB]' : '';
+      return {
+        text: `${header}\n\n${body}${note}`,
+        meta: { path: rel, symbolCount: symbols.length, totalLines }
+      };
+    }
   },
   {
     name: 'write_file',
+    category: 'File Write',
     description: 'Create or overwrite a text file in the project folder.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
     write: true,
-    run: ({ path: p, content }) => {
+    run: ({ path: p, content }, ctx) => {
+      if (typeof content !== 'string') throw new Error('content must be a string');
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      const existed = fs.existsSync(abs);
+      let prevBuf = null;
+      let snapReason = '';
+      if (existed) {
+        try {
+          const st = fs.statSync(abs);
+          if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) prevBuf = fs.readFileSync(abs);
+          else snapReason = `Previous file exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+        } catch (e) {
+          snapReason = `Could not snapshot previous file: ${e.message}`;
+        }
+      }
       fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, content, 'utf8');
-      return `Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)`;
+      const newBuf = Buffer.from(content, 'utf8');
+      fs.writeFileSync(abs, newBuf);
+      const rel = relOf(abs);
+      if (ctx?.recordSnapshot) {
+        ctx.recordSnapshot(
+          snapReason ? [] : [{ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) }],
+          snapReason
+        );
+      }
+      const bytes = newBuf.length;
+      const lines = content.length === 0 ? 0 : content.split('\n').length;
+      return {
+        text: `${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`,
+        meta: { path: rel, bytes, lines, created: !existed }
+      };
     }
   },
   {
     name: 'write_files',
+    category: 'File Write',
     description: 'Create or overwrite several text files at once.',
     inputSchema: { type: 'object', properties: { files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } } }, required: ['files'] },
     write: true,
-    run: ({ files }) => files.map(f => {
-      const abs = resolveInProject(f.path);
-      assertNotGitInternal(abs);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, f.content, 'utf8');
-      return `Wrote ${relOf(abs)}`;
-    }).join('\n')
+    run: ({ files }, ctx) => {
+      if (!Array.isArray(files)) throw new Error('files must be an array of { path, content } objects');
+      const metaFiles = [];
+      const snapEntries = [];
+      let snapReason = '';
+      const linesOut = files.map(f => {
+        if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') {
+          throw new Error('Each entry in files must have string path and content');
+        }
+        const abs = resolveInProject(f.path);
+        assertNotGitInternal(abs);
+        const existed = fs.existsSync(abs);
+        let prevBuf = null;
+        if (existed && !snapReason) {
+          try {
+            const st = fs.statSync(abs);
+            if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) prevBuf = fs.readFileSync(abs);
+            else snapReason = `Previous file ${relOf(abs)} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+          } catch (e) {
+            snapReason = `Could not snapshot ${relOf(abs)}: ${e.message}`;
+          }
+        }
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        const newBuf = Buffer.from(f.content, 'utf8');
+        fs.writeFileSync(abs, newBuf);
+        const rel = relOf(abs);
+        if (!snapReason) {
+          snapEntries.push({ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) });
+        }
+        const bytes = newBuf.length;
+        const lines = f.content.length === 0 ? 0 : f.content.split('\n').length;
+        metaFiles.push({ path: rel, bytes, lines, created: !existed });
+        return `${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`;
+      });
+      if (ctx?.recordSnapshot) {
+        ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
+      }
+      return { text: linesOut.join('\n'), meta: { files: metaFiles } };
+    }
   },
   {
     name: 'edit_file',
-    description: 'Replace an exact text snippet in a file. Fails if old_text is not found or not unique.',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' } }, required: ['path', 'old_text', 'new_text'] },
+    category: 'File Write',
+    description: 'Edit a file using either search/replace (old_text + new_text with exact/CRLF/trailing-ws matching) OR line-range mode (start_line[/end_line] or insert_after_line + new_text, with optional expected_start/expected_end safety guards). Pass edits: [...] for atomic multi-edits (pure line-range batches apply bottom-up automatically; mixed batches apply sequentially). Passing new_text: "" in line-range mode cleanly deletes those lines.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        old_text: { type: 'string' },
+        new_text: { type: 'string' },
+        replace_all: { type: 'boolean' },
+        start_line: { type: 'number' },
+        end_line: { type: 'number' },
+        insert_after_line: { type: 'number' },
+        expected_start: { type: 'string' },
+        expected_end: { type: 'string' },
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              old_text: { type: 'string' },
+              new_text: { type: 'string' },
+              replace_all: { type: 'boolean' },
+              start_line: { type: 'number' },
+              end_line: { type: 'number' },
+              insert_after_line: { type: 'number' },
+              expected_start: { type: 'string' },
+              expected_end: { type: 'string' }
+            },
+            required: ['new_text']
+          }
+        }
+      },
+      required: ['path']
+    },
     write: true,
-    run: ({ path: p, old_text, new_text }) => {
+    run: ({ path: p, old_text, new_text, replace_all, start_line, end_line, insert_after_line, expected_start, expected_end, edits }, ctx) => {
+      let list;
+      if (edits !== undefined) {
+        if (!Array.isArray(edits) || edits.length === 0) throw new Error('edits must be a non-empty array of edit objects');
+        if (edits.length > 50) throw new Error('Too many edits in one call (limit 50)');
+        list = edits;
+      } else {
+        list = [{ old_text, new_text, replace_all, start_line, end_line, insert_after_line, expected_start, expected_end }];
+      }
       const abs = resolveInProject(p);
+      assertNotSensitive(abs);
       assertNotGitInternal(abs);
-      const text = readTextFile(abs);
-      const first = text.indexOf(old_text);
-      if (first < 0) throw new Error('old_text not found');
-      if (text.indexOf(old_text, first + 1) >= 0) throw new Error('old_text is not unique');
-      fs.writeFileSync(abs, text.slice(0, first) + new_text + text.slice(first + old_text.length), 'utf8');
-      return `Edited ${relOf(abs)}`;
+      const rel = relOf(abs);
+      let origText;
+      try {
+        origText = readTextFile(abs);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          throw new Error(`File "${rel}" does not exist yet. Use write_file to create it.${suggestNearbyFiles(abs)}`);
+        }
+        throw err;
+      }
+
+      const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
+      const allLineMode = list.length > 0 && list.every(isLineItem);
+      let text = origText;
+      const applied = [];
+
+      if (allLineMode) {
+        const hadCrlf = /\r\n/.test(origText);
+        const origLines = origText.replace(/\r\n/g, '\n').split('\n');
+        // Validate every item against original line numbers first
+        const parsed = list.map((item, idx) => ({
+          idx,
+          spec: parseLineRangeItem(origLines, item, list.length > 1 ? `Edit #${idx + 1}: ` : '', rel)
+        }));
+        // Check for overlapping ranges before applying anything
+        for (let i = 0; i < parsed.length; i++) {
+          for (let j = i + 1; j < parsed.length; j++) {
+            const a = parsed[i].spec;
+            const b = parsed[j].spec;
+            let overlap = false;
+            if (a.mode === 'line-range' && b.mode === 'line-range') {
+              overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
+            } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
+              overlap = a.afterLine === b.afterLine;
+            } else {
+              const ins = a.mode === 'insert-after' ? a : b;
+              const rng = a.mode === 'line-range' ? a : b;
+              // Inserting strictly inside a replaced range is ambiguous
+              overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
+            }
+            if (overlap) {
+              throw new Error(`Overlapping line edits detected between Edit #${parsed[i].idx + 1} and Edit #${parsed[j].idx + 1} in ${rel}. Combine them or use non-overlapping ranges.`);
+            }
+          }
+        }
+        // Apply bottom-up so earlier edits never shift line numbers of later edits
+        const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
+        let curLines = origLines;
+        const infoByIdx = new Array(list.length);
+        for (const entry of ordered) {
+          const res = applyParsedLineEdit(curLines, entry.spec);
+          curLines = res.lines;
+          infoByIdx[entry.idx] = res.info;
+        }
+        for (const info of infoByIdx) applied.push(info);
+        text = curLines.join('\n');
+        if (hadCrlf) text = text.replace(/\n/g, '\r\n');
+      } else {
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          const prefix = list.length > 1 ? `Edit #${i + 1}: ` : '';
+          if (item && item.old_text !== undefined) {
+            const o = item.old_text;
+            const n = item.new_text;
+            const repAll = !!(item.replace_all ?? replace_all);
+            if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
+            if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
+            const res = applySingleEdit(text, o, n, repAll, prefix, rel);
+            text = res.text;
+            applied.push(res.info);
+          } else {
+            const res = applyLineRangeEdit(text, item || {}, prefix, rel);
+            text = res.text;
+            applied.push(res.info);
+          }
+        }
+      }
+
+      const newBuf = Buffer.from(text, 'utf8');
+      fs.writeFileSync(abs, newBuf);
+      if (ctx?.recordSnapshot) {
+        const prevBuf = Buffer.from(origText, 'utf8');
+        if (prevBuf.length <= MAX_SINGLE_SNAPSHOT_BYTES) {
+          ctx.recordSnapshot([{ kind: 'file', abs, rel, existed: true, prevBuf, postHash: sha256Buf(newBuf) }]);
+        } else {
+          ctx.recordSnapshot([], `File exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`);
+        }
+      }
+      let msg;
+      if (applied.length > 1) {
+        msg = `Edited ${rel} (${applied.length} edits applied)`;
+      } else {
+        const e = applied[0];
+        if (e.mode === 'insert-after') {
+          msg = `Edited ${rel} (inserted ${e.newLines} line${e.newLines === 1 ? '' : 's'} after line ${e.afterLine})`;
+        } else if (e.occurrences > 1) {
+          msg = `Edited ${rel} (${e.occurrences} occurrences replaced)`;
+        } else if (e.newLines === 0) {
+          msg = `Edited ${rel} (deleted lines ${e.startLine}–${e.endLine})`;
+        } else {
+          msg = `Edited ${rel} (lines ${e.startLine}–${e.endLine} replaced with ${e.newLines} line${e.newLines === 1 ? '' : 's'})`;
+        }
+      }
+      return { text: msg, meta: { path: rel, edits: applied } };
     }
   },
   {
     name: 'list_directory',
-    description: 'List files and folders in a project directory.',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
-    run: ({ path: p }) => {
+    category: 'File Read',
+    description: 'List files and folders in a project directory in compact format (dirs/, files with short sizes). Optionally pass depth (1-4, default 1) for a recursive tree view (skips node_modules/.git/dist/etc.).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        depth: { type: 'number' }
+      }
+    },
+    run: ({ path: p, depth }) => {
       const abs = resolveInProject(p || '.');
-      const entries = fs.readdirSync(abs, { withFileTypes: true });
-      const lines = entries.map(e => {
-        const full = path.join(abs, e.name);
-        if (e.isDirectory()) return `[DIR]  ${e.name}/`;
-        let size = 0; try { size = fs.statSync(full).size; } catch {}
-        return `[FILE] ${e.name} (${size} bytes)`;
-      });
-      return `Directory: ${relOf(abs)}\n\n${lines.join('\n') || '(empty)'}`;
+      const d = Math.max(1, Math.min(Math.floor(Number(depth) || 1), 4));
+      const rel = relOf(abs);
+      if (d === 1) {
+        const entries = fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => {
+          const ad = a.isDirectory() ? 0 : 1;
+          const bd = b.isDirectory() ? 0 : 1;
+          return ad - bd || a.name.localeCompare(b.name);
+        });
+        const lines = entries.map(e => {
+          const full = path.join(abs, e.name);
+          if (e.isDirectory()) return `${e.name}/`;
+          let size = 0; try { size = fs.statSync(full).size; } catch {}
+          return `${e.name} (${formatBytesShort(size)})`;
+        });
+        return {
+          text: `Directory: ${rel}\n\n${lines.join('\n') || '(empty)'}`,
+          meta: { path: rel, depth: 1, count: entries.length }
+        };
+      }
+      const lines = listDirectoryTree(abs, d);
+      return {
+        text: `Directory: ${rel} (depth ${d})\n\n${lines.join('\n') || '(empty)'}`,
+        meta: { path: rel, depth: d, count: lines.length }
+      };
     }
   },
   {
     name: 'search_files',
-    description: 'Search file contents for a text query across the project (skips node_modules/.git and binary files).',
-    inputSchema: { type: 'object', properties: { query: { type: 'string' }, path: { type: 'string' } }, required: ['query'] },
-    run: ({ query, path: p }) => {
-      const base = resolveInProject(p || '.');
-      const files = fs.statSync(base).isDirectory() ? walkFiles(base) : [base];
-      const hits = [];
-      for (const f of files) {
-        try { if (fs.statSync(f).size > 2 * 1024 * 1024) continue; } catch { continue; }
-        let text; try { text = readTextFile(f); } catch { continue; }
-        text.split('\n').forEach((line, i) => {
-          if (line.includes(query) && hits.length < 200) hits.push(`${relOf(f)}:${i + 1}: ${line.trim().slice(0, 200)}`);
-        });
+    category: 'File Read',
+    description: 'Search file contents across the project (respects .gitignore, skips build/lock/minified/binary files and protected secrets). Results are grouped by file and capped at 200 matches / 25 KB. Supports literal or regex search, case_insensitive, file_pattern, context_lines (0-5), and files_only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        path: { type: 'string' },
+        case_insensitive: { type: 'boolean' },
+        regex: { type: 'boolean' },
+        file_pattern: { type: 'string' },
+        context_lines: { type: 'number' },
+        files_only: { type: 'boolean' }
+      },
+      required: ['query']
+    },
+    run: async ({ query, path: p, case_insensitive, regex, file_pattern, context_lines, files_only }) => {
+      if (typeof query !== 'string' || !query.length) throw new Error('query must be a non-empty string');
+      let searchRe = null;
+      if (regex) {
+        if (query.length > 200) throw new Error('Regex query too long (limit 200 chars)');
+        try { searchRe = new RegExp(query, case_insensitive ? 'i' : ''); }
+        catch (e) { throw new Error(`Invalid regex: ${e.message}`); }
       }
-      return hits.length ? hits.join('\n') : 'No matches.';
+      const needle = case_insensitive ? query.toLowerCase() : query;
+      const ctx = Math.max(0, Math.min(Math.floor(Number(context_lines) || 0), 5));
+      let fileRe = null;
+      let fileNeedle = '';
+      if (file_pattern) {
+        const fp = String(file_pattern);
+        if (/[*?]/.test(fp)) fileRe = globToRegExp(fp);
+        else fileNeedle = fp.toLowerCase();
+      }
+      const base = resolveInProject(p || '.');
+      const isDir = (await fs.promises.stat(base)).isDirectory();
+      const { files, truncated } = isDir ? await walkFiles(base) : { files: [base], truncated: false };
+      const blocks = [];
+      let totalChars = 0;
+      let matchCount = 0;
+      let skippedSecrets = 0;
+      let charCapped = false;
+      const MAX_MATCHES = 200;
+      const MAX_SEARCH_OUTPUT_CHARS = 25000;
+      for (const f of files) {
+        if (matchCount >= MAX_MATCHES || charCapped) break;
+        const rel = relOf(f);
+        if (PROTECT_SECRETS && isSensitivePath(f)) {
+          skippedSecrets++;
+          continue;
+        }
+        if (isDir && isNoisySearchFile(rel)) continue;
+        if (fileRe || fileNeedle) {
+          const name = path.basename(f);
+          const ok = fileRe ? (fileRe.test(rel) || fileRe.test(name)) : rel.toLowerCase().includes(fileNeedle);
+          if (!ok) continue;
+        }
+        let text;
+        try { text = await readTextFileAsync(f, 2 * 1024 * 1024); } catch { continue; }
+        const quickHit = searchRe
+          ? searchRe.test(text)
+          : (case_insensitive ? text.toLowerCase().includes(needle) : text.includes(needle));
+        if (!quickHit) continue;
+        const lines = text.replace(/\r\n/g, '\n').split('\n');
+        const matchedIdx = [];
+        for (let i = 0; i < lines.length && matchCount < MAX_MATCHES; i++) {
+          const lineHit = searchRe
+            ? searchRe.test(lines[i])
+            : (case_insensitive ? lines[i].toLowerCase().includes(needle) : lines[i].includes(needle));
+          if (lineHit) {
+            matchedIdx.push(i);
+            matchCount++;
+          }
+        }
+        if (!matchedIdx.length) continue;
+        if (files_only) {
+          const entry = `${rel} (${matchedIdx.length} match${matchedIdx.length === 1 ? '' : 'es'})`;
+          if (blocks.length > 0 && totalChars + entry.length + 1 > MAX_SEARCH_OUTPUT_CHARS) { charCapped = true; break; }
+          blocks.push(entry);
+          totalChars += entry.length + 1;
+          continue;
+        }
+        const fileLinesOut = [`=== ${rel} ===`];
+        if (ctx === 0) {
+          for (const i of matchedIdx) {
+            fileLinesOut.push(`${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+          }
+        } else {
+          const matchSet = new Set(matchedIdx);
+          const ranges = [];
+          for (const i of matchedIdx) {
+            const s = Math.max(0, i - ctx);
+            const e = Math.min(lines.length - 1, i + ctx);
+            if (ranges.length && s <= ranges[ranges.length - 1][1] + 1) {
+              ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], e);
+            } else {
+              ranges.push([s, e]);
+            }
+          }
+          for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
+            const [s, e] = ranges[rIdx];
+            if (rIdx > 0) fileLinesOut.push('--');
+            for (let i = s; i <= e; i++) {
+              const sep = matchSet.has(i) ? ':' : '-';
+              fileLinesOut.push(`${i + 1}${sep} ${lines[i].trimEnd().slice(0, 200)}`);
+            }
+          }
+        }
+        const block = fileLinesOut.join('\n');
+        if (blocks.length > 0 && totalChars + block.length + 2 > MAX_SEARCH_OUTPUT_CHARS) {
+          charCapped = true;
+          break;
+        }
+        blocks.push(block);
+        totalChars += block.length + 2;
+      }
+      const notes = [];
+      if (matchCount >= MAX_MATCHES) notes.push(`results capped at ${MAX_MATCHES} matches`);
+      if (charCapped) notes.push(`output capped at ${MAX_SEARCH_OUTPUT_CHARS.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
+      if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
+      if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
+      const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
+      const sep = files_only ? '\n' : '\n\n';
+      return {
+        text: (blocks.length ? blocks.join(sep) : 'No matches.') + note,
+        meta: { query, path: relOf(base), matchCount, filesOnly: !!files_only }
+      };
     }
   },
   {
     name: 'get_file_info',
+    category: 'File Read',
     description: 'Get size, type and timestamps for a file or folder.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     run: ({ path: p }) => {
       const abs = resolveInProject(p);
-      const st = fs.statSync(abs);
-      return JSON.stringify({ path: relOf(abs), type: st.isDirectory() ? 'directory' : 'file', size: st.size, modified: st.mtime.toISOString(), created: st.birthtime.toISOString() }, null, 2);
+      let st;
+      try {
+        st = fs.statSync(abs);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${suggestNearbyFiles(abs)}`);
+        throw err;
+      }
+      const rel = relOf(abs);
+      return {
+        text: JSON.stringify({ path: rel, type: st.isDirectory() ? 'directory' : 'file', size: st.size, modified: st.mtime.toISOString(), created: st.birthtime.toISOString() }, null, 2),
+        meta: { path: rel, type: st.isDirectory() ? 'directory' : 'file', size: st.size }
+      };
+    }
+  },
+  {
+    name: 'delete_file',
+    category: 'File Write',
+    description: 'Delete a single file in the project folder. Fails if the path is a folder or does not exist.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    write: true,
+    run: ({ path: p }, ctx) => {
+      const abs = resolveInProject(p);
+      assertNotGitInternal(abs);
+      let st;
+      try { st = fs.statSync(abs); } catch { throw new Error(`Not found: ${p}.${suggestNearbyFiles(abs)}`); }
+      if (st.isDirectory()) throw new Error('delete_file only deletes files, not folders');
+      if (realpathOrAncestor(abs) === realpathOrAncestor(projectRoot)) throw new Error('Cannot delete the project folder itself');
+      let prevBuf = null;
+      let snapReason = '';
+      if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
+        try { prevBuf = fs.readFileSync(abs); } catch (e) { snapReason = `Could not snapshot deleted file: ${e.message}`; }
+      } else {
+        snapReason = `Deleted file exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+      }
+      fs.unlinkSync(abs);
+      const rel = relOf(abs);
+      if (ctx?.recordSnapshot) {
+        ctx.recordSnapshot(
+          snapReason ? [] : [{ kind: 'file', abs, rel, existed: true, prevBuf, postHash: null }],
+          snapReason
+        );
+      }
+      return { text: `Deleted ${rel}`, meta: { path: rel } };
+    }
+  },
+  {
+    name: 'move_file',
+    category: 'File Write',
+    description: 'Move or rename a file in the project folder (from -> to). Missing parent folders of the destination are created.',
+    inputSchema: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] },
+    write: true,
+    run: ({ from, to }, ctx) => {
+      if (!from || !to) throw new Error('Both from and to paths are required');
+      const src = resolveInProject(from);
+      const dst = resolveInProject(to);
+      assertNotGitInternal(src);
+      assertNotGitInternal(dst);
+      if (realpathOrAncestor(src) === realpathOrAncestor(projectRoot)) throw new Error('Cannot move the project folder itself');
+      if (!fs.existsSync(src)) throw new Error(`Not found: ${from}.${suggestNearbyFiles(src)}`);
+      const srcStat = fs.statSync(src);
+      if (DISABLE_SHELL && srcStat.isDirectory() && fs.existsSync(path.join(src, '.git'))) {
+        throw new Error('Moving a directory containing .git is blocked while the shell is disabled');
+      }
+      const dstExisted = fs.existsSync(dst);
+      let dstPrevBuf = null;
+      let postHash = null;
+      let snapReason = '';
+      if (dstExisted) {
+        try {
+          const dstStat = fs.statSync(dst);
+          if (dstStat.isFile() && dstStat.size <= MAX_SINGLE_SNAPSHOT_BYTES) dstPrevBuf = fs.readFileSync(dst);
+          else snapReason = `Overwritten destination exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} or is a directory`;
+        } catch (e) {
+          snapReason = `Could not snapshot destination: ${e.message}`;
+        }
+      }
+      if (!snapReason && srcStat.isFile() && srcStat.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
+        try { postHash = sha256Buf(fs.readFileSync(src)); } catch {}
+      }
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.renameSync(src, dst);
+      const srcRel = relOf(src);
+      const dstRel = relOf(dst);
+      if (ctx?.recordSnapshot) {
+        ctx.recordSnapshot(
+          snapReason ? [] : [{ kind: 'move', srcAbs: src, srcRel, dstAbs: dst, dstRel, dstExisted, dstPrevBuf, postHash }],
+          snapReason
+        );
+      }
+      return { text: `Moved ${srcRel} -> ${dstRel}`, meta: { from: srcRel, to: dstRel } };
+    }
+  },
+  {
+    name: 'create_directory',
+    category: 'File Write',
+    description: 'Create a directory (and any missing parents) inside the project folder.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    write: true,
+    run: ({ path: p }) => {
+      const abs = resolveInProject(p);
+      assertNotGitInternal(abs);
+      fs.mkdirSync(abs, { recursive: true });
+      const rel = relOf(abs);
+      return { text: `Created directory ${rel}`, meta: { path: rel } };
+    }
+  },
+  {
+    name: 'find_files',
+    category: 'File Read',
+    description: 'Find files by name or path (unlike search_files, which searches contents). Supports * and ? wildcards, case-insensitive.',
+    inputSchema: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' }, limit: { type: 'number' } }, required: ['pattern'] },
+    run: async ({ pattern, path: p, limit }) => {
+      if (!pattern) throw new Error('pattern is required');
+      const base = resolveInProject(p || '.');
+      const isDir = (await fs.promises.stat(base)).isDirectory();
+      const { files, truncated } = isDir ? await walkFiles(base) : { files: [base], truncated: false };
+      const cap = Math.max(1, Math.min(Number(limit) || 200, 500));
+      const wildcard = /[*?]/.test(String(pattern));
+      const re = wildcard ? globToRegExp(pattern) : null;
+      const needle = String(pattern).toLowerCase();
+      const hits = [];
+      for (const f of files) {
+        const rel = relOf(f);
+        const name = path.basename(f);
+        const matched = re ? re.test(rel) || re.test(name) : rel.toLowerCase().includes(needle);
+        if (matched) hits.push(rel);
+        if (hits.length >= cap) break;
+      }
+      const note = truncated ? `\n\n[note: scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete]` : '';
+      return {
+        text: (hits.length ? `${hits.length} match(es):\n` + hits.join('\n') : 'No matches.') + note,
+        meta: { pattern, path: relOf(base), matchCount: hits.length }
+      };
     }
   },
   {
     name: 'execute_command',
-    description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and output. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
+    category: 'Shell',
+    description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and ANSI-stripped output (head+tail sliced if very long). Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
     inputSchema: { type: 'object', properties: { command: { type: 'string' }, timeout_ms: { type: 'number' } }, required: ['command'] },
     shell: true,
     run: async ({ command, timeout_ms }) => {
       const r = await runCommand(command, Math.min(Number(timeout_ms) || 120000, 600000));
-      return `Exit code: ${r.exitCode}\n\n${r.output || '(no output)'}`;
+      const clean = sliceHeadTail(r.output, 3000, 12000);
+      return {
+        text: `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`,
+        meta: { command, exitCode: r.exitCode }
+      };
     }
   },
   {
     name: 'start_job',
+    category: 'Shell',
     description: 'Start a long-running background command (dev server, watcher). Returns a job id.',
     inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
     shell: true,
     run: ({ command }) => {
       const job = startJob(command);
-      return `Started ${job.id} (pid ${job.pid}): ${command}`;
+      return { text: `Started ${job.id} (pid ${job.pid}): ${command}`, meta: { id: job.id, pid: job.pid, command } };
     }
   },
   {
     name: 'job_status',
-    description: 'Check a background job status and recent output.',
+    category: 'Shell',
+    description: 'Check a background job status and recent output (ANSI-stripped).',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
     run: ({ id }) => {
       const job = jobs.get(id);
       if (!job) throw new Error(`Unknown job: ${id}`);
-      return `${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${job.log.slice(-4000) || '(no output yet)'}`;
+      const cleanLog = stripAnsi(job.log).slice(-6000);
+      return {
+        text: `${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${cleanLog || '(no output yet)'}`,
+        meta: { id: job.id, status: job.status, exitCode: job.exitCode }
+      };
     }
   },
   {
     name: 'stop_job',
+    category: 'Shell',
     description: 'Stop a background job.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
     run: ({ id }) => {
       const job = jobs.get(id);
       if (!job) throw new Error(`Unknown job: ${id}`);
-      killJob(job);
       job.status = 'stopped';
-      return `Stopped ${id}`;
+      killJob(job);
+      pruneFinishedJobs();
+      return { text: `Stopped ${id}`, meta: { id } };
     }
   },
   {
     name: 'list_jobs',
+    category: 'Shell',
     description: 'List background jobs.',
     inputSchema: { type: 'object', properties: {} },
-    run: () => jobs.size
-      ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${j.command}`).join('\n')
-      : 'No jobs.'
+    run: () => ({
+      text: jobs.size ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${j.command}`).join('\n') : 'No jobs.',
+      meta: { count: jobs.size }
+    })
   },
   {
     name: 'git_status',
+    category: 'Git',
     description: 'Run git status in the project folder.',
     inputSchema: { type: 'object', properties: {} },
     run: async () => (await runGit(['status', '--short', '--branch'])).output || '(clean)'
   },
   {
     name: 'git_diff',
-    description: 'Run git diff in the project folder (optionally for one path).',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
-    run: async ({ path: p }) => {
-      const args = ['diff', '--no-ext-diff', '--no-textconv'];
-      if (p) {
-        if (String(p).includes('\0')) throw new Error('Invalid path');
-        const abs = resolveInProject(p);
-        const rel = path.relative(realpathOrAncestor(projectRoot), abs).split(path.sep).join('/');
-        if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.startsWith(':')) throw new Error(`Path escapes project folder: ${p}`);
-        args.push('--', rel);
+    category: 'Git',
+    description: 'Run git diff in the project folder (optionally for one path). Automatically excludes lockfiles/minified files unless a specific path is passed, and caps output at 25 KB. Supports staged:true (--cached) and stat_only:true (--stat).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        staged: { type: 'boolean' },
+        stat_only: { type: 'boolean' }
       }
-      return (await runGit(args)).output || '(no diff)';
+    },
+    run: async ({ path: p, staged, stat_only }) => {
+      const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
+      if (staged) gargs.push('--cached');
+      if (stat_only) gargs.push('--stat');
+      const rel = p ? resolveGitPath(p) : '';
+      if (rel) gargs.push('--', rel);
+      else gargs.push('--', '.', ...LOCKFILE_EXCLUDES);
+      let out = (await runGit(gargs)).output || '(no diff)';
+      if (out.length > 25000) {
+        out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass path or stat_only:true to narrow down]';
+      }
+      return {
+        text: out,
+        meta: { path: rel || '', staged: !!staged, stat_only: !!stat_only }
+      };
+    }
+  },
+  {
+    name: 'git_log',
+    category: 'Git',
+    description: 'Show recent git commits (oneline with branch decoration). Optionally limit to one path.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'number' }, path: { type: 'string' } } },
+    run: async ({ limit, path: p }) => {
+      const n = Math.max(1, Math.min(Number(limit) || 20, 100));
+      const gargs = ['log', '--oneline', '--decorate', '-n', String(n)];
+      const rel = p ? resolveGitPath(p) : '';
+      if (rel) gargs.push('--', rel);
+      return {
+        text: (await runGit(gargs)).output || '(no commits yet)',
+        meta: { limit: n, path: rel || '' }
+      };
+    }
+  },
+  {
+    name: 'git_show',
+    category: 'Git',
+    description: 'Show a git commit (message and diffstat by default). Pass patch:true for the full patch (capped at 25 KB).',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' }, patch: { type: 'boolean' } } },
+    run: async ({ ref, patch }) => {
+      const rev = String(ref || 'HEAD').trim();
+      // argv array means no shell, but a leading '-' could still be parsed as a
+      // git option — reject it explicitly.
+      if (!rev || rev.startsWith('-') || rev.includes('\0') || /[\r\n]/.test(rev)) throw new Error('Invalid git ref');
+      const gargs = ['show', '--no-ext-diff', '--no-textconv', '--format=fuller', '--stat'];
+      if (patch) gargs.push('-p');
+      gargs.push(rev);
+      let out = (await runGit(gargs)).output || '(no output)';
+      if (out.length > 25000) {
+        out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass patch:false to see diffstat only]';
+      }
+      return {
+        text: out,
+        meta: { ref: rev, patch: !!patch }
+      };
+    }
+  },
+  {
+    name: 'git_branches',
+    category: 'Git',
+    description: 'List local and remote git branches.',
+    inputSchema: { type: 'object', properties: {} },
+    run: async () => (await runGit(['branch', '-a', '--no-color'])).output || '(no branches)'
+  },
+  {
+    name: 'project_summary',
+    category: 'File Read',
+    description: 'Get a one-shot overview of the project: file count, detected manifests/scripts, 2-level directory tree, common file types, and git status. Useful for orienting in a new project with a single call.',
+    inputSchema: { type: 'object', properties: {} },
+    run: async () => {
+      const { files, truncated } = await walkFiles(projectRoot);
+      const extCounts = {};
+      for (const f of files) {
+        const ext = path.extname(f).toLowerCase() || '(none)';
+        extCounts[ext] = (extCounts[ext] || 0) + 1;
+      }
+      const exts = Object.entries(extCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)
+        .map(([e, n]) => `${e}: ${n}`).join(', ') || '(none)';
+      const treeLines = listDirectoryTree(projectRoot, 2, 80);
+      const manifests = detectProjectManifests(projectRoot);
+      const git = await runGit(['status', '--short', '--branch']);
+      const sections = [
+        `Project: ${projectRoot}`,
+        `Files (recursive; respects .gitignore & skips build/vendor dirs): ${files.length}${truncated ? ' (capped)' : ''}`,
+        `Common file types: ${exts}`
+      ];
+      if (manifests.length) sections.push(`Detected stack / manifests:\n${manifests.map(m => '- ' + m).join('\n')}`);
+      sections.push(`Git:\n${git.output.split('\n').slice(0, 20).join('\n') || '(not a git repo / clean)'}`);
+      sections.push(`Tree (depth 2, max 80 entries):\n${treeLines.join('\n') || '(empty)'}`);
+      return {
+        text: sections.join('\n\n'),
+        meta: { fileCount: files.length, truncated }
+      };
     }
   },
   {
     name: 'fetch_url',
-    description: 'Fetch an https URL (documentation, API reference) and return its text.',
-    inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
-    run: ({ url }) => fetchUrl(url)
+    category: 'Web',
+    description: 'Fetch an https URL (documentation, API reference) and return readable text (HTML boilerplate stripped automatically unless raw:true). Default max_chars is 25,000 (up to 100,000).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string' },
+        max_chars: { type: 'number' },
+        raw: { type: 'boolean' }
+      },
+      required: ['url']
+    },
+    run: async ({ url, max_chars, raw }) => {
+      const cap = Math.max(500, Math.min(Math.floor(Number(max_chars) || 25000), 100000));
+      const res = await fetchUrl(url, 0, 500000);
+      const isHtml = /text\/html|application\/xhtml/i.test(res.contentType || '');
+      let text = (!raw && isHtml) ? htmlToReadableText(res.body) : res.body;
+      const totalChars = text.length;
+      let note = '';
+      if (totalChars > cap) {
+        text = text.slice(0, cap);
+        note = `\n\n[output truncated at ${cap.toLocaleString('en-US')} of ${totalChars.toLocaleString('en-US')} chars — pass max_chars up to 100000${isHtml && !raw ? ' or raw:true' : ''} if needed]`;
+      }
+      const header = `URL: ${res.finalUrl} (HTTP ${res.statusCode}, ${res.contentType || 'unknown'}${isHtml && !raw ? ', extracted text' : ''})`;
+      return {
+        text: `${header}\n\n${text}${note}`,
+        meta: { url: res.finalUrl, statusCode: res.statusCode, contentType: res.contentType }
+      };
+    }
+  },
+  {
+    name: 'run_preset',
+    category: 'Shell',
+    description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and head+tail sliced).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        timeout_ms: { type: 'number' }
+      },
+      required: ['name']
+    },
+    preset: true,
+    run: async ({ name, timeout_ms }) => {
+      const r = await runPreset(String(name || ''), Math.min(Number(timeout_ms) || 120000, 600000));
+      const clean = sliceHeadTail(r.output, 3000, 12000);
+      return {
+        text: `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`,
+        meta: { name, exitCode: r.exitCode }
+      };
+    }
   },
   {
     name: 'get_current_project',
+    category: 'File Read',
     description: 'Return the current project folder.',
     inputSchema: { type: 'object', properties: {} },
-    run: () => projectRoot
+    run: () => ({ text: projectRoot, meta: { project: projectRoot } })
   },
   {
     name: 'set_project',
+    category: 'File Write',
     description: 'Switch the project folder all tools operate on.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-    run: ({ path: p }) => { setProject(p); return `Project folder: ${projectRoot}`; }
+    run: ({ path: p }) => { setProject(p); return { text: `Project folder: ${projectRoot}`, meta: { project: projectRoot } }; }
   }
 ];
+
+const FRIENDLY_TOOL_NAMES = {
+  read_file: 'Read Single File',
+  read_files: 'Read Multiple Files',
+  file_outline: 'File Outline',
+  write_file: 'Write Single File',
+  write_files: 'Write Multiple Files',
+  edit_file: 'Edit File',
+  list_directory: 'List Directory',
+  search_files: 'Search Files',
+  get_file_info: 'Get File Info',
+  delete_file: 'Delete File',
+  move_file: 'Move / Rename File',
+  create_directory: 'Create Directory',
+  find_files: 'Find Files by Name',
+  execute_command: 'Execute Command',
+  start_job: 'Start Background Job',
+  job_status: 'Check Job Status',
+  stop_job: 'Stop Background Job',
+  list_jobs: 'List Background Jobs',
+  git_status: 'Git Status',
+  git_diff: 'Git Diff',
+  git_log: 'Git Commit Log',
+  git_show: 'Show Git Commit',
+  git_branches: 'List Git Branches',
+  fetch_url: 'Fetch URL',
+  run_preset: 'Run Allowlisted Preset',
+  get_current_project: 'Get Current Project',
+  set_project: 'Set Project',
+  project_summary: 'Project Summary'
+};
 
 function setProject(p) {
   const abs = path.resolve(String(p));
@@ -602,13 +3199,29 @@ function setProject(p) {
   saveRecents();
 }
 
-const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project']);
+const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'file_outline', 'list_directory', 'search_files', 'get_file_info', 'find_files', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'git_log', 'git_show', 'git_branches', 'project_summary', 'fetch_url', 'get_current_project']);
+const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell'];
+function broadcastToolsListChanged() {
+  const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
+  for (const res of sseSessions.values()) {
+    try { res.write(payload); } catch {}
+  }
+}
 function toolList() {
   // The AI must not move its own jail: set_project is hidden while the folder
   // jail is on (the human switches projects in the dashboard instead).
-  return TOOLS.filter(t => SKIP_JAIL || t.name !== 'set_project').map(t => ({
+  // run_preset is hidden unless presets are configured in ~/.easy-mcp/config.json.
+  const presetNames = Object.keys(loadPresets());
+  return TOOLS.filter(t => {
+    if (!SKIP_JAIL && t.name === 'set_project') return false;
+    if (t.name === 'run_preset' && presetNames.length === 0) return false;
+    if (disabledTools.has(t.name)) return false;
+    return true;
+  }).map(t => ({
     name: t.name,
-    description: t.description,
+    description: t.name === 'run_preset'
+      ? `${t.description} Available presets: ${presetNames.join(', ')}.`
+      : t.description,
     inputSchema: t.inputSchema,
     annotations: READ_ONLY_TOOLS.has(t.name)
       ? { readOnlyHint: true, destructiveHint: false, openWorldHint: t.name === 'fetch_url' }
@@ -616,20 +3229,45 @@ function toolList() {
   }));
 }
 
-async function callTool(name, toolArgs) {
-  const tool = TOOLS.find(t => t.name === name);
-  if (!tool) throw new Error(`Unknown tool: ${name}`);
-  if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
-  if (READ_ONLY && tool.write) throw new Error('Server is read-only');
-  if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+async function callTool(name, toolArgs, sessionId, source, userAgent) {
   const t0 = Date.now();
+  const id = ++callSeq;
+  const ts = new Date().toISOString();
+  let argsPreview = '';
+  try { argsPreview = JSON.stringify(toolArgs ?? {}).slice(0, 400); } catch { argsPreview = String(toolArgs).slice(0, 400); }
+  inFlightCalls.set(id, {
+    id,
+    ts,
+    startedAt: t0,
+    tool: String(name || '(unknown)'),
+    summary: formatCallSummary(name, toolArgs, null),
+    args: argsPreview,
+    sessionId: sessionId ? String(sessionId).slice(0, 8) : '',
+    source: source || 'MCP',
+    ua: String(userAgent || '').slice(0, 200)
+  });
   try {
-    const result = await tool.run(toolArgs || {});
-    recordCall(name, true, Date.now() - t0);
-    return String(result);
+    const tool = TOOLS.find(t => t.name === name);
+    if (!tool) throw new Error(`Unknown tool: ${name}`);
+    if (disabledTools.has(name)) throw new Error(`Tool "${name}" is currently disabled in the Easy MCP dashboard`);
+    if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+    if (READ_ONLY && (tool.write || tool.shell || tool.preset)) throw new Error('Server is read-only (file writes and command execution are blocked)');
+    if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+    const ctx = {
+      callId: id,
+      recordSnapshot: (entries, unavailableReason) => recordCallSnapshot(id, name, entries, unavailableReason)
+    };
+    const raw = await tool.run(toolArgs || {}, ctx);
+    const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';
+    const text = isRich ? raw.text : String(raw);
+    const meta = isRich ? (raw.meta || null) : null;
+    recordCall(name, true, Date.now() - t0, { id, ts, args: toolArgs, meta, sessionId, source, userAgent });
+    return text;
   } catch (err) {
-    recordCall(name, false, Date.now() - t0);
+    recordCall(name, false, Date.now() - t0, { id, ts, args: toolArgs, error: err.message, sessionId, source, userAgent });
     throw err;
+  } finally {
+    inFlightCalls.delete(id);
   }
 }
 
@@ -637,7 +3275,7 @@ async function callTool(name, toolArgs) {
 // MCP JSON-RPC
 // ---------------------------------------------------------------------------
 
-async function handleRpc(msg) {
+async function handleRpc(msg, sessionId, source, userAgent) {
   const { id, method, params } = msg || {};
   const reply = (result) => ({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -645,8 +3283,8 @@ async function handleRpc(msg) {
     case 'initialize':
       return reply({
         protocolVersion: params?.protocolVersion || '2025-03-26',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'Easy MCP', version: '2.3.1' }
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: { name: 'Easy MCP', version: VERSION }
       });
     case 'notifications/initialized':
       return null;
@@ -656,7 +3294,7 @@ async function handleRpc(msg) {
       return reply({ tools: toolList() });
     case 'tools/call': {
       try {
-        const text = await callTool(params?.name, params?.arguments);
+        const text = await callTool(params?.name, params?.arguments, sessionId, source, userAgent);
         return reply({ content: [{ type: 'text', text }], isError: false });
       } catch (err) {
         return reply({ content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true });
@@ -668,12 +3306,132 @@ async function handleRpc(msg) {
 }
 
 // ---------------------------------------------------------------------------
-// SSE sessions
+// SSE & Streamable HTTP sessions
 // ---------------------------------------------------------------------------
 
-const sseSessions = new Map(); // sessionId -> res (legacy SSE transport)
+const SESSION_IDLE_MS = 45 * 60 * 1000;      // 45 minutes for active HTTP sessions
+const SESSION_PROBE_IDLE_MS = 2 * 60 * 1000; // 2 minutes for 0-call init probes
+const MAX_MCP_SESSIONS = 50;
+const MAX_SSE_SESSIONS = 50;
+const MAX_RPC_BATCH = 25;
+
+const sseSessions = new Map(); // sessionId -> res (legacy / streamable SSE)
 const sseSessionTokens = new Map(); // sessionId -> per-session token sent in SSE endpoint URLs (never the master TOKEN)
-const mcpSessions = new Map(); // sessionId -> { createdAt } (Streamable HTTP)
+const mcpSessions = new Map(); // sessionId -> { createdAt, lastActivity, calls } (Streamable HTTP)
+const sseSessionMeta = new Map(); // sessionId -> { kind, createdAt, lastActivity, calls }
+const sessionEvents = []; // { ts, kind, action, id }
+function logSessionEvent(kind, action, id) {
+  sessionEvents.unshift({ ts: new Date().toISOString(), kind, action, id: String(id).slice(0, 8) });
+  if (sessionEvents.length > 60) sessionEvents.length = 60;
+}
+function noteSessionActivity(sessionId) {
+  if (!sessionId) return;
+  const m = mcpSessions.get(sessionId) || sseSessionMeta.get(sessionId);
+  if (m) { m.lastActivity = Date.now(); m.calls = (m.calls || 0) + 1; }
+}
+function pruneIdleSessions() {
+  const now = Date.now();
+  for (const [id, m] of mcpSessions) {
+    const idleLimit = (m.calls || 0) > 0 ? SESSION_IDLE_MS : SESSION_PROBE_IDLE_MS;
+    if (now - (m.lastActivity || m.createdAt) > idleLimit) {
+      mcpSessions.delete(id);
+      logSessionEvent('streamable-http', 'expired', id);
+    }
+  }
+  if (mcpSessions.size > MAX_MCP_SESSIONS) {
+    const oldest = [...mcpSessions.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
+    for (const [id] of oldest.slice(0, mcpSessions.size - MAX_MCP_SESSIONS)) {
+      mcpSessions.delete(id);
+      logSessionEvent('streamable-http', 'evicted', id);
+    }
+  }
+}
+function clearTrackedSessions() {
+  const count = mcpSessions.size + sseSessions.size;
+  for (const res of sseSessions.values()) { try { res.end(); } catch {} }
+  sseSessions.clear();
+  sseSessionTokens.clear();
+  mcpSessions.clear();
+  sseSessionMeta.clear();
+  sessionEvents.length = 0;
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard restart
+// ---------------------------------------------------------------------------
+
+// "Quick restart" clears runtime activity without dropping the listener or the
+// tunnel, so the dashboard link and the AI connector link stay valid.
+function softRestart() {
+  for (const [id, job] of jobs) {
+    if (job.status === 'running') killJob(job);
+  }
+  jobs.clear();
+  jobSeq = 0;
+  clearTrackedSessions();
+  recentCalls.length = 0;
+  callSnapshots.clear();
+  transportErrors.length = 0;
+  serverLogs.length = 0;
+  logSeq = 0;
+  totalCalls = 0;
+  totalErrors = 0;
+  callSeq = 0;
+  startedAt = Date.now();
+  console.log('Dashboard: quick restart (sessions, history and jobs cleared)');
+}
+
+// "Full restart" re-reads the code from disk. A helper process waits for this
+// process to release its port, then launches a detached replacement preserving
+// current dashboard state (project folder, toggles, tunnel mode in config.json).
+function scheduleFullRestart() {
+  const launcher = path.join(__dirname, 'easy-mcp.js');
+  const cmd = fs.existsSync(launcher)
+    ? [
+        process.execPath,
+        launcher,
+        projectRoot,
+        '--port', String(PORT),
+        '--no-open',
+        ...(READ_ONLY ? ['--read-only'] : []),
+        ...(!DISABLE_SHELL ? ['--enable-shell'] : []),
+        ...(!PROTECT_SECRETS ? ['--allow-secrets'] : []),
+        ...(SKIP_JAIL ? ['--dangerously-skip-jail'] : []),
+        ...(tunnelMode === 'none' ? ['--no-tunnel'] : [])
+      ]
+    : [process.execPath, __filename, ...process.argv.slice(2)];
+  const restartEnv = { ...process.env };
+  delete restartEnv.EASY_MCP_TUNNEL; // Respect ~/.easy-mcp/config.json (or --no-tunnel flag above)
+  const helper = [
+    "const cp=require('child_process');",
+    "setTimeout(()=>{ try {",
+    "const c=cp.spawn(process.argv[1],process.argv.slice(2),{detached:true,stdio:'ignore',windowsHide:true,env:process.env});",
+    "c.unref(); } catch(e){ console.error('restart spawn failed:',e.message); } }, 1500);"
+  ].join('\n');
+  try {
+    const p = spawn(process.execPath, ['-e', helper, ...cmd], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: restartEnv
+    });
+    p.unref();
+  } catch (err) {
+    console.error('Could not schedule restart:', err.message);
+  }
+  console.log('Dashboard: full restart requested — process will exit');
+  setTimeout(() => {
+    try { stopTunnel(); } catch {}
+    clearPidFile();
+    saveOAuthSync();
+    try {
+      server.close(() => process.exit(0));
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    } catch { process.exit(0); }
+    setTimeout(() => process.exit(0), 500).unref();
+  }, 300);
+}
 
 // ---------------------------------------------------------------------------
 // Native folder picker (server runs on the user's own machine)
@@ -681,59 +3439,204 @@ const mcpSessions = new Map(); // sessionId -> { createdAt } (Streamable HTTP)
 
 let activePicker = null;
 
+const WIN32_MODERN_PICKER_PS = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$initDir = $env:EASY_MCP_PICK_INIT
+$f = New-Object System.Windows.Forms.Form
+$f.TopMost = $true
+$f.StartPosition = 'CenterScreen'
+$f.FormBorderStyle = 'None'
+$f.Width = 1
+$f.Height = 1
+$f.Opacity = 0
+$f.ShowInTaskbar = $true
+$f.Text = 'Select project folder'
+$f.Show()
+$f.Activate()
+try {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class EasyMcpModernFolderPicker {
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+  private class FileOpenDialogRCW {}
+
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IFileDialog {
+    [PreserveSig] uint Show(IntPtr parent);
+    void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+    void SetFileTypeIndex(uint iFileType);
+    void GetFileTypeIndex(out uint piFileType);
+    void Advise(IntPtr pfde, out uint pdwCookie);
+    void Unadvise(uint dwCookie);
+    void SetOptions(uint fos);
+    void GetOptions(out uint pfos);
+    void SetDefaultFolder(IShellItem psi);
+    void SetFolder(IShellItem psi);
+    void GetFolder(out IShellItem ppsi);
+    void GetCurrentSelection(out IShellItem ppsi);
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+    void GetResult(out IShellItem ppsi);
+    void AddPlace(IShellItem psi, int alignment);
+    void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+    void Close(int hr);
+    void SetClientGuid(ref Guid guid);
+    void ClearClientData();
+    void SetFilter(IntPtr pFilter);
+  }
+
+  [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IShellItem {
+    void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+    void GetParent(out IShellItem ppsi);
+    void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+    void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+    void Compare(IShellItem psi, uint hint, out int piOrder);
+  }
+
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+  private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+  public static string Pick(IntPtr owner, string title, string initialDir, out bool cancelled) {
+    cancelled = false;
+    var dlg = (IFileDialog)new FileOpenDialogRCW();
+    try {
+      uint opts;
+      dlg.GetOptions(out opts);
+      dlg.SetOptions(opts | 0x00000020u | 0x00000040u | 0x00000008u | 0x00000800u);
+      dlg.SetTitle(title);
+      if (!string.IsNullOrEmpty(initialDir) && System.IO.Directory.Exists(initialDir)) {
+        Guid iid = typeof(IShellItem).GUID;
+        IShellItem initItem;
+        if (SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref iid, out initItem) == 0 && initItem != null) {
+          try { dlg.SetFolder(initItem); } finally { Marshal.ReleaseComObject(initItem); }
+        }
+      }
+      uint hr = dlg.Show(owner);
+      if (hr == 0x800704C7u) { cancelled = true; return null; }
+      if (hr != 0u) Marshal.ThrowExceptionForHR((int)hr);
+      IShellItem result;
+      dlg.GetResult(out result);
+      try {
+        string path;
+        result.GetDisplayName(0x80058000u, out path);
+        return path;
+      } finally {
+        Marshal.ReleaseComObject(result);
+      }
+    } finally {
+      Marshal.ReleaseComObject(dlg);
+    }
+  }
+}
+'@
+  $cancelled = $false
+  $picked = [EasyMcpModernFolderPicker]::Pick($f.Handle, 'Select project folder', $initDir, [ref]$cancelled)
+  if ($cancelled) { exit 2 }
+  if ($picked) { [Console]::Out.Write($picked); exit 0 }
+  exit 2
+} catch {
+  $d = New-Object System.Windows.Forms.FolderBrowserDialog
+  $d.Description = 'Select project folder'
+  $d.ShowNewFolderButton = $true
+  if ($initDir -and (Test-Path -LiteralPath $initDir)) { $d.SelectedPath = $initDir }
+  try {
+    if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) {
+      [Console]::Out.Write($d.SelectedPath)
+      exit 0
+    } else {
+      exit 2
+    }
+  } finally {
+    $d.Dispose()
+  }
+} finally {
+  $f.Close()
+  $f.Dispose()
+}
+`;
+
 function pickFolderNative({ signal, timeoutMs = 90000 } = {}) {
   if (activePicker) return Promise.resolve({ status: 'busy', path: null });
   return new Promise((resolve) => {
-    let file, sargs;
+    const initDir = (projectRoot && fs.existsSync(projectRoot)) ? projectRoot : os.homedir();
+    const pickerEnv = { ...process.env, EASY_MCP_PICK_INIT: initDir };
+    const candidates = [];
     if (process.platform === 'win32') {
       const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-      file = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      // The dialog needs a shown TopMost owner form: without an owner, Windows
-      // foreground-lock rules open it BEHIND the browser with no taskbar entry,
-      // so the user never sees it. The 1x1 transparent owner forces it on top.
-      sargs = ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-STA', '-Command',
-        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [System.Windows.Forms.Application]::EnableVisualStyles(); $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; $f.FormBorderStyle = 'None'; $f.Width = 1; $f.Height = 1; $f.Opacity = 0; $f.ShowInTaskbar = $true; $f.Text = 'Select project folder'; $f.Show(); $f.Activate(); $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select project folder'; $d.ShowNewFolderButton = $true; try { if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) } else { exit 2 } } finally { $d.Dispose(); $f.Close(); $f.Dispose() }"];
+      const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const encoded = Buffer.from(WIN32_MODERN_PICKER_PS, 'utf16le').toString('base64');
+      candidates.push({
+        file: psExe,
+        args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-STA', '-EncodedCommand', encoded]
+      });
     } else if (process.platform === 'darwin') {
-      file = 'osascript';
-      sargs = ['-e', 'POSIX path of (choose folder with prompt "Select project folder")'];
+      candidates.push({
+        file: 'osascript',
+        args: ['-e', 'set initPath to system attribute "EASY_MCP_PICK_INIT"\ntry\nPOSIX path of (choose folder with prompt "Select project folder" default location (POSIX file initPath))\non error number -128\nerror number -128\non error\nPOSIX path of (choose folder with prompt "Select project folder")\nend try']
+      });
     } else {
-      file = 'zenity';
-      sargs = ['--file-selection', '--directory', '--title=Select project folder'];
+      const initSlash = initDir.endsWith('/') ? initDir : initDir + '/';
+      candidates.push({ file: 'zenity', args: ['--file-selection', '--directory', '--title=Select project folder', `--filename=${initSlash}`] });
+      candidates.push({ file: 'kdialog', args: ['--getexistingdirectory', initDir, '--title', 'Select project folder'] });
     }
-    const child = spawn(file, sargs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    activePicker = child;
-    let settled = false, timedOut = false, aborted = false, out = '', err = '';
+
+    let settled = false, timedOut = false, aborted = false;
+    let currentChild = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
-      if (activePicker === child) activePicker = null;
+      if (activePicker === currentChild) activePicker = null;
       resolve(result);
     };
-    const killChild = () => { try { child.kill(); } catch {} };
+    const killChild = () => { try { currentChild?.kill(); } catch {} };
     const onAbort = () => { aborted = true; killChild(); finish({ status: 'cancelled', path: null }); };
     if (signal) {
       if (signal.aborted) return onAbort();
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    child.stdout.on('data', d => { out += d.toString('utf8'); });
-    child.stderr.on('data', d => { if (err.length < 8192) err += d.toString('utf8'); });
     const timer = setTimeout(() => { timedOut = true; killChild(); finish({ status: 'timeout', path: null }); }, timeoutMs);
-    child.on('error', e => finish({ status: 'error', path: null, error: e.message }));
-    child.on('close', (code) => {
-      if (timedOut || aborted) return;
-      const picked = out.trim();
-      if (code === 0 && picked) return finish({ status: 'ok', path: picked });
-      const isCancel =
-        (process.platform === 'win32' && (code === 2 || (code === 0 && !picked && !err.trim()))) ||
-        (process.platform === 'darwin' && code === 1 && err.includes('-128')) ||
-        (process.platform !== 'win32' && process.platform !== 'darwin' && code === 1);
-      if (isCancel) return finish({ status: 'cancelled', path: null });
-      const detail = err.trim() || `Picker exited with code ${code}`;
-      console.error('[pick-folder] failed:', detail);
-      finish({ status: 'error', path: null, error: detail });
-    });
+
+    const launchCandidate = (idx) => {
+      if (settled) return;
+      const spec = candidates[idx];
+      const child = spawn(spec.file, spec.args, { windowsHide: true, env: pickerEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      currentChild = child;
+      activePicker = child;
+      let out = '', err = '';
+      child.stdout.on('data', d => { out += d.toString('utf8'); });
+      child.stderr.on('data', d => { if (err.length < 8192) err += d.toString('utf8'); });
+      child.on('error', e => {
+        if (e && e.code === 'ENOENT' && idx + 1 < candidates.length) {
+          return launchCandidate(idx + 1);
+        }
+        finish({ status: 'error', path: null, error: e.message });
+      });
+      child.on('close', (code) => {
+        if (timedOut || aborted || currentChild !== child) return;
+        const picked = out.trim();
+        if (code === 0 && picked) return finish({ status: 'ok', path: picked });
+        const isCancel =
+          (process.platform === 'win32' && (code === 2 || (code === 0 && !picked && !err.trim()))) ||
+          (process.platform === 'darwin' && code === 1 && err.includes('-128')) ||
+          (process.platform !== 'win32' && process.platform !== 'darwin' && code === 1);
+        if (isCancel) return finish({ status: 'cancelled', path: null });
+        const detail = err.trim() || `Picker exited with code ${code}`;
+        console.error('[pick-folder] failed:', detail);
+        finish({ status: 'error', path: null, error: detail });
+      });
+    };
+    launchCandidate(0);
   });
 }
 
@@ -746,13 +3649,55 @@ function sendJson(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
 }
-function readBody(req, maxBytes = 10_000_000) {
+function readBody(req, maxBytes = 10_000_000, timeoutMs = 120_000) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', d => { body += d; if (body.length > maxBytes) req.destroy(); });
-    req.on('end', () => resolve(body));
-    req.on('error', reject);
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    let timer = null;
+    const armTimer = () => {
+      if (timer) clearTimeout(timer);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          finish(new HttpError(408, 'Request body read timed out'));
+          try { req.destroy(); } catch {}
+        }, timeoutMs);
+      }
+    };
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    armTimer();
+    req.on('data', d => {
+      if (settled) return;
+      armTimer();
+      const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+      total += buf.length;
+      if (total > maxBytes) {
+        finish(new HttpError(413, 'Request body too large'));
+        req.resume();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+    req.on('error', err => finish(err));
+    req.on('aborted', () => finish(new HttpError(400, 'Request aborted')));
   });
+}
+async function readJsonBody(req, maxBytes = 10_000_000) {
+  const raw = await readBody(req, maxBytes);
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    throw new HttpError(400, 'Invalid JSON body');
+  }
 }
 const PUBLIC_PATHS = new Set([
   '/.well-known/oauth-authorization-server',
@@ -778,7 +3723,17 @@ function authorized(req, url) {
   const sid = url.searchParams.get('sessionId');
   if (sid && sseSessionTokens.has(sid) && safeEqual(given, sseSessionTokens.get(sid))) return true;
   const rec = oauthTokens.get(sha256hex(given));
-  return !!(rec && rec.type === 'access' && (!rec.exp || rec.exp > Date.now()));
+  if (rec && rec.type === 'access' && (!rec.exp || rec.exp > Date.now())) {
+    const now = Date.now();
+    if (!rec.lastUsedAt || now - rec.lastUsedAt > 60000) {
+      rec.lastUsedAt = now;
+      const client = rec.clientId ? oauthClients.get(rec.clientId) : null;
+      if (client) client.lastUsedAt = now;
+      saveOAuth();
+    }
+    return true;
+  }
+  return false;
 }
 // Dashboard control plane: loopback Host + no tunnel/proxy headers. (Both
 // cloudflared and Tailscale Funnel proxy from 127.0.0.1, so the socket IP
@@ -803,29 +3758,97 @@ function hostAllowed(req) {
 }
 
 function dashboardData() {
-  const q = TOKEN ? `?token=${TOKEN}` : '';
+  pruneIdleSessions();
+  pruneOAuthTokens();
+  const exposedTools = toolList();
+  const exposedNames = new Set(exposedTools.map(t => t.name));
+  const sessions = [
+    ...[...mcpSessions.entries()].map(([id, m]) => ({
+      kind: 'streamable-http', id: id.slice(0, 8),
+      createdAt: new Date(m.createdAt).toISOString(),
+      lastActivity: new Date(m.lastActivity || m.createdAt).toISOString(),
+      calls: m.calls || 0,
+      _ts: m.lastActivity || m.createdAt
+    })),
+    ...[...sseSessionMeta.entries()].map(([id, m]) => ({
+      kind: m.kind, id: id.slice(0, 8),
+      createdAt: new Date(m.createdAt).toISOString(),
+      lastActivity: new Date(m.lastActivity || m.createdAt).toISOString(),
+      calls: m.calls || 0,
+      _ts: m.lastActivity || m.createdAt
+    }))
+  ].sort((a, b) => b._ts - a._ts).map(({ _ts, ...s }) => s);
+
+  const now = Date.now();
+  let oauthActiveAccessTokens = 0;
+  let oauthActiveRefreshTokens = 0;
+  for (const rec of oauthTokens.values()) {
+    if (!rec || (rec.exp && rec.exp <= now)) continue;
+    if (rec.type === 'access') oauthActiveAccessTokens++;
+    else if (rec.type === 'refresh') oauthActiveRefreshTokens++;
+  }
+  const approvedClients = [...oauthClients.entries()]
+    .filter(([, c]) => c && c.authorizedAt)
+    .map(([id, c]) => ({
+      id,
+      name: c.name || (Array.isArray(c.redirectHosts) && c.redirectHosts[0]) || 'Unnamed MCP Client',
+      clientUri: c.clientUri || '',
+      redirectHosts: Array.isArray(c.redirectHosts) ? c.redirectHosts : [],
+      authorizedAt: new Date(c.authorizedAt).toISOString(),
+      lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt).toISOString() : null
+    }))
+    .sort((a, b) => new Date(b.authorizedAt).getTime() - new Date(a.authorizedAt).getTime());
+
   return {
     status: 'online',
-    version: '2.3.1',
+    version: VERSION,
     project: projectRoot,
     recentProjects,
     readOnly: READ_ONLY,
     disableShell: DISABLE_SHELL,
     skipJail: SKIP_JAIL,
-    toolsCount: TOOLS.length,
-    toolNames: TOOLS.map(t => t.name),
-    sseSessions: sseSessions.size,
-    uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+    protectSecrets: PROTECT_SECRETS,
+    toolsCount: exposedTools.length,
+    toolLabels: FRIENDLY_TOOL_NAMES,
+    toolCategories: TOOL_CATEGORIES,
+    allTools: TOOLS.map(t => ({
+      name: t.name,
+      category: t.category || 'Other',
+      description: t.description,
+      disabled: disabledTools.has(t.name),
+      hidden: !exposedNames.has(t.name)
+    })),
+    activeSessions: sessions.length,
+    sessions,
+    sessionEvents: sessionEvents.slice(0, 30),
     startedAt: new Date(startedAt).toISOString(),
     totalCalls,
     totalErrors,
+    inFlightCalls: [...inFlightCalls.values()].sort((a, b) => b.id - a.id).map(c => ({
+      id: c.id,
+      ts: c.ts,
+      tool: c.tool,
+      summary: c.summary,
+      elapsedMs: Date.now() - c.startedAt,
+      sessionId: c.sessionId,
+      source: c.source
+    })),
+    transportErrors: transportErrors.slice(0, 40),
     jobs: [...jobs.values()].map(j => ({ id: j.id, command: j.command, status: j.status, startedAt: j.startedAt })),
-    publicUrl: publicUrl || null,
     tunnelMode,
     tunnelError: tunnelError || null,
     mcpUrl: publicUrl ? `${publicUrl}/mcp${TOKEN ? '/' + TOKEN : ''}` : null,
-    dashboardUrl: `http://127.0.0.1:${PORT}/`,
-    recentCalls
+    oauthApprovedClients: approvedClients.length,
+    oauthClients: approvedClients,
+    oauthActiveAccessTokens,
+    oauthActiveRefreshTokens,
+    oauthActiveTokens: oauthActiveAccessTokens + oauthActiveRefreshTokens,
+    masterToken: TOKEN,
+    serverLogs: serverLogs.slice(-250),
+    recentCalls: recentCalls.map(({ argsFull, errorFull, ua, ...summary }) => {
+      const snap = getSnapshotMeta(summary.id);
+      return { ...summary, canRevert: snap.canRevert, reverted: snap.reverted };
+    })
   };
 }
 
@@ -913,6 +3936,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     color: var(--gold);
     box-shadow: 0 2px 10px var(--gold-glow);
     margin-bottom: 14px;
+    max-width: min(100%, 760px);
+  }
+  .hero-badge #statusLine {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .hero-badge .status-dot {
     width: 6px;
@@ -977,6 +4007,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     grid-template-columns: 1fr 1fr;
     gap: 16px;
   }
+  .grid > * { min-width: 0; }
   .span-full {
     grid-column: 1 / -1;
   }
@@ -991,6 +4022,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    min-width: 0;
     padding: 22px;
     transition: all 0.2s ease;
     position: relative;
@@ -1020,6 +4052,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     color: var(--gold);
     width: 14px;
     height: 14px;
+  }
+  .card-title .title-sep { color: var(--border-hover); font-weight: 400; }
+  .card-title .folder-name {
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--gold);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* Input & Button Groups */
@@ -1077,6 +4119,25 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: linear-gradient(135deg, #fbbf24, #ea580c);
     box-shadow: 0 4px 14px rgba(217, 72, 15, 0.45);
   }
+  .btn-danger-ghost { border-color: rgba(229,72,77,.45); color: #f07174; }
+  .btn-danger-ghost:hover { background: rgba(229,72,77,.12); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+  .tun-group { display: inline-flex; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .tun-btn {
+    padding: 7px 14px; font-size: 12.5px; border: none; cursor: pointer;
+    background: transparent; color: inherit; font-family: inherit; font-weight: 400;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .tun-btn.active {
+    background: linear-gradient(135deg, var(--gold), var(--flame));
+    color: #fff; font-weight: 600;
+  }
+  .session-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .check-pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
+    color: var(--muted); cursor: pointer; user-select: none;
+  }
+  .check-pill input { accent-color: var(--gold); cursor: pointer; }
 
   /* Quick Connect Connectors Strip */
   .connectors-strip {
@@ -1150,6 +4211,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     font-size: 11.5px;
     cursor: pointer;
     transition: all 0.15s;
+    overflow: hidden;
+  }
+  .recent-item .recent-path {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .recent-item:hover {
     background: var(--card-elevated);
@@ -1161,6 +4229,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   .recent-item .tag {
     margin-left: auto;
+    flex-shrink: 0;
     font-family: 'Plus Jakarta Sans', sans-serif;
     font-size: 9px;
     font-weight: 700;
@@ -1324,6 +4393,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     color: var(--muted);
     margin-top: 3px;
   }
+  .telemetry-clickable { cursor: pointer; border-radius: 6px; }
+  .telemetry-clickable:hover { background: rgba(245,158,11,.08); }
+  .telemetry-clickable:hover .telemetry-val { color: var(--gold); }
+  .tool-desc { color: var(--muted); font-size: 11px; line-height: 1.5; margin-top: 4px; }
 
   /* Background jobs */
   .jobs-panel {
@@ -1347,6 +4420,175 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     letter-spacing: 0.08em;
   }
 
+  /* History panels */
+  .scroll-box { max-height: 260px; overflow: auto; }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
+  }
+  .pill.ok { color: #86efac; background: rgba(34,197,94,.15); }
+  .pill.err { color: #fca5a5; background: rgba(239,68,68,.15); }
+  .pill.info { color: #fcd34d; background: rgba(245,158,11,.15); }
+  .pill.run { color: #93c5fd; background: rgba(59,130,246,.18); animation: pulse 1.3s infinite ease-in-out; }
+  .mono { font-family: 'JetBrains Mono', monospace; font-size: 11px; }
+  .muted { color: var(--muted); }
+  .detail { max-width: 440px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { color: var(--muted); text-align: center; padding: 14px; }
+  .disclaimer { margin-top: 22px; text-align: center; font-size: 10.5px; line-height: 1.6; color: var(--muted); opacity: .85; }
+  tr:hover td { background: rgba(245,158,11,.04); }
+
+  /* OAuth approved clients list */
+  .oauth-clients-list { display: flex; flex-direction: column; gap: 6px; margin-top: -6px; margin-bottom: 4px; }
+  .oauth-client-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 8px; background: var(--input-bg);
+    border: 1px solid var(--border); font-size: 11.5px;
+  }
+  .oauth-client-meta { min-width: 0; }
+  .oauth-client-name { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .oauth-client-sub { font-size: 10.5px; color: var(--muted); font-family: 'JetBrains Mono', monospace; margin-top: 2px; }
+
+  /* Category chips & tool toggles in drawer */
+  .cat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .cat-chip {
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--input-bg); color: var(--text);
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  .cat-chip:hover { border-color: var(--gold); }
+  .cat-chip.on { border-color: rgba(245,158,11,.55); background: rgba(245,158,11,.12); color: #fcd34d; }
+  .cat-chip.partial { border-color: rgba(245,158,11,.35); color: var(--text); }
+  .cat-chip.off { opacity: 0.55; color: var(--muted); }
+  .tool-row-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+
+  /* Diff & structured call drawer blocks */
+  .diff-block {
+    background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; line-height: 1.5;
+    max-height: 280px; overflow: auto; margin-top: 6px;
+  }
+  .diff-hdr { padding: 5px 10px; font-size: 10px; color: var(--muted); border-bottom: 1px solid var(--border); background: rgba(255,255,255,.02); }
+  .diff-del { background: rgba(239,68,68,.14); color: #fca5a5; padding: 1px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .diff-add { background: rgba(34,197,94,.14); color: #86efac; padding: 1px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  details.raw-json { margin-top: 12px; }
+  details.raw-json > summary {
+    cursor: pointer; font-size: 10px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .1em; color: var(--muted); user-select: none; padding: 6px 0;
+  }
+  details.raw-json > summary:hover { color: var(--gold); }
+
+  /* Clickable tool name + call detail drawer */
+  .tool-link {
+    background: none; border: none; padding: 0; cursor: pointer; color: var(--gold);
+    font: inherit; text-decoration: underline dotted; text-underline-offset: 2px;
+  }
+  .tool-link:hover { color: var(--flame); }
+  #callDrawerOverlay, #toolDrawerOverlay, #consoleDrawerOverlay { display: none; position: fixed; inset: 0; z-index: 1999; background: rgba(0,0,0,.5); }
+  #callDrawer, #toolDrawer, #consoleDrawer {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 2000;
+    width: min(540px, 94vw); background: var(--card); border-right: 1px solid var(--border);
+    box-shadow: 8px 0 32px rgba(0,0,0,.45); padding: 24px;
+    transform: translateX(-105%); transition: transform .22s ease; overflow: auto;
+  }
+  #toolDrawer, #consoleDrawer {
+    left: auto; right: 0; border-right: none; border-left: 1px solid var(--border);
+    box-shadow: -8px 0 32px rgba(0,0,0,.45); transform: translateX(105%);
+  }
+  #consoleDrawer {
+    width: min(680px, 96vw);
+    display: flex; flex-direction: column;
+    background: #0b0a09; color: #ece7df;
+    padding: 18px 20px; overflow: hidden;
+  }
+  #callDrawer.open, #toolDrawer.open, #consoleDrawer.open { transform: translateX(0); }
+
+  /* Top-right floating shell console trigger */
+  .shell-fab {
+    position: fixed; top: 18px; right: 20px; z-index: 1200;
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 8px 13px; border-radius: 999px;
+    background: var(--card); color: var(--text);
+    border: 1px solid var(--border);
+    box-shadow: 0 4px 18px rgba(0,0,0,.35);
+    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  .shell-fab:hover {
+    border-color: var(--gold); color: var(--gold);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 22px var(--accent-glow);
+  }
+  .shell-fab .shell-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    font-size: 10px; font-weight: 700;
+    background: rgba(245,158,11,.16); color: var(--gold);
+  }
+  .shell-fab .shell-badge.has-err {
+    background: rgba(239,68,68,.22); color: #fca5a5;
+  }
+
+  /* Terminal console internals */
+  .term-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .term-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .term-filter {
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid #2b2621; background: #141210; color: #a79a8c;
+    cursor: pointer; font-family: 'JetBrains Mono', monospace;
+  }
+  .term-filter:hover { border-color: var(--gold); color: #f5f0eb; }
+  .term-filter.active {
+    border-color: rgba(245,158,11,.6); background: rgba(245,158,11,.14); color: #fcd34d;
+  }
+  .term-viewport {
+    flex: 1; min-height: 0; overflow: auto;
+    background: #070606; border: 1px solid #241f1b; border-radius: 10px;
+    padding: 12px 14px; font-family: 'JetBrains Mono', monospace;
+    font-size: 11.5px; line-height: 1.55;
+  }
+  .term-line {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 3px 4px; border-radius: 4px; word-break: break-word;
+  }
+  .term-line:hover { background: rgba(255,255,255,.035); }
+  .term-line.clickable { cursor: pointer; }
+  .term-ts { color: #6e6357; flex-shrink: 0; user-select: none; }
+  .term-src {
+    flex-shrink: 0; font-size: 10px; font-weight: 700; text-transform: uppercase;
+    padding: 0 6px; border-radius: 4px; line-height: 1.7;
+  }
+  .term-src.tool { background: rgba(245,158,11,.14); color: #fcd34d; }
+  .term-src.tunnel { background: rgba(59,130,246,.16); color: #93c5fd; }
+  .term-src.http { background: rgba(239,68,68,.18); color: #fca5a5; }
+  .term-src.server { background: rgba(148,163,184,.16); color: #cbd5e1; }
+  .term-msg { white-space: pre-wrap; overflow-wrap: anywhere; flex: 1; }
+  .term-line.lvl-ok .term-msg { color: #86efac; }
+  .term-line.lvl-warn .term-msg { color: #fcd34d; }
+  .term-line.lvl-error .term-msg { color: #fca5a5; }
+  .term-line.lvl-info .term-msg { color: #e5dfd7; }
+  .term-line.lvl-run .term-msg { color: #93c5fd; }
+  .term-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-top: 10px; font-size: 11px; color: #8c7f72;
+    font-family: 'JetBrains Mono', monospace;
+  }
+  @media (max-width: 720px) {
+    .shell-fab { top: 10px; right: 10px; padding: 6px 10px; font-size: 11px; }
+  }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  .drawer-head h2 { font-size: 15px; }
+  .detail-row { border-bottom: 1px solid var(--border); padding: 10px 0; }
+  .detail-row .k { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
+  .detail-row .v { margin-top: 5px; }
+  .detail-pre {
+    white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.5;
+    background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; max-height: 320px; overflow: auto;
+  }
+
   #msg {
     color: var(--err);
     font-size: 12px;
@@ -1356,6 +4598,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 </style>
 </head>
 <body>
+<button type="button" class="shell-fab" id="consoleFab" onclick="openConsoleDrawer()" title="Open live server & tool execution shell console">
+  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+  <span>Console</span>
+  <span class="shell-badge" id="consoleBadge">0</span>
+</button>
 <div class="container">
   
   <!-- Hero Section -->
@@ -1367,7 +4614,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <br>
     <div class="logo-mk">EASY MCP</div>
     <p class="hero-subtitle">
-      Double your quota with <span class="glow-text">Antigravity</span>, <span class="glow-text">Claude Code</span>, <span class="glow-text">Codex</span> and more
+      One <span class="glow-text">MCP</span> endpoint for every web AI client.
     </p>
   </header>
 
@@ -1398,17 +4645,24 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
       <div style="display:flex; align-items:center; gap:10px; margin-top:12px; flex-wrap:wrap;">
         <span style="font-size:12px; color:var(--muted);">Tunnel:</span>
-        <div style="display:inline-flex; border:1px solid var(--border); border-radius:10px; overflow:hidden;">
-          <button id="tunCloudflare" onclick="setTunnel('cloudflare')" style="padding:7px 14px; font-size:12.5px; border:none; cursor:pointer; background:transparent; color:inherit;">Cloudflare</button>
-          <button id="tunFunnel" onclick="setTunnel('funnel')" style="padding:7px 14px; font-size:12.5px; border:none; cursor:pointer; background:transparent; color:inherit;">Tailscale · persistent link</button>
+        <div class="tun-group">
+          <button id="tunCloudflare" class="tun-btn" onclick="setTunnel('cloudflare')">Cloudflare</button>
+          <button id="tunFunnel" class="tun-btn" onclick="setTunnel('funnel')">Tailscale · persistent link</button>
         </div>
         <span id="tunError" style="font-size:12px; color:#e5484d;"></span>
       </div>
 
+      <div style="display:flex; align-items:center; gap:10px; margin-top:12px; flex-wrap:wrap;">
+        <span style="font-size:12px; color:var(--muted);">Server:</span>
+        <button class="btn" id="restartQuickBtn" onclick="restartServer('soft')" title="Keep this link. Clear sessions, call history and jobs, then reload.">Quick Restart</button>
+        <button class="btn btn-danger-ghost" id="restartFullBtn" onclick="confirmFullRestart()" title="Reload code from disk. The tunnel URL will change.">Full Restart</button>
+        <span id="restartMsg" style="font-size:12px; color:var(--muted);"></span>
+      </div>
+
       <div class="connectors-strip">
         <!-- Claude Web / Plugins -->
-        <a class="connector-card" href="https://claude.ai/plugins" target="_blank" title="Add custom MCP connector to Claude">
-          <svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="5" fill="#D97757"/><path d="M12 4.5l1.8 5.4h5.7l-4.6 3.4 1.8 5.5-4.7-3.4-4.7 3.4 1.8-5.5-4.6-3.4h5.7z" fill="#FFF"/></svg>
+        <a class="connector-card" href="https://claude.ai/plugins" target="_blank" rel="noopener noreferrer" title="Add custom MCP connector to Claude">
+          <svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="5" fill="#D97757"/><g transform="translate(3.2 3.2) scale(0.733)"><path d="M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z" fill="#FFF"/></g></svg>
           <div class="connector-info">
             <span class="c-name">Claude Plugins</span>
             <span class="c-step">Add › Add custom connector</span>
@@ -1416,8 +4670,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         </a>
 
         <!-- ChatGPT Plugins -->
-        <a class="connector-card" href="https://chatgpt.com/plugins" target="_blank" title="Add custom MCP server to ChatGPT">
-          <svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="5" fill="#10A37F"/><path d="M12 4a8 8 0 0 0-8 8c0 4.42 3.58 8 8 8s8-3.58 8-8a8 8 0 0 0-8-8zm0 2.5a5.5 5.5 0 0 1 5.5 5.5c0 1.25-.42 2.4-1.12 3.33l1.82 1.05a7.5 7.5 0 0 0-6.2-9.88V6.5zm-5.5 5.5a5.5 5.5 0 0 1 3.33-5.06V4.84a7.5 7.5 0 0 0-5.33 7.16h2zm3.33 5.06a5.5 5.5 0 0 1-3.33-5.06H4.5a7.5 7.5 0 0 0 9.77 7.02l-1.05-1.82a5.47 5.47 0 0 1-3.39-.14z" fill="#FFF"/></svg>
+        <a class="connector-card" href="https://chatgpt.com/plugins" target="_blank" rel="noopener noreferrer" title="Add custom MCP server to ChatGPT">
+          <svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="5" fill="#10A37F"/><g transform="translate(3.2 3.2) scale(0.733)"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" fill="#FFF"/></g></svg>
           <div class="connector-info">
             <span class="c-name">ChatGPT Plugins</span>
             <span class="c-step">Add › Add custom MCP server</span>
@@ -1425,8 +4679,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         </a>
 
         <!-- Gemini Connectors -->
-        <a class="connector-card" href="https://gemini.google.com/customize/connectors" target="_blank" title="Add connector to Gemini">
-          <svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="5" fill="#1E293B"/><path d="M12 3C12 7.97 7.97 12 3 12C7.97 12 12 16.03 12 21C12 16.03 16.03 12 21 12C16.03 12 12 7.97 12 3Z" fill="url(#geminiGrad)"/><defs><linearGradient id="geminiGrad" x1="3" y1="3" x2="21" y2="21"><stop stop-color="#4285F4"/><stop offset="0.5" stop-color="#9B72CB"/><stop offset="1" stop-color="#D96570"/></linearGradient></defs></svg>
+        <a class="connector-card" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer" title="Add connector to Gemini">
+          <svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="5" fill="#1E293B"/><g transform="translate(3.2 3.2) scale(0.733)"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81" fill="url(#geminiGrad)"/></g><defs><linearGradient id="geminiGrad" x1="3" y1="3" x2="21" y2="21"><stop stop-color="#4285F4"/><stop offset="0.5" stop-color="#9B72CB"/><stop offset="1" stop-color="#D96570"/></linearGradient></defs></svg>
           <div class="connector-info">
             <span class="c-name">Gemini Connectors</span>
             <span class="c-step">Add connector</span>
@@ -1441,6 +4695,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           Active Project Workspace
+          <span class="title-sep">|</span><span class="folder-name mono" id="activeFolderName" title="">—</span>
         </div>
       </div>
 
@@ -1467,10 +4722,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
 
       <div class="toggle-group">
-        <div class="toggle-item" data-tip="The AI can read and search files but cannot write, edit or delete anything. Good for code review and Q&A sessions.">
+        <div class="toggle-item" data-tip="The AI can read and search files but cannot write, edit, delete, or run shell/preset commands. Good for code review and Q&A sessions.">
           <div class="toggle-meta">
             <div class="t-title">Read-Only Mode</div>
-            <div class="t-desc">Prohibits all file writes and deletions</div>
+            <div class="t-desc">Prohibits all file writes, deletions, and command execution</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="togReadOnly" onchange="saveSetting('readOnly', this.checked)">
@@ -1489,6 +4744,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           </label>
         </div>
 
+        <div class="toggle-item" data-tip="Blocks the AI from reading, outlining, searching, or editing sensitive files (.env, private keys, certificates, credentials) while still allowing safe templates like .env.example and *.pub.">
+          <div class="toggle-meta">
+            <div class="t-title">Protect Secrets (<code>.env</code>, keys)</div>
+            <div class="t-desc">Blocks access to <code>.env</code>, private keys (<code>.pem</code>/<code>.key</code>), and credential files</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="togProtectSecrets" onchange="saveSetting('protectSecrets', this.checked)">
+            <span class="slider"></span>
+          </label>
+        </div>
+
         <div class="toggle-item" data-tip="Removes the folder jail: the AI can reach the whole filesystem instead of just the project folder. Only for isolated VMs or a VPS. Dangerous on your main machine.">
           <div class="toggle-meta">
             <div class="t-title" style="color: var(--err);">⚠ Disable Folder Jail</div>
@@ -1499,6 +4765,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <span class="slider"></span>
           </label>
         </div>
+
+        <div class="toggle-item" data-tip="OAuth clients must be approved with your master token before receiving access tokens. Copy the token for the OAuth consent page, or revoke individual/all OAuth sessions immediately.">
+          <div class="toggle-meta">
+            <div class="t-title">OAuth Access &amp; Consent</div>
+            <div class="t-desc" id="oauthSummary">0 approved clients · 0 access · 0 refresh</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0; margin-left:14px;">
+            <button class="btn" type="button" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Token</button>
+            <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:6px 10px; font-size:11px;" onclick="revokeOAuth(this)">Revoke All</button>
+          </div>
+        </div>
+        <div id="oauthClientsList" class="oauth-clients-list"></div>
       </div>
 
       <div class="telemetry-row">
@@ -1514,8 +4792,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <div class="telemetry-val" id="stSessions">0</div>
           <div class="telemetry-lbl">Active Sessions</div>
         </div>
-        <div class="telemetry-col">
-          <div class="telemetry-val" id="stTools">18</div>
+        <div class="telemetry-col telemetry-clickable" id="toolsCell" title="View registered tools" onclick="openToolList()">
+          <div class="telemetry-val" id="stTools">26</div>
           <div class="telemetry-lbl">Registered Tools</div>
         </div>
       </div>
@@ -1529,15 +4807,63 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <table><tbody id="jobsBody"></tbody></table>
     </div>
 
-    <!-- Share AI Slot promo (dismissible banner, bottom-right) -->
-    <div id="slotPromo" style="position:fixed;right:16px;bottom:16px;width:300px;max-width:calc(100vw - 32px);z-index:999;background:var(--card,#171512);border:1px solid rgba(245,158,11,.45);border-radius:14px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.45);">
-      <button onclick="closeSlotPromo()" title="Close" style="position:absolute;top:6px;right:10px;background:none;border:none;color:inherit;font-size:16px;cursor:pointer;opacity:.7;">×</button>
-      <div style="font-size:14px;font-weight:700;padding-right:18px;">Need a Google family slot or an AI subscription? Got a spare one to sell?</div>
-      <div style="margin-top:6px;font-size:12.5px;opacity:.85;">From $1/month, varies by country — every family member gets their own Gemini quota.</div>
-      <a href="https://mrkaylabs.github.io/share-ai-slot/" target="_blank" rel="noopener" style="display:inline-block;margin-top:10px;padding:8px 18px;border-radius:999px;background:linear-gradient(90deg,#f59e0b,#ea580c);color:#fff;font-weight:700;text-decoration:none;font-size:13px;">Share AI Slot →</a>
+    <!-- Card: Recent tool call history -->
+    <div class="card span-full">
+      <div class="card-header">
+        <div class="card-title">Recent Tool Calls <span class="muted mono" id="callsCount">(0)</span></div>
+        <span style="font-size:11px;color:var(--muted);">newest first · last 150</span>
+      </div>
+      <div class="scroll-box">
+        <table>
+          <thead><tr><th>#</th><th>Time</th><th>Tool</th><th>Source</th><th>Status</th><th>Duration</th><th>Details</th></tr></thead>
+          <tbody id="callsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Card: Active sessions + session event history -->
+    <div class="card span-full">
+      <div class="card-header">
+        <div class="card-title">Active Sessions <span class="muted mono" id="sessionsCount">(0)</span></div>
+        <div class="session-controls">
+          <span style="font-size:11px;color:var(--muted);">auto-expires after 45m idle</span>
+          <label class="check-pill" title="Hide 0-call initialize handshakes and health probes">
+            <input type="checkbox" id="hideZeroCall" onchange="renderSessions(lastDashboard)">
+            Hide 0-call
+          </label>
+          <button class="btn" type="button" style="padding:4px 10px;font-size:11px;" onclick="clearSessions(this)">Clear</button>
+        </div>
+      </div>
+      <div class="scroll-box">
+        <table>
+          <thead><tr><th>Transport</th><th>Session</th><th>Created</th><th>Last activity</th><th>Calls</th></tr></thead>
+          <tbody id="sessionsBody"></tbody>
+        </table>
+      </div>
+      <div class="recents-label">Session events</div>
+      <div id="sessionEvents" class="mono muted" style="font-size:11px;line-height:1.7;max-height:120px;overflow:auto;"></div>
+    </div>
+
+    <!-- Card: Transport & HTTP errors -->
+    <div class="card span-full" id="transportCard" style="display:none;">
+      <div class="card-header">
+        <div class="card-title">Transport &amp; HTTP Errors <span class="muted mono" id="transportCount">(0)</span></div>
+        <div class="session-controls">
+          <span style="font-size:11px;color:var(--muted);">400 / 401 / 413 / aborted requests on MCP endpoints</span>
+          <button class="btn" type="button" style="padding:4px 10px;font-size:11px;" onclick="clearTransportErrors(this)">Clear</button>
+        </div>
+      </div>
+      <div class="scroll-box">
+        <table>
+          <thead><tr><th>Time</th><th>Status</th><th>Endpoint</th><th>Size</th><th>Details</th></tr></thead>
+          <tbody id="transportBody"></tbody>
+        </table>
+      </div>
     </div>
 
   </div>
+
+  <p class="disclaimer">Logos identify connection destinations only. Claude is a trademark of Anthropic PBC; ChatGPT / OpenAI marks are trademarks of OpenAI OpCo, LLC; Gemini is a trademark of Google LLC. Easy MCP is not affiliated with, endorsed by, sponsored by, or approved by Anthropic, OpenAI or Google. No advertisement or endorsement is implied.</p>
 </div>
 
 <!-- First-visit intro -->
@@ -1554,9 +4880,352 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
 <script>
 const ADMIN = '__EASY_MCP_ADMIN__';
-const q = '';
 
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function folderNameOf(p){
+  const parts = String(p || '').split(/[\\\\/]/).filter(Boolean);
+  return parts.pop() || String(p || '');
+}
+
+function prettyJson(s){
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return String(s || ''); }
+}
+function detailRow(k, v, pre){
+  return '<div class="detail-row"><div class="k">' + esc(k) + '</div>' +
+    '<div class="v' + (pre ? ' detail-pre mono' : ' mono') + '">' + esc(v) + '</div></div>';
+}
+function detailHtmlRow(k, html){
+  return '<div class="detail-row"><div class="k">' + esc(k) + '</div><div class="v">' + html + '</div></div>';
+}
+function renderDiffBlock(label, oldText, newText){
+  const delLines = String(oldText ?? '').split('\\n').map(l => '<div class="diff-del">- ' + esc(l) + '</div>').join('');
+  const addLines = String(newText ?? '').split('\\n').map(l => '<div class="diff-add">+ ' + esc(l) + '</div>').join('');
+  return '<div class="diff-block"><div class="diff-hdr">' + esc(label) + '</div>' + delLines + addLines + '</div>';
+}
+function renderStructuredArgs(tool, parsedArgs, meta){
+  const a = (parsedArgs && typeof parsedArgs === 'object') ? parsedArgs : {};
+  const m = (meta && typeof meta === 'object') ? meta : {};
+  let html = '';
+  if (tool === 'edit_file') {
+    const p = m.path || a.path || '';
+    if (p) html += detailRow('Target File', p);
+    const items = Array.isArray(a.edits) && a.edits.length ? a.edits : [{ old_text: a.old_text, new_text: a.new_text, start_line: a.start_line, end_line: a.end_line, insert_after_line: a.insert_after_line }];
+    const blocks = items.map((it, idx) => {
+      const mInfo = Array.isArray(m.edits) ? m.edits[idx] : null;
+      let lineTag = '';
+      if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
+      else if (mInfo && mInfo.startLine) lineTag = ' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')';
+      const title = (items.length > 1 ? 'Edit #' + (idx + 1) : 'Changes') + lineTag;
+      const beforeText = (mInfo && mInfo.removedText !== undefined) ? mInfo.removedText : it?.old_text;
+      const afterText = (mInfo && mInfo.insertedText !== undefined) ? mInfo.insertedText : it?.new_text;
+      return renderDiffBlock(title, beforeText, afterText);
+    }).join('');
+    html += detailHtmlRow('Diff', blocks);
+  } else if (tool === 'write_file') {
+    const p = m.path || a.path || '';
+    if (p) html += detailRow('Target File', p + (m.lines != null ? ' (' + m.lines + ' lines)' : ''));
+    if (typeof a.content === 'string') html += detailRow('File Content', a.content, true);
+  } else if (tool === 'write_files' && Array.isArray(a.files)) {
+    html += a.files.map((f, idx) =>
+      detailRow('File #' + (idx + 1) + ': ' + (f?.path || ''), String(f?.content ?? ''), true)
+    ).join('');
+  } else if (tool === 'execute_command' || tool === 'start_job') {
+    if (a.command) html += detailRow('Shell Command', '$ ' + a.command, true);
+    if (a.timeout_ms) html += detailRow('Timeout', a.timeout_ms + ' ms');
+  } else if (tool === 'fetch_url' && a.url) {
+    const safeUrl = /^https:\\/\\//i.test(String(a.url)) ? String(a.url) : '';
+    if (safeUrl) {
+      html += detailHtmlRow('URL', '<a class="tool-link mono" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(safeUrl) + '</a>');
+    } else {
+      html += detailRow('URL', String(a.url));
+    }
+  } else if (tool === 'read_file') {
+    if (a.path) html += detailRow('File', a.path);
+    if (a.start_line != null || a.end_line != null) {
+      html += detailRow('Line Range', (a.start_line ?? 1) + ' – ' + (a.end_line ?? 'end'));
+    }
+  } else if (tool === 'read_files' && (Array.isArray(a.paths) || Array.isArray(a.ranges))) {
+    const list = Array.isArray(a.ranges)
+      ? a.ranges.map(r => (r?.path || '?') + (r?.start_line != null || r?.end_line != null ? ' (lines ' + (r?.start_line ?? 1) + '–' + (r?.end_line ?? 'end') + ')' : ''))
+      : a.paths;
+    html += detailRow('Files (' + list.length + ')', list.join('\\n'), true);
+  } else if (tool === 'file_outline') {
+    if (a.path) html += detailRow('File', a.path);
+    if (m.symbolCount != null) html += detailRow('Symbols', String(m.symbolCount) + (m.totalLines != null ? ' (' + m.totalLines + ' lines)' : ''));
+  } else if (tool === 'search_files') {
+    if (a.query) html += detailRow('Query', a.query);
+    if (a.path) html += detailRow('Scope', a.path);
+    if (a.file_pattern) html += detailRow('File Pattern', a.file_pattern);
+    if (m.matchCount != null) html += detailRow('Matches', String(m.matchCount));
+  } else if (tool === 'find_files') {
+    if (a.pattern) html += detailRow('Pattern', a.pattern);
+    if (a.path) html += detailRow('Scope', a.path);
+    if (m.matchCount != null) html += detailRow('Matches', String(m.matchCount));
+  } else if (tool === 'move_file') {
+    if (a.from || a.to) html += detailRow('Move', (a.from || '?') + ' → ' + (a.to || '?'));
+  } else if (a.path) {
+    html += detailRow('Path', a.path);
+  }
+  return html;
+}
+async function revertCall(id, btn){
+  if (!confirm('Revert the file change(s) made by call #' + id + '?')) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Reverting…'; }
+  try {
+    let res = await fetch('/api/revert-call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ id, force: false })
+    });
+    let d = await res.json();
+    if (res.status === 409 && d.conflict) {
+      const yes = confirm((d.error || ('This file was edited again after call #' + id + '.')) + '\\n\\nForce revert anyway?');
+      if (!yes) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
+        return;
+      }
+      res = await fetch('/api/revert-call', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+        body: JSON.stringify({ id, force: true })
+      });
+      d = await res.json();
+    }
+    if (!res.ok || !d.success) {
+      alert('Revert failed: ' + (d.error || 'Unknown error'));
+      if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
+      return;
+    }
+    await tick();
+    await openCallDetail(id);
+  } catch (e) {
+    alert('Revert failed: ' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
+  }
+}
+async function openCallDetail(id){
+  const drawer = document.getElementById('callDrawer');
+  const overlay = document.getElementById('callDrawerOverlay');
+  const body = document.getElementById('callDrawerBody');
+  body.innerHTML = '<div class="muted mono">Loading…</div>';
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  overlay.style.display = 'block';
+  try {
+    const r = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Not found');
+    let parsedArgs = null;
+    try { parsedArgs = JSON.parse(d.args || '{}'); } catch (e) {}
+    const structured = renderStructuredArgs(d.tool, parsedArgs, d.meta);
+    let undoHtml = '';
+    if (d.reverted) {
+      undoHtml = detailHtmlRow('Undo / Snapshot', '<span class="pill info">Reverted</span> <span class="mono muted">' + esc(d.revertedAt ? clock(d.revertedAt) : '') + '</span>');
+    } else if (d.canRevert) {
+      undoHtml = detailHtmlRow('Undo / Snapshot', '<button type="button" class="btn btn-danger-ghost" style="padding:6px 12px;font-size:11.5px;" onclick="revertCall(' + d.id + ', this)">Revert this change</button>');
+    } else if (d.revertNote) {
+      undoHtml = detailRow('Undo / Snapshot', d.revertNote);
+    }
+    body.innerHTML =
+      undoHtml +
+      (d.summary ? detailRow('Summary', d.summary) : '') +
+      detailRow('Call', '#' + d.id + ' · ' + (d.ok ? 'OK' : 'ERROR') + ' · ' + d.ms + ' ms') +
+      detailRow('Time', d.ts) +
+      detailRow('Tool', d.tool + ' (' + (d.source || 'MCP') + ')') +
+      (d.sessionId ? detailRow('Session', d.sessionId) : '') +
+      (d.ua ? detailRow('Client (User-Agent)', d.ua, true) : '') +
+      structured +
+      (d.ok ? '' : detailRow('Error', d.error || '(no error message)', true)) +
+      '<details class="raw-json"' + (structured ? '' : ' open') + '>' +
+      '<summary>Raw JSON arguments</summary>' +
+      '<div class="v detail-pre mono">' + esc(prettyJson(d.args || '')) + '</div></details>';
+  } catch (e) {
+    body.innerHTML = '<div class="pill err">Error</div>' + detailRow('Details', e.message, true);
+  }
+}
+function closeCallDetail(){
+  const drawer = document.getElementById('callDrawer');
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  document.getElementById('callDrawerOverlay').style.display = 'none';
+}
+let lastDashboard = null;
+async function toggleSingleTool(name, enabled){
+  try {
+    await fetch('/api/tools', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ name, enabled })
+    });
+    await tick();
+    renderToolList(lastDashboard);
+  } catch (e) {
+    console.error('Tool toggle failed', e);
+  }
+}
+async function toggleToolCategory(category, enabled){
+  try {
+    await fetch('/api/tools', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ category, enabled })
+    });
+    await tick();
+    renderToolList(lastDashboard);
+  } catch (e) {
+    console.error('Category toggle failed', e);
+  }
+}
+function renderToolList(d){
+  if (!d) return;
+  const labels = d.toolLabels || {};
+  const body = document.getElementById('toolDrawerBody');
+  const list = d.allTools || [];
+  const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell'];
+  const chipsHtml = '<div class="cat-chips">' + cats.map(cat => {
+    const inCat = list.filter(t => t.category === cat);
+    if (!inCat.length) return '';
+    const onCount = inCat.filter(t => !t.disabled).length;
+    const allOn = onCount === inCat.length;
+    const cls = allOn ? 'on' : (onCount > 0 ? 'partial' : 'off');
+    return '<button type="button" class="cat-chip ' + cls + '" data-tool-cat="' + esc(cat) + '" data-cat-next="' + (allOn ? '0' : '1') + '" title="Toggle all ' + esc(cat) + ' tools">' +
+      esc(cat) + ' (' + onCount + '/' + inCat.length + ')</button>';
+  }).join('') + '</div>';
+  body.innerHTML = '<div class="muted mono" style="margin-bottom:10px">' + list.length + ' registered · ' + d.toolsCount + ' exposed to AI</div>' +
+    chipsHtml +
+    (list.length ? list.map(t =>
+      '<div class="detail-row"><div class="tool-row-head"><div class="v"><strong>' + esc(labels[t.name] || t.name) + '</strong> ' +
+      '<span class="pill info">' + esc(t.name) + '</span>' +
+      (t.disabled ? ' <span class="pill err">disabled</span>' : (t.hidden ? ' <span class="pill err">hidden from AI</span>' : '')) +
+      '</div><label class="switch" style="transform:scale(0.84);transform-origin:right center;" title="Enable or disable ' + esc(t.name) + '">' +
+      '<input type="checkbox"' + (!t.disabled ? ' checked' : '') + ' data-toggle-tool="' + esc(t.name) + '">' +
+      '<span class="slider"></span></label></div><div class="tool-desc">' + esc(t.description || '') + '</div></div>'
+    ).join('') : '<div class="muted">No tools registered.</div>');
+}
+function openToolList(){
+  renderToolList(lastDashboard);
+  const drawer = document.getElementById('toolDrawer');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  document.getElementById('toolDrawerOverlay').style.display = 'block';
+}
+function closeToolList(){
+  const drawer = document.getElementById('toolDrawer');
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  document.getElementById('toolDrawerOverlay').style.display = 'none';
+}
+let consoleFilter = 'all';
+let prevConsoleKey = '';
+function openConsoleDrawer(){
+  const drawer = document.getElementById('consoleDrawer');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  document.getElementById('consoleDrawerOverlay').style.display = 'block';
+  prevConsoleKey = '';
+  renderConsole(lastDashboard);
+}
+function closeConsoleDrawer(){
+  const drawer = document.getElementById('consoleDrawer');
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  document.getElementById('consoleDrawerOverlay').style.display = 'none';
+}
+function setConsoleFilter(mode){
+  consoleFilter = mode || 'all';
+  document.querySelectorAll('#consoleFilters .term-filter').forEach(b => {
+    b.classList.toggle('active', b.dataset.cfilter === consoleFilter);
+  });
+  prevConsoleKey = '';
+  renderConsole(lastDashboard);
+}
+function filterConsoleEntries(logs){
+  if (consoleFilter === 'tool') return logs.filter(l => l.source === 'tool');
+  if (consoleFilter === 'server') return logs.filter(l => l.source !== 'tool');
+  if (consoleFilter === 'error') return logs.filter(l => l.level === 'error' || l.level === 'warn');
+  return logs;
+}
+function renderConsole(d){
+  if (!d) return;
+  const logs = d.serverLogs || [];
+  const inFlight = d.inFlightCalls || [];
+  const errCount = logs.filter(l => l.level === 'error').length;
+  const badge = document.getElementById('consoleBadge');
+  if (badge) {
+    badge.textContent = errCount > 0 ? (errCount + ' err') : String(logs.length);
+    badge.classList.toggle('has-err', errCount > 0);
+  }
+  const drawer = document.getElementById('consoleDrawer');
+  if (!drawer || !drawer.classList.contains('open')) return;
+  const filtered = filterConsoleEntries(logs);
+  const showRunning = consoleFilter === 'all' || consoleFilter === 'tool';
+  const liveEntries = showRunning ? [...inFlight].reverse() : [];
+  const lastId = filtered.length ? filtered[filtered.length - 1].id : 0;
+  const key = consoleFilter + '|' + filtered.length + '|' + lastId + '|' + liveEntries.map(c => c.id + ':' + c.elapsedMs).join(',');
+  if (key === prevConsoleKey) return;
+  prevConsoleKey = key;
+
+  const vp = document.getElementById('consoleViewport');
+  const rows = filtered.map(l => {
+    const src = ['tool', 'tunnel', 'http', 'server'].includes(l.source) ? l.source : 'server';
+    const lvl = ['ok', 'warn', 'error', 'info'].includes(l.level) ? l.level : 'info';
+    const clickAttr = l.callId ? ' class="term-line lvl-' + lvl + ' clickable" data-console-call="' + l.callId + '" title="Open call #' + l.callId + ' details"' : ' class="term-line lvl-' + lvl + '"';
+    return '<div' + clickAttr + '>' +
+      '<span class="term-ts">' + esc(clock(l.ts)) + '</span>' +
+      '<span class="term-src ' + src + '">' + esc(src) + '</span>' +
+      '<span class="term-msg">' + esc(l.text) + '</span></div>';
+  });
+  for (const c of liveEntries) {
+    rows.push(
+      '<div class="term-line lvl-run">' +
+      '<span class="term-ts">' + esc(clock(c.ts)) + '</span>' +
+      '<span class="term-src tool">tool</span>' +
+      '<span class="term-msg">$ ' + esc(c.tool) + ' — ' + esc(c.summary || c.tool) + ' [running ' + c.elapsedMs + ' ms…]</span></div>'
+    );
+  }
+  vp.innerHTML = rows.length ? rows.join('') : '<div class="muted">No console entries match this filter.</div>';
+  const metaEl = document.getElementById('consoleMeta');
+  if (metaEl) metaEl.textContent = filtered.length + ' line' + (filtered.length === 1 ? '' : 's') + (errCount ? ' · ' + errCount + ' error' + (errCount === 1 ? '' : 's') : '');
+  const auto = document.getElementById('consoleAutoScroll');
+  if (auto && auto.checked) vp.scrollTop = vp.scrollHeight;
+}
+async function copyConsoleLog(btn){
+  const logs = filterConsoleEntries((lastDashboard && lastDashboard.serverLogs) || []);
+  const text = logs.map(l => '[' + l.ts + '] [' + l.source + '/' + l.level + '] ' + l.text).join('\\n');
+  try {
+    await navigator.clipboard.writeText(text || '(empty)');
+    const orig = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = orig; }, 1200);
+  } catch (e) {}
+}
+async function clearConsoleLog(btn){
+  if (btn) btn.disabled = true;
+  try {
+    await fetch('/api/clear-console', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: '{}'
+    });
+    prevConsoleKey = '';
+    tick();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { closeCallDetail(); closeToolList(); closeConsoleDrawer(); }
+});
+
+function clock(iso){ try { return new Date(iso).toLocaleTimeString(); } catch (e) { return String(iso); } }
+function timeAgo(iso){
+  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
 
 function copyEl(id, btn){
   const el = document.getElementById(id);
@@ -1570,7 +5239,7 @@ function copyEl(id, btn){
 
 async function setTunnel(mode){
   document.getElementById('mcpUrl').value = '(switching tunnel...)';
-  await fetch('/api/set-tunnel' + q, {
+  await fetch('/api/set-tunnel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
     body: JSON.stringify({ mode })
@@ -1578,10 +5247,72 @@ async function setTunnel(mode){
   tick();
 }
 
+let restartPending = false;
+function restartNote(text){ document.getElementById('restartMsg').textContent = text; }
+async function restartServer(mode){
+  if (restartPending) return;
+  restartPending = true;
+  document.getElementById('restartQuickBtn').disabled = true;
+  document.getElementById('restartFullBtn').disabled = true;
+  restartNote(mode === 'soft' ? 'Restarting (keeping this link)…' : 'Restarting process…');
+  try {
+    const res = await fetch('/api/restart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ mode })
+    });
+    const d = await res.json();
+    if (!d.success) throw new Error(d.error || 'Restart failed');
+    if (mode === 'soft') {
+      restartNote('Done — reloading…');
+      setTimeout(() => location.reload(), 300);
+      return;
+    }
+    restartNote('Waiting for the new process…');
+    await waitForRestart();
+  } catch (e) {
+    if (mode === 'soft') {
+      restartNote('Restart failed: ' + e.message);
+      restartPending = false;
+      document.getElementById('restartQuickBtn').disabled = false;
+      document.getElementById('restartFullBtn').disabled = false;
+    } else {
+      await waitForRestart();
+    }
+  }
+}
+function confirmFullRestart(){
+  if (!confirm('Full restart re-reads the server code from disk. The Cloudflare tunnel URL changes, so this dashboard link and your AI connector link may stop working. Continue?')) return;
+  restartServer('hard');
+}
+async function waitForRestart(){
+  const note = document.getElementById('restartMsg');
+  // Give the old process time to release its port before probing.
+  await new Promise(r => setTimeout(r, 2500));
+  const started = Date.now();
+  while (Date.now() - started < 20000) {
+    try {
+      // Do NOT use the admin secret here: a full restart rotates it, so the
+      // page's cached secret would be rejected by the new process forever.
+      const res = await fetch('/', { cache: 'no-store' });
+      if (res.ok) {
+        note.textContent = 'Back online — reloading…';
+        setTimeout(() => location.reload(), 300);
+        return;
+      }
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 700));
+  }
+  note.textContent = 'Server restarted, but this link may be stale. If the page stops working, open the new dashboard link printed in the launcher/console.';
+  restartPending = false;
+  document.getElementById('restartQuickBtn').disabled = false;
+  document.getElementById('restartFullBtn').disabled = false;
+}
+
 async function setProject(pathOverride){
   const p = pathOverride || document.getElementById('projectPath').value.trim();
   if (!p) return;
-  const res = await fetch('/api/set-project' + q, {
+  const res = await fetch('/api/set-project', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
     body: JSON.stringify({ path: p })
@@ -1600,7 +5331,7 @@ async function pickFolder(btn){
     document.getElementById('msg').textContent = 'Dialog open — check your taskbar if you don\\'t see it, or paste a path directly.';
   }, 5000);
   try {
-    const res = await fetch('/api/pick-folder' + q, {
+    const res = await fetch('/api/pick-folder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
       body: '{}'
@@ -1628,7 +5359,7 @@ async function saveSetting(key, value){
   try {
     const body = {};
     body[key] = value;
-    await fetch('/api/settings' + q, {
+    await fetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
       body: JSON.stringify(body)
@@ -1655,7 +5386,7 @@ async function toggleJail(checked){
 }
 
 async function stopJob(id){
-  await fetch('/api/stop-job' + q, {
+  await fetch('/api/stop-job', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
     body: JSON.stringify({ id })
@@ -1663,74 +5394,323 @@ async function stopJob(id){
   tick();
 }
 
+async function clearSessions(btn){
+  btn.disabled = true;
+  try {
+    await fetch('/api/clear-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: '{}'
+    });
+    tick();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function copyMasterToken(btn){
+  const tok = lastDashboard && lastDashboard.masterToken;
+  if (!tok) return;
+  try {
+    await navigator.clipboard.writeText(tok);
+    const orig = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  } catch (e) {}
+}
+
+async function revokeOAuth(btn){
+  if (!confirm('Revoke all OAuth clients and access/refresh tokens? Connected OAuth clients will need to re-authorize with your master token.')) return;
+  btn.disabled = true;
+  try {
+    await fetch('/api/revoke-oauth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: '{}'
+    });
+    tick();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function revokeOAuthClient(clientId, btn){
+  if (!confirm('Revoke this OAuth client and its tokens?')) return;
+  if (btn) btn.disabled = true;
+  try {
+    await fetch('/api/revoke-oauth-client', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ clientId })
+    });
+    tick();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function clearTransportErrors(btn){
+  if (btn) btn.disabled = true;
+  try {
+    await fetch('/api/clear-transport-errors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: '{}'
+    });
+    tick();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById('recent').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-path]');
+  if (btn) setProject(btn.dataset.path);
+});
+document.getElementById('jobsBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-job-id]');
+  if (btn) stopJob(btn.dataset.jobId);
+});
+document.getElementById('oauthClientsList').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-revoke-client]');
+  if (btn) revokeOAuthClient(btn.dataset.revokeClient, btn);
+});
+document.addEventListener('click', (e) => {
+  const chip = e.target.closest('#toolDrawerBody button[data-tool-cat]');
+  if (chip) return toggleToolCategory(chip.dataset.toolCat, chip.dataset.catNext === '1');
+  const row = e.target.closest('#consoleViewport [data-console-call]');
+  if (row) return openCallDetail(Number(row.dataset.consoleCall));
+});
+document.addEventListener('change', (e) => {
+  const cb = e.target.closest('#toolDrawerBody input[data-toggle-tool]');
+  if (cb) toggleSingleTool(cb.dataset.toggleTool, cb.checked);
+});
+
+function renderSessions(d){
+  if (!d) return;
+  const hideZero = !!document.getElementById('hideZeroCall')?.checked;
+  const all = d.sessions || [];
+  const visible = hideZero ? all.filter(s => (s.calls || 0) > 0) : all;
+  const hiddenCount = all.length - visible.length;
+  document.getElementById('sessionsCount').textContent = '(' + visible.length + (hiddenCount ? ' · ' + hiddenCount + ' hidden' : '') + ')';
+  const sb = document.getElementById('sessionsBody');
+  sb.innerHTML = visible.length ? visible.map(s =>
+    '<tr><td class="mono"><span class="pill info">' + esc(s.kind) + '</span></td>' +
+    '<td class="mono" title="' + esc(s.id) + '">' + esc(s.id) + '</td>' +
+    '<td class="mono muted">' + timeAgo(s.createdAt) + '</td>' +
+    '<td class="mono muted">' + timeAgo(s.lastActivity) + '</td>' +
+    '<td class="mono">' + s.calls + '</td></tr>'
+  ).join('') : '<tr><td colspan="5" class="empty">' + (hiddenCount ? 'No sessions with tool calls (' + hiddenCount + ' 0-call probe' + (hiddenCount === 1 ? '' : 's') + ' hidden).' : 'No active sessions.') + '</td></tr>';
+}
+
+let serverStartedAt = null;
 function fmtUptime(s){
   if (s < 60) return s + 's';
   if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
   return Math.floor(s/3600) + 'h ' + Math.floor((s%3600)/60) + 'm';
 }
+function tickUptime(){
+  if (!serverStartedAt) return;
+  const started = new Date(serverStartedAt).getTime();
+  if (!isFinite(started)) return;
+  const el = document.getElementById('stUptime');
+  if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(Math.floor((Date.now() - started) / 1000));
+}
+
+let prevRecentsKey = '';
+let prevCallsKey = '';
+let prevEventsKey = '';
+let prevJobsKey = '';
+let prevOAuthKey = '';
+let prevTransportKey = '';
+
+function fmtBytesShort(n){
+  const b = Number(n) || 0;
+  if (!b) return '—';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+}
 
 async function tick(){
+  if (document.hidden) return;
   try {
-    const res = await fetch('/api/dashboard' + q, { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const res = await fetch('/api/dashboard', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await res.json();
-    
+    lastDashboard = d;
+
     // Status line in badge
-    const badgeParts = ['ONLINE', 'v' + (d.version || '?'), d.project];
+    const folder = folderNameOf(d.project);
+    const badgeParts = ['ONLINE', 'v' + (d.version || '?'), folder];
     if (d.readOnly) badgeParts.push('READ-ONLY');
     if (d.disableShell) badgeParts.push('SHELL OFF');
+    if (d.protectSecrets === false) badgeParts.push('SECRETS UNGUARDED');
     if (d.skipJail) badgeParts.push('JAIL BYPASSED');
-    document.getElementById('statusLine').textContent = badgeParts.join(' · ');
+    const statusLine = document.getElementById('statusLine');
+    statusLine.textContent = badgeParts.join(' · ');
+    statusLine.title = 'Project: ' + d.project;
+    statusLine.closest('.hero-badge').title = 'Project: ' + d.project;
+    const activeFolder = document.getElementById('activeFolderName');
+    if (activeFolder) {
+      activeFolder.textContent = folder;
+      activeFolder.title = d.project;
+      activeFolder.closest('.card-title').title = 'Project: ' + d.project;
+    }
 
     document.getElementById('jailWarn').style.display = d.skipJail ? 'block' : 'none';
     document.getElementById('togReadOnly').checked = d.readOnly;
     document.getElementById('togDisableShell').checked = d.disableShell;
+    const tps = document.getElementById('togProtectSecrets');
+    if (tps) tps.checked = d.protectSecrets !== false;
     document.getElementById('togSkipJail').checked = d.skipJail;
+    const osEl = document.getElementById('oauthSummary');
+    if (osEl) {
+      const oc = d.oauthApprovedClients || 0;
+      const at = d.oauthActiveAccessTokens ?? 0;
+      const rt = d.oauthActiveRefreshTokens ?? 0;
+      osEl.textContent = oc + ' approved client' + (oc === 1 ? '' : 's') + ' · ' + at + ' access · ' + rt + ' refresh';
+    }
+    const clientsList = d.oauthClients || [];
+    const oauthKey = JSON.stringify(clientsList);
+    if (oauthKey !== prevOAuthKey) {
+      prevOAuthKey = oauthKey;
+      const ocl = document.getElementById('oauthClientsList');
+      if (ocl) {
+        ocl.innerHTML = clientsList.map(c => {
+          const hostStr = (c.redirectHosts || []).join(', ');
+          const subParts = [hostStr, c.id.slice(0, 12) + '…', 'approved ' + timeAgo(c.authorizedAt)];
+          if (c.lastUsedAt) subParts.push('used ' + timeAgo(c.lastUsedAt));
+          return '<div class="oauth-client-item"><div class="oauth-client-meta">' +
+            '<div class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</div>' +
+            '<div class="oauth-client-sub" title="' + esc(c.id) + '">' + esc(subParts.filter(Boolean).join(' · ')) + '</div>' +
+            '</div><button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;" data-revoke-client="' + esc(c.id) + '">Revoke</button></div>';
+        }).join('');
+      }
+    }
 
     document.getElementById('mcpUrl').value = d.mcpUrl || '(tunnel starting...)';
     const tc = document.getElementById('tunCloudflare'), tf = document.getElementById('tunFunnel');
     if (tc && tf) {
-      const on = 'background:var(--accent, #6c5ce7); color:#fff; font-weight:600;';
-      const off = 'background:transparent; color:inherit; font-weight:400;';
-      tc.style.cssText += (d.tunnelMode === 'cloudflare' ? on : off);
-      tf.style.cssText += (d.tunnelMode === 'funnel' ? on : off);
+      tc.classList.toggle('active', d.tunnelMode === 'cloudflare');
+      tf.classList.toggle('active', d.tunnelMode === 'funnel');
     }
     const te = document.getElementById('tunError');
     if (te) te.textContent = d.tunnelError || '';
-    
+
     const pp = document.getElementById('projectPath');
     if (document.activeElement !== pp) pp.value = d.project;
 
-    // Recents
-    document.getElementById('recent').innerHTML = d.recentProjects.slice(0, 5).map(p =>
-      '<button class="recent-item' + (p === d.project ? ' active' : '') + '" onclick="setProject(' + JSON.stringify(p).replace(/"/g, '&quot;') + ')">' +
-      esc(p) + (p === d.project ? '<span class="tag">CURRENT</span>' : '') +
-      '</button>'
-    ).join('');
+    // Recents (safe data-path attribute + click delegation; no inline JS string concat)
+    const recentsSlice = d.recentProjects.slice(0, 5);
+    const recentsKey = d.project + '|' + recentsSlice.join('\\0');
+    if (recentsKey !== prevRecentsKey) {
+      prevRecentsKey = recentsKey;
+      document.getElementById('recent').innerHTML = recentsSlice.map(p =>
+        '<button type="button" class="recent-item' + (p === d.project ? ' active' : '') + '" title="' + esc(p) + '" data-path="' + esc(p) + '">' +
+        '<span class="recent-path" title="' + esc(p) + '">' + esc(folderNameOf(p)) + '</span>' +
+        (p === d.project ? '<span class="tag">CURRENT</span>' : '') +
+        '</button>'
+      ).join('');
+    }
 
     // Telemetry
-    document.getElementById('stUptime').textContent = '⏱ Uptime: ' + fmtUptime(d.uptimeSec);
+    serverStartedAt = d.startedAt || serverStartedAt;
+    tickUptime();
     const elCalls = document.getElementById('stCalls'); if (elCalls) elCalls.textContent = d.totalCalls;
     document.getElementById('stErrors').textContent = d.totalErrors;
-    document.getElementById('stSessions').textContent = d.sseSessions;
+    document.getElementById('stSessions').textContent = d.activeSessions;
     document.getElementById('stTools').textContent = d.toolsCount;
+
+    // Recent tool calls (live in-flight rows + human-readable summaries)
+    const activeCalls = d.inFlightCalls || [];
+    document.getElementById('callsCount').textContent = '(' + d.recentCalls.length + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')';
+    const revIds = d.recentCalls.filter(c => c.reverted).map(c => c.id).join(',');
+    const callsKey = activeCalls.length
+      ? ('live:' + activeCalls.map(c => c.id + ':' + c.elapsedMs).join(',') + '|rev:' + revIds)
+      : ((d.recentCalls.length ? (d.recentCalls[0].id + ':' + d.recentCalls.length) : '0') + '|rev:' + revIds);
+    if (callsKey !== prevCallsKey) {
+      prevCallsKey = callsKey;
+      const cb = document.getElementById('callsBody');
+      const liveRows = activeCalls.map(c => {
+        const detail = c.summary || c.tool;
+        return '<tr><td class="mono muted">#' + c.id + '</td>' +
+          '<td class="mono" title="' + esc(c.ts) + '">' + clock(c.ts) + '</td>' +
+          '<td class="mono"><strong>' + esc(c.tool) + '</strong>' +
+          (c.sessionId ? ' <span class="muted">/' + esc(c.sessionId) + '</span>' : '') + '</td>' +
+          '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
+          '<td><span class="pill run">running</span></td>' +
+          '<td class="mono">' + c.elapsedMs + ' ms</td>' +
+          '<td class="detail mono" title="' + esc(detail) + '">' + esc(detail) + '</td></tr>';
+      });
+      const doneRows = d.recentCalls.map(c => {
+        const detail = c.ok ? (c.summary || c.args || '—') : c.error;
+        const statusHtml = '<span class="pill ' + (c.ok ? 'ok' : 'err') + '">' + (c.ok ? 'ok' : 'error') + '</span>' +
+          (c.reverted ? ' <span class="pill info">reverted</span>' : '');
+        return '<tr><td class="mono muted">#' + c.id + '</td>' +
+          '<td class="mono" title="' + esc(c.ts) + '">' + clock(c.ts) + '</td>' +
+          '<td class="mono"><button class="tool-link" type="button" title="View call details" onclick="openCallDetail(' + c.id + ')">' + esc(c.tool) + '</button>' +
+          (c.sessionId ? ' <span class="muted">/' + esc(c.sessionId) + '</span>' : '') + '</td>' +
+          '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
+          '<td>' + statusHtml + '</td>' +
+          '<td class="mono">' + c.ms + ' ms</td>' +
+          '<td class="detail mono" title="' + esc(detail) + '">' + esc(detail) + '</td></tr>';
+      });
+      const allRows = [...liveRows, ...doneRows];
+      cb.innerHTML = allRows.length ? allRows.join('') : '<tr><td colspan="7" class="empty">No tool calls yet.</td></tr>';
+    }
+
+    // Transport & HTTP errors
+    const tErrors = d.transportErrors || [];
+    const tCard = document.getElementById('transportCard');
+    if (tCard) {
+      tCard.style.display = tErrors.length ? 'block' : 'none';
+      const tcEl = document.getElementById('transportCount');
+      if (tcEl) tcEl.textContent = '(' + tErrors.length + ')';
+      const tKey = JSON.stringify(tErrors);
+      if (tKey !== prevTransportKey) {
+        prevTransportKey = tKey;
+        document.getElementById('transportBody').innerHTML = tErrors.map(e =>
+          '<tr><td class="mono" title="' + esc(e.ts) + '">' + clock(e.ts) + '</td>' +
+          '<td><span class="pill err">HTTP ' + esc(e.status) + '</span></td>' +
+          '<td class="mono">' + esc(e.method + ' ' + e.path) + '</td>' +
+          '<td class="mono muted">' + fmtBytesShort(e.bytes) + '</td>' +
+          '<td class="detail mono" title="' + esc(e.message + (e.ua ? ' · UA: ' + e.ua : '')) + '">' + esc(e.message) + '</td></tr>'
+        ).join('');
+      }
+    }
+
+    // Active sessions + session events
+    renderSessions(d);
+    const eventsKey = JSON.stringify(d.sessionEvents || []);
+    if (eventsKey !== prevEventsKey) {
+      prevEventsKey = eventsKey;
+      document.getElementById('sessionEvents').innerHTML = (d.sessionEvents || []).map(e =>
+        '<div>' + clock(e.ts) + ' · ' + esc(e.kind) + ' <span class="pill info">' + esc(e.action) + '</span> <span class="muted">' + esc(e.id) + '</span></div>'
+      ).join('') || '<div class="muted">No session events yet.</div>';
+    }
+
+    // Live shell console drawer & badge
+    renderConsole(d);
 
     // Background jobs
     const jobsCard = document.getElementById('jobsCard');
     jobsCard.style.display = d.jobs.length ? 'block' : 'none';
-    document.getElementById('jobsBody').innerHTML = d.jobs.map(j =>
-      '<tr><td>' + esc(j.id) + '</td><td><code>' + esc(j.command) + '</code></td><td>' + esc(j.status) + '</td><td>' +
-      (j.status === 'running' ? '<button class="btn" style="padding:4px 10px;font-size:11px;" onclick="stopJob(\\'' + j.id + '\\')">Stop</button>' : '') +
-      '</td></tr>'
-    ).join('');
+    const jobsKey = JSON.stringify(d.jobs);
+    if (jobsKey !== prevJobsKey) {
+      prevJobsKey = jobsKey;
+      document.getElementById('jobsBody').innerHTML = d.jobs.map(j =>
+        '<tr><td>' + esc(j.id) + '</td><td><code>' + esc(j.command) + '</code></td><td>' + esc(j.status) + '</td><td>' +
+        (j.status === 'running' ? '<button type="button" class="btn" style="padding:4px 10px;font-size:11px;" data-job-id="' + esc(j.id) + '">Stop</button>' : '') +
+        '</td></tr>'
+      ).join('');
+    }
 
   } catch (e) {
     document.getElementById('statusLine').textContent = 'SERVER DISCONNECTED';
   }
 }
 
-function closeSlotPromo(){
-  document.getElementById('slotPromo').style.display = 'none';
-}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 
 function closeIntro(){
   try { localStorage.setItem('emcp-intro-seen', '1'); } catch (e) {}
@@ -1741,8 +5721,61 @@ try {
 } catch (e) {}
 
 tick();
+tickUptime();
 setInterval(tick, 2000);
+setInterval(tickUptime, 1000);
 </script>
+
+<div id="callDrawerOverlay" onclick="closeCallDetail()"></div>
+<aside id="callDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>Tool call details</h2>
+    <button class="btn" type="button" onclick="closeCallDetail()">Close</button>
+  </div>
+  <div id="callDrawerBody"></div>
+</aside>
+
+<div id="toolDrawerOverlay" onclick="closeToolList()"></div>
+<aside id="toolDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>Registered Tools</h2>
+    <button class="btn" type="button" onclick="closeToolList()">Close</button>
+  </div>
+  <div id="toolDrawerBody"></div>
+</aside>
+
+<div id="consoleDrawerOverlay" onclick="closeConsoleDrawer()"></div>
+<aside id="consoleDrawer" aria-hidden="true">
+  <div class="drawer-head" style="margin-bottom:12px;">
+    <h2 style="font-family:'JetBrains Mono',monospace;display:flex;align-items:center;gap:8px;color:#f5f0eb;">
+      <span style="color:var(--gold);">&gt;_</span> Easy MCP Console
+    </h2>
+    <div style="display:flex;gap:6px;">
+      <button class="btn" type="button" style="padding:6px 10px;font-size:11px;" onclick="copyConsoleLog(this)">Copy</button>
+      <button class="btn btn-danger-ghost" type="button" style="padding:6px 10px;font-size:11px;" onclick="clearConsoleLog(this)">Clear</button>
+      <button class="btn" type="button" style="padding:6px 10px;font-size:11px;" onclick="closeConsoleDrawer()">Close</button>
+    </div>
+  </div>
+  <div class="term-toolbar">
+    <div class="term-filters" id="consoleFilters">
+      <button type="button" class="term-filter active" data-cfilter="all" onclick="setConsoleFilter('all')">All</button>
+      <button type="button" class="term-filter" data-cfilter="tool" onclick="setConsoleFilter('tool')">Tool Calls</button>
+      <button type="button" class="term-filter" data-cfilter="server" onclick="setConsoleFilter('server')">Server / Tunnel</button>
+      <button type="button" class="term-filter" data-cfilter="error" onclick="setConsoleFilter('error')">Errors</button>
+    </div>
+    <label class="check-pill" style="color:#a79a8c;">
+      <input type="checkbox" id="consoleAutoScroll" checked>
+      Follow tail
+    </label>
+  </div>
+  <div class="term-viewport" id="consoleViewport">
+    <div class="muted">Waiting for server &amp; tool activity…</div>
+  </div>
+  <div class="term-foot">
+    <span id="consoleMeta">0 lines</span>
+    <span>Click any tool line for full arguments &amp; diff</span>
+  </div>
+</aside>
 </body>
 </html>`;
 
@@ -1751,22 +5784,75 @@ setInterval(tick, 2000);
 const oauthClientsFile = path.join(easyMcpHome, 'oauth-clients.json');
 const oauthTokensFile = path.join(easyMcpHome, 'oauth-tokens.json');
 function loadOAuthStore(file) { try { return new Map(Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))); } catch { return new Map(); } }
-const oauthClients = loadOAuthStore(oauthClientsFile); // client_id -> { secretHash, redirect_uris, authMethod, createdAt }
+const oauthClients = loadOAuthStore(oauthClientsFile); // client_id -> { secretHash, redirect_uris, authMethod, createdAt, authorizedAt }
 const oauthTokens = loadOAuthStore(oauthTokensFile);   // sha256(token) -> { type, clientId, exp, createdAt }
+function pruneOAuthTokens() {
+  const now = Date.now();
+  for (const [hash, rec] of oauthTokens) {
+    if (rec && rec.exp && rec.exp <= now) oauthTokens.delete(hash);
+  }
+}
+pruneOAuthTokens();
+let oauthSaveQueued = false;
+let oauthSaveInFlight = false;
+async function flushOAuthWrites() {
+  if (oauthSaveInFlight) { oauthSaveQueued = true; return; }
+  oauthSaveInFlight = true;
+  try {
+    do {
+      oauthSaveQueued = false;
+      pruneOAuthTokens();
+      const clientsSnap = JSON.stringify(Object.fromEntries(oauthClients));
+      const tokensSnap = JSON.stringify(Object.fromEntries(oauthTokens));
+      await fs.promises.mkdir(easyMcpHome, { recursive: true, mode: 0o700 });
+      for (const [file, data] of [[oauthClientsFile, clientsSnap], [oauthTokensFile, tokensSnap]]) {
+        const tmp = file + '.tmp';
+        await fs.promises.writeFile(tmp, data, { mode: 0o600 });
+        await fs.promises.rename(tmp, file);
+        if (process.platform !== 'win32') await fs.promises.chmod(file, 0o600);
+      }
+    } while (oauthSaveQueued);
+  } catch {} finally {
+    oauthSaveInFlight = false;
+  }
+}
 function saveOAuth() {
+  pruneOAuthTokens();
+  flushOAuthWrites();
+}
+function saveOAuthSync() {
+  pruneOAuthTokens();
   try {
     fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
     for (const [file, map] of [[oauthClientsFile, oauthClients], [oauthTokensFile, oauthTokens]]) {
       const tmp = file + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(map)), { mode: 0o600 });
       fs.renameSync(tmp, file);
+      if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
     }
   } catch {}
 }
 function pruneOAuthClients() {
   if (oauthClients.size <= 100) return;
-  const sorted = [...oauthClients.entries()].sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
-  for (const [id] of sorted.slice(0, oauthClients.size - 100)) oauthClients.delete(id);
+  const activeClientIds = new Set();
+  const now = Date.now();
+  for (const rec of oauthTokens.values()) {
+    if (rec && rec.clientId && (!rec.exp || rec.exp > now)) activeClientIds.add(rec.clientId);
+  }
+  // Evict unauthorized registrations first so unauthenticated /oauth/register
+  // traffic cannot evict legitimate approved clients.
+  const unauthorized = [];
+  const authorizedList = [];
+  for (const entry of oauthClients.entries()) {
+    const [id, c] = entry;
+    if (c.authorizedAt || activeClientIds.has(id)) authorizedList.push(entry);
+    else unauthorized.push(entry);
+  }
+  unauthorized.sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
+  authorizedList.sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
+  const excess = oauthClients.size - 100;
+  const toDelete = [...unauthorized, ...authorizedList].slice(0, excess);
+  for (const [id] of toDelete) oauthClients.delete(id);
 }
 const registerHits = [];
 function registerRateOk() {
@@ -1776,45 +5862,122 @@ function registerRateOk() {
   registerHits.push(now);
   return true;
 }
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function isLoopbackRedirectHost(hostname) {
+  return ['127.0.0.1', 'localhost', '[::1]'].includes(String(hostname || '').toLowerCase());
+}
 function validRedirectUri(u) {
   try {
     const x = new URL(String(u));
+    if (x.hash || x.username || x.password) return false;
     if (x.protocol === 'https:') return true;
-    return x.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(x.hostname);
+    return x.protocol === 'http:' && isLoopbackRedirectHost(x.hostname);
+  } catch { return false; }
+}
+// OAuth 2.1 / RFC 8252 redirect URI matching: exact match for https URIs,
+// and exact match modulo dynamic port for native loopback http URIs.
+function redirectUriMatches(registered, candidate) {
+  if (registered === candidate) return true;
+  try {
+    const a = new URL(registered);
+    const b = new URL(candidate);
+    if (a.protocol !== 'http:' || b.protocol !== 'http:') return false;
+    if (!isLoopbackRedirectHost(a.hostname) || a.hostname.toLowerCase() !== b.hostname.toLowerCase()) return false;
+    return a.pathname === b.pathname && a.search === b.search && !b.hash && !b.username && !b.password;
   } catch { return false; }
 }
 const oauthCodes = new Map(); // code -> { exp, challenge, method, clientId, redirectUri }
+const pendingOAuthRequests = new Map(); // reqId -> { clientId, redirectUri, state, challenge, method, exp }
+const authFailHits = [];
+function authAttemptAllowed() {
+  const now = Date.now();
+  while (authFailHits.length && authFailHits[0] < now - 60000) authFailHits.shift();
+  return authFailHits.length < 10;
+}
+function noteAuthFailure() {
+  authFailHits.push(Date.now());
+}
+function renderAuthorizePage(res, statusCode, { reqId, clientId, clientName, clientUri, redirectUri, error }) {
+  const parsed = new URL(redirectUri);
+  const isLoopback = parsed.protocol === 'http:' && isLoopbackRedirectHost(parsed.hostname);
+  const displayName = clientName || parsed.host || 'Unnamed MCP Client';
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Easy MCP</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;background:#0d0c0a;color:#f5f0eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
+.box{max-width:460px;width:100%;background:#151311;border:1px solid #29241f;border-radius:14px;padding:24px;box-sizing:border-box}
+h1{font-size:18px;margin:0 0 12px}p{font-size:13px;color:#96897b;line-height:1.5;margin:0 0 12px}code{color:#f59e0b;word-break:break-all;font-family:monospace}
+.meta{background:#100f0d;border:1px solid #29241f;border-radius:8px;padding:10px 12px;margin:0 0 14px;font-size:12px;color:#d6cdc2;word-break:break-all}
+.meta div+div{margin-top:6px}.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.45);color:#fcd34d;border-radius:8px;padding:9px 11px;font-size:12px;margin:0 0 14px;line-height:1.45}
+.err{background:rgba(239,68,68,.12);border:1px solid #ef4444;color:#fca5a5;border-radius:8px;padding:9px 11px;font-size:12px;margin:0 0 14px;line-height:1.45}
+input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #29241f;background:#100f0d;color:#f5f0eb;font-family:monospace;font-size:13px;margin:6px 0 16px}
+.row{display:flex;gap:10px}button{flex:1;padding:10px;border-radius:8px;border:1px solid #29241f;cursor:pointer;font-weight:600;font-size:13px}
+.ok{background:#d9480f;border-color:#d9480f;color:#fff}.no{background:#1a1715;color:#f5f0eb}</style></head>
+<body><div class="box">
+<h1>Authorize MCP Client</h1>
+<p><strong>${escapeHtml(displayName)}</strong> is requesting access to your Easy MCP server. Verify the destination below before approving:</p>
+<div class="meta">
+<div><strong>Client Name:</strong> <code>${escapeHtml(displayName)}</code></div>
+<div><strong>Client ID:</strong> <code>${escapeHtml(clientId)}</code></div>
+${clientUri ? `<div><strong>Client URI:</strong> <code>${escapeHtml(clientUri)}</code></div>` : ''}
+<div><strong>Redirect Host:</strong> <code>${escapeHtml(parsed.host)}</code></div>
+<div><strong>Callback URI:</strong> <code>${escapeHtml(redirectUri)}</code></div>
+</div>
+${isLoopback ? '<div class="warn"><strong>Localhost callback:</strong> This client redirects to a local loopback address. Only approve if you just started this authorization yourself on this machine.</div>' : ''}
+${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
+<p>Paste your Easy MCP master token (available via <strong>Copy Token</strong> in the local Easy MCP dashboard or <code>~/.easy-mcp/token</code>):</p>
+<form method="POST" action="/oauth/authorize">
+<input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
+<input type="password" name="token" placeholder="Paste Easy MCP master token" autocomplete="off" required autofocus>
+<div class="row">
+<button type="submit" name="decision" value="deny" class="no" formnovalidate>Deny</button>
+<button type="submit" name="decision" value="approve" class="ok">Approve Access</button>
+</div></form></div></body></html>`;
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Pragma': 'no-cache',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+  });
+  return res.end(html);
+}
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://127.0.0.1');
-  // Token-in-path form: /mcp/<token> (one-paste link, no '?' for strict URL fields)
-  const pathTokenMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
-  if (pathTokenMatch) {
-    req._pathToken = decodeURIComponent(pathTokenMatch[1]);
-    url.pathname = '/mcp';
-  }
-
-  // Browser-to-localhost hardening: block Private Network Access preflights,
-  // DNS-rebinding Host headers, and cross-site form/fetch posts to loopback.
-  if (req.headers['access-control-request-private-network'] === 'true') { res.writeHead(403); return res.end(); }
-  if (!hostAllowed(req)) { res.writeHead(403); return res.end(); }
-  if (isLoopbackHost(req.headers.host) && req.method !== 'GET' && req.method !== 'HEAD' && req.headers['sec-fetch-site'] === 'cross-site') { res.writeHead(403); return res.end(); }
-
-  // CORS only where web MCP clients need it — never on /oauth/* or /api/*,
-  // and never a reflected origin (that let any website read responses).
-  const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/');
-  if (corsPath) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-easy-mcp-token, mcp-protocol-version, mcp-method, mcp-name, *');
-    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, *');
-    res.setHeader('Access-Control-Max-Age', '86400');
-  }
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    return res.end();
-  }
-
   try {
+    let url;
+    try {
+      url = new URL(req.url, 'http://127.0.0.1');
+      // Token-in-path form: /mcp/<token> (one-paste link, no '?' for strict URL fields)
+      const pathTokenMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
+      if (pathTokenMatch) {
+        req._pathToken = decodeURIComponent(pathTokenMatch[1]);
+        url.pathname = '/mcp';
+      }
+    } catch {
+      throw new HttpError(400, 'Malformed request URL');
+    }
+
+    // Browser-to-localhost hardening: block Private Network Access preflights,
+    // DNS-rebinding Host headers, and cross-site form/fetch posts to loopback.
+    if (req.headers['access-control-request-private-network'] === 'true') { res.writeHead(403); return res.end(); }
+    if (!hostAllowed(req)) { res.writeHead(403); return res.end(); }
+    if (isLoopbackHost(req.headers.host) && req.method !== 'GET' && req.method !== 'HEAD' && req.headers['sec-fetch-site'] === 'cross-site') { res.writeHead(403); return res.end(); }
+
+    // CORS only where web MCP clients need it — never on /oauth/* or /api/*,
+    // and never a reflected origin (that let any website read responses).
+    const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/');
+    if (corsPath) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-easy-mcp-token, mcp-protocol-version, mcp-method, mcp-name, *');
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, *');
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
+
     const isAdminRoute = url.pathname === '/' || url.pathname === '/dashboard' || url.pathname.startsWith('/api/');
     if (isAdminRoute) {
       // Dashboard control plane: local browser only — never through the
@@ -1824,6 +5987,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
     } else if (!isPublicPath(url.pathname) && !authorized(req, url)) {
+      if (url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname === '/call') {
+        const hasToken = !!bearerOf(req, url);
+        recordTransportError(req, 401, hasToken ? 'Unauthorized (invalid or expired token)' : 'Unauthorized (missing bearer token)');
+      }
       if (url.pathname === '/mcp') {
         const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
         res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`);
@@ -1841,21 +6008,13 @@ const server = http.createServer(async (req, res) => {
         scopes_supported: ['mcp', 'mcp:read', 'mcp:write'],
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
-        code_challenge_methods_supported: ['S256', 'plain'],
-        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'none']
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'none'],
+        authorization_response_iss_parameter_supported: true
       });
     }
 
-    if (url.pathname === '/.well-known/oauth-protected-resource') {
-      const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
-      return sendJson(res, 200, {
-        resource: `${base}/mcp`,
-        authorization_servers: [base],
-        bearer_methods_supported: ['header']
-      });
-    }
-
-    if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
+    if (url.pathname === '/.well-known/oauth-protected-resource' || url.pathname.startsWith('/.well-known/oauth-protected-resource/')) {
       const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
       const suffix = url.pathname.slice('/.well-known/oauth-protected-resource'.length) || '/mcp';
       return sendJson(res, 200, {
@@ -1872,13 +6031,24 @@ const server = http.createServer(async (req, res) => {
       try { meta = JSON.parse(await readBody(req, 65536) || '{}'); } catch {}
       const rawUris = Array.isArray(meta.redirect_uris) ? meta.redirect_uris : [];
       const redirectUris = rawUris.filter(u => validRedirectUri(u));
-      if (rawUris.length && !redirectUris.length) {
-        return sendJson(res, 400, { error: 'invalid_redirect_uri', error_description: 'redirect_uris must be https (or http loopback)' });
+      if (!rawUris.length || redirectUris.length !== rawUris.length) {
+        return sendJson(res, 400, { error: 'invalid_redirect_uri', error_description: 'At least one valid https (or http loopback) redirect_uri is required' });
       }
       const authMethod = ['none', 'client_secret_post', 'client_secret_basic'].includes(meta.token_endpoint_auth_method) ? meta.token_endpoint_auth_method : 'client_secret_post';
+      const clientName = String(meta.client_name || '').trim().slice(0, 120);
+      const clientUri = String(meta.client_uri || '').trim().slice(0, 300);
+      const redirectHosts = [...new Set(redirectUris.map(u => { try { return new URL(u).host; } catch { return ''; } }).filter(Boolean))];
       const clientId = 'mcp_' + crypto.randomBytes(16).toString('hex');
       const clientSecret = authMethod === 'none' ? '' : crypto.randomBytes(32).toString('hex');
-      oauthClients.set(clientId, { secretHash: clientSecret ? sha256hex(clientSecret) : '', redirect_uris: redirectUris, authMethod, createdAt: Date.now() });
+      oauthClients.set(clientId, {
+        name: clientName || redirectHosts[0] || 'Unnamed MCP Client',
+        clientUri,
+        redirectHosts,
+        secretHash: clientSecret ? sha256hex(clientSecret) : '',
+        redirect_uris: redirectUris,
+        authMethod,
+        createdAt: Date.now()
+      });
       pruneOAuthClients();
       saveOAuth();
       const out = {
@@ -1891,43 +6061,127 @@ const server = http.createServer(async (req, res) => {
         token_endpoint_auth_method: authMethod,
         scope: 'mcp'
       };
+      if (clientName) out.client_name = clientName;
+      if (clientUri) out.client_uri = clientUri;
       if (clientSecret) out.client_secret = clientSecret;
       return sendJson(res, 201, out);
     }
 
     if (url.pathname === '/oauth/authorize') {
-      const redirectUri = url.searchParams.get('redirect_uri');
-      const state = url.searchParams.get('state') || '';
-      const clientId = url.searchParams.get('client_id') || '';
-      const client = oauthClients.get(clientId);
-      if (redirectUri) {
+      if (req.method === 'GET') {
+        const redirectUri = url.searchParams.get('redirect_uri') || '';
+        const state = url.searchParams.get('state') || '';
+        const clientId = url.searchParams.get('client_id') || '';
+        const challenge = url.searchParams.get('code_challenge') || '';
+        const method = url.searchParams.get('code_challenge_method') || '';
+        const client = oauthClients.get(clientId);
+
         if (!client) return sendJson(res, 400, { error: 'invalid_client', error_description: 'Unknown client_id — register first' });
         if (url.searchParams.get('response_type') !== 'code') return sendJson(res, 400, { error: 'unsupported_response_type' });
-        const challenge = url.searchParams.get('code_challenge') || '';
-        if (!challenge && client.authMethod === 'none') return sendJson(res, 400, { error: 'invalid_request', error_description: 'code_challenge (PKCE) is required for public clients' });
-        const uriOk = client.redirect_uris.length ? client.redirect_uris.includes(redirectUri) : validRedirectUri(redirectUri);
+        const uriOk = !!redirectUri && Array.isArray(client.redirect_uris) && client.redirect_uris.some(u => redirectUriMatches(u, redirectUri));
         if (!uriOk) return sendJson(res, 400, { error: 'invalid_redirect_uri' });
+        if (!challenge || method !== 'S256') {
+          return sendJson(res, 400, { error: 'invalid_request', error_description: 'PKCE with code_challenge_method=S256 is required' });
+        }
+
+        const now = Date.now();
+        for (const [k, v] of pendingOAuthRequests) { if (v.exp < now) pendingOAuthRequests.delete(k); }
+        while (pendingOAuthRequests.size >= 100) {
+          const oldestKey = pendingOAuthRequests.keys().next().value;
+          pendingOAuthRequests.delete(oldestKey);
+        }
+
+        const reqId = crypto.randomBytes(24).toString('hex');
+        pendingOAuthRequests.set(reqId, {
+          clientId,
+          clientName: client.name || '',
+          clientUri: client.clientUri || '',
+          redirectUri,
+          state,
+          challenge,
+          method: 'S256',
+          exp: now + 300000
+        });
+        return renderAuthorizePage(res, 200, {
+          reqId,
+          clientId,
+          clientName: client.name || '',
+          clientUri: client.clientUri || '',
+          redirectUri,
+          error: ''
+        });
+      }
+
+      if (req.method === 'POST') {
+        if (!authAttemptAllowed()) {
+          return sendJson(res, 429, { error: 'rate_limited', error_description: 'Too many failed authorization attempts, try again in a minute' });
+        }
+        const form = new URLSearchParams(await readBody(req, 16384));
+        const reqId = form.get('req_id') || '';
+        const decision = form.get('decision') || '';
+        const submittedToken = (form.get('token') || '').trim();
+
+        const pending = pendingOAuthRequests.get(reqId);
+        if (!pending || pending.exp < Date.now()) {
+          pendingOAuthRequests.delete(reqId);
+          return sendJson(res, 400, { error: 'invalid_request', error_description: 'Authorization session expired; please restart from your AI client' });
+        }
+
+        const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
+        const target = new URL(pending.redirectUri);
+        if (pending.state) target.searchParams.set('state', pending.state);
+        target.searchParams.set('iss', issBase);
+
+        if (decision !== 'approve') {
+          pendingOAuthRequests.delete(reqId);
+          target.searchParams.set('error', 'access_denied');
+          res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+          return res.end();
+        }
+
+        if (!safeEqual(submittedToken, TOKEN)) {
+          noteAuthFailure();
+          if (!authAttemptAllowed()) {
+            pendingOAuthRequests.delete(reqId);
+            return sendJson(res, 429, { error: 'rate_limited', error_description: 'Too many failed authorization attempts, try again in a minute' });
+          }
+          return renderAuthorizePage(res, 403, {
+            reqId,
+            clientId: pending.clientId,
+            clientName: pending.clientName || oauthClients.get(pending.clientId)?.name || '',
+            clientUri: pending.clientUri || oauthClients.get(pending.clientId)?.clientUri || '',
+            redirectUri: pending.redirectUri,
+            error: 'Invalid Easy MCP token. Copy the master token from your local Easy MCP dashboard and try again.'
+          });
+        }
+
+        pendingOAuthRequests.delete(reqId);
+        const client = oauthClients.get(pending.clientId);
+        if (!client) return sendJson(res, 400, { error: 'invalid_client', error_description: 'Client registration no longer exists' });
+        client.authorizedAt = Date.now();
+        saveOAuth();
+
         const code = crypto.randomBytes(32).toString('hex');
         oauthCodes.set(code, {
-          exp: Date.now() + 600000,
-          challenge,
-          method: url.searchParams.get('code_challenge_method') || 'S256',
-          clientId,
-          redirectUri
+          exp: Date.now() + 60000,
+          challenge: pending.challenge,
+          method: 'S256',
+          clientId: pending.clientId,
+          redirectUri: pending.redirectUri
         });
         if (oauthCodes.size > 100) { for (const [k, v] of oauthCodes) { if (v.exp < Date.now()) oauthCodes.delete(k); } }
-        const target = new URL(redirectUri);
+
         target.searchParams.set('code', code);
-        if (state) target.searchParams.set('state', state);
-        const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
-        target.searchParams.set('iss', issBase);
-        res.writeHead(302, { Location: target.toString() });
+        res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
         return res.end();
       }
-      return sendJson(res, 200, { status: 'authorized' });
+
+      return sendJson(res, 405, { error: 'method_not_allowed' });
     }
 
     if (url.pathname === '/oauth/token' && req.method === 'POST') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
       const raw = await readBody(req, 65536);
       const form = new URLSearchParams(raw);
       let secret = form.get('client_secret') || '';
@@ -1942,6 +6196,16 @@ const server = http.createServer(async (req, res) => {
       }
       const grantType = form.get('grant_type') || 'authorization_code';
       const mintTokens = (cid, keepRefresh) => {
+        // Keep at most 1 prior access token per client so in-flight requests
+        // around a refresh succeed while oauth-tokens.json stays bounded.
+        const priorAccess = [];
+        for (const [h, rec] of oauthTokens.entries()) {
+          if (rec && rec.type === 'access' && rec.clientId === cid) priorAccess.push([h, rec.createdAt || 0]);
+        }
+        if (priorAccess.length > 1) {
+          priorAccess.sort((a, b) => a[1] - b[1]);
+          for (const [h] of priorAccess.slice(0, priorAccess.length - 1)) oauthTokens.delete(h);
+        }
         const access = 'emcp_at_' + crypto.randomBytes(32).toString('hex');
         oauthTokens.set(sha256hex(access), { type: 'access', clientId: cid, exp: Date.now() + 86400000, createdAt: Date.now() });
         let refresh = keepRefresh;
@@ -1954,19 +6218,30 @@ const server = http.createServer(async (req, res) => {
       };
       if (grantType === 'refresh_token') {
         const rt = form.get('refresh_token') || '';
-        // Legacy: connections made before this patch hold the master token as
-        // their refresh token. Accept it (it already grants /mcp access) and
-        // hand back an opaque access token, keeping the same refresh token.
-        if (rt && safeEqual(rt, TOKEN)) return sendJson(res, 200, mintTokens(clientId || 'legacy', TOKEN));
-        const rec = oauthTokens.get(sha256hex(rt));
+        const rtHash = rt ? sha256hex(rt) : '';
+        const rec = rtHash ? oauthTokens.get(rtHash) : null;
         if (!rec || rec.type !== 'refresh') {
           return sendJson(res, 401, { error: 'invalid_grant', error_description: 'Unknown refresh token' });
         }
+        if (clientId && clientId !== rec.clientId) {
+          return sendJson(res, 401, { error: 'invalid_grant', error_description: 'Refresh token was issued to another client' });
+        }
         const client = oauthClients.get(rec.clientId);
-        if (client && client.authMethod !== 'none' && !safeEqual(sha256hex(secret), client.secretHash)) {
+        if (!client) {
+          return sendJson(res, 401, { error: 'invalid_client', error_description: 'Unknown client' });
+        }
+        if (client.authMethod !== 'none' && (!secret || !safeEqual(sha256hex(secret), client.secretHash))) {
           return sendJson(res, 401, { error: 'invalid_client', error_description: 'Client secret mismatch' });
         }
-        return sendJson(res, 200, mintTokens(rec.clientId, rt)); // non-rotating refresh token
+        // OAuth 2.1: rotate refresh tokens for public clients.
+        if (client.authMethod === 'none') {
+          oauthTokens.delete(rtHash);
+          return sendJson(res, 200, mintTokens(rec.clientId, ''));
+        }
+        return sendJson(res, 200, mintTokens(rec.clientId, rt));
+      }
+      if (grantType !== 'authorization_code') {
+        return sendJson(res, 400, { error: 'unsupported_grant_type' });
       }
       const code = form.get('code') || '';
       const rec = oauthCodes.get(code);
@@ -1974,21 +6249,23 @@ const server = http.createServer(async (req, res) => {
       if (!rec || rec.exp < Date.now()) {
         return sendJson(res, 401, { error: 'invalid_grant', error_description: 'Unknown or expired code' });
       }
-      if (clientId && rec.clientId !== clientId) {
-        return sendJson(res, 401, { error: 'invalid_grant', error_description: 'Code was issued to another client' });
+      if (!clientId || rec.clientId !== clientId) {
+        return sendJson(res, 401, { error: 'invalid_grant', error_description: 'client_id missing or mismatch' });
       }
       const redirectUri = form.get('redirect_uri') || '';
-      if (redirectUri && rec.redirectUri && redirectUri !== rec.redirectUri) {
-        return sendJson(res, 401, { error: 'invalid_grant', error_description: 'redirect_uri mismatch' });
+      if (!redirectUri || redirectUri !== rec.redirectUri) {
+        return sendJson(res, 401, { error: 'invalid_grant', error_description: 'redirect_uri missing or mismatch' });
       }
-      let pkceOk = !rec.challenge;
-      if (rec.challenge) {
-        const verifier = form.get('code_verifier') || '';
-        pkceOk = !!verifier && safeEqual(rec.method === 'plain' ? verifier : crypto.createHash('sha256').update(verifier).digest('base64url'), rec.challenge);
-      }
+      const verifier = form.get('code_verifier') || '';
+      const computedChallenge = verifier ? crypto.createHash('sha256').update(verifier).digest('base64url') : '';
+      const pkceOk = !!verifier && safeEqual(computedChallenge, rec.challenge);
       const client = oauthClients.get(rec.clientId);
-      let secretOk = !client || client.authMethod === 'none';
-      if (client && client.authMethod !== 'none') secretOk = safeEqual(sha256hex(secret), client.secretHash);
+      if (!client) {
+        return sendJson(res, 401, { error: 'invalid_client', error_description: 'Unknown client' });
+      }
+      const secretOk = client.authMethod === 'none'
+        ? true
+        : (!!secret && safeEqual(sha256hex(secret), client.secretHash));
       if (!pkceOk || !secretOk) {
         return sendJson(res, 401, { error: 'invalid_client', error_description: 'PKCE verifier or client secret mismatch' });
       }
@@ -1998,18 +6275,57 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/dashboard')) {
       // no-store: the page embeds a per-process admin secret; a cached copy
       // from a previous run would silently break every dashboard action.
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "frame-ancestors 'none'"
+      });
       return res.end(DASHBOARD_HTML.replace('__EASY_MCP_ADMIN__', ADMIN_SECRET));
     }
     if (req.method === 'GET' && url.pathname === '/api/dashboard') {
       return sendJson(res, 200, dashboardData());
     }
-    if (req.method === 'GET' && url.pathname === '/api/status') {
-      const d = dashboardData();
-      return sendJson(res, 200, { status: d.status, project: d.project, toolsCount: d.toolsCount, sseSessions: d.sseSessions, uptimeSec: d.uptimeSec });
+    if (req.method === 'GET' && url.pathname === '/api/call-details') {
+      const id = Number(url.searchParams.get('id'));
+      const c = recentCalls.find(x => x.id === id);
+      if (!c) return sendJson(res, 404, { error: 'Call not found' });
+      const snap = getSnapshotMeta(c.id);
+      return sendJson(res, 200, {
+        id: c.id, ts: c.ts, tool: c.tool, ok: c.ok, ms: c.ms,
+        summary: c.summary, meta: c.meta,
+        sessionId: c.sessionId, source: c.source, ua: c.ua,
+        args: c.argsFull, error: c.errorFull,
+        ...snap
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/revert-call') {
+      const body = await readJsonBody(req);
+      const id = Number(body.id);
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { success: false, error: 'Valid numeric call id is required' });
+      try {
+        const result = revertCallSnapshot(id, !!body.force);
+        return sendJson(res, 200, { success: true, ...result });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, conflict: !!err.conflict, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/restart') {
+      const { mode } = await readJsonBody(req);
+      if (mode !== 'soft' && mode !== 'hard') return sendJson(res, 400, { success: false, error: 'mode must be soft or hard' });
+      if (mode === 'soft') {
+        softRestart();
+        return sendJson(res, 200, { success: true, mode: 'soft', reload: true });
+      }
+      sendJson(res, 200, { success: true, mode: 'hard', reload: true, tunnelUrlChanges: tunnelMode !== 'none' });
+      scheduleFullRestart();
+      return;
     }
     if (req.method === 'POST' && url.pathname === '/api/set-project') {
-      const { path: p } = JSON.parse(await readBody(req) || '{}');
+      const { path: p } = await readJsonBody(req);
       try { setProject(p); return sendJson(res, 200, { success: true, project: projectRoot }); }
       catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
@@ -2024,7 +6340,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: false, status: result.status, error: result.error || null });
     }
     if (req.method === 'POST' && url.pathname === '/api/set-tunnel') {
-      const { mode } = JSON.parse(await readBody(req) || '{}');
+      const { mode } = await readJsonBody(req);
       try {
         await setTunnel(mode);
         return sendJson(res, 200, { success: !tunnelError, tunnelMode, publicUrl: publicUrl || null, error: tunnelError || null });
@@ -2032,55 +6348,151 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: false, tunnelMode, error: err.message });
       }
     }
-    if (req.method === 'POST' && url.pathname === '/api/set-public-url') {
-      const { url: u } = JSON.parse(await readBody(req) || '{}');
-      const clean = String(u || '').trim().replace(/\/+$/, '');
-      if (!/^https:\/\//.test(clean)) return sendJson(res, 400, { success: false, error: 'url must be https://...' });
-      publicUrl = clean;
-      return sendJson(res, 200, { success: true, publicUrl });
-    }
-    if (req.method === 'GET' && url.pathname === '/api/settings') {
-      return sendJson(res, 200, { readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL });
-    }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
-      const body = JSON.parse(await readBody(req) || '{}');
-      if (typeof body.readOnly === 'boolean') READ_ONLY = body.readOnly;
-      if (typeof body.disableShell === 'boolean') DISABLE_SHELL = body.disableShell;
-      if (typeof body.skipJail === 'boolean') SKIP_JAIL = body.skipJail;
-      return sendJson(res, 200, { success: true, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL });
+      const body = await readJsonBody(req);
+      let toolsChanged = false;
+      if (typeof body.readOnly === 'boolean') { READ_ONLY = body.readOnly; toolsChanged = true; }
+      if (typeof body.disableShell === 'boolean') { DISABLE_SHELL = body.disableShell; toolsChanged = true; }
+      if (typeof body.skipJail === 'boolean') { SKIP_JAIL = body.skipJail; toolsChanged = true; }
+      if (typeof body.protectSecrets === 'boolean') { PROTECT_SECRETS = body.protectSecrets; }
+      if (Array.isArray(body.disabledTools)) {
+        const validNames = new Set(TOOLS.map(t => t.name));
+        disabledTools.clear();
+        for (const n of body.disabledTools) {
+          if (typeof n === 'string' && validNames.has(n)) disabledTools.add(n);
+        }
+        saveDisabledTools();
+        toolsChanged = true;
+      }
+      if (toolsChanged) broadcastToolsListChanged();
+      return sendJson(res, 200, { success: true, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL, protectSecrets: PROTECT_SECRETS, disabledTools: [...disabledTools] });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/tools') {
+      const body = await readJsonBody(req);
+      const enabled = !!body.enabled;
+      const validMap = new Map(TOOLS.map(t => [t.name, t]));
+      let changed = false;
+      if (typeof body.name === 'string') {
+        if (!validMap.has(body.name)) return sendJson(res, 400, { success: false, error: `Unknown tool: ${body.name}` });
+        if (enabled) changed = disabledTools.delete(body.name);
+        else if (!disabledTools.has(body.name)) { disabledTools.add(body.name); changed = true; }
+      } else if (typeof body.category === 'string') {
+        for (const t of TOOLS) {
+          if ((t.category || 'Other') !== body.category) continue;
+          if (enabled) { if (disabledTools.delete(t.name)) changed = true; }
+          else { if (!disabledTools.has(t.name)) { disabledTools.add(t.name); changed = true; } }
+        }
+      } else if (Array.isArray(body.names)) {
+        for (const n of body.names) {
+          if (!validMap.has(n)) continue;
+          if (enabled) { if (disabledTools.delete(n)) changed = true; }
+          else { if (!disabledTools.has(n)) { disabledTools.add(n); changed = true; } }
+        }
+      } else {
+        return sendJson(res, 400, { success: false, error: 'Provide name, category, or names with enabled boolean' });
+      }
+      if (changed) {
+        saveDisabledTools();
+        broadcastToolsListChanged();
+      }
+      return sendJson(res, 200, { success: true, disabledTools: [...disabledTools], toolsCount: toolList().length });
     }
     if (req.method === 'POST' && url.pathname === '/api/stop-job') {
-      const { id } = JSON.parse(await readBody(req) || '{}');
+      const { id } = await readJsonBody(req);
       const job = jobs.get(id);
       if (!job) return sendJson(res, 404, { success: false, error: 'Unknown job' });
-      killJob(job);
       job.status = 'stopped';
+      killJob(job);
+      pruneFinishedJobs();
       return sendJson(res, 200, { success: true });
     }
+    if (req.method === 'POST' && url.pathname === '/api/clear-sessions') {
+      const cleared = clearTrackedSessions();
+      return sendJson(res, 200, { success: true, cleared });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/clear-transport-errors') {
+      const cleared = transportErrors.length;
+      transportErrors.length = 0;
+      return sendJson(res, 200, { success: true, cleared });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/clear-console') {
+      const cleared = serverLogs.length;
+      serverLogs.length = 0;
+      return sendJson(res, 200, { success: true, cleared });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/revoke-oauth') {
+      const revokedTokens = oauthTokens.size;
+      const revokedClients = oauthClients.size;
+      oauthTokens.clear();
+      oauthClients.clear();
+      oauthCodes.clear();
+      pendingOAuthRequests.clear();
+      saveOAuth();
+      console.log(`Dashboard: revoked OAuth state (${revokedClients} clients, ${revokedTokens} tokens)`);
+      return sendJson(res, 200, { success: true, revokedClients, revokedTokens });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/revoke-oauth-client') {
+      const { clientId } = await readJsonBody(req);
+      if (!clientId || typeof clientId !== 'string') {
+        return sendJson(res, 400, { success: false, error: 'clientId is required' });
+      }
+      const client = oauthClients.get(clientId);
+      if (!client) return sendJson(res, 404, { success: false, error: 'OAuth client not found' });
+      oauthClients.delete(clientId);
+      let revokedTokens = 0;
+      for (const [hash, rec] of oauthTokens.entries()) {
+        if (rec && rec.clientId === clientId) {
+          oauthTokens.delete(hash);
+          revokedTokens++;
+        }
+      }
+      for (const [code, rec] of oauthCodes.entries()) {
+        if (rec && rec.clientId === clientId) oauthCodes.delete(code);
+      }
+      for (const [rid, rec] of pendingOAuthRequests.entries()) {
+        if (rec && rec.clientId === clientId) pendingOAuthRequests.delete(rid);
+      }
+      saveOAuth();
+      console.log(`Dashboard: revoked OAuth client ${clientId} (${client.name || 'Unnamed'}, ${revokedTokens} tokens)`);
+      return sendJson(res, 200, { success: true, clientId, revokedTokens });
+    }
     if (req.method === 'POST' && url.pathname === '/call') {
-      const { name, arguments: toolArgs } = JSON.parse(await readBody(req) || '{}');
-      try { return sendJson(res, 200, { success: true, result: await callTool(name, toolArgs) }); }
+      const { name, arguments: toolArgs } = await readJsonBody(req);
+      try { return sendJson(res, 200, { success: true, result: await callTool(name, toolArgs, undefined, 'Direct', req.headers['user-agent'] || '') }); }
       catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
     if (url.pathname === '/mcp' && req.method === 'POST') {
       const raw = await readBody(req);
       let parsed;
-      try { parsed = JSON.parse(raw || '{}'); } catch { return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+      try { parsed = JSON.parse(raw || '{}'); } catch {
+        recordTransportError(req, 400, 'JSON-RPC Parse error (-32700)', { bytes: Buffer.byteLength(raw || '') });
+        return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      }
       const messages = Array.isArray(parsed) ? parsed : [parsed];
+      if (messages.length > MAX_RPC_BATCH) {
+        recordTransportError(req, 400, `JSON-RPC batch too large (${messages.length} > ${MAX_RPC_BATCH})`, { bytes: Buffer.byteLength(raw || '') });
+        return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: `JSON-RPC batch too large (limit ${MAX_RPC_BATCH})` } });
+      }
       const isInit = messages.some(m => m && m.method === 'initialize');
       let sessionId = req.headers['mcp-session-id'];
       if (isInit) {
+        pruneIdleSessions();
         sessionId = crypto.randomBytes(16).toString('hex');
-        mcpSessions.set(sessionId, { createdAt: Date.now() });
+        mcpSessions.set(sessionId, { createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
+        logSessionEvent('streamable-http', 'opened', sessionId);
+      } else if (sessionId && mcpSessions.has(sessionId)) {
+        mcpSessions.get(sessionId).lastActivity = Date.now();
       }
+      const sseId = url.searchParams.get('sessionId') || sessionId;
+      const source = url.searchParams.get('sessionId') ? 'SSE' : 'MCP';
+      const ua = req.headers['user-agent'] || '';
       const outs = [];
       for (const m of messages) {
-        const out = await handleRpc(m);
+        const out = await handleRpc(m, sseId, source, ua);
         if (out) outs.push(out);
       }
       if (!outs.length) { res.writeHead(202); return res.end(); }
       const payload = Array.isArray(parsed) ? outs : outs[0];
-      const sseId = url.searchParams.get('sessionId') || sessionId;
       const sseRes = sseId && sseSessions.get(sseId);
       if (sseRes) { try { sseRes.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`); } catch {} }
       const body = JSON.stringify(payload);
@@ -2092,65 +6504,169 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/mcp' && req.method === 'GET') {
       const accept = req.headers.accept || '';
       if (!accept.includes('text/event-stream')) {
-        // Plain GET (e.g. URL validators): answer with a JSON status so connectors can probe the endpoint.
+        // Plain GET (e.g. URL validators): answer with a JSON status of exposed tools only.
+        const exposed = toolList();
         return sendJson(res, 200, {
           status: 'online',
           service: 'Easy MCP',
           protocolVersion: '2025-03-26',
-          toolsCount: TOOLS.length,
-          tools: TOOLS.map(t => t.name)
+          toolsCount: exposed.length,
+          tools: exposed.map(t => t.name)
         });
       }
-      // Legacy SSE transport: pad to flush proxy buffers, then send the endpoint event.
-      if (req.socket) { req.socket.setKeepAlive(true, 10000); req.socket.setNoDelay(true); }
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-      const proto = req.headers['x-forwarded-proto'] || 'https';
-      const host = req.headers['x-forwarded-host'] || req.headers.host;
-      const sseId = crypto.randomBytes(16).toString('hex');
-      const sseToken = crypto.randomBytes(16).toString('hex');
-      sseSessionTokens.set(sseId, sseToken);
-      const endpointUri = `${proto}://${host}/mcp?sessionId=${sseId}&token=${sseToken}`;
-      res.write(`: ${' '.repeat(4096)}\n\n`);
-      res.write(`event: endpoint\ndata: ${endpointUri}\n\n`);
-      sseSessions.set(sseId, res);
-      const ping = setInterval(() => { try { res.write(': ping\n\n'); res.write('event: ping\ndata: {}\n\n'); } catch {} }, 20000);
-      const cleanup = () => { clearInterval(ping); sseSessions.delete(sseId); sseSessionTokens.delete(sseId); };
-      req.on('close', cleanup);
-      res.on('close', cleanup);
+      // Prefer configured publicUrl over untrusted X-Forwarded-Host headers.
+      const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
+      openSseStream(req, res, {
+        kind: 'streamable-sse',
+        idBytes: 16,
+        padProxy: true,
+        pingMs: 20000,
+        pingEvent: true,
+        endpointOf: (id, tok) => `${base}/mcp?sessionId=${id}&token=${tok}`
+      });
       return;
     }
     if (url.pathname === '/mcp' && req.method === 'DELETE') {
       const sessionId = req.headers['mcp-session-id'];
-      if (sessionId) mcpSessions.delete(sessionId);
+      if (sessionId) {
+        mcpSessions.delete(sessionId);
+        sseSessionMeta.delete(sessionId);
+        logSessionEvent('streamable-http', 'closed', sessionId);
+      }
       res.writeHead(200);
       return res.end();
     }
     if (req.method === 'GET' && url.pathname === '/sse') {
-      const sessionId = crypto.randomBytes(8).toString('hex');
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-      sseSessions.set(sessionId, res);
-      const sseToken = crypto.randomBytes(16).toString('hex');
-      sseSessionTokens.set(sessionId, sseToken);
-      const q = TOKEN ? `?token=${sseToken}&sessionId=${sessionId}` : `?sessionId=${sessionId}`;
-      res.write(`event: endpoint\ndata: /messages${q}\n\n`);
-      const ping = setInterval(() => res.write(': ping\n\n'), 25000);
-      req.on('close', () => { clearInterval(ping); sseSessions.delete(sessionId); sseSessionTokens.delete(sessionId); });
+      openSseStream(req, res, {
+        kind: 'legacy-sse',
+        idBytes: 8,
+        padProxy: false,
+        pingMs: 25000,
+        pingEvent: false,
+        endpointOf: (id, tok) => `/messages?token=${tok}&sessionId=${id}`
+      });
       return;
     }
     if (req.method === 'POST' && url.pathname === '/messages') {
       const sessionId = url.searchParams.get('sessionId');
       const sse = sseSessions.get(sessionId);
-      const msg = JSON.parse(await readBody(req) || '{}');
-      const out = await handleRpc(msg);
-      if (out && sse) sse.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`);
+      const msg = await readJsonBody(req);
+      const out = await handleRpc(msg, sessionId, 'Legacy SSE', req.headers['user-agent'] || '');
+      if (out && sse) {
+        try { sse.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`); } catch {}
+      }
       res.writeHead(202);
       return res.end();
     }
     return sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
-    return sendJson(res, 500, { error: err.message });
+    const code = err instanceof HttpError ? err.statusCode : 500;
+    const rawUrl = String(req?.url || '');
+    if (/^\/(mcp|sse|messages|call)(\/|\?|$)/.test(rawUrl)) {
+      recordTransportError(req, code, err.message);
+    }
+    return sendJson(res, code, { error: err.message });
   }
 });
+
+function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, endpointOf }) {
+  if (req.socket) {
+    req.socket.setTimeout(0);
+    req.socket.setKeepAlive(true, 10000);
+    req.socket.setNoDelay(true);
+  }
+  if (typeof res.setTimeout === 'function') res.setTimeout(0);
+  const headers = {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': padProxy ? 'no-cache, no-transform' : 'no-cache',
+    Connection: 'keep-alive'
+  };
+  if (padProxy) headers['X-Accel-Buffering'] = 'no';
+  res.writeHead(200, headers);
+
+  const sseId = crypto.randomBytes(idBytes).toString('hex');
+  const sseToken = crypto.randomBytes(16).toString('hex');
+  if (sseSessions.size >= MAX_SSE_SESSIONS) {
+    const oldest = [...sseSessionMeta.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
+    for (const [oldId] of oldest.slice(0, sseSessions.size - MAX_SSE_SESSIONS + 1)) {
+      const oldRes = sseSessions.get(oldId);
+      const oldKind = sseSessionMeta.get(oldId)?.kind || 'sse';
+      sseSessions.delete(oldId);
+      sseSessionTokens.delete(oldId);
+      sseSessionMeta.delete(oldId);
+      try { oldRes?.end(); } catch {}
+      logSessionEvent(oldKind, 'evicted', oldId);
+    }
+  }
+  sseSessions.set(sseId, res);
+  sseSessionTokens.set(sseId, sseToken);
+  sseSessionMeta.set(sseId, { kind, createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
+  logSessionEvent(kind, 'opened', sseId);
+
+  let closed = false;
+  let ping = null;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (ping) clearInterval(ping);
+    sseSessions.delete(sseId);
+    sseSessionTokens.delete(sseId);
+    if (sseSessionMeta.delete(sseId)) logSessionEvent(kind, 'closed', sseId);
+  };
+
+  try {
+    if (padProxy) res.write(`: ${' '.repeat(4096)}\n\n`);
+    res.write(`event: endpoint\ndata: ${endpointOf(sseId, sseToken)}\n\n`);
+  } catch {
+    cleanup();
+    return;
+  }
+
+  ping = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) return cleanup();
+    try {
+      res.write(': ping\n\n');
+      if (pingEvent) res.write('event: ping\ndata: {}\n\n');
+    } catch {
+      cleanup();
+    }
+  }, pingMs);
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+}
+
+const cleanupTimer = setInterval(() => {
+  pruneIdleSessions();
+  pruneOAuthTokens();
+}, 60000);
+cleanupTimer.unref();
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Easy MCP shutting down (${signal})…`);
+  clearInterval(cleanupTimer);
+  try { stopTunnel(); } catch {}
+  clearPidFile();
+  for (const job of jobs.values()) {
+    if (job.status === 'running') {
+      job.status = 'stopped';
+      killJob(job);
+    }
+  }
+  clearTrackedSessions();
+  saveOAuthSync();
+  try {
+    server.close(() => process.exit(0));
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+  } catch { process.exit(0); }
+  setTimeout(() => process.exit(0), 1000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
@@ -2159,8 +6675,14 @@ server.on('error', (err) => {
   }
   throw err;
 });
+server.requestTimeout = 0;
+server.keepAliveTimeout = 65000;
 server.listen(PORT, '127.0.0.1', () => {
+  writePidFile();
   console.log(`Easy MCP server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
-  startTunnel(tunnelMode).catch(err => { tunnelError = err.message; });
+  startTunnel(tunnelMode).catch(err => {
+    tunnelError = err.message;
+    console.error(`Tunnel startup failed: ${err.message}`);
+  });
   if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
 });

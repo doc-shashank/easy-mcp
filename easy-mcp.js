@@ -2,14 +2,13 @@
 /*
  * Easy MCP — launcher
  *
- * Starts the MCP server, opens a Cloudflare quick tunnel, and opens the
- * web dashboard in your browser. No terminal UI — everything happens on
- * the web page.
+ * Starts the MCP server, opens a Cloudflare quick tunnel (or Tailscale Funnel),
+ * and opens the local web dashboard in your browser.
  *
  * Usage:
- *   node easy-mcp.js [project-folder] [--port 9494] [--funnel] [--no-tunnel] [--no-open]
- *                    [--read-only] [--enable-shell] [--token <token>]
- *                    [--dangerously-skip-jail]  (no folder jail: whole machine)
+ *   node easy-mcp.js [project-folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
+ *                    [--no-open] [--read-only] [--enable-shell] [--allow-secrets]
+ *                    [--token <token>] [--rotate-token] [--dangerously-skip-jail]
  */
 'use strict';
 
@@ -23,30 +22,53 @@ const https = require('https');
 let VERSION = '0.0.0';
 try { VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || VERSION; } catch {}
 
+const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
+
+function isNewerSemver(latest, current) {
+  const parse = (v) => String(v || '').replace(/^v/i, '').split('-')[0].split('.').map(n => Number.parseInt(n, 10) || 0);
+  const a = parse(latest);
+  const b = parse(current);
+  const len = Math.max(a.length, b.length, 3);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] || 0;
+    const bv = b[i] || 0;
+    if (av !== bv) return av > bv;
+  }
+  return false;
+}
+
 // npx caches the downloaded tarball, so an installed copy never updates
 // itself. Check GitHub for a newer release (or a newer build of the same
 // version) and tell the user how to refresh. Silent on any failure.
 function checkForUpdate() {
-  const configFile = path.join(os.homedir(), '.easy-mcp', 'config.json');
+  const configFile = path.join(easyMcpHome, 'config.json');
   let cfg = {};
   try { cfg = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch {}
-  const req = https.get('https://api.github.com/repos/mrkaylabs/easy-mcp/releases/latest', { headers: { 'User-Agent': 'easy-mcp' }, timeout: 4000 }, (res) => {
+  const req = https.get('https://api.github.com/repos/doc-shashank/easy-mcp/releases/latest', { headers: { 'User-Agent': 'easy-mcp' }, timeout: 4000 }, (res) => {
     let body = '';
     res.on('data', d => { body += d; });
     res.on('end', () => {
       try {
         const rel = JSON.parse(body);
-        const latest = String(rel.tag_name || '').replace(/^v/, '');
+        const latest = String(rel.tag_name || '').replace(/^v/i, '');
         const relId = rel.id;
         const seenId = cfg.lastSeenReleaseId;
-        if (latest && (latest !== VERSION || (seenId && relId && relId !== seenId))) {
+        const newer = latest && (isNewerSemver(latest, VERSION) || (latest === VERSION && seenId && relId && relId !== seenId));
+        if (newer) {
           console.log(`\nUpdate available: v${latest} (you have v${VERSION}).`);
-          console.log('To update, delete the npx cache folder, then run the same command again:');
-          console.log(process.platform === 'win32' ? '  %LocalAppData%\\npm-cache\\_npx' : '  ~/.npm/_npx');
+          console.log('To update via npm, run: npx -y @doc-shashank/easy-mcp@latest');
+          console.log('Or if running from a cloned repo, run: git pull');
         }
         if (relId && relId !== seenId) {
-          cfg.lastSeenReleaseId = relId;
-          try { fs.mkdirSync(path.dirname(configFile), { recursive: true }); fs.writeFileSync(configFile, JSON.stringify(cfg, null, 2)); } catch {}
+          let latestCfg = {};
+          try { latestCfg = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch {}
+          latestCfg.lastSeenReleaseId = relId;
+          try {
+            fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+            const tmp = configFile + '.tmp';
+            fs.writeFileSync(tmp, JSON.stringify(latestCfg, null, 2) + '\n', { mode: 0o600 });
+            fs.renameSync(tmp, configFile);
+          } catch {}
         }
       } catch {}
     });
@@ -56,16 +78,43 @@ function checkForUpdate() {
 }
 
 const args = process.argv.slice(2);
+const VALUE_FLAGS = new Set(['--port', '--token']);
 function argValue(name, fallback) {
   const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+  if (i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--')) return args[i + 1];
+  return fallback;
 }
-let PORT = Number(argValue('--port', '9494'));
+function findPositionalArg(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (VALUE_FLAGS.has(a)) {
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) i++;
+      continue;
+    }
+    if (a.startsWith('--')) continue;
+    return a;
+  }
+  return '';
+}
+
+const rawPort = argValue('--port', '9494');
+let PORT = Number(rawPort);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  console.error(`Invalid --port value: ${rawPort}`);
+  process.exit(1);
+}
+
 function loadToken() {
+  const rotate = args.includes('--rotate-token');
+  if (rotate) {
+    for (const f of ['oauth-tokens.json', 'oauth-clients.json']) {
+      try { fs.unlinkSync(path.join(easyMcpHome, f)); } catch {}
+    }
+  }
   const fromArg = argValue('--token', process.env.EASY_MCP_TOKEN || '');
   if (fromArg) return fromArg;
-  const tokenFile = path.join(os.homedir(), '.easy-mcp', 'token');
-  if (!args.includes('--rotate-token')) {
+  const tokenFile = path.join(easyMcpHome, 'token');
+  if (!rotate) {
     try {
       const saved = fs.readFileSync(tokenFile, 'utf8').trim();
       if (/^[0-9a-f]{32,}$/.test(saved)) return saved;
@@ -73,8 +122,11 @@ function loadToken() {
   }
   const fresh = crypto.randomBytes(24).toString('hex');
   try {
-    fs.mkdirSync(path.dirname(tokenFile), { recursive: true });
-    fs.writeFileSync(tokenFile, fresh + '\n', { mode: 0o600 });
+    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+    const tmp = tokenFile + '.tmp';
+    fs.writeFileSync(tmp, fresh + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, tokenFile);
+    if (process.platform !== 'win32') fs.chmodSync(tokenFile, 0o600);
   } catch {}
   return fresh;
 }
@@ -82,11 +134,12 @@ const TOKEN = loadToken();
 const NO_TUNNEL = args.includes('--no-tunnel');
 const TUNNEL_MODE = NO_TUNNEL ? 'none' : args.includes('--funnel') ? 'funnel' : args.includes('--cloudflare') ? 'cloudflare' : '';
 const NO_OPEN = args.includes('--no-open');
-const projectArg = args.find(a => !a.startsWith('--') && a !== argValue('--port', '') && a !== argValue('--token', ''));
+const projectArg = findPositionalArg(args);
 const SKIP_JAIL = args.includes('--dangerously-skip-jail');
 const projectDir = path.resolve(projectArg || (SKIP_JAIL ? path.parse(process.cwd()).root : process.cwd()));
 
 function openBrowser(url) {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url)) return;
   const cmd = process.platform === 'win32' ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open';
   const cmdArgs = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
   execFile(cmd, cmdArgs, () => {});
@@ -104,36 +157,71 @@ function findFreePort(start) {
   });
 }
 
-function killOldInstances() {
-  // One Easy MCP at a time: stop any previous server/tunnel from an older run.
-  try {
-    if (process.platform === 'win32') {
-      const ps = [
-        "Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'node.exe' -and $_.CommandLine -like '*easy-mcp*server.js*') -or ($_.Name -eq 'cloudflared.exe' -and $_.CommandLine -like '*.easy-mcp*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
-        `Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'node') { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }`,
-      ].join('; ');
-      spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true });
-    } else {
-      spawnSync('pkill', ['-f', '^node .*easy-mcp.*server\\.js']);
-      spawnSync('pkill', ['-f', 'cloudflared.*\\.easy-mcp']);
-      // Kill a node process still listening on our port (relative-path launches).
-      const out = spawnSync('ss', ['-tlnp'], { encoding: 'utf8' }).stdout || '';
-      for (const line of out.split('\n')) {
-        if (!line.includes(`:${PORT} `)) continue;
-        const m = line.match(/pid=(\d+)/);
-        if (!m) continue;
-        try {
-          const cmd = fs.readFileSync(`/proc/${m[1]}/cmdline`, 'utf8');
-          if (cmd.includes('node')) process.kill(Number(m[1]), 'SIGKILL');
-        } catch {}
+async function waitForPidsExit(pids, timeoutMs = 2500) {
+  if (!pids || !pids.length) return;
+  const deadline = Date.now() + timeoutMs;
+  const remaining = new Set(pids);
+  while (remaining.size > 0 && Date.now() < deadline) {
+    for (const pid of [...remaining]) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err && err.code !== 'EPERM') remaining.delete(pid);
       }
     }
-  } catch {}
+    if (remaining.size === 0) return;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  for (const pid of remaining) {
+    try {
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } else {
+        process.kill(pid, 'SIGKILL');
+      }
+    } catch {}
+  }
+}
+
+function killOldInstances() {
+  // One Easy MCP at a time: stop only the previous Easy MCP instance recorded
+  // in ~/.easy-mcp/server.pid (never match unrelated processes by command line).
+  const pidFile = path.join(easyMcpHome, 'server.pid');
+  let rec = null;
+  try { rec = JSON.parse(fs.readFileSync(pidFile, 'utf8')); } catch {}
+  if (!rec || typeof rec !== 'object') return [];
+  const pids = [rec.tunnelPid, rec.serverPid].filter(p => Number.isInteger(p) && p > 0 && p !== process.pid);
+  for (const pid of pids) {
+    try {
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } else {
+        process.kill(pid, 'SIGTERM');
+      }
+    } catch {}
+  }
+  try { fs.unlinkSync(pidFile); } catch {}
+  return pids;
+}
+
+function buildRestartArgs(origArgs, resolvedPort) {
+  const out = [];
+  for (let i = 0; i < origArgs.length; i++) {
+    const a = origArgs[i];
+    if (a === '--rotate-token') continue; // Never rotate again on Full Restart
+    if (a === '--port') {
+      if (i + 1 < origArgs.length && !origArgs[i + 1].startsWith('--')) i++;
+      continue;
+    }
+    out.push(a);
+  }
+  out.push('--port', String(resolvedPort));
+  return out;
 }
 
 async function main() {
-  killOldInstances();
-  await new Promise(r => setTimeout(r, 400));
+  const oldPids = killOldInstances();
+  await waitForPidsExit(oldPids, 2500);
   PORT = await findFreePort(PORT);
   if (!fs.existsSync(projectDir)) {
     console.error(`Project folder does not exist: ${projectDir}`);
@@ -144,27 +232,54 @@ async function main() {
   if (args.includes('--read-only')) serverArgs.push('--read-only');
   if (args.includes('--enable-shell')) serverArgs.push('--enable-shell');
   if (args.includes('--disable-shell')) serverArgs.push('--disable-shell');
+  if (args.includes('--allow-secrets')) serverArgs.push('--allow-secrets');
   if (SKIP_JAIL) serverArgs.push('--dangerously-skip-jail');
+  // A full restart from the dashboard re-launches this exact command detached,
+  // pinned to the resolved port and without repeating --rotate-token.
+  const launchCmd = [process.execPath, __filename, ...buildRestartArgs(args, PORT)];
   const server = spawn(process.execPath, serverArgs, {
-    env: { ...process.env, EASY_MCP_PORT: String(PORT), EASY_MCP_TOKEN: TOKEN, EASY_MCP_PROJECT: projectDir, ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}) },
+    env: { ...process.env, EASY_MCP_PORT: String(PORT), EASY_MCP_TOKEN: TOKEN, EASY_MCP_PROJECT: projectDir,
+           ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}),
+           EASY_MCP_LAUNCH_CMD: JSON.stringify(launchCmd) },
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  server.stdout.on('data', d => process.stdout.write(d));
+
+  const localDashboard = `http://127.0.0.1:${PORT}/`;
+  let browserOpened = false;
+  let stdoutBuf = '';
+  const openOnce = () => {
+    if (browserOpened || NO_OPEN) return;
+    browserOpened = true;
+    openBrowser(localDashboard);
+  };
+
+  server.stdout.on('data', d => {
+    process.stdout.write(d);
+    if (!browserOpened && !NO_OPEN) {
+      stdoutBuf = (stdoutBuf + String(d)).slice(-4096);
+      if (stdoutBuf.includes('Easy MCP server on http://')) openOnce();
+    }
+  });
   server.stderr.on('data', d => process.stderr.write(d));
 
-  const localDashboard = `http://127.0.0.1:${PORT}/?token=${TOKEN}`;
   console.log(`Easy MCP v${VERSION}`);
   console.log(`Project:   ${projectDir}`);
   checkForUpdate();
   if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can read, write and run commands anywhere on this machine.');
   console.log(`Dashboard: ${localDashboard}`);
 
-  if (!NO_OPEN) setTimeout(() => openBrowser(localDashboard), 800);
+  if (!NO_OPEN) setTimeout(openOnce, 3000).unref();
   console.log('Press Ctrl+C to stop.');
 
   const stop = () => {
-    try { server.kill(); } catch {}
-    process.exit(0);
+    try {
+      if (process.platform === 'win32' && server.pid) {
+        spawnSync('taskkill', ['/PID', String(server.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } else {
+        server.kill('SIGTERM');
+      }
+    } catch {}
+    setTimeout(() => process.exit(0), 1500).unref();
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
