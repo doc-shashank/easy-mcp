@@ -4,7 +4,7 @@
 
 Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). One command and you're in — zero dependencies, single-file server, and a local-only web dashboard.
 
-> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.4.0) with hybrid line-range editing, `.env`/secret guard, token-efficient output hygiene, structural file outlines, 1-click undo/revert, modern native folder picker, per-tool toggles, and a live console drawer.
+> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.4.1) with hybrid line-range editing, `.env`/secret guard, token-efficient output hygiene, structural file outlines, 1-click undo/revert, modern native folder picker, per-tool toggles, and a live console drawer.
 
 ▶️ **Watch the v2.3.1 (Original) Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
 
@@ -37,13 +37,13 @@ stays identical across restarts. Run with `--rotate-token` to mint a new one.
 One command — paste into cmd, PowerShell, or terminal (needs Node.js 18+):
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.0.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.1.tar.gz
 ```
 
 That runs Easy MCP on the current folder and opens the dashboard in your browser. To point it at another folder:
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.0.tar.gz /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.1.tar.gz /path/to/your/project
 ```
 
 Or clone the repository directly:
@@ -58,7 +58,7 @@ On Windows you can also double-click `easy-mcp.bat`.
 
 ### Updating
 
-`npx` caches each downloaded tarball URL, so pinning to a release tag guarantees a fresh install whenever you bump the tag to a newer [GitHub Release](https://github.com/doc-shashank/easy-mcp/releases) (replace `v2.4.0` in the Quickstart command with the newer tag).
+`npx` caches each downloaded tarball URL, so pinning to a release tag guarantees a fresh install whenever you bump the tag to a newer [GitHub Release](https://github.com/doc-shashank/easy-mcp/releases) (replace `v2.4.1` in the Quickstart command with the newer tag).
 
 The launcher automatically checks GitHub Releases on startup and prints the exact update command when a newer release is available. If you cloned the repo instead, run `git pull`.
 
@@ -72,9 +72,9 @@ What happens on startup:
 
 The local-only web dashboard (`http://127.0.0.1:9494/`) is the control panel:
 
-- **MCP link & tunnel switcher** — copyable public MCP endpoint, quick-connect cards for Claude, ChatGPT, and Gemini, and a live toggle between Cloudflare Quick Tunnel and Tailscale Funnel.
+- **MCP link, link modes & tunnel switcher** — copyable public MCP endpoint with a **URL Only · OAuth 2.1** (default) vs **URL + Token · Instant** mode switcher, **Rotate Token** with session severance, quick-connect cards for Claude, ChatGPT, and Gemini, and a live toggle between Cloudflare Quick Tunnel and Tailscale Funnel.
 - **Active workspace & modern folder picker** — switch the active folder on the fly with recent workspaces one click away, or click **Browse** to open the modern native OS folder picker (Explorer-style `IFileOpenDialog` on Windows, pre-opened to the current project on Windows/macOS/Linux).
-- **Security & Access Policies** — live toggles for **Read-Only Mode**, **Disable Shell Execution** (ON by default), **Protect Secrets (`.env`, keys)** (ON by default), **Disable Folder Jail**, and **OAuth Access & Consent** (shows approved client names, redirect hosts, access/refresh token counts, master token copy, and per-client or global revocation).
+- **Security & Access Policies + Security Sidepanel** — live toggles for **Read-Only Mode**, **Disable Shell Execution** (ON by default), **Protect Secrets (`.env`, keys)** (ON by default), **Disable Folder Jail**, and **OAuth Access & Consent** (live **Yes / No** dashboard verification popup for new OAuth logins, 24h access tokens + persistent refresh tokens, and per-client or global revocation). Click the **Security** button directly below **Console** to open the Security sidepanel for managing stored master keys (`~/.easy-mcp/keys.json`), switching the active master token, rotating tokens, and optionally enabling ephemeral Cloudflare auto-rotation.
 - **Per-tool & category toggles** — click **Registered Tools** to open the drawer and enable/disable individual tools or whole categories (*File Read*, *File Write*, *Git*, *Web*, *Shell*). Preferences persist in `~/.easy-mcp/config.json` and broadcast `notifications/tools/list_changed` to connected clients.
 - **Recent tool calls & Call Detail Drawer** — live in-flight status rows plus human-readable call summaries (last 150 calls). Click any tool call to inspect structured diffs (red/green blocks for both text and line-range edits), code previews, raw JSON arguments, and **1-click Undo / Revert** with hash-based conflict detection (last 30 file-mutating calls / 20 MB in-memory snapshot buffer).
 - **Live Console Drawer** — top-right **Console** button opens a live terminal feed of server, tunnel, HTTP, and tool events with category filters, tail-follow, and click-to-inspect tool calls.
@@ -114,7 +114,7 @@ node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
 
 ## Security model
 
-- **Authentication & OAuth 2.1:** Every MCP request requires either your master token (`Authorization: Bearer <token>`, `x-easy-mcp-token`, `?token=<token>`, `/mcp/<token>`) or an approved OAuth 2.1 Bearer token. A persistent random master token is generated once and stored in `~/.easy-mcp/token`. OAuth (`/oauth/authorize`) requires interactive human approval with your master token, shows the requesting client's name and redirect URI, enforces `S256` PKCE, uses 60s single-use auth codes, and supports individual or global revocation in the dashboard.
+- **Authentication & OAuth 2.1:** Every MCP request requires either your master token (`Authorization: Bearer <token>`, `x-easy-mcp-token`, `?token=<token>`, `/mcp/<token>`) or an approved OAuth 2.1 Bearer token. A persistent random master token is generated once and stored in `~/.easy-mcp/keys.json` (synced to `~/.easy-mcp/token`), and you can store and switch between named keys in the **Security** sidepanel. By default, **Copy Link** uses **URL Only** (`/mcp`) so AI clients authenticate via OAuth 2.1: `/oauth/authorize` triggers a **Yes / No Verification Popup** on your local dashboard (with a matching 6-character code and a master-token fallback), enforces `S256` PKCE, uses 60s single-use auth codes, issues **24-hour** access tokens + persistent refresh tokens, and supports individual, global, or full-severance **Rotate Token** revocation.
 - **Local-only control plane:** The dashboard (`/` and `/api/*`) only accepts loopback requests without proxy/tunnel headers, requires a per-process `X-Easy-Mcp-Admin` secret, and sets `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
 - **Folder jail:** File operations cannot escape the project folder — path traversal, absolute paths outside the root, existing or dangling symlinks escaping the root, and Windows NTFS trailing dots/spaces or alternate data streams are rejected.
 - **Secret Guard (ON by default):** Blocks `read_file`, `read_files`, `file_outline`, `edit_file`, and `search_files` from accessing `.env` / `.env.*`, private keys/certs (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_rsa`, `id_ed25519`, etc.), `.ssh/*`, `.aws/credentials`, `.npmrc`, `.netrc`, and similar secret files, while allowing safe templates (`.env.example`, `.env.sample`, `.env.template`, `*.pub`). Toggleable live in the dashboard or via `--allow-secrets`.
