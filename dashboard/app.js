@@ -607,7 +607,7 @@ async function revertCall(id, btn){
   }
 }
 function syncBodyScrollLock(){
-  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open');
+  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open');
   const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'introOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
@@ -752,6 +752,7 @@ function renderToolList(d){
     toolIconSvg(t.name) +
     '<strong>' + esc(labels[t.name] || t.name) + '</strong> ' +
     '<span class="pill info">' + esc(t.name) + '</span>' +
+    (t.name === 'run_preset' ? ' <button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-open-presets="1">Manage</button>' : '') +
     (t.disabled ? ' <span class="pill err">disabled</span>' : (t.hidden ? ' <span class="pill err">hidden from AI</span>' : '')) +
     '</div><div class="tool-desc">' + esc(t.summary || t.description || '') + '</div></div>' +
     '<label class="switch" style="transform:scale(0.84);transform-origin:right center;" title="Enable or disable ' + esc(t.name) + '">' +
@@ -992,7 +993,7 @@ function syncScrollFades(targetEl){
 
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { hideToolHoverCard(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closeRotateModal(); }
+    if (e.key === 'Escape') { hideToolHoverCard(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeRotateModal(); }
   });
   document.addEventListener('mouseover', (e) => {
     const card = e.target.closest('#toolHoverCard');
@@ -1154,6 +1155,355 @@ function closeOAuthDrawer(){
   const ov = document.getElementById('oauthDrawerOverlay');
   if (ov) ov.style.display = 'none';
   syncBodyScrollLock();
+}
+
+function parsePresetCommand(raw){
+  const src = String(raw ?? '').trim();
+  if (!src) throw new Error('Command cannot be empty');
+  if (/[\r\n\0]/.test(src)) throw new Error('Preset commands must be a single line');
+  const tokens = [];
+  let cur = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < src.length && (src[i + 1] === '"' || src[i + 1] === '\\')) {
+        cur += src[++i];
+      } else if (ch === '"') {
+        inDouble = false;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      hasToken = true;
+      if (ch === "'") inSingle = true;
+      else inDouble = true;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '>' || ch === '<' || ch === '`') {
+      throw new Error('Shell operators (&&, ||, ;, |, >, <, `) are not allowed because presets run without a shell (shell: false).');
+    }
+    if (ch === '$' && src[i + 1] === '(') {
+      throw new Error('Command substitution $() is not allowed because presets run without a shell (shell: false).');
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (inSingle || inDouble) throw new Error('Unclosed quote in preset command');
+  if (hasToken) tokens.push(cur);
+  if (!tokens.length) throw new Error('Command cannot be empty');
+  if (tokens.some(t => !t.length)) throw new Error('Preset arguments cannot be empty strings');
+  return tokens;
+}
+
+function quotePresetArg(a){
+  const s = String(a ?? '');
+  if (!s || /[\s"']/.test(s)) return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  return s;
+}
+
+let presetFormScope = 'project';
+let presetEditingOrig = null;
+let prevPresetsKey = '';
+let lastPresetSuggestions = [];
+
+function setPresetFormScope(scope){
+  presetFormScope = scope === 'global' ? 'global' : 'project';
+  const bp = document.getElementById('presetScopeProject');
+  const bg = document.getElementById('presetScopeGlobal');
+  if (bp) bp.classList.toggle('active', presetFormScope === 'project');
+  if (bg) bg.classList.toggle('active', presetFormScope === 'global');
+}
+
+function setPresetFormMsg(text, isOk){
+  const el = document.getElementById('presetFormMsg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.style.color = isOk ? 'var(--ok)' : 'var(--err)';
+}
+
+function updatePresetPreview(){
+  const inp = document.getElementById('presetCmdInput');
+  const prev = document.getElementById('presetPreview');
+  if (!inp || !prev) return;
+  const raw = inp.value.trim();
+  if (!raw) { prev.innerHTML = ''; return; }
+  try {
+    const argv = parsePresetCommand(raw);
+    prev.innerHTML = '<div class="preset-argv-chips">' +
+      argv.map((tok, i) => '<span class="preset-chip' + (i === 0 ? ' bin' : '') + '">' + esc(tok) + '</span>').join('') +
+      '</div>';
+  } catch (e) {
+    prev.innerHTML = '<div class="preset-preview-err">' + esc(e.message) + '</div>';
+  }
+}
+
+function resetPresetForm(){
+  presetEditingOrig = null;
+  const title = document.getElementById('presetFormTitle');
+  const cancelBtn = document.getElementById('presetCancelEditBtn');
+  const saveBtn = document.getElementById('presetSaveBtn');
+  const nameEl = document.getElementById('presetNameInput');
+  const cmdEl = document.getElementById('presetCmdInput');
+  if (title) title.textContent = 'Add Preset';
+  if (cancelBtn) cancelBtn.style.display = 'none';
+  if (saveBtn) saveBtn.textContent = 'Save Preset';
+  if (nameEl) nameEl.value = '';
+  if (cmdEl) cmdEl.value = '';
+  setPresetFormScope('project');
+  setPresetFormMsg('');
+  updatePresetPreview();
+}
+
+function renderPresetsDrawer(d){
+  if (!d) return;
+  const proj = d.projectPresets || {};
+  const glob = d.globalPresets || {};
+  const effCount = Object.keys(d.effectivePresets || {}).length;
+  const key = JSON.stringify([proj, glob]);
+  if (key === prevPresetsKey) return;
+  prevPresetsKey = key;
+
+  const metaEl = document.getElementById('presetsDrawerMeta');
+  if (metaEl) metaEl.textContent = effCount + ' active (' + Object.keys(proj).length + ' project · ' + Object.keys(glob).length + ' global)';
+
+  const listEl = document.getElementById('presetsList');
+  if (!listEl) return;
+  const rows = [];
+  for (const name of Object.keys(proj).sort()) {
+    rows.push({ scope: 'project', name, argv: proj[name], shadowed: false });
+  }
+  for (const name of Object.keys(glob).sort()) {
+    rows.push({ scope: 'global', name, argv: glob[name], shadowed: Object.prototype.hasOwnProperty.call(proj, name) });
+  }
+  if (!rows.length) {
+    listEl.innerHTML = '<div class="muted" style="font-size:12px;">No presets configured yet. Add one below or pick a suggestion from your project manifests.</div>';
+    return;
+  }
+  listEl.innerHTML = rows.map(r => {
+    const scopePill = r.scope === 'project'
+      ? '<span class="pill ok">This Project</span>'
+      : '<span class="pill info">Global</span>';
+    const shadowPill = r.shadowed ? '<span class="pill err" title="Overridden by a project preset with the same name">shadowed</span>' : '';
+    const chips = (r.argv || []).map((a, idx) => '<span class="preset-chip' + (idx === 0 ? ' bin' : '') + '">' + esc(a) + '</span>').join('');
+    return '<div class="preset-card' + (r.shadowed ? ' shadowed' : '') + '">' +
+      '<div class="preset-card-head">' +
+      '<div class="preset-card-title"><span>' + esc(r.name) + '</span>' + scopePill + shadowPill + '</div>' +
+      '<div class="preset-card-actions">' +
+      '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-preset-test="' + esc(r.scope) + ':' + esc(r.name) + '">Test</button>' +
+      '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-preset-edit="' + esc(r.scope) + ':' + esc(r.name) + '">Edit</button>' +
+      '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-preset-delete="' + esc(r.scope) + ':' + esc(r.name) + '">Delete</button>' +
+      '</div></div>' +
+      '<div class="preset-argv-chips">' + chips + '</div>' +
+      '</div>';
+  }).join('');
+}
+
+async function loadPresetSuggestions(){
+  const box = document.getElementById('presetSuggestions');
+  if (!box) return;
+  box.innerHTML = '<div class="muted" style="font-size:11.5px;">Scanning project manifests…</div>';
+  try {
+    const res = await fetch('/api/presets/suggestions', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const d = await res.json();
+    if (!res.ok || !d.success) throw new Error(d.error || 'Failed to scan');
+    lastPresetSuggestions = Array.isArray(d.suggestions) ? d.suggestions : [];
+    if (!lastPresetSuggestions.length) {
+      box.innerHTML = '<div class="muted" style="font-size:11.5px;">No scripts or test targets detected in this folder.</div>';
+      return;
+    }
+    const eff = (lastDashboard && lastDashboard.effectivePresets) || {};
+    box.innerHTML = lastPresetSuggestions.map((s, idx) => {
+      const cmdStr = (s.argv || []).map(quotePresetArg).join(' ');
+      const exists = Object.prototype.hasOwnProperty.call(eff, s.name);
+      return '<div class="preset-sugg-row">' +
+        '<div class="preset-sugg-meta">' +
+        '<div class="preset-sugg-name"><span>' + esc(s.name) + '</span><span class="pill info">' + esc(s.source) + '</span>' + (exists ? '<span class="pill ok">added</span>' : '') + '</div>' +
+        '<div class="preset-sugg-cmd" title="' + esc(cmdStr) + '">' + esc(cmdStr) + '</div>' +
+        '</div>' +
+        '<button type="button" class="btn" style="padding:4px 10px;font-size:11px;flex-shrink:0;" data-preset-suggest="' + idx + '">' + (exists ? 'Update' : '+ Add') + '</button>' +
+        '</div>';
+    }).join('');
+  } catch (e) {
+    box.innerHTML = '<div class="preset-preview-err">' + esc(e.message) + '</div>';
+  }
+}
+
+function openPresetsDrawer(){
+  prevPresetsKey = '';
+  renderPresetsDrawer(lastDashboard);
+  const testBox = document.getElementById('presetTestResult');
+  if (testBox) testBox.style.display = 'none';
+  const drawer = document.getElementById('presetsDrawer');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  document.getElementById('presetsDrawerOverlay').style.display = 'block';
+  syncBodyScrollLock();
+  loadPresetSuggestions();
+}
+
+function closePresetsDrawer(){
+  const drawer = document.getElementById('presetsDrawer');
+  if (!drawer) return;
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  const ov = document.getElementById('presetsDrawerOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+
+async function savePresetForm(btn){
+  const nameEl = document.getElementById('presetNameInput');
+  const cmdEl = document.getElementById('presetCmdInput');
+  const name = (nameEl?.value || '').trim();
+  const command = (cmdEl?.value || '').trim();
+  if (!name) return setPresetFormMsg('Enter a preset name first.');
+  let argv;
+  try {
+    argv = parsePresetCommand(command);
+  } catch (e) {
+    return setPresetFormMsg(e.message);
+  }
+  if (btn) btn.disabled = true;
+  setPresetFormMsg('');
+  try {
+    const payload = {
+      scope: presetFormScope,
+      name,
+      argv,
+      ...(presetEditingOrig && presetEditingOrig.scope === presetFormScope ? { originalName: presetEditingOrig.name } : {})
+    };
+    const res = await fetch('/api/presets/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify(payload)
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to save preset');
+    const savedName = d.saved ? d.saved.name : name;
+    resetPresetForm();
+    setPresetFormMsg('Saved "' + savedName + '" (' + payload.scope + ').', true);
+    prevPresetsKey = '';
+    await tick();
+    loadPresetSuggestions();
+  } catch (e) {
+    setPresetFormMsg('Error: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function editPreset(scope, name){
+  if (!lastDashboard) return;
+  const map = scope === 'global' ? (lastDashboard.globalPresets || {}) : (lastDashboard.projectPresets || {});
+  const argv = map[name];
+  if (!argv) return;
+  presetEditingOrig = { scope, name };
+  setPresetFormScope(scope);
+  const nameEl = document.getElementById('presetNameInput');
+  const cmdEl = document.getElementById('presetCmdInput');
+  const title = document.getElementById('presetFormTitle');
+  const cancelBtn = document.getElementById('presetCancelEditBtn');
+  const saveBtn = document.getElementById('presetSaveBtn');
+  if (nameEl) nameEl.value = name;
+  if (cmdEl) cmdEl.value = argv.map(quotePresetArg).join(' ');
+  if (title) title.textContent = 'Edit Preset';
+  if (cancelBtn) cancelBtn.style.display = 'inline-flex';
+  if (saveBtn) saveBtn.textContent = 'Update Preset';
+  setPresetFormMsg('');
+  updatePresetPreview();
+}
+
+async function deletePreset(scope, name, btn){
+  if (!confirm('Delete ' + scope + ' preset "' + name + '"?')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/presets/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ scope, name })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to delete preset');
+    if (presetEditingOrig && presetEditingOrig.scope === scope && presetEditingOrig.name === name) {
+      resetPresetForm();
+    }
+    prevPresetsKey = '';
+    await tick();
+    loadPresetSuggestions();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function testPreset(scope, name, btn){
+  const box = document.getElementById('presetTestResult');
+  if (btn) { btn.disabled = true; btn.textContent = 'Running…'; }
+  if (box) {
+    box.style.display = 'block';
+    box.innerHTML = '<div class="preset-test-out"><div class="preset-test-head"><span>Running ' + esc(name) + '…</span></div></div>';
+  }
+  try {
+    const res = await fetch('/api/presets/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ scope, name })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      if (box) box.innerHTML = '<div class="preset-test-out"><div class="preset-test-head"><span class="pill err">Failed</span></div><pre class="preset-test-pre">' + esc(d.error || 'Test failed') + '</pre></div>';
+      return;
+    }
+    const ok = d.exitCode === 0;
+    if (box) {
+      box.innerHTML = '<div class="preset-test-out">' +
+        '<div class="preset-test-head"><span><strong>' + esc(d.name) + '</strong> · ' + d.ms + ' ms</span>' +
+        '<span class="pill ' + (ok ? 'ok' : 'err') + '">Exit ' + esc(d.exitCode) + '</span></div>' +
+        '<pre class="preset-test-pre">' + esc(d.output || '(no output)') + '</pre></div>';
+    }
+  } catch (e) {
+    if (box) box.innerHTML = '<div class="preset-test-out"><pre class="preset-test-pre">' + esc(e.message) + '</pre></div>';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Test'; }
+  }
+}
+
+async function addSuggestedPreset(idx, btn){
+  const s = lastPresetSuggestions[idx];
+  if (!s) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/presets/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ scope: 'project', name: s.name, argv: s.argv })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to add suggestion');
+    setPresetFormMsg('Added "' + s.name + '" to This Project.', true);
+    prevPresetsKey = '';
+    await tick();
+    loadPresetSuggestions();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 function toggleMaskMasterToken(btn){
   const inp = document.getElementById('secMasterToken');
@@ -1537,6 +1887,35 @@ async function saveSetting(key, value){
   }
 }
 
+async function toggleDisableShell(checked){
+  if (!checked) {
+    const yes = confirm(
+      '⚠ WARNING: Enabling Shell Execution allows connected AI clients to run arbitrary OS commands on this machine.\n\n' +
+      'Shell commands bypass Folder Jail, Secret Guard, and Undo Snapshots. Only turn Shell on temporarily for local tests or builds.\n\n' +
+      'Enable Shell Execution?'
+    );
+    if (!yes) {
+      document.getElementById('togDisableShell').checked = true;
+      return;
+    }
+  }
+  await saveSetting('disableShell', checked);
+}
+
+async function toggleProtectSecrets(checked){
+  if (!checked) {
+    const yes = confirm(
+      '⚠ WARNING: Disabling Secret Guard allows connected AI clients to read, search, and modify sensitive files (.env, private keys, certificates, credentials).\n\n' +
+      'Are you sure you want to disable Secret Guard?'
+    );
+    if (!yes) {
+      document.getElementById('togProtectSecrets').checked = true;
+      return;
+    }
+  }
+  await saveSetting('protectSecrets', checked);
+}
+
 async function toggleJail(checked){
   if (checked) {
     const yes = confirm(
@@ -1682,6 +2061,25 @@ if (typeof document !== 'undefined') {
     if (del) return deleteSavedKey(del.dataset.keyDelete, del);
     const chip = e.target.closest('#toolDrawerBody button[data-tool-cat]');
     if (chip) return toggleToolCategory(chip.dataset.toolCat, chip.dataset.catNext === '1');
+    const openPresetsBtn = e.target.closest('[data-open-presets]');
+    if (openPresetsBtn) { closeToolList(); return openPresetsDrawer(); }
+    const pTestBtn = e.target.closest('#presetsList button[data-preset-test]');
+    if (pTestBtn) {
+      const idx = pTestBtn.dataset.presetTest.indexOf(':');
+      return testPreset(pTestBtn.dataset.presetTest.slice(0, idx), pTestBtn.dataset.presetTest.slice(idx + 1), pTestBtn);
+    }
+    const pEditBtn = e.target.closest('#presetsList button[data-preset-edit]');
+    if (pEditBtn) {
+      const idx = pEditBtn.dataset.presetEdit.indexOf(':');
+      return editPreset(pEditBtn.dataset.presetEdit.slice(0, idx), pEditBtn.dataset.presetEdit.slice(idx + 1));
+    }
+    const pDelBtn = e.target.closest('#presetsList button[data-preset-delete]');
+    if (pDelBtn) {
+      const idx = pDelBtn.dataset.presetDelete.indexOf(':');
+      return deletePreset(pDelBtn.dataset.presetDelete.slice(0, idx), pDelBtn.dataset.presetDelete.slice(idx + 1), pDelBtn);
+    }
+    const pSuggBtn = e.target.closest('#presetSuggestions button[data-preset-suggest]');
+    if (pSuggBtn) return addSuggestedPreset(Number(pSuggBtn.dataset.presetSuggest), pSuggBtn);
     const row = e.target.closest('#consoleViewport [data-console-call]');
     if (row) return openCallDetail(Number(row.dataset.consoleCall));
     const expandBtn = e.target.closest('#callDrawerBody button[data-diff-expand]');
@@ -1785,12 +2183,27 @@ async function tick(){
       activeFolder.closest('.card-title').title = 'Project: ' + d.project;
     }
 
-    document.getElementById('jailWarn').style.display = d.skipJail ? 'block' : 'none';
+    document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
+    const shellWarnEl = document.getElementById('shellWarn');
+    if (shellWarnEl) shellWarnEl.style.display = !d.disableShell ? 'flex' : 'none';
+    const secretsWarnEl = document.getElementById('secretsWarn');
+    if (secretsWarnEl) secretsWarnEl.style.display = d.protectSecrets === false ? 'flex' : 'none';
     document.getElementById('togReadOnly').checked = d.readOnly;
     document.getElementById('togDisableShell').checked = d.disableShell;
     const tps = document.getElementById('togProtectSecrets');
     if (tps) tps.checked = d.protectSecrets !== false;
     document.getElementById('togSkipJail').checked = d.skipJail;
+    const psEl = document.getElementById('presetsSummary');
+    if (psEl) {
+      const gCnt = Object.keys(d.globalPresets || {}).length;
+      const pCnt = Object.keys(d.projectPresets || {}).length;
+      const effCnt = d.presetsCount ?? Object.keys(d.effectivePresets || {}).length;
+      psEl.textContent = effCnt
+        ? effCnt + ' active (' + pCnt + ' project · ' + gCnt + ' global) · runs with shell: false'
+        : '0 configured · runs allowlisted commands without a shell';
+    }
+    const pDrawer = document.getElementById('presetsDrawer');
+    if (pDrawer && pDrawer.classList.contains('open')) renderPresetsDrawer(d);
     const osEl = document.getElementById('oauthSummary');
     if (osEl) {
       const oc = Number(d.oauthApprovedClients) || 0;
@@ -2029,6 +2442,7 @@ if (typeof module !== 'undefined' && module.exports) {
     computeLineDiff,
     renderDiffBlock,
     renderStructuredArgs,
-    renderToolResult
+    renderToolResult,
+    parsePresetCommand
   };
 }

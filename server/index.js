@@ -55,12 +55,15 @@ const {
   HttpError,
   ScopeError,
   safeEqual,
+  realpathOrAncestor,
   createPathGuard,
   getClientRateKey,
   createRateLimiter,
   isLoopbackHost,
   isLocalAdminRequest,
-  hostAllowed
+  hostAllowed,
+  parsePresetCommand,
+  validatePresetEntry
 } = require('./security');
 const { createSnapshotStore } = require('./snapshots');
 const { createTunnelManager } = require('./tunnel');
@@ -258,6 +261,11 @@ if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
   restorePersistentToken();
 }
 
+// Scrub internal bootstrap secrets from server process.env so child shells never inherit them
+delete process.env.EASY_MCP_TOKEN;
+delete process.env.EASY_MCP_TOKEN_EXPLICIT;
+delete process.env.EASY_MCP_LAUNCH_CMD;
+
 // Per-process secret for the local dashboard control plane (/api/*).
 const ADMIN_SECRET = crypto.randomBytes(32).toString('hex');
 registerRedactSecret(ADMIN_SECRET);
@@ -271,17 +279,206 @@ let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP
 let PROTECT_SECRETS = !args.includes('--allow-secrets') && process.env.EASY_MCP_PROTECT_SECRETS !== '0';
 let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || findPositionalArg(args) || process.cwd());
 
-function loadPresets() {
-  const raw = loadConfig().presets;
+const MAX_GLOBAL_PRESETS = 100;
+const MAX_PROJECT_PRESETS = 100;
+const MAX_PRESET_PROJECTS = 200;
+
+function presetProjectKey(dir = projectRoot) {
+  const canon = realpathOrAncestor(path.resolve(String(dir || projectRoot)));
+  return process.platform === 'win32' ? canon.toLowerCase() : canon;
+}
+
+function normalizePresetMap(raw, limit = 100) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
+  let count = 0;
   for (const [k, v] of Object.entries(raw)) {
-    if (!k || typeof k !== 'string') continue;
-    if (Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string' && x.length > 0)) {
-      out[k] = v;
-    }
+    if (count >= limit) break;
+    try {
+      const clean = validatePresetEntry(k, v);
+      out[clean.name] = clean.argv;
+      count++;
+    } catch {}
   }
   return out;
+}
+
+function loadPresetsDetailed(dir = projectRoot) {
+  const cfg = loadConfig();
+  const globalPresets = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
+  const projectKey = presetProjectKey(dir);
+  const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
+    ? cfg.projectPresets
+    : {};
+  let rawProj = rawAllProj[projectKey];
+  if (!rawProj && process.platform === 'win32') {
+    for (const [k, v] of Object.entries(rawAllProj)) {
+      if (k.toLowerCase() === projectKey) { rawProj = v; break; }
+    }
+  }
+  const projectPresets = normalizePresetMap(rawProj, MAX_PROJECT_PRESETS);
+  const effectivePresets = { ...globalPresets, ...projectPresets };
+  return { globalPresets, projectPresets, effectivePresets, projectKey };
+}
+
+function loadPresets() {
+  return loadPresetsDetailed().effectivePresets;
+}
+
+function saveScopedPreset({ scope, name, originalName, argv }) {
+  if (scope !== 'global' && scope !== 'project') {
+    throw new HttpError(400, 'scope must be "project" or "global"');
+  }
+  let clean;
+  try {
+    clean = validatePresetEntry(name, argv);
+  } catch (err) {
+    throw new HttpError(400, err.message);
+  }
+  const cfg = loadConfig();
+  const orig = typeof originalName === 'string' ? originalName.trim() : '';
+
+  if (scope === 'global') {
+    const next = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
+    if (orig && orig !== clean.name) delete next[orig];
+    if (!Object.prototype.hasOwnProperty.call(next, clean.name) && Object.keys(next).length >= MAX_GLOBAL_PRESETS) {
+      throw new HttpError(400, `Maximum of ${MAX_GLOBAL_PRESETS} global presets reached`);
+    }
+    next[clean.name] = clean.argv;
+    saveConfig({ presets: next });
+  } else {
+    const key = presetProjectKey(projectRoot);
+    const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
+      ? { ...cfg.projectPresets }
+      : {};
+    let existingBucket = rawAllProj[key];
+    if (process.platform === 'win32') {
+      for (const k of Object.keys(rawAllProj)) {
+        if (k !== key && k.toLowerCase() === key) {
+          existingBucket = existingBucket || rawAllProj[k];
+          delete rawAllProj[k];
+        }
+      }
+    }
+    const cur = normalizePresetMap(existingBucket, MAX_PROJECT_PRESETS);
+    if (orig && orig !== clean.name) delete cur[orig];
+    if (!Object.prototype.hasOwnProperty.call(cur, clean.name) && Object.keys(cur).length >= MAX_PROJECT_PRESETS) {
+      throw new HttpError(400, `Maximum of ${MAX_PROJECT_PRESETS} presets per project reached`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(rawAllProj, key) && Object.keys(rawAllProj).length >= MAX_PRESET_PROJECTS) {
+      throw new HttpError(400, `Maximum of ${MAX_PRESET_PROJECTS} project preset workspaces reached`);
+    }
+    rawAllProj[key] = cur;
+    cur[clean.name] = clean.argv;
+    saveConfig({ projectPresets: rawAllProj });
+  }
+  broadcastToolsListChanged();
+  pushServerLog('info', 'server', `Preset saved (${scope}): ${clean.name} -> ${clean.argv.join(' ')}`);
+  return { ...loadPresetsDetailed(), saved: clean };
+}
+
+function deleteScopedPreset({ scope, name }) {
+  if (scope !== 'global' && scope !== 'project') {
+    throw new HttpError(400, 'scope must be "project" or "global"');
+  }
+  const targetName = String(name || '').trim();
+  if (!targetName) throw new HttpError(400, 'Preset name is required');
+  const cfg = loadConfig();
+  let removed = false;
+
+  if (scope === 'global') {
+    const next = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
+    if (Object.prototype.hasOwnProperty.call(next, targetName)) {
+      delete next[targetName];
+      removed = true;
+      saveConfig({ presets: next });
+    }
+  } else {
+    const key = presetProjectKey(projectRoot);
+    const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
+      ? { ...cfg.projectPresets }
+      : {};
+    let existingBucket = rawAllProj[key];
+    if (process.platform === 'win32') {
+      for (const k of Object.keys(rawAllProj)) {
+        if (k !== key && k.toLowerCase() === key) {
+          existingBucket = existingBucket || rawAllProj[k];
+          delete rawAllProj[k];
+        }
+      }
+    }
+    const cur = normalizePresetMap(existingBucket, MAX_PROJECT_PRESETS);
+    if (Object.prototype.hasOwnProperty.call(cur, targetName)) {
+      delete cur[targetName];
+      removed = true;
+      if (Object.keys(cur).length === 0) delete rawAllProj[key];
+      else rawAllProj[key] = cur;
+      saveConfig({ projectPresets: rawAllProj });
+    }
+  }
+  if (!removed) throw new HttpError(404, `Preset "${targetName}" not found in ${scope} scope`);
+  broadcastToolsListChanged();
+  pushServerLog('info', 'server', `Preset deleted (${scope}): ${targetName}`);
+  return loadPresetsDetailed();
+}
+
+async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
+  const suggestions = [];
+  const seenNames = new Set();
+  const addSuggestion = (name, argv, source) => {
+    const cleanName = String(name || '').trim().replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!cleanName || seenNames.has(cleanName)) return;
+    try {
+      const valid = validatePresetEntry(cleanName, argv);
+      seenNames.add(valid.name);
+      suggestions.push({ name: valid.name, argv: valid.argv, source });
+    } catch {}
+  };
+
+  try {
+    const pkgRaw = await fs.promises.readFile(path.join(rootDir, 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw);
+    const scripts = pkg && pkg.scripts && typeof pkg.scripts === 'object' ? Object.keys(pkg.scripts) : [];
+    let pm = 'npm';
+    try { await fs.promises.access(path.join(rootDir, 'pnpm-lock.yaml')); pm = 'pnpm'; } catch {
+      try { await fs.promises.access(path.join(rootDir, 'yarn.lock')); pm = 'yarn'; } catch {}
+    }
+    for (const s of scripts.slice(0, 12)) {
+      const argv = (pm === 'npm' && (s === 'test' || s === 'start')) ? ['npm', s] : [pm, 'run', s];
+      addSuggestion(s, argv, `package.json (${pm})`);
+    }
+  } catch {}
+
+  try {
+    await fs.promises.access(path.join(rootDir, 'pyproject.toml'));
+    addSuggestion('pytest', ['pytest'], 'pyproject.toml');
+  } catch {
+    try {
+      await fs.promises.access(path.join(rootDir, 'pytest.ini'));
+      addSuggestion('pytest', ['pytest'], 'pytest.ini');
+    } catch {}
+  }
+
+  try {
+    await fs.promises.access(path.join(rootDir, 'Cargo.toml'));
+    addSuggestion('cargo-test', ['cargo', 'test'], 'Cargo.toml');
+    addSuggestion('cargo-build', ['cargo', 'build'], 'Cargo.toml');
+  } catch {}
+
+  try {
+    await fs.promises.access(path.join(rootDir, 'go.mod'));
+    addSuggestion('go-test', ['go', 'test', './...'], 'go.mod');
+  } catch {}
+
+  try {
+    const mk = (await fs.promises.readFile(path.join(rootDir, 'Makefile'), 'utf8')).slice(0, 16384);
+    const targets = [...mk.matchAll(/^([A-Za-z0-9_.-]+)\s*:/gm)].map(m => m[1]).filter(t => !t.startsWith('.')).slice(0, 8);
+    for (const t of targets) {
+      addSuggestion(t, ['make', t], 'Makefile');
+    }
+  } catch {}
+
+  return suggestions;
 }
 
 function loadDisabledTools() {
@@ -313,12 +510,14 @@ async function setProjectAsync(p) {
   let st;
   try { st = await fs.promises.stat(abs); } catch { st = null; }
   if (!st || !st.isDirectory()) throw new Error(`Not a folder: ${p}`);
+  const changed = abs !== projectRoot;
   projectRoot = abs;
   const i = recentProjects.indexOf(abs);
   if (i >= 0) recentProjects.splice(i, 1);
   recentProjects.unshift(abs);
   if (recentProjects.length > 12) recentProjects.length = 12;
   saveRecents();
+  if (changed) broadcastToolsListChanged();
   return projectRoot;
 }
 
@@ -495,6 +694,7 @@ const toolRegistry = createToolRegistry({
   isProtectSecrets: () => PROTECT_SECRETS,
   getDisabledTools: () => disabledTools,
   loadPresets,
+  redactSecrets: redactLogSecrets,
   nextCallId: () => ++callSeq,
   onCallStarted: (entry) => inFlightCalls.set(entry.id, entry),
   onCallCompleted: (name, ok, ms, extra) => {
@@ -710,7 +910,10 @@ function scheduleFullRestart() {
     : [process.execPath, path.join(__dirname, 'index.js'), ...process.argv.slice(2)];
   const restartEnv = { ...process.env };
   delete restartEnv.EASY_MCP_TUNNEL;
-  if (!TOKEN_EXPLICIT_OVERRIDE) {
+  if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
+    restartEnv.EASY_MCP_TOKEN = TOKEN;
+    restartEnv.EASY_MCP_TOKEN_EXPLICIT = '1';
+  } else {
     delete restartEnv.EASY_MCP_TOKEN;
     delete restartEnv.EASY_MCP_TOKEN_EXPLICIT;
   }
@@ -773,6 +976,7 @@ function dashboardData() {
   const publicUrl = tunnel.getPublicUrl();
   const tunnelError = tunnel.getTunnelError();
   const tunnelErrorSeverity = tunnel.getTunnelErrorSeverity();
+  const presetsInfo = loadPresetsDetailed();
 
   return {
     status: 'online',
@@ -783,6 +987,10 @@ function dashboardData() {
     disableShell: DISABLE_SHELL,
     skipJail: SKIP_JAIL,
     protectSecrets: PROTECT_SECRETS,
+    globalPresets: presetsInfo.globalPresets,
+    projectPresets: presetsInfo.projectPresets,
+    effectivePresets: presetsInfo.effectivePresets,
+    presetsCount: Object.keys(presetsInfo.effectivePresets).length,
     toolsCount: exposedTools.length,
     toolLabels: FRIENDLY_TOOL_NAMES,
     toolCategories: TOOL_CATEGORIES,
@@ -1246,6 +1454,73 @@ const server = http.createServer(async (req, res) => {
         broadcastToolsListChanged();
       }
       return sendJson(res, 200, { success: true, disabledTools: [...disabledTools], toolsCount: toolRegistry.toolList().length });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/presets/suggestions') {
+      const suggestions = await detectPresetSuggestionsAsync(projectRoot);
+      return sendJson(res, 200, { success: true, suggestions });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/presets/save') {
+      const body = await readJsonBody(req);
+      try {
+        const argv = Array.isArray(body.argv) ? body.argv : parsePresetCommand(body.command);
+        const result = saveScopedPreset({
+          scope: body.scope || 'project',
+          name: body.name,
+          originalName: body.originalName,
+          argv
+        });
+        return sendJson(res, 200, {
+          success: true,
+          saved: result.saved,
+          globalPresets: result.globalPresets,
+          projectPresets: result.projectPresets,
+          effectivePresets: result.effectivePresets
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/presets/delete') {
+      const body = await readJsonBody(req);
+      try {
+        const result = deleteScopedPreset({ scope: body.scope || 'project', name: body.name });
+        return sendJson(res, 200, {
+          success: true,
+          globalPresets: result.globalPresets,
+          projectPresets: result.projectPresets,
+          effectivePresets: result.effectivePresets
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/presets/test') {
+      const body = await readJsonBody(req);
+      try {
+        const info = loadPresetsDetailed();
+        const name = String(body.name || '').trim();
+        let argv = null;
+        if (body.scope === 'global') argv = info.globalPresets[name];
+        else if (body.scope === 'project') argv = info.projectPresets[name];
+        else if (name) argv = info.effectivePresets[name];
+        if (!argv) return sendJson(res, 404, { success: false, error: `Unknown preset: ${name || '(empty)'}` });
+        const t0 = Date.now();
+        const r = await toolRegistry.runPresetDirect(argv, 30000);
+        const ms = Date.now() - t0;
+        const cleanOut = redactLogSecrets(String(r.output || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, ''));
+        return sendJson(res, 200, {
+          success: true,
+          name,
+          exitCode: r.exitCode,
+          output: cleanOut.slice(0, 15000),
+          ms
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
     }
     if (req.method === 'POST' && url.pathname === '/api/stop-job') {
       const { id } = await readJsonBody(req);

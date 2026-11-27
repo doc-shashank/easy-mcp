@@ -38,9 +38,18 @@
     </p>
   </header>
 
-  <!-- Danger banner if jail disabled -->
+  <!-- Danger / warning banners -->
   <div class="danger-alert" id="jailWarn">
-    <strong>⚠ CRITICAL SECURITY ALERT:</strong> Folder jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.
+    <div class="alert-text"><strong>⚠ CRITICAL SECURITY ALERT:</strong> Folder jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.</div>
+    <button type="button" class="btn btn-danger-ghost alert-btn" onclick="saveSetting('skipJail', false)">Re-enable Folder Jail</button>
+  </div>
+  <div class="danger-alert warn-alert" id="shellWarn">
+    <div class="alert-text"><strong>⚠ SHELL EXECUTION IS ON:</strong> Connected AI clients can run arbitrary OS commands, bypassing Folder Jail, Secret Guard, and Undo Snapshots. Turn Shell off when you are done running tests or builds.</div>
+    <button type="button" class="btn alert-btn" onclick="saveSetting('disableShell', true)">Turn Shell Off</button>
+  </div>
+  <div class="danger-alert warn-alert" id="secretsWarn">
+    <div class="alert-text"><strong>⚠ SECRET GUARD IS OFF:</strong> AI clients can read, search, and modify <code>.env</code> files, private keys, certificates, and credentials inside your workspace.</div>
+    <button type="button" class="btn alert-btn" onclick="saveSetting('protectSecrets', true)">Re-enable Secret Guard</button>
   </div>
 
   <div class="grid">
@@ -169,9 +178,17 @@
             <div class="t-desc">Shell is OFF by default. Models reason and search on their own cloud VMs — Easy MCP only syncs files. Turn shell on only when the model needs to run tests or a build on this machine.</div>
           </div>
           <label class="switch">
-            <input type="checkbox" id="togDisableShell" onchange="saveSetting('disableShell', this.checked)">
+            <input type="checkbox" id="togDisableShell" onchange="toggleDisableShell(this.checked)">
             <span class="slider"></span>
           </label>
+        </div>
+
+        <div class="toggle-item" data-tip="Human-allowlisted commands for run_preset (e.g. npm test, pytest, cargo test). Executed with shell: false even while arbitrary Shell is OFF. Stored in ~/.easy-mcp/config.json.">
+          <div class="toggle-meta">
+            <div class="t-title">Allowlisted Presets (<code>run_preset</code>)</div>
+            <div class="t-desc" id="presetsSummary">0 configured · runs allowlisted commands without a shell</div>
+          </div>
+          <button type="button" class="btn" style="padding:6px 11px;font-size:11.5px;flex-shrink:0;margin-left:14px;" onclick="openPresetsDrawer()">Manage Presets</button>
         </div>
 
         <div class="toggle-item" data-tip="Blocks the AI from reading, outlining, searching, or editing sensitive files (.env, private keys, certificates, credentials) while still allowing safe templates like .env.example and *.pub.">
@@ -180,7 +197,7 @@
             <div class="t-desc">Blocks access to <code>.env</code>, private keys (<code>.pem</code>/<code>.key</code>), and credential files</div>
           </div>
           <label class="switch">
-            <input type="checkbox" id="togProtectSecrets" onchange="saveSetting('protectSecrets', this.checked)">
+            <input type="checkbox" id="togProtectSecrets" onchange="toggleProtectSecrets(this.checked)">
             <span class="slider"></span>
           </label>
         </div>
@@ -477,6 +494,57 @@
     </div>
   </div>
   <div id="oauthDrawerBody"></div>
+</aside>
+
+<div id="presetsDrawerOverlay" onclick="closePresetsDrawer()"></div>
+<aside id="presetsDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>Allowlisted Presets (<code>run_preset</code>)</h2>
+    <button class="btn" type="button" onclick="closePresetsDrawer()">Close</button>
+  </div>
+  <p class="muted" style="font-size:12px;line-height:1.5;margin-bottom:14px;">
+    Presets let the AI run specific commands with <code>shell: false</code> even while arbitrary Shell is OFF. Stored exclusively in <code>~/.easy-mcp/config.json</code> outside your project folder.
+  </p>
+
+  <div class="sec-section">
+    <div class="sec-title">
+      <span>Configured Presets</span>
+      <span class="mono muted" id="presetsDrawerMeta">0 active</span>
+    </div>
+    <div id="presetsList" class="preset-list"></div>
+    <div id="presetTestResult" style="display:none;"></div>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title">
+      <span id="presetFormTitle">Add Preset</span>
+      <button type="button" class="btn" id="presetCancelEditBtn" style="display:none;padding:3px 9px;font-size:11px;" onclick="resetPresetForm()">Cancel Edit</button>
+    </div>
+    <div class="key-form" id="presetForm">
+      <div class="preset-form-row">
+        <input type="text" class="input-text" id="presetNameInput" maxlength="64" placeholder="Preset name (e.g. test, lint, build)">
+        <div class="tun-group" title="Where this preset is active">
+          <button type="button" id="presetScopeProject" class="tun-btn active" onclick="setPresetFormScope('project')">This Project</button>
+          <button type="button" id="presetScopeGlobal" class="tun-btn" onclick="setPresetFormScope('global')">Global</button>
+        </div>
+      </div>
+      <input type="text" class="input-text" id="presetCmdInput" placeholder="Command (e.g. npm test or node --test)" oninput="updatePresetPreview()" onkeydown="if(event.key==='Enter'){event.preventDefault();savePresetForm();}">
+      <div id="presetPreview" class="preset-preview"></div>
+      <div class="key-form-foot">
+        <span class="muted" style="font-size:11px;">Parsed as argv array (no <code>&amp;&amp;</code>, <code>|</code>, <code>;</code>)</span>
+        <button type="button" class="btn btn-primary" id="presetSaveBtn" style="padding:8px 16px;font-size:12px;" onclick="savePresetForm(this)">Save Preset</button>
+      </div>
+      <div id="presetFormMsg"></div>
+    </div>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title">
+      <span>Suggested from Project</span>
+      <button type="button" class="btn" style="padding:3px 9px;font-size:11px;" onclick="loadPresetSuggestions()">Refresh</button>
+    </div>
+    <div id="presetSuggestions" class="preset-sugg-list"><div class="muted" style="font-size:11.5px;">Scanning project manifests…</div></div>
+  </div>
 </aside>
 
 <div id="oauthApprovalOverlay">
