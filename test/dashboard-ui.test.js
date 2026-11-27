@@ -165,6 +165,12 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, and handle l
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'fetch_url', ok: true, meta: { url: 'https://example.com/docs' } }), /Browsed<\/span>.*example\.com\/docs/);
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'job_status', ok: true, meta: { id: 'job#1' } }), /Checked job status<\/span>.*for job#1/);
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'stop_job', ok: false, error: 'Unknown job: job#9' }), /sum-del">Unknown job: job#9<\/span>/);
+
+  // Client-side preset parser matches server tokenization & rejects shell metacharacters
+  assert.deepEqual(ui.parsePresetCommand('npm run "build:all"'), ['npm', 'run', 'build:all']);
+  assert.deepEqual(ui.parsePresetCommand('node C:\\proj\\app.js'), ['node', 'C:\\proj\\app.js']);
+  assert.throws(() => ui.parsePresetCommand('npm test && rm -rf /'), /Shell operators/);
+  assert.throws(() => ui.parsePresetCommand('echo $(whoami)'), /Command substitution/);
 });
 
 test('live server records tool results in /api/call-details, omits bloat in /api/dashboard, and enriches jobs', async (t) => {
@@ -207,9 +213,13 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   const adminSecret = html.match(/<meta name="easy-mcp-admin" content="([^"]+)">/)?.[1];
   assert.ok(adminSecret);
 
-  // Confirm new HTML table headers, card order (jobs below sessions), clickable telemetry & sidepanel header markup
+  // Confirm new HTML table headers, card order (jobs below sessions), warning banners, presets drawer, & sidepanel header markup
   assert.match(html, /TOOL CALL DETAIL/);
   assert.match(html, /id="callDrawerHeaderMeta"/);
+  assert.match(html, /id="shellWarn"/);
+  assert.match(html, /id="secretsWarn"/);
+  assert.match(html, /id="presetsSummary"/);
+  assert.match(html, /id="presetsDrawer"/);
   assert.match(html, /class="telemetry-col telemetry-clickable"[^>]*id="callsCell"/);
   assert.match(html, /class="telemetry-col telemetry-clickable"[^>]*id="sessionsCell"/);
   assert.ok(html.indexOf('id="sessionsCard"') < html.indexOf('id="jobsCard"'), 'jobsCard must be below sessionsCard');

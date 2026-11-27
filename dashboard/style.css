@@ -551,15 +551,27 @@
   /* Warning Bar */
   .danger-alert {
     display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
     background: rgba(239, 68, 68, 0.1);
     border: 1px solid var(--err);
     border-radius: var(--radius);
     padding: 13px 18px;
     font-size: 12.5px;
-    color: #fca5a5;
-    margin-bottom: 16px;
+    color: var(--err-text);
+    margin-bottom: 12px;
     line-height: 1.5;
   }
+  .danger-alert .alert-text { flex: 1; min-width: 240px; }
+  .danger-alert .alert-btn { padding: 6px 12px; font-size: 11.5px; flex-shrink: 0; }
+  .danger-alert.warn-alert {
+    background: rgba(245, 158, 11, 0.1);
+    border-color: rgba(245, 158, 11, 0.6);
+    color: var(--text);
+  }
+  .danger-alert.warn-alert strong { color: var(--gold); }
 
   /* Telemetry Grid */
   .telemetry-row {
@@ -882,15 +894,15 @@
   }
   .tool-link:hover { color: var(--flame); }
   body.scroll-locked { overflow: hidden; }
-  #callDrawerOverlay, #toolDrawerOverlay, #consoleDrawerOverlay, #securityDrawerOverlay, #oauthDrawerOverlay { display: none; position: fixed; inset: 0; z-index: 1999; background: rgba(0,0,0,.5); }
-  #callDrawer, #toolDrawer, #consoleDrawer, #securityDrawer, #oauthDrawer {
+  #callDrawerOverlay, #toolDrawerOverlay, #consoleDrawerOverlay, #securityDrawerOverlay, #oauthDrawerOverlay, #presetsDrawerOverlay { display: none; position: fixed; inset: 0; z-index: 1999; background: rgba(0,0,0,.5); }
+  #callDrawer, #toolDrawer, #consoleDrawer, #securityDrawer, #oauthDrawer, #presetsDrawer {
     position: fixed; top: 0; left: 0; bottom: 0; z-index: 2000;
     width: min(540px, 94vw); background: var(--card); border-right: 1px solid var(--border);
     box-shadow: 8px 0 32px rgba(0,0,0,.45); padding: 24px;
     transform: translateX(-105%); transition: transform .22s ease; overflow: auto;
     overscroll-behavior: contain;
   }
-  #toolDrawer, #consoleDrawer, #securityDrawer, #oauthDrawer {
+  #toolDrawer, #consoleDrawer, #securityDrawer, #oauthDrawer, #presetsDrawer {
     left: auto; right: 0; border-right: none; border-left: 1px solid var(--border);
     box-shadow: -8px 0 32px rgba(0,0,0,.45); transform: translateX(105%);
   }
@@ -900,7 +912,7 @@
     background: #0b0a09; color: #ece7df;
     padding: 18px 20px; overflow: hidden;
   }
-  #callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open { transform: translateX(0); }
+  #callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open { transform: translateX(0); }
 
   /* Top-right floating action stack (Console + Security) */
   .fab-stack {
@@ -1088,3 +1100,45 @@
     margin-top: 6px;
     min-height: 16px;
   }
+
+  /* Presets Drawer */
+  .preset-list, .preset-sugg-list { display: flex; flex-direction: column; gap: 8px; }
+  .preset-card {
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 10px 12px; border-radius: 10px;
+    background: var(--input-bg); border: 1px solid var(--border);
+  }
+  .preset-card.shadowed { opacity: 0.65; }
+  .preset-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .preset-card-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .preset-card-actions { display: flex; gap: 5px; flex-shrink: 0; }
+  .preset-argv-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .preset-chip {
+    font-family: 'JetBrains Mono', monospace; font-size: 11px;
+    padding: 2px 7px; border-radius: 6px;
+    background: var(--card); border: 1px solid var(--border); color: var(--text);
+    word-break: break-all;
+  }
+  .preset-chip.bin { border-color: rgba(245,158,11,.4); color: var(--gold); }
+  .preset-form-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+  .preset-form-row .input-text { flex: 1; min-width: 150px; }
+  .preset-form-row .tun-btn { padding: 6px 11px; font-size: 11.5px; }
+  .preset-preview { min-height: 18px; font-size: 11px; }
+  .preset-preview:empty { display: none; }
+  .preset-preview-err { color: var(--err-text); font-size: 11.5px; line-height: 1.4; }
+  #presetFormMsg { font-size: 11.5px; line-height: 1.4; }
+  #presetFormMsg:empty { display: none; }
+  .preset-sugg-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 9px; background: var(--input-bg); border: 1px solid var(--border);
+  }
+  .preset-sugg-meta { min-width: 0; flex: 1; }
+  .preset-sugg-name { font-size: 12px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .preset-sugg-cmd { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .preset-test-out {
+    margin-top: 10px; padding: 10px 12px; border-radius: 9px;
+    background: #070606; border: 1px solid var(--border); color: #ece7df;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; line-height: 1.5;
+  }
+  .preset-test-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 11px; }
+  .preset-test-pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }

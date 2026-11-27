@@ -10,7 +10,8 @@ const {
   ScopeError,
   sha256Buf,
   isSensitiveRelPath,
-  isPrivateHost
+  isPrivateHost,
+  buildSafeChildEnv
 } = require('./security');
 const {
   scopeAllowsRead,
@@ -1114,6 +1115,7 @@ function createToolRegistry({
   isProtectSecrets,
   getDisabledTools,
   loadPresets,
+  redactSecrets = (s) => String(s ?? ''),
   onCallStarted,
   onCallCompleted,
   nextCallId
@@ -1161,6 +1163,7 @@ function createToolRegistry({
     const { file, args: sargs } = shellCommand(command);
     const child = spawn(file, sargs, {
       cwd: getProjectRoot(),
+      env: buildSafeChildEnv(),
       windowsHide: true,
       windowsVerbatimArguments: process.platform === 'win32',
       detached: process.platform !== 'win32'
@@ -1189,7 +1192,7 @@ function createToolRegistry({
           clearTimeout(timer);
           if (code !== 0) {
             jobs.delete(id);
-            const detail = stripAnsi(job.log).trim();
+            const detail = redactSecrets(stripAnsi(job.log)).trim();
             return reject(new Error(`Command failed to start (exit ${code ?? -1})${detail ? ': ' + detail : ''}`));
           }
           pruneFinishedJobs();
@@ -1233,10 +1236,145 @@ function createToolRegistry({
       const { file, args: sargs } = shellCommand(command);
       const child = spawn(file, sargs, {
       cwd: getProjectRoot(),
+      env: buildSafeChildEnv(),
       windowsHide: true,
       windowsVerbatimArguments: process.platform === 'win32',
       detached: process.platform !== 'win32'
     });
+      let out = '';
+      const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
+      child.stdout.on('data', push);
+      child.stderr.on('data', push);
+      const timer = setTimeout(() => { killJob({ pid: child.pid }); out += '\n[timed out]'; }, timeoutMs);
+      child.on('close', code => { clearTimeout(timer); resolve({ exitCode: code, output: out.trim() }); });
+      child.on('error', err => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
+    });
+  }
+
+  async function isRegularFileAsync(p) {
+    try {
+      const st = await fs.promises.stat(p);
+      return st.isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveWin32PresetSpawn(file, pargs, projectRoot) {
+    if (process.platform !== 'win32') {
+      return { file, args: pargs, shell: false, windowsVerbatimArguments: false };
+    }
+    const normWin = (p) => path.resolve(p).toLowerCase();
+    const blockedDirs = [];
+    for (const d of [process.cwd(), projectRoot]) {
+      if (!d) continue;
+      try {
+        blockedDirs.push(normWin(await fs.promises.realpath(path.resolve(d))));
+      } catch {
+        blockedDirs.push(normWin(path.resolve(d)));
+      }
+    }
+    const isBlockedDir = (dir) => {
+      const nd = normWin(dir);
+      return blockedDirs.some(b => {
+        if (nd === b) return true;
+        const rootLen = path.parse(b).root.length;
+        if (b.length <= rootLen) return false;
+        return nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+      });
+    };
+
+    const hasPathSep = /[\\/]/.test(file) || /^[A-Za-z]:/.test(file);
+    const ext = path.extname(file).toLowerCase();
+    const extsToTry = ext ? [''] : ['.exe', '.com', '.cmd', '.bat'];
+    let resolvedBin = '';
+
+    if (hasPathSep) {
+      const baseAbs = path.isAbsolute(file) ? file : path.resolve(projectRoot, file);
+      for (const e of extsToTry) {
+        const candidate = baseAbs + e;
+        if (await isRegularFileAsync(candidate)) {
+          resolvedBin = candidate;
+          break;
+        }
+      }
+    } else {
+      const pathEnv = process.env.PATH || process.env.Path || '';
+      const seenDirs = new Set();
+      for (const rawEntry of pathEnv.split(path.delimiter)) {
+        const entry = rawEntry.trim().replace(/^"|"$/g, '');
+        if (!entry || !path.isAbsolute(entry)) continue;
+        let dirReal;
+        try { dirReal = await fs.promises.realpath(entry); } catch { continue; }
+        const key = normWin(dirReal);
+        if (seenDirs.has(key) || isBlockedDir(dirReal)) continue;
+        seenDirs.add(key);
+        for (const e of extsToTry) {
+          const candidate = path.join(dirReal, file + e);
+          if (!(await isRegularFileAsync(candidate))) continue;
+          let binReal = candidate;
+          try { binReal = await fs.promises.realpath(candidate); } catch {}
+          if (isBlockedDir(path.dirname(binReal))) continue;
+          resolvedBin = binReal;
+          break;
+        }
+        if (resolvedBin) break;
+      }
+    }
+
+    if (!resolvedBin) {
+      return { file, args: pargs, shell: false, windowsVerbatimArguments: false };
+    }
+
+    const binExt = path.extname(resolvedBin).toLowerCase();
+    if (binExt !== '.cmd' && binExt !== '.bat') {
+      return { file: resolvedBin, args: pargs, shell: false, windowsVerbatimArguments: false };
+    }
+
+    const binBase = path.basename(resolvedBin).toLowerCase();
+    if (binBase === 'npm.cmd' || binBase === 'npx.cmd') {
+      const cliName = binBase === 'npx.cmd' ? 'npx-cli.js' : 'npm-cli.js';
+      const cliJs = path.join(path.dirname(resolvedBin), 'node_modules', 'npm', 'bin', cliName);
+      if (await isRegularFileAsync(cliJs)) {
+        return { file: process.execPath, args: [cliJs, ...pargs], shell: false, windowsVerbatimArguments: false };
+      }
+    }
+
+    for (const a of pargs) {
+      if (/[\r\n\0&|<>^%!"]/.test(String(a))) {
+        throw new Error('Preset argument contains characters not allowed for Windows .cmd shims');
+      }
+    }
+    const quoteCmdArg = (s) => {
+      const str = String(s);
+      if (!str.length) return '""';
+      return /\s/.test(str) ? `"${str}"` : str;
+    };
+    const cmdLine = [quoteCmdArg(resolvedBin), ...pargs.map(quoteCmdArg)].join(' ');
+    return {
+      file: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', `"${cmdLine}"`],
+      shell: false,
+      windowsVerbatimArguments: true
+    };
+  }
+
+  async function runPresetArgv(argv, timeoutMs = 120000) {
+    if (!Array.isArray(argv) || !argv.length) {
+      throw new Error('Preset argv must be a non-empty array');
+    }
+    const projectRoot = getProjectRoot();
+    const [rawFile, ...pargs] = argv;
+    const spec = await resolveWin32PresetSpawn(rawFile, pargs, projectRoot);
+    return await new Promise((resolve) => {
+      const child = spawn(spec.file, spec.args, {
+        cwd: projectRoot,
+        env: buildSafeChildEnv(),
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
+        detached: process.platform !== 'win32'
+      });
       let out = '';
       const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
       child.stdout.on('data', push);
@@ -1253,22 +1391,12 @@ function createToolRegistry({
     if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
     const argv = presets[presetName];
     if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
-    const [file, ...pargs] = argv;
-    return new Promise((resolve) => {
-      const child = spawn(file, pargs, { cwd: getProjectRoot(), shell: false, windowsHide: true, detached: process.platform !== 'win32' });
-      let out = '';
-      const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
-      child.stdout.on('data', push);
-      child.stderr.on('data', push);
-      const timer = setTimeout(() => { killJob({ pid: child.pid }); out += '\n[timed out]'; }, timeoutMs);
-      child.on('close', code => { clearTimeout(timer); resolve({ exitCode: code, output: out.trim() }); });
-      child.on('error', err => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
-    });
+    return runPresetArgv(argv, timeoutMs);
   }
 
   function runGit(gitArgs, timeoutMs = 30000) {
     const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
-    const env = { ...process.env };
+    const env = buildSafeChildEnv();
     const projectRoot = getProjectRoot();
     if (!isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(pathGuard.realpathOrAncestor(projectRoot));
     return new Promise((resolve) => {
@@ -2371,7 +2499,7 @@ function createToolRegistry({
           throw new Error('timeout_ms must be a number between 1 and 600000');
         }
         const r = await runCommand(command, timeout_ms !== undefined ? timeout_ms : 120000);
-        const clean = sliceHeadTail(r.output, 3000, 12000);
+        const clean = redactSecrets(sliceHeadTail(r.output, 3000, 12000));
         const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
         return {
           text,
@@ -2390,7 +2518,7 @@ function createToolRegistry({
       run: async ({ command }) => {
         if (!String(command).trim()) throw new Error('command must be a non-empty string');
         const job = await startJob(command);
-        return { text: `Started ${job.id} (pid ${job.pid}): ${command}`, meta: { id: job.id, pid: job.pid, command } };
+        return { text: redactSecrets(`Started ${job.id} (pid ${job.pid}): ${command}`), meta: { id: job.id, pid: job.pid, command } };
       }
     },
     {
@@ -2402,9 +2530,9 @@ function createToolRegistry({
         if (!String(id).trim()) throw new Error('id must be a non-empty string');
         const job = jobs.get(id);
         if (!job) throw new Error(`Unknown job: ${id}`);
-        const cleanLog = stripAnsi(job.log).slice(-6000);
+        const cleanLog = redactSecrets(stripAnsi(job.log)).slice(-6000);
         return {
-          text: `${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${cleanLog || '(no output yet)'}`,
+          text: redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${cleanLog || '(no output yet)'}`),
           meta: { id: job.id, status: job.status, exitCode: job.exitCode }
         };
       }
@@ -2430,7 +2558,7 @@ function createToolRegistry({
       description: 'List background jobs.',
       inputSchema: { type: 'object', properties: {} },
       run: () => ({
-        text: jobs.size ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${j.command}`).join('\n') : 'No jobs.',
+        text: jobs.size ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${redactSecrets(j.command)}`).join('\n') : 'No jobs.',
         meta: { count: jobs.size }
       })
     },
@@ -2701,7 +2829,7 @@ function createToolRegistry({
           throw new Error('timeout_ms must be a number between 1 and 600000');
         }
         const r = await runPreset(String(name), timeout_ms !== undefined ? timeout_ms : 120000);
-        const clean = sliceHeadTail(r.output, 3000, 12000);
+        const clean = redactSecrets(sliceHeadTail(r.output, 3000, 12000));
         const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
         return {
           text,
@@ -2841,6 +2969,7 @@ function createToolRegistry({
     killJob,
     stopAllJobs,
     resetJobs,
+    runPresetDirect: runPresetArgv,
     toolSummaryOf,
     toolParamsOf,
     toolList,

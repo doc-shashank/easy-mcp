@@ -510,6 +510,110 @@ function hostAllowed(req, port, publicUrl) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Child environment scrubbing & run_preset validation
+// ---------------------------------------------------------------------------
+
+const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/**
+ * Returns a copy of process.env with all EASY_MCP_* internal variables removed
+ * so child shells, jobs, git, and presets cannot read EASY_MCP_TOKEN or config.
+ */
+function buildSafeChildEnv(baseEnv = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (v === undefined) continue;
+    if (/^EASY_MCP_/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Tokenizes a human-authored preset command line into an argv array without a shell.
+ * Rejects unquoted shell operators and control characters because presets execute with shell: false.
+ */
+function parsePresetCommand(raw) {
+  const src = String(raw ?? '').trim();
+  if (!src) throw new Error('Command cannot be empty');
+  if (/[\r\n\0]/.test(src)) throw new Error('Preset commands must be a single line');
+
+  const tokens = [];
+  let cur = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < src.length && (src[i + 1] === '"' || src[i + 1] === '\\')) {
+        cur += src[++i];
+      } else if (ch === '"') {
+        inDouble = false;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      hasToken = true;
+      if (ch === "'") inSingle = true;
+      else inDouble = true;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '>' || ch === '<' || ch === '`') {
+      throw new Error('Shell operators (&&, ||, ;, |, >, <, `) are not allowed because presets run without a shell (shell: false).');
+    }
+    if (ch === '$' && src[i + 1] === '(') {
+      throw new Error('Command substitution $() is not allowed because presets run without a shell (shell: false).');
+    }
+    cur += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble) {
+    throw new Error('Unclosed quote in preset command');
+  }
+  if (hasToken) tokens.push(cur);
+  if (!tokens.length) throw new Error('Command cannot be empty');
+  if (tokens.some(t => !t.length)) {
+    throw new Error('Preset arguments cannot be empty strings');
+  }
+  return tokens;
+}
+
+function validatePresetEntry(name, argv) {
+  const cleanName = String(name || '').trim();
+  if (!PRESET_NAME_RE.test(cleanName)) {
+    throw new Error('Preset name must be 1–64 chars (letters, digits, ., _, :, -)');
+  }
+  if (!Array.isArray(argv) || argv.length === 0 || argv.length > 64) {
+    throw new Error('Preset command must contain 1 to 64 arguments');
+  }
+  const cleanArgv = argv.map(a => {
+    if (typeof a !== 'string' || !a.length || a.length > 1024 || /[\r\n\0]/.test(a)) {
+      throw new Error('Each preset argument must be a non-empty single-line string (<= 1024 chars)');
+    }
+    return a;
+  });
+  return { name: cleanName, argv: cleanArgv };
+}
+
 module.exports = {
   HttpError,
   ScopeError,
@@ -535,5 +639,9 @@ module.exports = {
   isLoopbackHost,
   hasTunnelHeaders,
   isLocalAdminRequest,
-  hostAllowed
+  hostAllowed,
+  PRESET_NAME_RE,
+  buildSafeChildEnv,
+  parsePresetCommand,
+  validatePresetEntry
 };
