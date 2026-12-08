@@ -36,7 +36,7 @@ async function waitForServer(baseUrl) {
   throw new Error('Timed out waiting for Easy MCP server');
 }
 
-test('dashboard UI helpers cover all 28 tools, hide empty/dot args, and handle large diffs cleanly', () => {
+test('dashboard UI helpers cover all 20 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
   const dummyGuard = createPathGuard({
     getProjectRoot: () => process.cwd(),
     isSkipJail: () => false,
@@ -60,8 +60,8 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, and handle l
     onCallCompleted: () => {}
   });
 
-  // All 28 tools must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 28);
+  // All 20 consolidated tools must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 20);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
@@ -69,23 +69,22 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, and handle l
   }
 
   // Empty & trivial "." argument variations hide Raw JSON arguments
-  assert.equal(ui.shouldShowRawJsonArgs('git_status', {}, '{}'), false);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'status' }, '{"action":"status"}'), false);
   assert.equal(ui.shouldShowRawJsonArgs('project_summary', {}, '{}'), false);
-  assert.equal(ui.shouldShowRawJsonArgs('get_current_project', {}, '{}'), false);
-  assert.equal(ui.shouldShowRawJsonArgs('list_jobs', {}, '{}'), false);
-  assert.equal(ui.shouldShowRawJsonArgs('git_branches', {}, '{}'), false);
+  assert.equal(ui.shouldShowRawJsonArgs('background_job', { action: 'list' }, '{"action":"list"}'), false);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'branches' }, '{"action":"branches"}'), false);
   assert.equal(ui.shouldShowRawJsonArgs('list_directory', { path: '.' }, '{"path":"."}'), false);
   assert.equal(ui.shouldShowRawJsonArgs('list_directory', { path: './', depth: 1 }, '{"path":"./","depth":1}'), false);
   assert.equal(ui.shouldShowRawJsonArgs('get_file_info', { path: '.' }, '{"path":"."}'), false);
-  assert.equal(ui.shouldShowRawJsonArgs('git_diff', { path: '.' }, '{"path":"."}'), false);
-  assert.equal(ui.shouldShowRawJsonArgs('git_log', { path: '.' }, '{"path":"."}'), false);
-  assert.equal(ui.shouldShowRawJsonArgs('git_show', {}, '{}'), false);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'diff', path: '.' }, '{"action":"diff","path":"."}'), false);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'log', path: '.' }, '{"action":"log","path":"."}'), false);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'show' }, '{"action":"show"}'), false);
 
   // Meaningful parameters retain Raw JSON arguments
   assert.equal(ui.shouldShowRawJsonArgs('list_directory', { path: 'src', depth: 2 }, '{"path":"src","depth":2}'), true);
-  assert.equal(ui.shouldShowRawJsonArgs('git_diff', { path: '.', staged: true }, '{"path":".","staged":true}'), true);
-  assert.equal(ui.shouldShowRawJsonArgs('git_log', { limit: 10 }, '{"limit":10}'), true);
-  assert.equal(ui.shouldShowRawJsonArgs('git_show', { ref: 'HEAD', patch: true }, '{"ref":"HEAD","patch":true}'), true);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'diff', path: '.', staged: true }, '{"action":"diff","path":".","staged":true}'), true);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'log', limit: 10 }, '{"action":"log","limit":10}'), true);
+  assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'show', ref: 'HEAD', patch: true }, '{"action":"show","ref":"HEAD","patch":true}'), true);
   assert.equal(ui.shouldShowRawJsonArgs('read_file', { path: 'app.js' }, '{"path":"app.js"}'), true);
 
   // Pure insert / pure delete diff has no phantom blank lines
@@ -102,8 +101,21 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, and handle l
   const bigNew = Array.from({ length: 500 }, (_, i) => `new line ${i}`).join('\n');
   const bigHtml = ui.renderDiffBlock('Big Edit', bigOld, bigNew, { removedTruncated: true, insertedTruncated: true });
   assert.match(bigHtml, /diff-lines-rest/);
+  assert.match(bigHtml, /diff-split/);
+  assert.match(bigHtml, /data-diff-mode="1"/);
   assert.match(bigHtml, /Show all \d+ lines/);
   assert.match(bigHtml, /Preview truncated at 16,000 chars/);
+
+  // Tool call list filter helper
+  const sampleCalls = [
+    { id: 1, tool: 'read_file', ok: true, summary: 'Read app.js' },
+    { id: 2, tool: 'edit_file', ok: true, summary: 'Edited tools.js +3' },
+    { id: 3, tool: 'execute_command', ok: false, error: 'Exit code: 1' }
+  ];
+  assert.equal(ui.filterRecentCalls(sampleCalls, 'all', '').length, 3);
+  assert.equal(ui.filterRecentCalls(sampleCalls, 'writes', '').length, 1);
+  assert.equal(ui.filterRecentCalls(sampleCalls, 'errors', '').length, 1);
+  assert.equal(ui.filterRecentCalls(sampleCalls, 'all', 'tools.js').length, 1);
 
   // Sidepanel time formatting
   assert.match(ui.formatCallTime('2026-11-26T20:56:50.796Z'), /ago\)$/);
@@ -135,36 +147,47 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, and handle l
   });
   assert.match(infoRes, /2\.0 KB \(2,048 bytes\)/);
 
-  // Per-tool colored summary strings across all tools
-  const sRead = ui.formatCallTableSummaryHtml({ tool: 'read_file', ok: true, meta: { path: 'a.js', startLine: 1, endLine: 4, ranged: true } });
+  // Per-tool colored summary strings across tools (showing filename only, not full path)
+  const sRead = ui.formatCallTableSummaryHtml({ tool: 'read_file', ok: true, meta: { path: 'src/nested/a.js', startLine: 1, endLine: 4, ranged: true } });
   assert.match(sRead, /sum-verb ico-read">Read<\/span>.*<span class="sum-rest">a\.js<\/span> <span class="sum-range">#1 - #4<\/span>/);
+  assert.doesNotMatch(sRead, /src\/nested/);
   const sReadFiles = ui.formatCallTableSummaryHtml({
     tool: 'read_files', ok: true,
-    meta: { files: [{ path: 'a.js', startLine: 1, endLine: 4, ranged: true }, { path: 'b.js', startLine: 1, endLine: 10, ranged: false }] }
+    meta: { files: [{ path: 'dir/a.js', startLine: 1, endLine: 4, ranged: true }, { path: 'dir/b.js', startLine: 1, endLine: 10, ranged: false }] }
   });
   assert.match(sReadFiles, /sum-verb ico-read">Read 2 files<\/span>/);
   assert.match(sReadFiles, /a\.js.*sum-range">#1 - #4<\/span>/);
   assert.doesNotMatch(sReadFiles, /#1 - #10/);
+  assert.doesNotMatch(sReadFiles, /dir\//);
 
-  const sEdit = ui.formatCallTableSummaryHtml({ tool: 'edit_file', ok: true, meta: { path: 'a.js', addedLines: 5, removedLines: 0 } });
-  assert.match(sEdit, /sum-verb ico-write">Edited<\/span>.*<span class="sum-add">\+5<\/span>/);
+  const sEdit = ui.formatCallTableSummaryHtml({ tool: 'edit_file', ok: true, meta: { path: 'server/tools.js', addedLines: 5, removedLines: 0 } });
+  assert.match(sEdit, /sum-verb ico-write">Edited<\/span>.*tools\.js.*<span class="sum-add">\+5<\/span>/);
+  assert.doesNotMatch(sEdit, /server\//);
   assert.doesNotMatch(sEdit, /sum-del/);
   const sEditBoth = ui.formatCallTableSummaryHtml({ tool: 'edit_file', ok: true, meta: { path: 'a.js', addedLines: 2, removedLines: 3 } });
   assert.match(sEditBoth, /<span class="sum-add">\+2<\/span><span class="sum-del">-3<\/span>|<span class="sum-add">\+2<\/span> <span class="sum-del">-3<\/span>/);
 
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'write_file', ok: true, meta: { path: 'n.js', lines: 12 } }), /sum-verb ico-write">Created<\/span>.*n\.js.*sum-add">\+12<\/span>/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'write_files', ok: true, meta: { files: [{ path: 'one.js' }] } }), /Written<\/span>.*to one\.js/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'write_files', ok: true, meta: { files: [{ path: 'a.js' }, { path: 'b.js' }] } }), /Written<\/span>.*to 2 files: a\.js, b\.js/);
+  // Tool detail still retains full relative path
+  const editDetail = ui.renderStructuredArgs('edit_file', { path: 'server/tools.js', old_text: 'a', new_text: 'b' }, { path: 'server/tools.js' });
+  assert.match(editDetail, /server\/tools\.js/);
+
+  // textareaRowMarkup respects custom rows option
+  const cmdDetail = ui.renderStructuredArgs('execute_command', { command: 'echo hi' }, {});
+  assert.match(cmdDetail, /rows="2"/);
+
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'write_file', ok: true, meta: { path: 'deep/path/n.js', lines: 12 } }), /sum-verb ico-write">Created<\/span>.*> n\.js<.*sum-add">\+12<\/span>/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'write_files', ok: true, meta: { files: [{ path: 'dir/one.js' }] } }), /Written<\/span>.*to one\.js/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'write_files', ok: true, meta: { files: [{ path: 'x/a.js' }, { path: 'y/b.js' }] } }), /Written<\/span>.*to 2 files: a\.js, b\.js/);
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'move_file', ok: true, meta: { from: 'a/x.js', to: 'a/y.js', renamed: true } }), /Renamed<\/span>.*x\.js to y\.js/);
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'move_file', ok: true, meta: { from: 'a/x.js', to: 'b/x.js', renamed: false } }), /Moved<\/span>.*x\.js from a to b/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'git_log', ok: true, meta: {} }), /Checked Git log<\/span>.*for last 20 entries/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'git_show', ok: true, meta: { commitCount: 3 } }), /Checked recent git commits<\/span>.* : 3 entries/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'list_jobs', ok: true, meta: { count: 0 } }), /Listed jobs<\/span>.* : found none/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'list_jobs', ok: true, meta: { count: 2 } }), /Listed jobs<\/span>.* : found 2 jobs/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'git', ok: true, meta: { action: 'log' } }), /Checked Git log<\/span>.*for last 20 entries/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'git', ok: true, meta: { action: 'show', commitCount: 3 } }), /Checked recent git commits<\/span>.* : 3 entries/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'background_job', ok: true, meta: { action: 'list', count: 0 } }), /Listed jobs<\/span>.* : found none/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'background_job', ok: true, meta: { action: 'list', count: 2 } }), /Listed jobs<\/span>.* : found 2 jobs/);
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'search_files', ok: true, meta: { query: 'foo', path: '.', matchCount: 4 } }), /Searched<\/span>.*&quot;foo&quot; \(4 matches\)/);
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'fetch_url', ok: true, meta: { url: 'https://example.com/docs' } }), /Browsed<\/span>.*example\.com\/docs/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'job_status', ok: true, meta: { id: 'job#1' } }), /Checked job status<\/span>.*for job#1/);
-  assert.match(ui.formatCallTableSummaryHtml({ tool: 'stop_job', ok: false, error: 'Unknown job: job#9' }), /sum-del">Unknown job: job#9<\/span>/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'background_job', ok: true, meta: { action: 'status', id: 'job#1' } }), /Checked job status<\/span>.*for job#1/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'background_job', ok: false, error: 'Unknown job: job#9' }), /sum-del">Unknown job: job#9<\/span>/);
 
   // Client-side preset parser matches server tokenization & rejects shell metacharacters
   assert.deepEqual(ui.parsePresetCommand('npm run "build:all"'), ['npm', 'run', 'build:all']);
@@ -245,15 +268,14 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   };
 
   await callToolHttp('execute_command', { command: 'echo cmd_output_marker' });
-  await callToolHttp('get_current_project', {});
   await callToolHttp('project_summary', {});
   await callToolHttp('list_directory', { path: '.' });
   await callToolHttp('find_files', { pattern: '*.txt' });
   await callToolHttp('get_file_info', { path: 'sample.txt' });
-  await callToolHttp('stop_job', { id: 'missing-job' });
+  await callToolHttp('background_job', { action: 'stop', id: 'missing-job' });
   await callToolHttp('edit_file', { path: 'big.js', old_text: bigInitial, new_text: bigUpdated });
-  await callToolHttp('start_job', { command: `"${process.execPath}" -e "setTimeout(()=>{}, 1500)"` });
-  await callToolHttp('stop_job', { id: 'job#1' });
+  await callToolHttp('background_job', { action: 'start', command: `"${process.execPath}" -e "setTimeout(()=>{}, 1500)"` });
+  await callToolHttp('background_job', { action: 'stop', id: 'job#1' });
 
   const dashRes = await fetch(`${baseUrl}/api/dashboard`, {
     headers: { 'X-Easy-Mcp-Admin': adminSecret }
@@ -271,7 +293,7 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.ok('exitCode' in dash.jobs[0]);
 
   const byTool = new Map(dash.recentCalls.map(c => [`${c.tool}:${c.ok}`, c]));
-  for (const toolName of ['execute_command', 'get_current_project', 'project_summary', 'list_directory', 'find_files', 'get_file_info']) {
+  for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'get_file_info']) {
     const rec = byTool.get(`${toolName}:true`);
     assert.ok(rec, `Missing recentCall for ${toolName}`);
     const detRes = await fetch(`${baseUrl}/api/call-details?id=${rec.id}`, {
@@ -282,7 +304,7 @@ test('live server records tool results in /api/call-details, omits bloat in /api
     assert.ok(det.result && det.result.length > 0, `Expected result stored for ${toolName}`);
   }
 
-  const errRec = byTool.get('stop_job:false');
+  const errRec = byTool.get('background_job:false');
   assert.ok(errRec);
   const errDet = await (await fetch(`${baseUrl}/api/call-details?id=${errRec.id}`, {
     headers: { 'X-Easy-Mcp-Admin': adminSecret }

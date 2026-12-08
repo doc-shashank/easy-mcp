@@ -278,20 +278,38 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
     }
   }
 
-  async function assertDirHasNoGitInternal(dirAbs, { forceBlock = false } = {}) {
+  async function assertDirHasNoGitInternal(dirAbs, { forceBlock = false, maxDepth = 12, maxEntries = 5000 } = {}) {
     if (!isDisableShell() && !forceBlock) return;
     assertNotGitInternal(dirAbs, { forceBlock });
-    let entries;
-    try {
-      entries = await fs.promises.readdir(dirAbs, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      if (hasGitInternalSegment(e.name)) {
-        throw new Error('Moving a directory containing .git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+    let seen = 0;
+
+    async function walk(cur, depth) {
+      if (depth > maxDepth) {
+        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked: directory exceeds depth limit (${maxDepth}) for .git inspection`);
+      }
+      let entries;
+      try {
+        entries = await fs.promises.readdir(cur, { withFileTypes: true });
+      } catch (err) {
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return;
+        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked: could not inspect directory for .git internals (${err?.code || 'error'})`);
+      }
+      for (const e of entries) {
+        if (++seen > maxEntries) {
+          throw new Error(`Moving directory "${relOf(dirAbs)}" blocked: directory exceeds entry limit (${maxEntries}) for .git inspection`);
+        }
+        const full = path.join(cur, e.name);
+        if (hasGitInternalSegment(e.name)) {
+          throw new Error('Moving a directory containing .git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+        }
+        assertNotGitInternal(full, { forceBlock });
+        if (e.isDirectory()) {
+          await walk(full, depth + 1);
+        }
       }
     }
+
+    await walk(dirAbs, 0);
   }
 
   return {

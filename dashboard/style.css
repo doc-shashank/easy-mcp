@@ -698,6 +698,26 @@
     border-color: var(--gold) !important;
     box-shadow: 0 0 0 2px var(--gold-glow), 0 6px 24px var(--accent-glow) !important;
   }
+  .calls-card-header { flex-wrap: wrap; gap: 10px; }
+  .calls-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .calls-search {
+    background: var(--input-bg); border: 1px solid var(--border); border-radius: 7px;
+    color: var(--text); font-family: 'JetBrains Mono', monospace; font-size: 11px;
+    padding: 5px 9px; width: 190px; outline: none;
+  }
+  .calls-search:focus { border-color: var(--gold); box-shadow: 0 0 0 2px var(--gold-glow); }
+  .calls-filters { display: flex; gap: 4px; }
+  .diff-hdr-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .diff-mode-btn {
+    background: var(--card-elevated); border: 1px solid var(--border); border-radius: 5px;
+    color: var(--muted); font-size: 10px; font-weight: 600; padding: 1px 6px; cursor: pointer;
+  }
+  .diff-mode-btn:hover { border-color: var(--gold); color: var(--gold); }
+  .diff-split { display: grid; grid-template-columns: 1fr 1fr; }
+  .diff-split-col { min-width: 0; overflow-x: auto; }
+  .diff-split-col + .diff-split-col { border-left: 1px solid var(--border); }
+  .diff-split-row { min-height: 18px; }
+  .diff-empty-slot { background: rgba(255,255,255,.015); color: transparent; user-select: none; }
   .calls-table, .jobs-table { table-layout: fixed; width: 100%; }
   .calls-table th, .calls-table td, .jobs-table th, .jobs-table td { white-space: nowrap; }
   .calls-table td:last-child, .jobs-table td:nth-child(2) { overflow: hidden; }
@@ -1079,7 +1099,7 @@
   }
   .copy-mini:hover { border-color: var(--gold); color: var(--gold); }
   .detail-textarea {
-    display: block; width: 100%; height: 150px; min-height: 150px; max-height: 150px;
+    display: block; width: 100%; height: auto; min-height: 44px; max-height: 260px;
     background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px;
     padding: 9px 11px; color: var(--text);
     font-family: 'JetBrains Mono', monospace; font-size: 11px; line-height: 1.5;

@@ -2,51 +2,28 @@
 
 **Your web AI, working on your files. Nothing else.**
 
-Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). One command and you're in — zero dependencies, modular Node.js server (`server/` + `dashboard/`), and a local-only web dashboard.
+Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). Zero external dependencies, modular Node.js server (`server/` + `dashboard/`), and a local-only web dashboard.
 
-> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.4.3) with hybrid line-range editing, `.env`/secret guard, token-efficient output hygiene, structural file outlines, 1-click undo/revert, modern native folder picker, per-tool toggles, and a live console drawer.
+> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.5.0) with 20 consolidated flat-schema tools, hybrid line-range editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
 
-▶️ **Watch the v2.3.1 (Original) Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
+▶️ **Original v2.3.1 Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
 
-- **Official custom MCP only.** Easy MCP uses the built-in custom MCP connector of your AI client — the standard, first-party way to connect tools. No wrapper, no proxy, no browser automation, no cookies, no login scraping.
-- **One link, no login.** Paste the link into your AI account and you are done. Easy MCP never asks for your credentials and cannot touch your account.
-- **Everything runs on your machine.** The server binds `127.0.0.1` only; the tunnel only carries MCP calls. Nobody can touch your files unless you hand them the link — the link is the key.
-- **Safe by default.** Folder jail is ON, Secret Guard (`.env`, private keys, credentials) is ON, and Shell is OFF by default. Models reason on their own cloud VMs; Easy MCP syncs files and lets you turn Shell on only when you want tests or builds run.
+- **Official custom MCP only** — uses your AI client's native custom MCP connector (Streamable HTTP + legacy SSE). No wrapper, browser automation, or account login.
+- **Runs locally on `127.0.0.1`** — the tunnel carries MCP calls only; the dashboard stays loopback-only.
+- **Safe by default** — Folder Jail is ON, Secret Guard (`.env`, private keys, credentials) is ON, and Shell is OFF by default.
 
-If you want shell access available around the clock, run Easy MCP inside a VM, WSL distro, or dedicated VPS.
-
-## Tunnel modes
-
-Easy MCP publishes your local server through a tunnel. Two modes, switchable
-any time from the dashboard toggle:
-
-- **Cloudflare (default)** — a free quick tunnel, no account needed. The URL
-  changes on every run, so you re-paste the MCP link after each restart. Note:
-  some AI providers' servers get blocked by Cloudflare's bot protection.
-- **Tailscale Funnel (persistent link)** — a stable
-  `https://<machine>.<tailnet>.ts.net` address that never changes: paste the
-  MCP link once and forget it. Requires [Tailscale](https://tailscale.com/download)
-  installed and signed in (free plan works).
-
-Your choice is remembered in `~/.easy-mcp/config.json`. Your access token is
-generated once and stored in `~/.easy-mcp/token`, so with Funnel the MCP link
-stays identical across restarts. Run with `--rotate-token` to mint a new one.
+---
 
 ## Quickstart
 
-One command — paste into cmd, PowerShell, or terminal (needs Node.js 18+):
+Requires **Node.js 18+**. Run directly on the current folder (or pass a target folder):
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.3.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.0.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.0.tar.gz /path/to/your/project
 ```
 
-That runs Easy MCP on the current folder and opens the dashboard in your browser. To point it at another folder:
-
-```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.4.3.tar.gz /path/to/your/project
-```
-
-Or clone the repository directly:
+Or run from a clone (on Windows, you can also double-click `easy-mcp.bat`):
 
 ```bash
 git clone https://github.com/doc-shashank/easy-mcp.git
@@ -54,48 +31,56 @@ cd easy-mcp
 node easy-mcp.js /path/to/your/project
 ```
 
-On Windows you can also double-click `easy-mcp.bat`.
+On startup, Easy MCP binds `127.0.0.1:9494`, starts the selected tunnel, checks GitHub Releases for updates, and opens the local dashboard.
 
-### Updating
+### Tunnel Modes
 
-`npx` caches each downloaded tarball URL, so pinning to a release tag guarantees a fresh install whenever you bump the tag to a newer [GitHub Release](https://github.com/doc-shashank/easy-mcp/releases) (replace `v2.4.3` in the Quickstart command with the newer tag).
+Switchable live from the dashboard (saved in `~/.easy-mcp/config.json`):
 
-The launcher automatically checks GitHub Releases on startup and prints the exact update command when a newer release is available. If you cloned the repo instead, run `git pull`.
+- **Cloudflare Quick Tunnel (default)** — free, no account needed; URL changes on each restart.
+- **Tailscale Funnel** — persistent `https://<machine>.<tailnet>.ts.net` URL across restarts (requires [Tailscale](https://tailscale.com/download)).
+- **Local-only (`--no-tunnel`)** — loopback only, no public URL.
 
-What happens on startup:
+---
 
-1. A local MCP server starts on `127.0.0.1:9494`.
-2. The selected tunnel publishes it at a public HTTPS address.
-3. Your browser opens the local dashboard.
+## Tools the AI Gets (20 Consolidated Tools)
 
-## Dashboard
+`tools/list` is **policy-aware** (hides write tools in Read-Only mode and shell/job tools when Shell is off), includes MCP `title` labels and per-parameter descriptions, and sends dynamic `initialize.instructions` with the active workspace path, policy state, and available presets. All schemas are flat and Gemini-compatible.
 
-The local-only web dashboard (`http://127.0.0.1:9494/`) is the control panel:
+| Category | Tools |
+|---|---|
+| **File Read** | `read_file`, `read_files`, `file_outline`, `list_directory`, `search_files`, `find_files`, `get_file_info`, `project_summary` |
+| **File Write** | `write_file`, `write_files`, `edit_file`, `delete_file`, `move_file`, `create_directory`, `set_project` *(only when jail is off)* |
+| **Git** | `git` (`action`: `status`, `diff`, `log`, `show`, `branches`) |
+| **Web** | `fetch_url` |
+| **Shell** | `execute_command`, `background_job` (`action`: `start`, `status`, `stop`, `list`), `run_preset` *(when presets exist)* |
 
-- **MCP link, link modes & tunnel switcher** — copyable public MCP endpoint with a **URL Only · OAuth 2.1** (default) vs **URL + Token · Instant** mode switcher, **Rotate Token** with session severance, quick-connect cards for Claude, ChatGPT, and Gemini, and a live toggle between Cloudflare Quick Tunnel and Tailscale Funnel.
-- **Active workspace & modern folder picker** — switch the active folder on the fly with recent workspaces one click away, or click **Browse** to open the modern native OS folder picker (Explorer-style `IFileOpenDialog` on Windows, pre-opened to the current project on Windows/macOS/Linux).
-- **Security & Access Policies + Security Sidepanel** — live toggles for **Read-Only Mode**, **Disable Shell Execution** (ON by default, with a confirmation prompt and warning banner when turned off), **Allowlisted Presets (`run_preset`)** (manage global and per-project presets with live argument preview, manifest suggestions, and 1-click **Test** runs), **Protect Secrets (`.env`, keys)** (ON by default, with confirmation + warning banner when disabled), **Disable Folder Jail**, and **OAuth Access & Consent** (live **Yes / No** dashboard verification popup for new OAuth logins, 24h access tokens + persistent refresh tokens, and per-client or global revocation). Click the **Security** button directly below **Console** to open the Security sidepanel for managing stored master keys (`~/.easy-mcp/keys.json`), switching the active master token, rotating tokens, and optionally enabling ephemeral Cloudflare auto-rotation.
-- **Per-tool & category toggles** — click **Registered Tools** to open the drawer and enable/disable individual tools or whole categories (*File Read*, *File Write*, *Git*, *Web*, *Shell*). Preferences persist in `~/.easy-mcp/config.json` and broadcast `notifications/tools/list_changed` to connected clients.
-- **Recent tool calls & Call Detail Drawer** — live in-flight status rows plus human-readable call summaries (last 150 calls). Click any tool call to inspect structured diffs (red/green blocks for both text and line-range edits), code previews, raw JSON arguments, and **1-click Undo / Revert** with hash-based conflict detection (last 30 file-mutating calls / 20 MB in-memory snapshot buffer).
-- **Live Console Drawer** — top-right **Console** button opens a live terminal feed of server, tunnel, HTTP, and tool events with category filters, tail-follow, and click-to-inspect tool calls.
-- **Active sessions & Transport Errors** — inspect active Streamable HTTP / SSE sessions (45-minute idle timeout, **Hide 0-call** filter, **Clear** button) plus a dedicated Transport & HTTP Errors panel for diagnosing `400`/`401`/`413`/aborted requests.
-- **Background jobs** — monitor and stop long-running commands/dev servers started by the AI.
-- **Quick Restart / Full Restart** — **Quick Restart** resets sessions, history, snapshots, and jobs **without changing the MCP link**; **Full Restart** relaunches the process from disk while preserving your current toggles and project folder.
+### Key Tool Capabilities
 
-## Tools the AI gets
+- **Hybrid `edit_file` with context confirmation** — supports search/replace (`old_text` + `new_text` with 3-pass exact/CRLF/trailing-whitespace matching and closest-region hints) and line-range mode (`start_line`/`end_line` or `insert_after_line`, optional `expected_start`/`expected_end` guards, and line deletion via `new_text: ""`). Atomic `edits: [...]` batches apply pure line-range edits bottom-up and reject overlapping ranges or conflicting mode params. Single-location edits return a compact line-numbered context snippet to avoid extra `read_file` round-trips.
+- **Context-safe reading (`read_file`, `read_files`)** — compact `N|line` output; `read_file` caps at 350 lines / 25 KB (1,000 lines / 60 KB for explicit slices). `read_files` reads up to 20 files or targeted `ranges` (15 KB/file, 60 KB total).
+- **Atomic batch writes (`write_files`)** — pre-validates and pre-stats every target, snapshots existing files up front, and rolls back earlier writes if a later write fails.
+- **Fast search (`search_files`, `find_files`)** — `search_files` automatically uses `rg` (ripgrep) → `git grep` → JS fallback (with ReDoS pattern rejection and a 10s deadline), respects `.gitignore` (including `**` globs), skips build/vendor/lock/minified files and protected secrets, and supports `regex`, `case_insensitive`, `file_pattern`, `context_lines` (`0`–`5`), and `files_only`.
+- **Multi-language orientation (`file_outline`, `project_summary`, `list_directory`)** — `file_outline` extracts symbols with line numbers for JS/TS, C# (`.cs`, `.csproj`/`.sln`), Python, Go, Rust, Java, C/C++, SQL, Markdown, JSON, and YAML. `project_summary` returns the workspace path, file counts, detected manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `.sln`/`.csproj`, `pom.xml`, `build.gradle`, `CMakeLists.txt`), 2-level tree, and git status.
+- **Allowlisted presets & auto-detaching slow commands (`run_preset`, `execute_command`, `background_job`)** — `run_preset` executes human-allowlisted commands from `~/.easy-mcp/config.json` with `shell: false` (safe Windows `.cmd` shim handling) even while arbitrary Shell stays off. Commands or presets running past `detach_after_ms` (default 45s) automatically detach into a tracked `background_job` (`job#N`) and return partial output + job ID instead of hitting HTTP timeouts.
+- **MCP Prompts & Resources** — exposes built-in workflow prompts (`review-diff`, `project-tour`, `run-and-fix`, `find-bugs`) via `prompts/list` & `prompts/get`, plus read-only workspace resources (`easymcp://workspace/summary` and `easymcp://workspace/file/{path}`) protected by Path Guard and Secret Guard.
+- **Session resilience & streaming keep-alives** — refreshes session activity across all valid JSON-RPC calls (15m probe window, 45m active window), binds `GET /mcp` SSE streams to existing `Mcp-Session-Id` headers, runs read-only JSON-RPC batches concurrently, and streams `: ping` SSE heartbeats during slow `POST /mcp` tool calls when clients accept `text/event-stream`.
+- **Output hygiene** — `fetch_url` strips HTML boilerplate (configurable `max_chars` up to 100 KB, or `raw: true`), `git` (`diff`/`show`) excludes lockfiles and caps at 25 KB, and shell/preset/job outputs strip ANSI codes and apply head+tail slicing.
 
-`read_file`, `read_files`, `file_outline`, `write_file`, `write_files`, `edit_file`, `list_directory`, `search_files`, `get_file_info`, `delete_file`, `move_file`, `create_directory`, `find_files`, `execute_command`, `start_job`, `job_status`, `stop_job`, `list_jobs`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_branches`, `project_summary`, `fetch_url`, `run_preset` *(when presets are configured)*, `get_current_project`, `set_project` *(only when folder jail is off)*.
+---
 
-All file access is jailed to the project folder and uses flat JSON Schemas compatible with strict MCP validators (including Gemini Web/API). Shell tools (`execute_command`, `start_job`) only work while Shell is enabled and Read-Only mode is off. Key capabilities:
+## Dashboard (`http://127.0.0.1:9494/`)
 
-- **Hybrid `edit_file`** — supports both **search/replace mode** (`old_text` + `new_text` with 3-pass exact, CRLF/LF-normalized, and trailing-whitespace matching plus self-healing closest-region errors) and **line-range mode** (`start_line`/`end_line` or `insert_after_line` + `new_text`, with optional `expected_start`/`expected_end` anchor checks and clean line deletion via `new_text: ""`). Atomic `edits: [...]` batches automatically apply pure line-range edits bottom-up and reject overlapping ranges before writing.
-- **Context-safe reading (`read_file`, `read_files`)** — compact `N|line` prefixes save tokens; full `read_file` reads soft-cap at 350 lines / 25 KB (explicit slices cap at 1,000 lines / 60 KB) with continuation hints. `read_files` accepts either `paths: [...]` or `ranges: [{ path, start_line?, end_line? }]` (up to 20 files, 15 KB/file, 60 KB cumulative).
-- **Fast orientation (`file_outline`, `project_summary`, `list_directory`)** — `file_outline` extracts functions, classes, methods, exports, Markdown headings, and top-level JSON keys with line numbers without reading full file bodies. `project_summary` returns a 2-level directory tree (max 80 entries), auto-detected stack/manifests (`package.json` scripts, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`), file type counts, and git status in a single call. `list_directory` uses compact `dir/` and short file sizes (`1.2 KB`).
-- **Smart search (`search_files`, `find_files`)** — respects `.gitignore` and skips build/vendor/lock/minified directories and files. `search_files` groups matches under `=== file ===` headers, caps output at 200 matches / 25 KB, and supports `regex`, `case_insensitive`, `file_pattern`, `context_lines` (`0`–`5`), and `files_only: true`.
-- **Output hygiene (`fetch_url`, `git_diff`, `git_show`, `execute_command`, `run_preset`, `job_status`)** — `fetch_url` strips HTML boilerplate into readable text automatically (configurable `max_chars` default 25 KB / max 100 KB, or `raw: true`). `git_diff` automatically excludes lockfiles and minified bundles unless a specific `path` is passed, and caps `git_diff`/`git_show` at 25 KB. Shell/preset outputs strip ANSI escape codes and apply head+tail slicing on huge logs.
-- **Allowlisted presets (`run_preset`)** — runs human-allowlisted commands defined in `~/.easy-mcp/config.json` (global `"presets"` or per-project `"projectPresets"`, editable from the Dashboard **Manage Presets** drawer with 1-click manifest suggestions and **Test** runs) using `shell: false` (and safe Windows `.cmd` shim resolution for `npm`/`npx`), so tests/builds can run while arbitrary Shell stays off. Hidden unless at least one preset is configured.
+- **Connection & Tunnel Controls** — copyable MCP link with **URL Only · OAuth 2.1** (default) vs **URL + Token · Instant** modes, quick-connect guides for Claude/ChatGPT/Gemini, and live Cloudflare/Tailscale switching.
+- **Workspace & Native Folder Picker** — switch active projects on the fly via recent workspaces or the native OS folder dialog (`IFileOpenDialog` on Windows; pre-opened to current project on Windows/macOS/Linux).
+- **Security Policies & Sidepanel** — live toggles for **Read-Only Mode**, **Disable Shell**, **Protect Secrets**, and **Disable Folder Jail** (with confirmation prompts and warning banners for risky changes); **Security** sidepanel for managing named master tokens (`~/.easy-mcp/keys.json`), rotating tokens with session severance, and optional ephemeral Cloudflare rotation.
+- **Manage Presets & Registered Tools** — create/edit/test global or per-project presets with auto-detected manifest suggestions; toggle individual tools or whole categories (persisted and broadcast via `notifications/tools/list_changed`).
+- **Tool Call List & Detail Drawer** — live in-flight status rows, filename-only summaries (last 150 calls), search + `All`/`Writes`/`Errors` filters, and 1-click Markdown audit export. Click any row to inspect full relative paths (with 1-click Copy), **Unified / Split** red-green diffs, raw arguments, outputs, and **1-click Undo / Revert** with hash-based conflict detection (last 30 mutating calls / 20 MB buffer).
+- **Live Console, Sessions, Errors & Jobs** — filterable live log drawer, active Streamable HTTP/SSE session list, dedicated Transport/HTTP Errors panel, background job monitor with **Logs** viewer and **Stop** action, and **Quick Restart** (resets state without changing the MCP URL) vs **Full Restart**.
 
-## Options
+---
+
+## CLI Options
 
 ```bash
 node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
@@ -104,29 +89,35 @@ node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
                           [--dangerously-skip-jail]
 ```
 
-- `--read-only` — block file writes, deletions, and command/preset execution.
-- `--enable-shell` — start with shell enabled (off by default; `--disable-shell` is accepted for compatibility).
-- `--allow-secrets` — start with Secret Guard disabled so `.env` and key files can be read (Secret Guard is ON by default).
-- `--funnel` / `--cloudflare` / `--no-tunnel` — choose Tailscale Funnel, Cloudflare Quick Tunnel, or local-only mode.
-- `--rotate-token` — mint a new master token and invalidate existing OAuth sessions.
-- `--dangerously-skip-jail` — **no folder jail**: the AI can read, write, and run commands anywhere on the machine (defaults the project to the drive root). The dashboard shows a red warning while it is on.
-- `--no-open` — don't automatically open the dashboard in your browser.
+| Flag | Effect |
+|---|---|
+| `--port <n>` | Local bind port (default `9494`). |
+| `--funnel` / `--cloudflare` / `--no-tunnel` | Select Tailscale Funnel, Cloudflare Quick Tunnel, or local-only mode. |
+| `--read-only` | Block file writes, deletions, and command/preset execution. |
+| `--enable-shell` | Start with Shell enabled (OFF by default; `--disable-shell` kept for compatibility). |
+| `--allow-secrets` | Start with Secret Guard disabled (ON by default). |
+| `--token <token>` / `--rotate-token` | Supply an explicit master token or mint a new one (revoking existing OAuth sessions). |
+| `--dangerously-skip-jail` | Disable folder jail (allows machine-wide access and enables `set_project`). |
+| `--no-open` | Skip auto-opening the dashboard in the browser. |
 
-## Security model
+---
 
-- **Authentication, Scoped OAuth 2.1 & Rate Limiting:** Every MCP request requires either your master token (`Authorization: Bearer <token>`, `x-easy-mcp-token`, `?token=<token>`, `/mcp/<token>`) or an approved OAuth 2.1 Bearer token. OAuth 2.1 supports 4 enforced scope tiers (`mcp`, `mcp:read`, `mcp:write`, `mcp:shell`) across discovery metadata, consent approval, token issuance, refresh narrowing, MCP `tools/list` & `tools/call`, `/call`, and SSE sessions (`mcp:read` and `mcp:write` block shell tools; `mcp:shell` permits shell/job execution only). Sliding-window rate limiters with `Retry-After` protect `/oauth/register`, `/oauth/authorize`, `/oauth/token`, and Bearer authentication failures on `/mcp`, `/sse`, `/messages`, and `/call`. A persistent random master token is generated once and stored in `~/.easy-mcp/keys.json` (synced to `~/.easy-mcp/token`), and you can store and switch between named keys in the **Security** sidepanel. By default, **Copy Link** uses **URL Only** (`/mcp`) so AI clients authenticate via OAuth 2.1: `/oauth/authorize` triggers a **Yes / No Verification Popup** on your local dashboard (with a matching 6-character code, requested scope display, and a master-token fallback), enforces `S256` PKCE, uses 60s single-use auth codes, issues **24-hour** access tokens + persistent refresh tokens, and supports individual, global, or full-severance **Rotate Token** revocation.
-- **Local-only control plane:** The dashboard (`/`, `/dashboard/*`, and `/api/*`) only accepts loopback requests without proxy/tunnel headers, requires a per-process `X-Easy-Mcp-Admin` secret, and sets `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
-- **Folder jail:** File operations cannot escape the project folder — path traversal, absolute paths outside the root, existing or dangling symlinks escaping the root, and Windows NTFS trailing dots/spaces or alternate data streams are rejected.
-- **Secret Guard (ON by default):** Blocks all file read/search/write/edit/delete/move/mkdir tools (`read_file`, `read_files`, `file_outline`, `search_files`, `write_file`, `write_files`, `edit_file`, `delete_file`, `move_file`, `create_directory`, including moving folders containing secrets) as well as `git_diff` and `git_show` (omitting touched secret files from diffstat/patches and blocking secret `<rev>:<path>` specs or raw blob/tree hashes) from accessing `.env` / `.env.*`, private keys/certs (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_rsa`, `id_ed25519`, etc.), `.ssh/*`, `.aws/credentials`, `.npmrc`, `.netrc`, and similar secret files, while allowing safe templates (`.env.example`, `.env.sample`, `.env.template`, `*.pub`). Toggleable live in the dashboard or via `--allow-secrets`.
-- **Safe defaults, secret scrubbing & git protection:** Shell is off by default, and Read-Only mode blocks both file writes and shell/preset execution. Turning Shell on or Secret Guard off requires confirmation and shows a persistent dashboard warning banner. All `EASY_MCP_*` variables (including `EASY_MCP_TOKEN`) are stripped from child shell, job, git, and preset environments, and master/admin tokens are redacted from shell/job/preset MCP outputs. While Shell is off (or an OAuth token lacks `mcp:shell`), writes to `.git` internals (including normalized Windows variants), `.gitmodules`, and `.gitattributes`, as well as moving directories containing `.git`, are blocked.
-- **SSRF protection:** `fetch_url` only fetches public `https://` addresses — private, loopback, link-local, CGNAT/Tailscale (`100.64.0.0/10`), multicast, and IPv6-mapped private addresses are blocked, DNS failures fail closed, validated IPs are pinned against DNS rebinding, and redirects are capped.
-- **Resource bounds & Undo safety:** File reads, batch reads, search outputs, JSON-RPC batches, concurrent SSE/HTTP sessions, background jobs, and undo snapshots are bounded to prevent memory/context exhaustion.
-- **The link is the key:** Anyone holding your MCP link or master token has the same access as the AI. Keep both private.
+## Security Model
 
-## Connecting clients
+- **Scoped OAuth 2.1 & Rate Limiting** — every MCP call requires either the master token or an approved OAuth 2.1 Bearer token. Supports 4 enforced scopes (`mcp`, `mcp:read`, `mcp:write`, `mcp:shell`), `S256` PKCE, 60s single-use auth codes, 24h access tokens + refresh tokens, and a live **Yes / No** dashboard verification popup (with 6-character code). Sliding-window rate limiters with `Retry-After` protect `/oauth/register`, `GET`/`POST /oauth/authorize`, `/oauth/token`, and failed Bearer attempts.
+- **Local-only Control Plane** — dashboard and `/api/*` routes accept loopback requests without proxy/tunnel headers only, enforce a per-process `X-Easy-Mcp-Admin` header, and set `X-Frame-Options: DENY` + `Content-Security-Policy: frame-ancestors 'none'`.
+- **Folder Jail & `.git` Protection** — rejects path traversal, out-of-root symlinks, and Windows NTFS edge cases (trailing dots/spaces, ADS). While Shell is off (or token lacks `mcp:shell`), writes to `.git`/`.gitmodules`/`.gitattributes` and moving directories containing nested `.git` internals are blocked recursively.
+- **Secret Guard (ON by default)** — blocks file tools and `git` (`diff`/`show`, including colon-containing commit refs, `<rev>:<path>`, and raw blob/tree hashes) from accessing `.env*`, private keys/certs (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_rsa`, `id_ed25519`), `.ssh/*`, `.aws/credentials`, `.npmrc`, and `.netrc`, while allowing safe templates (`.env.example`, `.env.sample`, `.env.template`, `*.pub`).
+- **Process & Output Hygiene** — strips `EASY_MCP_*` env vars from child processes, redacts master/admin tokens from outputs, verifies process command lines before cleaning up previous instances in `server.pid`, and uses PID-scoped atomic config writes.
+- **SSRF Protection (`fetch_url`)** — `https://` only, rejects embedded credentials, blocks private/loopback/link-local/CGNAT/Tailscale/multicast/IPv6-mapped addresses, pins validated DNS IPs (with dual-stack support), and enforces byte caps plus idle and total timeouts.
+- **The link is the key** — anyone holding your MCP link or master token has the same access as the AI. Keep both private.
 
-Claude Web, ChatGPT, Gemini Web, Gemini API (Interactions API), Gemini CLI, Antigravity. The `/mcp` endpoint speaks Streamable HTTP (with sessions) plus the legacy SSE transport.
+---
+
+## Connecting Clients
+
+Works with **Claude Web**, **ChatGPT**, **Gemini Web**, **Gemini API (Interactions API)**, **Gemini CLI**, and **Antigravity** over Streamable HTTP (`/mcp`) and legacy SSE (`/sse` + `/messages`).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT License — Copyright (c) 2026 Anh Phong. See [LICENSE](LICENSE) for full terms.

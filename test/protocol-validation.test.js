@@ -170,8 +170,8 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   assert.equal(coercedPath.isError, true);
   assert.match(coercedPath.content[0].text, /expected string/);
 
-  // Unexpected args blocked on zero-arg tools
-  const extraGitArg = await callToolRpc('git_status', { foo: 'bar' });
+  // Unexpected args blocked on consolidated git tool
+  const extraGitArg = await callToolRpc('git', { action: 'status', foo: 'bar' });
   assert.equal(extraGitArg.isError, true);
   assert.match(extraGitArg.content[0].text, /Unexpected argument/);
 
@@ -185,7 +185,7 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   assert.equal(cmdFail.isError, true);
   assert.match(cmdFail.content[0].text, /Exit code: 7/);
 
-  const badRef = await callToolRpc('git_show', { ref: 'no_such_ref_999' });
+  const badRef = await callToolRpc('git', { action: 'show', ref: 'no_such_ref_999' });
   assert.equal(badRef.isError, true);
 
   // 5. Input validation & path-leak / secret-hint hardening
@@ -196,11 +196,11 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   const negTimeout = await callToolRpc('execute_command', { command: 'echo hi', timeout_ms: -10 });
   assert.equal(negTimeout.isError, true);
 
-  const emptyJob = await callToolRpc('start_job', { command: '' });
+  const emptyJob = await callToolRpc('background_job', { action: 'start', command: '' });
   assert.equal(emptyJob.isError, true);
-  const badJob = await callToolRpc('start_job', { command: 'no_such_command_xyz_9999' });
+  const badJob = await callToolRpc('background_job', { action: 'start', command: 'no_such_command_xyz_9999' });
   assert.equal(badJob.isError, true);
-  const jobListAfterBad = await callToolRpc('list_jobs', {});
+  const jobListAfterBad = await callToolRpc('background_job', { action: 'list' });
   assert.equal(jobListAfterBad.content[0].text, 'No jobs.');
 
   const zeroLimit = await callToolRpc('find_files', { pattern: '*.txt', limit: 0 });
@@ -238,4 +238,55 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   assert.equal(moveMissing.content[0].text.includes('private.key'), false);
   assert.equal(moveMissing.content[0].text.includes('.git'), false);
   assert.equal(moveMissing.content[0].text.includes(workDir), false);
+
+  // Regression (Bug 10): POST /messages with invalid/missing sessionId must return 404 without executing tools
+  const badMsgRes = await fetch(`${baseUrl}/messages?sessionId=nonexistent_sse_id`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${masterToken}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'create_directory', arguments: { path: 'should_not_exist' } } })
+  });
+  assert.equal(badMsgRes.status, 404);
+  assert.equal(fs.existsSync(path.join(workDir, 'should_not_exist')), false);
+
+  // 6. MCP Prompts & Resources + Secret Guard on resources/read
+  const init2 = await postMcp({ jsonrpc: '2.0', id: 200, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+  assert.ok(init2.json.result.capabilities.prompts);
+  assert.ok(init2.json.result.capabilities.resources);
+  const sid2 = init2.headers.get('mcp-session-id');
+
+  const pList = await postMcp({ jsonrpc: '2.0', id: 201, method: 'prompts/list' }, sid2);
+  assert.ok(pList.json.result.prompts.some(p => p.name === 'review-diff'));
+  const pGet = await postMcp({ jsonrpc: '2.0', id: 202, method: 'prompts/get', params: { name: 'find-bugs', arguments: { path: 'safe_sibling.txt' } } }, sid2);
+  assert.match(pGet.json.result.messages[0].content.text, /safe_sibling\.txt/);
+
+  const rList = await postMcp({ jsonrpc: '2.0', id: 203, method: 'resources/list' }, sid2);
+  assert.ok(rList.json.result.resources.some(r => r.uri === 'easymcp://workspace/summary'));
+  assert.ok(rList.json.result.resources.some(r => r.name === 'package.json'));
+  const rTpl = await postMcp({ jsonrpc: '2.0', id: 204, method: 'resources/templates/list' }, sid2);
+  assert.equal(rTpl.json.result.resourceTemplates[0].uriTemplate, 'easymcp://workspace/file/{path}');
+  const rReadOk = await postMcp({ jsonrpc: '2.0', id: 205, method: 'resources/read', params: { uri: 'easymcp://workspace/file/safe_sibling.txt' } }, sid2);
+  assert.match(rReadOk.json.result.contents[0].text, /safe content/);
+  const rReadSecret = await postMcp({ jsonrpc: '2.0', id: 206, method: 'resources/read', params: { uri: 'easymcp://workspace/file/.env' } }, sid2);
+  assert.ok(rReadSecret.json.error);
+  assert.match(rReadSecret.json.error.message, /Secret Guard/);
+
+  // 7. Read-only batch concurrency + soft-detach slow execute_command to background_job
+  const batchRes = await postMcp([
+    { jsonrpc: '2.0', id: 210, method: 'ping' },
+    { jsonrpc: '2.0', id: 211, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'safe_sibling.txt' } } }
+  ], sid2);
+  assert.equal(batchRes.status, 200);
+  assert.equal(Array.isArray(batchRes.json), true);
+  assert.equal(batchRes.json.length, 2);
+
+  const slowCmd = await callToolRpc('execute_command', {
+    command: `"${process.execPath}" -e "console.log('DETACH_BEGIN'); setTimeout(()=>{ console.log('DETACH_END'); }, 1500)"`,
+    detach_after_ms: 250,
+    timeout_ms: 10000
+  });
+  assert.equal(slowCmd.isError, false);
+  assert.match(slowCmd.content[0].text, /detached to background job job#\d+/);
+  const detachedId = slowCmd.content[0].text.match(/job#\d+/)?.[0];
+  assert.ok(detachedId);
+  await callToolRpc('background_job', { action: 'stop', id: detachedId });
 });

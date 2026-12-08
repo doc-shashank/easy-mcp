@@ -68,8 +68,9 @@ const {
 const { createSnapshotStore } = require('./snapshots');
 const { createTunnelManager } = require('./tunnel');
 const { pickFolderNative } = require('./folder-picker');
-const { createOAuthManager } = require('./oauth');
+const { createOAuthManager, scopeAllowsRead } = require('./oauth');
 const {
+  READ_ONLY_TOOLS,
   TOOL_CATEGORIES,
   FRIENDLY_TOOL_NAMES,
   formatCallSummary,
@@ -151,6 +152,7 @@ function findPositionalArg(argv) {
 
 const rawPort = process.env.EASY_MCP_PORT || argValue('--port', '9494');
 const PORT = Number(rawPort);
+let boundPort = PORT;
 if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
   console.error(`Invalid port: ${rawPort}`);
   process.exit(1);
@@ -169,12 +171,15 @@ function loadConfig() {
   try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; }
 }
 function saveConfig(patch) {
+  const tmp = `${configFile}.tmp.${process.pid}.${Date.now()}`;
   try {
     fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-    const tmp = configFile + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, configFile);
-  } catch {}
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw new HttpError(500, `Failed to save config: ${err?.message || 'write error'}`);
+  }
 }
 function writePrivateFile(filePath, content) {
   fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
@@ -478,6 +483,30 @@ async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
     }
   } catch {}
 
+  try {
+    const entries = await fs.promises.readdir(rootDir, { withFileTypes: true });
+    const names = entries.filter(e => e.isFile()).map(e => e.name);
+    const dotnetFile = names.find(n => /\.(sln|csproj|fsproj)$/i.test(n));
+    if (dotnetFile) {
+      addSuggestion('dotnet-build', ['dotnet', 'build', '--nologo', '-v', 'minimal'], dotnetFile);
+      addSuggestion('dotnet-test', ['dotnet', 'test', '--nologo'], dotnetFile);
+      addSuggestion('dotnet-format', ['dotnet', 'format', '--verify-no-changes'], dotnetFile);
+    }
+    if (names.includes('pom.xml')) {
+      addSuggestion('mvn-test', ['mvn', 'test'], 'pom.xml');
+      addSuggestion('mvn-build', ['mvn', 'package', '-DskipTests'], 'pom.xml');
+    }
+    if (names.includes('build.gradle') || names.includes('build.gradle.kts')) {
+      const src = names.includes('build.gradle.kts') ? 'build.gradle.kts' : 'build.gradle';
+      addSuggestion('gradle-test', ['gradle', 'test'], src);
+      addSuggestion('gradle-build', ['gradle', 'build'], src);
+    }
+    if (names.includes('CMakeLists.txt')) {
+      addSuggestion('cmake-build', ['cmake', '--build', 'build'], 'CMakeLists.txt');
+      addSuggestion('ctest', ['ctest', '--test-dir', 'build', '--output-on-failure'], 'CMakeLists.txt');
+    }
+  } catch {}
+
   return suggestions;
 }
 
@@ -517,7 +546,10 @@ async function setProjectAsync(p) {
   recentProjects.unshift(abs);
   if (recentProjects.length > 12) recentProjects.length = 12;
   saveRecents();
-  if (changed) broadcastToolsListChanged();
+  if (changed) {
+    broadcastToolsListChanged();
+    broadcastResourcesListChanged();
+  }
   return projectRoot;
 }
 
@@ -552,7 +584,7 @@ const inFlightCalls = new Map();
 const transportErrors = [];
 
 const SESSION_IDLE_MS = 45 * 60 * 1000;
-const SESSION_PROBE_IDLE_MS = 2 * 60 * 1000;
+const SESSION_PROBE_IDLE_MS = 15 * 60 * 1000;
 const MAX_MCP_SESSIONS = 50;
 const MAX_SSE_SESSIONS = 50;
 const MAX_RPC_BATCH = 25;
@@ -590,6 +622,16 @@ function pruneIdleSessions() {
     }
   }
 }
+function closeSseSession(sessionId, action = 'closed') {
+  const sseRes = sseSessions.get(sessionId);
+  const meta = sseSessionMeta.get(sessionId);
+  const hadAny = sseSessions.delete(sessionId) | sseSessionTokens.delete(sessionId) | sseSessionMeta.delete(sessionId);
+  if (sseRes) {
+    try { if (!sseRes.writableEnded && !sseRes.destroyed) sseRes.end(); } catch {}
+  }
+  if (hadAny) logSessionEvent(meta?.kind || 'sse', action, sessionId);
+  return !!hadAny;
+}
 function clearTrackedSessions() {
   const count = mcpSessions.size + sseSessions.size;
   for (const res of sseSessions.values()) { try { res.end(); } catch {} }
@@ -602,6 +644,12 @@ function clearTrackedSessions() {
 }
 function broadcastToolsListChanged() {
   const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
+  for (const res of sseSessions.values()) {
+    try { res.write(payload); } catch {}
+  }
+}
+function broadcastResourcesListChanged() {
+  const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })}\n\n`;
   for (const res of sseSessions.values()) {
     try { res.write(payload); } catch {}
   }
@@ -628,9 +676,8 @@ function recordTransportError(req, status, message, extra = {}) {
 }
 
 const RESULT_PREVIEW_TOOLS = new Set([
-  'execute_command', 'run_preset', 'job_status', 'list_jobs',
-  'get_current_project', 'project_summary', 'list_directory',
-  'find_files', 'get_file_info', 'git_status', 'git_branches', 'git_log'
+  'execute_command', 'run_preset', 'background_job',
+  'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git'
 ]);
 
 function recordCall(tool, ok, ms, extra = {}) {
@@ -696,6 +743,7 @@ const toolRegistry = createToolRegistry({
   loadPresets,
   redactSecrets: redactLogSecrets,
   nextCallId: () => ++callSeq,
+  onJobsChanged: () => broadcastToolsListChanged(),
   onCallStarted: (entry) => inFlightCalls.set(entry.id, entry),
   onCallCompleted: (name, ok, ms, extra) => {
     inFlightCalls.delete(extra.id);
@@ -762,6 +810,11 @@ const tunnel = createTunnelManager({
 // HTTP plumbing & Auth
 // ---------------------------------------------------------------------------
 function sendJson(res, code, obj) {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    try { res.end(); } catch {}
+    return;
+  }
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
@@ -796,8 +849,8 @@ function readBody(req, maxBytes = 10_000_000, timeoutMs = 120_000) {
       const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
       total += buf.length;
       if (total > maxBytes) {
+        req.pause();
         finish(new HttpError(413, 'Request body too large'));
-        req.resume();
         return;
       }
       chunks.push(buf);
@@ -822,6 +875,7 @@ async function readJsonBody(req, maxBytes = 10_000_000) {
 oauth = createOAuthManager({
   easyMcpHome,
   port: PORT,
+  getPort: () => boundPort,
   getMasterToken: () => TOKEN,
   getPublicUrl: () => tunnel.getPublicUrl(),
   sendJson,
@@ -886,7 +940,6 @@ function softRestart() {
   logSeq = 0;
   totalCalls = 0;
   totalErrors = 0;
-  callSeq = 0;
   startedAt = Date.now();
   console.log('Dashboard: quick restart (sessions, history and jobs cleared)');
 }
@@ -899,7 +952,7 @@ function scheduleFullRestart() {
         process.execPath,
         launcher,
         projectRoot,
-        '--port', String(PORT),
+        '--port', String(boundPort || PORT),
         '--no-open',
         ...(READ_ONLY ? ['--read-only'] : []),
         ...(!DISABLE_SHELL ? ['--enable-shell'] : []),
@@ -1000,7 +1053,7 @@ function dashboardData() {
       summary: toolRegistry.toolSummaryOf(t),
       description: t.description,
       write: !!t.write,
-      shell: !!t.shell,
+      shell: !!(t.shell || t.name === 'background_job'),
       params: toolRegistry.toolParamsOf(t),
       disabled: disabledTools.has(t.name),
       hidden: !exposedNames.has(t.name)
@@ -1078,10 +1131,27 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx) {
       if (typeof pv !== 'string' || !SUPPORTED_PROTOCOL_VERSIONS.has(pv)) {
         return fail(-32602, `Unsupported protocolVersion ${JSON.stringify(pv)}. Supported: ${[...SUPPORTED_PROTOCOL_VERSIONS].join(', ')}`);
       }
+      const presetNames = Object.keys(loadPresets());
+      const policyNotes = [];
+      if (READ_ONLY) policyNotes.push('Read-Only mode is ON (file writes and command execution are disabled)');
+      if (DISABLE_SHELL) {
+        policyNotes.push(presetNames.length
+          ? `Arbitrary shell is OFF; use run_preset (${presetNames.join(', ')}) for allowlisted commands`
+          : 'Arbitrary shell is OFF (ask the user to enable Shell in the Easy MCP dashboard if command execution is needed)');
+      }
+      const instructions = [
+        `Active project workspace: ${projectRoot}`,
+        ...policyNotes
+      ].join('. ') + '.';
       return reply({
         protocolVersion: pv,
-        capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: 'Easy MCP', version: VERSION }
+        capabilities: {
+          tools: { listChanged: true },
+          prompts: { listChanged: true },
+          resources: { subscribe: false, listChanged: true }
+        },
+        serverInfo: { name: 'Easy MCP', version: VERSION },
+        instructions
       });
     }
     case 'notifications/initialized':
@@ -1120,12 +1190,58 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx) {
         return reply({ content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true });
       }
     }
+    case 'prompts/list': {
+      if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
+        return fail(-32003, 'Insufficient OAuth scope for prompts/list (requires "mcp:read")');
+      }
+      return reply({ prompts: toolRegistry.listPrompts() });
+    }
+    case 'prompts/get': {
+      if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
+        return fail(-32003, 'Insufficient OAuth scope for prompts/get (requires "mcp:read")');
+      }
+      if (!params || typeof params !== 'object' || Array.isArray(params) || typeof params.name !== 'string' || !params.name.trim()) {
+        return fail(-32602, 'Invalid params: expected object with non-empty name');
+      }
+      try {
+        const res = await toolRegistry.getPrompt(params.name, params.arguments);
+        return reply(res);
+      } catch (err) {
+        return fail(-32602, err.message);
+      }
+    }
+    case 'resources/list': {
+      if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
+        return fail(-32003, 'Insufficient OAuth scope for resources/list (requires "mcp:read")');
+      }
+      return reply({ resources: await toolRegistry.listResources() });
+    }
+    case 'resources/templates/list': {
+      if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
+        return fail(-32003, 'Insufficient OAuth scope for resources/templates/list (requires "mcp:read")');
+      }
+      return reply({ resourceTemplates: toolRegistry.listResourceTemplates() });
+    }
+    case 'resources/read': {
+      if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
+        return fail(-32003, 'Insufficient OAuth scope for resources/read (requires "mcp:read")');
+      }
+      if (!params || typeof params !== 'object' || Array.isArray(params) || typeof params.uri !== 'string' || !params.uri.trim()) {
+        return fail(-32602, 'Invalid params: expected object with non-empty uri');
+      }
+      try {
+        const res = await toolRegistry.readResource(params.uri);
+        return reply(res);
+      } catch (err) {
+        return fail(-32002, err.message);
+      }
+    }
     default:
       return id === undefined ? null : fail(-32601, `Method not found: ${method}`);
   }
 }
 
-function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, endpointOf, authCtx }) {
+function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, endpointOf, authCtx, existingSessionId = '' }) {
   if (req.socket) {
     req.socket.setTimeout(0);
     req.socket.setKeepAlive(true, 10000);
@@ -1138,10 +1254,14 @@ function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, e
     Connection: 'keep-alive'
   };
   if (padProxy) headers['X-Accel-Buffering'] = 'no';
+  if (existingSessionId) headers['Mcp-Session-Id'] = existingSessionId;
   res.writeHead(200, headers);
 
-  const sseId = crypto.randomBytes(idBytes).toString('hex');
+  const sseId = existingSessionId || crypto.randomBytes(idBytes).toString('hex');
   const sseToken = crypto.randomBytes(16).toString('hex');
+  if (sseSessions.has(sseId)) {
+    closeSseSession(sseId, 'replaced');
+  }
   if (sseSessions.size >= MAX_SSE_SESSIONS) {
     const oldest = [...sseSessionMeta.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
     for (const [oldId] of oldest.slice(0, sseSessions.size - MAX_SSE_SESSIONS + 1)) {
@@ -1171,9 +1291,11 @@ function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, e
     if (closed) return;
     closed = true;
     if (ping) clearInterval(ping);
-    sseSessions.delete(sseId);
-    sseSessionTokens.delete(sseId);
-    if (sseSessionMeta.delete(sseId)) logSessionEvent(kind, 'closed', sseId);
+    if (sseSessions.get(sseId) === res) {
+      sseSessions.delete(sseId);
+      sseSessionTokens.delete(sseId);
+      if (sseSessionMeta.delete(sseId)) logSessionEvent(kind, 'closed', sseId);
+    }
   };
 
   try {
@@ -1455,6 +1577,12 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, { success: true, disabledTools: [...disabledTools], toolsCount: toolRegistry.toolList().length });
     }
+    if (req.method === 'GET' && url.pathname === '/api/job-logs') {
+      const id = url.searchParams.get('id') || '';
+      const info = toolRegistry.getJobLog(id);
+      if (!info) return sendJson(res, 404, { success: false, error: 'Job not found' });
+      return sendJson(res, 200, { success: true, ...info });
+    }
     if (req.method === 'GET' && url.pathname === '/api/presets/suggestions') {
       const suggestions = await detectPresetSuggestionsAsync(projectRoot);
       return sendJson(res, 200, { success: true, suggestions });
@@ -1687,25 +1815,95 @@ const server = http.createServer(async (req, res) => {
         }
         sessionId = headerSessionId;
         if (mcpSessions.has(sessionId)) mcpSessions.get(sessionId).lastActivity = Date.now();
+        if (sseSessionMeta.has(sessionId)) sseSessionMeta.get(sessionId).lastActivity = Date.now();
       }
-      const sseId = url.searchParams.get('sessionId') || sessionId;
-      const source = url.searchParams.get('sessionId') ? 'SSE' : 'MCP';
+      const querySseId = url.searchParams.get('sessionId');
+      const sseId = querySseId || sessionId;
+      if (sseId && sseSessionMeta.has(sseId)) sseSessionMeta.get(sseId).lastActivity = Date.now();
+      const source = querySseId ? 'SSE' : 'MCP';
       const ua = req.headers['user-agent'] || '';
-      const outs = [];
-      for (const m of messages) {
-        const out = await handleRpc(m, sseId, source, ua, req._auth);
-        if (out) outs.push(out);
+
+      // If client accepts text/event-stream and RPC runs >2s, upgrade to SSE with 15s keep-alive pings
+      // so Cloudflare / proxies / web clients don't drop slow tool calls.
+      const acceptHdr = String(req.headers.accept || '');
+      const canStreamSse = !isInit && !querySseId && acceptHdr.includes('text/event-stream') && messages.some(m => m && m.id !== undefined);
+      let streamedSse = false;
+      let sseUpgradeTimer = null;
+      let ssePingTimer = null;
+      const cleanupSseTimers = () => {
+        if (sseUpgradeTimer) { clearTimeout(sseUpgradeTimer); sseUpgradeTimer = null; }
+        if (ssePingTimer) { clearInterval(ssePingTimer); ssePingTimer = null; }
+      };
+      if (canStreamSse) {
+        res.once('close', cleanupSseTimers);
+        sseUpgradeTimer = setTimeout(() => {
+          if (res.headersSent || res.writableEnded || res.destroyed) return;
+          streamedSse = true;
+          req._streamedSse = true;
+          const sseHeaders = {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no'
+          };
+          if (sessionId) sseHeaders['Mcp-Session-Id'] = sessionId;
+          try {
+            res.writeHead(200, sseHeaders);
+            res.write(': ping\n\n');
+            ssePingTimer = setInterval(() => {
+              if (res.writableEnded || res.destroyed) { cleanupSseTimers(); return; }
+              try { res.write(': ping\n\n'); } catch { cleanupSseTimers(); }
+            }, 15000);
+            if (typeof ssePingTimer.unref === 'function') ssePingTimer.unref();
+          } catch {}
+        }, 2000);
+        if (typeof sseUpgradeTimer.unref === 'function') sseUpgradeTimer.unref();
       }
+
+      const isReadOnlyRpcMsg = (m) => {
+        if (!m || typeof m !== 'object') return false;
+        if (['ping', 'tools/list', 'prompts/list', 'prompts/get', 'resources/list', 'resources/templates/list', 'resources/read'].includes(m.method)) return true;
+        if (m.method === 'tools/call' && m.params && typeof m.params.name === 'string' && READ_ONLY_TOOLS.has(m.params.name)) return true;
+        return false;
+      };
+
+      let outs = [];
+      try {
+        if (messages.length > 1 && messages.every(isReadOnlyRpcMsg)) {
+          const results = await Promise.all(messages.map(m => handleRpc(m, sseId, source, ua, req._auth)));
+          outs = results.filter(Boolean);
+        } else {
+          for (const m of messages) {
+            const out = await handleRpc(m, sseId, source, ua, req._auth);
+            if (out) outs.push(out);
+          }
+        }
+      } finally {
+        cleanupSseTimers();
+        res.removeListener('close', cleanupSseTimers);
+      }
+
       if (isInit && outs.some(o => o && o.result && !o.error)) {
         sessionId = crypto.randomBytes(16).toString('hex');
         mcpSessions.set(sessionId, { createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
         logSessionEvent('streamable-http', 'opened', sessionId);
       }
-      if (!outs.length) { res.writeHead(202); return res.end(); }
+      if (!outs.length) {
+        if (streamedSse) { try { res.end(); } catch {} return; }
+        res.writeHead(202); return res.end();
+      }
       const payload = Array.isArray(parsed) ? outs : outs[0];
-      const finalSseId = url.searchParams.get('sessionId') || sessionId;
-      const sseRes = finalSseId && sseSessions.get(finalSseId);
+      const sseRes = querySseId && sseSessions.get(querySseId);
       if (sseRes) { try { sseRes.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`); } catch {} }
+      if (streamedSse) {
+        try {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+            res.end();
+          }
+        } catch {}
+        return;
+      }
       const body = JSON.stringify(payload);
       const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) };
       if (sessionId) headers['Mcp-Session-Id'] = sessionId;
@@ -1724,6 +1922,11 @@ const server = http.createServer(async (req, res) => {
           tools: exposed.map(t => t.name)
         });
       }
+      const headerSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+      if (headerSessionId && !mcpSessions.has(headerSessionId) && !sseSessions.has(headerSessionId)) {
+        recordTransportError(req, 404, 'Unknown or expired Mcp-Session-Id on GET /mcp');
+        return sendJson(res, 404, { error: 'Session not found or expired' });
+      }
       const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + listenPort}`;
       openSseStream(req, res, {
         kind: 'streamable-sse',
@@ -1732,18 +1935,19 @@ const server = http.createServer(async (req, res) => {
         pingMs: 20000,
         pingEvent: true,
         authCtx: req._auth,
+        existingSessionId: headerSessionId,
         endpointOf: (id, tok) => `${base}/mcp?sessionId=${id}&token=${tok}`
       });
       return;
     }
     if (url.pathname === '/mcp' && req.method === 'DELETE') {
       const sessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (!sessionId || (!mcpSessions.has(sessionId) && !sseSessionMeta.has(sessionId))) {
+      if (!sessionId || (!mcpSessions.has(sessionId) && !sseSessionMeta.has(sessionId) && !sseSessions.has(sessionId))) {
         return sendJson(res, 404, { error: 'Session not found' });
       }
-      mcpSessions.delete(sessionId);
-      sseSessionMeta.delete(sessionId);
-      logSessionEvent('streamable-http', 'closed', sessionId);
+      const hadMcp = mcpSessions.delete(sessionId);
+      const hadSse = closeSseSession(sessionId, 'closed');
+      if (hadMcp && !hadSse) logSessionEvent('streamable-http', 'closed', sessionId);
       res.writeHead(200);
       return res.end();
     }
@@ -1761,10 +1965,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/messages') {
       const sessionId = url.searchParams.get('sessionId');
-      const sse = sseSessions.get(sessionId);
+      const sse = sessionId ? sseSessions.get(sessionId) : null;
+      if (!sessionId || !sse) {
+        return sendJson(res, 404, { error: 'Session not found' });
+      }
       const msg = await readJsonBody(req);
       const out = await handleRpc(msg, sessionId, 'Legacy SSE', req.headers['user-agent'] || '', req._auth);
-      if (out && sse) {
+      if (out && !sse.writableEnded && !sse.destroyed) {
         try { sse.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`); } catch {}
       }
       res.writeHead(202);
@@ -1776,6 +1983,24 @@ const server = http.createServer(async (req, res) => {
     const rawUrl = String(req?.url || '');
     if (/^\/(mcp|sse|messages|call)(\/|\?|$)/.test(rawUrl)) {
       recordTransportError(req, code, err.message);
+    }
+    if (res.headersSent) {
+      try {
+        if (!res.writableEnded && !res.destroyed) {
+          if (req._streamedSse) {
+            const errPayload = { jsonrpc: '2.0', id: null, error: { code: -32603, message: err?.message || 'Internal error' } };
+            res.write(`event: message\ndata: ${JSON.stringify(errPayload)}\n\n`);
+          }
+          res.end();
+        }
+      } catch {}
+      return;
+    }
+    if (code === 413) {
+      res.setHeader('Connection', 'close');
+      sendJson(res, code, { error: err.message });
+      res.once('finish', () => { try { req.destroy(); } catch {} });
+      return;
     }
     return sendJson(res, code, { error: err.message });
   }
@@ -1821,6 +2046,7 @@ server.requestTimeout = 0;
 server.keepAliveTimeout = 65000;
 server.listen(PORT, '127.0.0.1', () => {
   const actualPort = server.address()?.port || PORT;
+  boundPort = actualPort;
   tunnel.writePidFile();
   console.log(`Easy MCP server on http://127.0.0.1:${actualPort} — project: ${projectRoot}`);
   tunnel.startTunnel(tunnel.getTunnelMode()).catch(err => {
