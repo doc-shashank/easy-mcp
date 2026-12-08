@@ -66,12 +66,14 @@ function checkForUpdate() {
           let latestCfg = {};
           try { latestCfg = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch {}
           latestCfg.lastSeenReleaseId = relId;
+          const tmp = `${configFile}.tmp.${process.pid}.${Date.now()}`;
           try {
             fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-            const tmp = configFile + '.tmp';
             fs.writeFileSync(tmp, JSON.stringify(latestCfg, null, 2) + '\n', { mode: 0o600 });
             fs.renameSync(tmp, configFile);
-          } catch {}
+          } catch {
+            try { fs.unlinkSync(tmp); } catch {}
+          }
         }
       } catch {}
     });
@@ -111,9 +113,14 @@ const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
 
 function writeSecretFile(filePath, content) {
   fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-  const tmp = filePath + '.tmp';
-  fs.writeFileSync(tmp, content, { mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
   if (process.platform !== 'win32') fs.chmodSync(filePath, 0o600);
 }
 
@@ -220,15 +227,49 @@ async function waitForPidsExit(pids, timeoutMs = 2500) {
   }
 }
 
+function getProcessCommandLine(pid) {
+  try {
+    if (process.platform === 'win32') {
+      const r = spawnSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`
+      ], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+      if (r.status === 0 && typeof r.stdout === 'string') return r.stdout.trim();
+      return '';
+    }
+    const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 2500 });
+    if (r.status === 0 && typeof r.stdout === 'string') return r.stdout.trim();
+  } catch {}
+  return '';
+}
+
+function isExpectedEasyMcpProcess(pid, role) {
+  const cmd = getProcessCommandLine(pid).toLowerCase();
+  if (!cmd) return false;
+  if (role === 'server') {
+    return cmd.includes('node') && (cmd.includes('easy-mcp') || cmd.includes('server\\index.js') || cmd.includes('server/index.js'));
+  }
+  if (role === 'tunnel') {
+    return cmd.includes('cloudflared') || cmd.includes('tailscale');
+  }
+  return false;
+}
+
 function killOldInstances() {
   // One Easy MCP at a time: stop only the previous Easy MCP instance recorded
-  // in ~/.easy-mcp/server.pid (never match unrelated processes by command line).
+  // in ~/.easy-mcp/server.pid after verifying process identity to avoid PID-reuse hazards.
   const pidFile = path.join(easyMcpHome, 'server.pid');
   let rec = null;
   try { rec = JSON.parse(fs.readFileSync(pidFile, 'utf8')); } catch {}
   if (!rec || typeof rec !== 'object') return [];
-  const pids = [rec.tunnelPid, rec.serverPid].filter(p => Number.isInteger(p) && p > 0 && p !== process.pid);
-  for (const pid of pids) {
+  const targets = [
+    { pid: rec.tunnelPid, role: 'tunnel' },
+    { pid: rec.serverPid, role: 'server' }
+  ].filter(t => Number.isInteger(t.pid) && t.pid > 0 && t.pid !== process.pid);
+  const killed = [];
+  for (const { pid, role } of targets) {
+    if (!isExpectedEasyMcpProcess(pid, role)) continue;
+    killed.push(pid);
     try {
       if (process.platform === 'win32') {
         spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
@@ -238,7 +279,7 @@ function killOldInstances() {
     } catch {}
   }
   try { fs.unlinkSync(pidFile); } catch {}
-  return pids;
+  return killed;
 }
 
 function buildRestartArgs(origArgs, resolvedPort) {

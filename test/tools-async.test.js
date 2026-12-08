@@ -66,9 +66,11 @@ test('async file tools, directory traversal, search secret skipping, and snapsho
   assert.match(w2, /Created src\/b\.js/);
   assert.match(w2, /Created src\/nested\/c\.js/);
 
-  // edit_file + snapshot revert + conflict handling
+  // edit_file + snapshot revert + conflict handling + surrounding context snippet
   const e1 = await registry.callTool('edit_file', { path: 'src/a.js', old_text: 'const x = 1;', new_text: 'const x = 99;' });
   assert.match(e1, /Edited src\/a\.js/);
+  assert.match(e1, /1\|const x = 99;/);
+  assert.match(e1, /2\|\/\/ FIND_ME_SECRET/);
   assert.match(fs.readFileSync(path.join(dir, 'src/a.js'), 'utf8'), /const x = 99;/);
 
   // Normal revert works for call #3 (edit_file)
@@ -108,6 +110,105 @@ test('async file tools, directory traversal, search secret skipping, and snapsho
   assert.match(search, /src\/a\.js/);
   assert.doesNotMatch(search, /=12345/);
   assert.match(search, /skipped 1 protected secret file/);
+
+  // Regression (Bug 2): recursive .git guard blocks moving a parent folder containing a nested .git dir
+  fs.mkdirSync(path.join(dir, 'vendor_repo', 'sub', '.git'), { recursive: true });
+  await assert.rejects(
+    registry.callTool('move_file', { from: 'vendor_repo', to: 'vendor_renamed' }),
+    /\.git internals/
+  );
+
+  // Regression (Bug 6): .gitignore ** glob matches across nested directories
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored_tree/**\n');
+  fs.mkdirSync(path.join(dir, 'ignored_tree', 'deep', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'ignored_tree', 'deep', 'nested', 'skip.js'), 'const NEEDLE_GITIGNORE = 1;\n');
+  const giSearch = await registry.callTool('search_files', { query: 'NEEDLE_GITIGNORE' });
+  assert.doesNotMatch(giSearch, /skip\.js/);
+
+  // Regression (Bug 7): edit_file Pass 1 preserves CRLF when single-line old_text is replaced with multiline new_text
+  fs.writeFileSync(path.join(dir, 'crlf.txt'), 'line1\r\nline2\r\nline3\r\n');
+  await registry.callTool('edit_file', { path: 'crlf.txt', old_text: 'line2', new_text: 'line2a\nline2b' });
+  assert.equal(fs.readFileSync(path.join(dir, 'crlf.txt'), 'utf8'), 'line1\r\nline2a\r\nline2b\r\nline3\r\n');
+
+  // Regression (Bug 8): read_files handles start_line > total cleanly without inverted range or spurious error
+  const rfPastEnd = await registry.callTool('read_files', {
+    ranges: [
+      { path: 'crlf.txt', start_line: 100 },
+      { path: 'crlf.txt', start_line: 100, end_line: 120 }
+    ]
+  });
+  assert.match(rfPastEnd, /requested start_line 100 is past end of file/);
+  assert.doesNotMatch(rfPastEnd, /100-99/);
+
+  // Regression (Bug 9): write_files rejects directory target up front without mutating earlier files
+  fs.mkdirSync(path.join(dir, 'a_dir'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'atomic_check.txt'), 'original\n');
+  await assert.rejects(
+    registry.callTool('write_files', {
+      files: [
+        { path: 'atomic_check.txt', content: 'mutated\n' },
+        { path: 'a_dir', content: 'cannot overwrite dir\n' }
+      ]
+    }),
+    /directory/i
+  );
+  assert.equal(fs.readFileSync(path.join(dir, 'atomic_check.txt'), 'utf8'), 'original\n');
+
+  // Regression (Bug 14): search_files rejects catastrophic-backtracking regex
+  await assert.rejects(
+    registry.callTool('search_files', { query: '(a+)+$', regex: true }),
+    /Unsafe regex/
+  );
+
+  // Regression (Bug 18c): edit_file rejects mutually exclusive mode params
+  await assert.rejects(
+    registry.callTool('edit_file', { path: 'crlf.txt', old_text: 'line1', start_line: 1, new_text: 'x' }),
+    /Cannot combine old_text/
+  );
+  await assert.rejects(
+    registry.callTool('edit_file', { path: 'crlf.txt', insert_after_line: 1, start_line: 1, new_text: 'x' }),
+    /Cannot combine insert_after_line/
+  );
+
+  // Tool schema quality: every tool has a title in toolList() and every parameter has a description
+  for (const t of registry.TOOLS) {
+    const props = t.inputSchema && t.inputSchema.properties;
+    if (props && typeof props === 'object') {
+      for (const [k, spec] of Object.entries(props)) {
+        assert.ok(spec && typeof spec.description === 'string' && spec.description.trim().length > 0, `Missing description for ${t.name}.${k}`);
+      }
+    }
+  }
+  for (const entry of registry.toolList()) {
+    assert.ok(typeof entry.title === 'string' && entry.title.trim().length > 0, `Missing title in toolList() for ${entry.name}`);
+  }
+});
+
+test('search_files uses fast backend (rg or git-grep) inside a git repo while enforcing Secret Guard', async (t) => {
+  const { dir, registry } = setupWorkspace(t);
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+  git('init');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test User');
+
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'hello.js'), 'const alpha = 1;\nconst FIND_FAST_TOKEN = 42;\nconst omega = 2;\n');
+  fs.writeFileSync(path.join(dir, '.env'), 'FIND_FAST_TOKEN=super_secret_value\n');
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored_out/**\n');
+  fs.mkdirSync(path.join(dir, 'ignored_out', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'ignored_out', 'sub', 'skip.js'), 'const FIND_FAST_TOKEN = 0;\n');
+  git('add', 'src/hello.js', '.gitignore');
+  git('commit', '-m', 'init');
+
+  const res = await registry.callToolDetailed('search_files', { query: 'FIND_FAST_TOKEN', context_lines: 1 });
+  assert.ok(res.meta && (res.meta.backend === 'rg' || res.meta.backend === 'git-grep'), `Expected fast backend, got ${res.meta?.backend}`);
+  assert.match(res.text, /=== src\/hello\.js ===/);
+  assert.match(res.text, /1- const alpha = 1;/);
+  assert.match(res.text, /2: const FIND_FAST_TOKEN = 42;/);
+  assert.match(res.text, /3- const omega = 2;/);
+  assert.doesNotMatch(res.text, /super_secret_value/);
+  assert.doesNotMatch(res.text, /skip\.js/);
+  assert.match(res.text, /skipped 1 protected secret file/);
 });
 
 test('all JS files pass syntax check and tools/snapshots avoid fs.*Sync', () => {

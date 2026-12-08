@@ -385,7 +385,8 @@ function createTunnelManager({
         return;
       }
       publicUrl = 'https://' + dnsName;
-      saveConfig({ lastFunnelHost: dnsName });
+      try { saveConfig({ lastFunnelHost: dnsName }); }
+      catch (err) { pushServerLog('warn', 'tunnel', `Could not persist lastFunnelHost: ${err?.message || err}`); }
       if (funnelStartErr) {
         setTunnelStatus(`Tailscale Funnel warning: ${funnelStartErr}`, 'warn');
       }
@@ -497,7 +498,8 @@ function createTunnelManager({
     if (prevMode === 'funnel' && mode !== 'funnel') {
       funnelOffWarning = await disableTailscaleFunnel();
     }
-    saveConfig({ tunnel: mode });
+    try { saveConfig({ tunnel: mode }); }
+    catch (err) { pushServerLog('warn', 'tunnel', `Could not persist tunnel mode: ${err?.message || err}`); }
     await startTunnel(mode);
     if (funnelOffWarning && !tunnelError) setTunnelStatus(funnelOffWarning, 'warn');
   }

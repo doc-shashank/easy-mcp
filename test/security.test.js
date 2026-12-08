@@ -413,7 +413,7 @@ test('live server scrubs EASY_MCP_* from child processes, redacts tokens in outp
   assert.equal(pRunB.status, 200);
   assert.match(pRunB.json.result, /GLOBAL:$/m);
 
-  // Enable shell and verify execute_command & start_job/job_status scrub EASY_MCP_* and redact tokens
+  // Enable shell and verify execute_command & background_job scrub EASY_MCP_* and redact tokens
   await fetch(`${baseUrl}/api/settings`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
@@ -429,19 +429,20 @@ test('live server scrubs EASY_MCP_* from child processes, redacts tokens in outp
   assert.equal(cmdEnv.json.result.includes(masterToken), false);
   assert.match(cmdEnv.json.result, /<redacted>/);
 
-  const jobStart = await callTool('start_job', {
+  const jobStart = await callTool('background_job', {
+    action: 'start',
     command: `"${process.execPath}" -e "console.log('JOB_KEYS=' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(',')); console.log('${masterToken}'); setTimeout(()=>{}, 800)"`
   });
   assert.equal(jobStart.status, 200);
   const jobId = jobStart.json.result.match(/Started (job#\d+)/)?.[1];
   assert.ok(jobId);
   await new Promise(r => setTimeout(r, 250));
-  const jStat = await callTool('job_status', { id: jobId });
+  const jStat = await callTool('background_job', { action: 'status', id: jobId });
   assert.equal(jStat.status, 200);
   assert.match(jStat.json.result, /JOB_KEYS=$/m);
   assert.equal(jStat.json.result.includes(masterToken), false);
   assert.match(jStat.json.result, /<redacted>/);
-  await callTool('stop_job', { id: jobId });
+  await callTool('background_job', { action: 'stop', id: jobId });
 
   // Delete preset
   const delProj = await fetch(`${baseUrl}/api/presets/delete`, {

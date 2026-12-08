@@ -78,24 +78,24 @@ function setupGitRepo(t) {
   };
 }
 
-test('git_diff omits secret files and blocks direct secret paths while keeping safe files visible', async (t) => {
+test('git diff omits secret files and blocks direct secret paths while keeping safe files visible', async (t) => {
   const { registry, setProtectSecrets } = setupGitRepo(t);
 
   // Unstaged diff without path
-  const diffAll = await registry.callTool('git_diff', {});
+  const diffAll = await registry.callTool('git', { action: 'diff' });
   assert.match(diffAll, /app\.js/);
   assert.doesNotMatch(diffAll, /working_tree_secret_value/);
   assert.doesNotMatch(diffAll, /b\/\.env\b/);
   assert.match(diffAll, /omitted 1 protected secret file/);
 
   // Diff with directory path "."
-  const diffDot = await registry.callTool('git_diff', { path: '.' });
+  const diffDot = await registry.callTool('git', { action: 'diff', path: '.' });
   assert.match(diffDot, /app\.js/);
   assert.doesNotMatch(diffDot, /working_tree_secret_value/);
   assert.match(diffDot, /omitted 1 protected secret file/);
 
   // Staged diff omits both .env and certs/server.key, keeps app.js & .env.example
-  const diffStaged = await registry.callTool('git_diff', { staged: true });
+  const diffStaged = await registry.callTool('git', { action: 'diff', staged: true });
   assert.match(diffStaged, /app\.js/);
   assert.match(diffStaged, /\.env\.example/);
   assert.doesNotMatch(diffStaged, /unstaged_secret_value/);
@@ -103,46 +103,53 @@ test('git_diff omits secret files and blocks direct secret paths while keeping s
   assert.match(diffStaged, /omitted 2 protected secret file/);
 
   // Direct secret path queries are rejected
-  await assert.rejects(registry.callTool('git_diff', { path: '.env' }), /Secret Guard/);
-  await assert.rejects(registry.callTool('git_diff', { path: 'certs/server.key', staged: true }), /Secret Guard/);
+  await assert.rejects(registry.callTool('git', { action: 'diff', path: '.env' }), /Secret Guard/);
+  await assert.rejects(registry.callTool('git', { action: 'diff', path: 'certs/server.key', staged: true }), /Secret Guard/);
 
   // Safe template direct diff works
-  const diffExample = await registry.callTool('git_diff', { path: '.env.example', staged: true });
+  const diffExample = await registry.callTool('git', { action: 'diff', path: '.env.example', staged: true });
   assert.match(diffExample, /example_updated/);
 
   // Disabling Protect Secrets restores visibility
   setProtectSecrets(false);
-  const diffEnvUnprotected = await registry.callTool('git_diff', { path: '.env' });
+  const diffEnvUnprotected = await registry.callTool('git', { action: 'diff', path: '.env' });
   assert.match(diffEnvUnprotected, /working_tree_secret_value/);
 });
 
-test('git_show omits secret files from commits and blocks HEAD:.env and raw blob SHAs', async (t) => {
+test('git show omits secret files from commits (including colon-containing refs) and blocks HEAD:.env and raw blob SHAs', async (t) => {
   const { registry, blobSha, setProtectSecrets } = setupGitRepo(t);
 
-  const showStat = await registry.callTool('git_show', { ref: 'HEAD', patch: false });
+  const showStat = await registry.callTool('git', { action: 'show', ref: 'HEAD', patch: false });
   assert.match(showStat, /app\.js/);
   assert.match(showStat, /\.env\.example/);
   assert.doesNotMatch(showStat, /certs\/server\.key/);
   assert.doesNotMatch(showStat, /\s\.env\s+\|/);
   assert.match(showStat, /omitted 2 protected secret file/);
 
-  const showPatch = await registry.callTool('git_show', { ref: 'HEAD', patch: true });
+  const showPatch = await registry.callTool('git', { action: 'show', ref: 'HEAD', patch: true });
   assert.match(showPatch, /app\.js/);
   assert.match(showPatch, /changeme/);
   assert.doesNotMatch(showPatch, /initial_secret_value/);
   assert.doesNotMatch(showPatch, /PRIVATE_KEY_INITIAL/);
   assert.match(showPatch, /omitted 2 protected secret file/);
 
+  // Regression (Bug 1): commit refs containing ":" (e.g., HEAD^{/initial} or reflog date) must still omit/redact secrets
+  const showColonRef = await registry.callTool('git', { action: 'show', ref: 'HEAD@{2099-01-01 00:00:00}', patch: true });
+  assert.match(showColonRef, /app\.js/);
+  assert.doesNotMatch(showColonRef, /initial_secret_value/);
+  assert.doesNotMatch(showColonRef, /PRIVATE_KEY_INITIAL/);
+  assert.match(showColonRef, /omitted 2 protected secret file/);
+
   // Block <rev>:<path> to secret and allow <rev>:<safe template>
-  await assert.rejects(registry.callTool('git_show', { ref: 'HEAD:.env' }), /Secret Guard/);
-  const showExample = await registry.callTool('git_show', { ref: 'HEAD:.env.example' });
+  await assert.rejects(registry.callTool('git', { action: 'show', ref: 'HEAD:.env' }), /Secret Guard/);
+  const showExample = await registry.callTool('git', { action: 'show', ref: 'HEAD:.env.example' });
   assert.match(showExample, /changeme/);
 
   // Block raw blob SHA of secret
-  await assert.rejects(registry.callTool('git_show', { ref: blobSha }), /Secret Guard/);
+  await assert.rejects(registry.callTool('git', { action: 'show', ref: blobSha }), /Secret Guard/);
 
   // Disabling Protect Secrets restores full access
   setProtectSecrets(false);
-  const showEnv = await registry.callTool('git_show', { ref: 'HEAD:.env' });
+  const showEnv = await registry.callTool('git', { action: 'show', ref: 'HEAD:.env' });
   assert.match(showEnv, /initial_secret_value/);
 });

@@ -240,7 +240,7 @@
           <div class="telemetry-lbl">Active Sessions</div>
         </div>
         <div class="telemetry-col telemetry-clickable" id="toolsCell" title="View registered tools" onclick="openToolList()">
-          <div class="telemetry-val" id="stTools">26</div>
+          <div class="telemetry-val" id="stTools">20</div>
           <div class="telemetry-lbl">Registered Tools</div>
         </div>
       </div>
@@ -248,9 +248,17 @@
 
     <!-- Card: Recent tool call history -->
     <div class="card span-full" id="callsCard">
-      <div class="card-header">
+      <div class="card-header calls-card-header">
         <div class="card-title">Recent Tool Calls <span class="muted mono" id="callsCount">(0)</span></div>
-        <span style="font-size:11px;color:var(--muted);">newest first · last 150</span>
+        <div class="calls-toolbar">
+          <input type="search" id="callsSearch" class="calls-search" placeholder="Filter by file, tool, or error…" oninput="setCallsSearch(this.value)">
+          <div class="calls-filters" id="callsFilters">
+            <button type="button" class="term-filter active" data-call-filter="all" onclick="setCallsFilter('all')">All</button>
+            <button type="button" class="term-filter" data-call-filter="writes" onclick="setCallsFilter('writes')">Writes</button>
+            <button type="button" class="term-filter" data-call-filter="errors" onclick="setCallsFilter('errors')">Errors</button>
+          </div>
+          <button type="button" class="btn" style="padding:4px 10px;font-size:11px;" onclick="exportCallHistory(this)" title="Export visible call history as Markdown">Export</button>
+        </div>
       </div>
       <div class="scroll-box scroll-no-x edge-scroll">
         <table class="calls-table">

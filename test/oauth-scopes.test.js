@@ -240,7 +240,20 @@ test('live server enforces 4-tier OAuth scopes, SSE scope binding, dashboard gat
   assert.ok(readToolNames.has('read_file'));
   assert.equal(readToolNames.has('write_file'), false);
   assert.equal(readToolNames.has('execute_command'), false);
-  assert.equal(readToolNames.has('stop_job'), false);
+
+  const readJobStartDeny = await rpcCall(baseUrl, readGrant.token.access_token, 'tools/call', {
+    name: 'background_job',
+    arguments: { action: 'start', command: 'echo hi' }
+  });
+  assert.equal(readJobStartDeny.result.isError, true);
+  assert.match(readJobStartDeny.result.content[0].text, /Insufficient OAuth scope/);
+
+  const readJobStopDeny = await rpcCall(baseUrl, readGrant.token.access_token, 'tools/call', {
+    name: 'background_job',
+    arguments: { action: 'stop', id: 'job#1' }
+  });
+  assert.equal(readJobStopDeny.result.isError, true);
+  assert.match(readJobStopDeny.result.content[0].text, /Insufficient OAuth scope/);
 
   const readOk = await rpcCall(baseUrl, readGrant.token.access_token, 'tools/call', {
     name: 'read_file',

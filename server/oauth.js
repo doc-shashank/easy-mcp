@@ -133,12 +133,14 @@ function generateVerifyCode() {
 function createOAuthManager({
   easyMcpHome,
   port,
+  getPort,
   getMasterToken,
   getPublicUrl,
   sendJson,
   readBody,
   pushServerLog
 }) {
+  const resolvePort = () => (typeof getPort === 'function' ? getPort() : port);
   const oauthClientsFile = path.join(easyMcpHome, 'oauth-clients.json');
   const oauthTokensFile = path.join(easyMcpHome, 'oauth-tokens.json');
 
@@ -153,6 +155,7 @@ function createOAuthManager({
   const pendingOAuthRequests = new Map(); // reqId -> { ... scope }
 
   const registerLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 20, maxGlobal: 20 });
+  const authorizeGetLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 20, maxGlobal: 60 });
   const authorizeFailLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 10, maxGlobal: 10 });
   const tokenRequestLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 30, maxGlobal: 60 });
   const tokenFailLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 15, maxGlobal: 30 });
@@ -174,6 +177,7 @@ function createOAuthManager({
 
   function pruneRateLimiters() {
     registerLimiter.prune();
+    authorizeGetLimiter.prune();
     authorizeFailLimiter.prune();
     tokenRequestLimiter.prune();
     tokenFailLimiter.prune();
@@ -244,7 +248,7 @@ function createOAuthManager({
 
   function buildOAuthRedirectUrl(pending, req, { code, error }) {
     const publicUrl = getPublicUrl();
-    const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + port}`;
+    const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
     const target = new URL(pending.redirectUri);
     if (pending.state) target.searchParams.set('state', pending.state);
     target.searchParams.set('iss', issBase);
@@ -289,7 +293,7 @@ ${isLoopback ? '<div class="warn"><strong>Localhost callback:</strong> This clie
 ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 <div class="dash-wait">
 <div class="dash-wait-title">Confirm in your local Easy MCP Dashboard</div>
-<p style="margin:0 0 4px;">Match this verification code in the popup on <code>http://127.0.0.1:${port}/</code> and click <strong>Yes</strong>:</p>
+<p style="margin:0 0 4px;">Match this verification code in the popup on <code>http://127.0.0.1:${resolvePort()}/</code> and click <strong>Yes</strong>:</p>
 <div class="verify-code">${escapeHtml(verifyCode || '------')}</div>
 <div class="dash-status" id="authStatus">Waiting for Yes / No confirmation in your Easy MCP dashboard…</div>
 <noscript><p class="warn" style="margin-top:10px;">JavaScript is disabled. After confirming in the dashboard, <a style="color:#f59e0b" href="/oauth/authorize/complete?req_id=${encodeURIComponent(reqId)}">click here to continue</a>.</p></noscript>
@@ -501,7 +505,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
    */
   async function handleOAuthRoute(req, res, url) {
     const publicUrl = getPublicUrl();
-    const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + port}`;
+    const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
 
     if (url.pathname === '/.well-known/oauth-authorization-server' || url.pathname === '/.well-known/openid-configuration') {
       sendJson(res, 200, {
@@ -592,6 +596,15 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         const clientId = url.searchParams.get('client_id') || '';
         const challenge = url.searchParams.get('code_challenge') || '';
         const method = url.searchParams.get('code_challenge_method') || '';
+
+        const authGetKey = clientId || rateLimitKey(req);
+        const rl = authorizeGetLimiter.consume(authGetKey);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSec));
+          sendJson(res, 429, { error: 'too_many_requests', error_description: 'Too many authorization requests — try again shortly' });
+          return true;
+        }
+
         const client = oauthClients.get(clientId);
 
         if (!client) { sendJson(res, 400, { error: 'invalid_client', error_description: 'Unknown client_id — register first' }); return true; }

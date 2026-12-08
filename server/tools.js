@@ -22,7 +22,9 @@ const {
 const SKIP_DIRS = new Set([
   'node_modules', '.git', '.next', '.nuxt', 'dist', 'build', 'out',
   '__pycache__', '.venv', 'venv', 'target', 'vendor', 'coverage',
-  '.cache', '.turbo', '.svelte-kit', '.parcel-cache'
+  '.cache', '.turbo', '.svelte-kit', '.parcel-cache',
+  'obj', '.vs', 'TestResults', '.gradle', '.idea',
+  '.pytest_cache', '.mypy_cache'
 ]);
 const MAX_WALK_FILES = 5000;
 const MAX_WALK_DEPTH = 12;
@@ -44,13 +46,11 @@ const LOCKFILE_EXCLUDES = [
   ':!*.min.js', ':!*.min.css', ':!*.map'
 ];
 
-const SHELL_EXEC_TOOLS = new Set(['execute_command', 'start_job', 'stop_job', 'run_preset']);
-const SHELL_READ_TOOLS = new Set(['job_status', 'list_jobs']);
+const SHELL_EXEC_TOOLS = new Set(['execute_command', 'run_preset']);
+const SHELL_READ_TOOLS = new Set(['background_job']);
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_files', 'file_outline', 'list_directory', 'search_files',
-  'get_file_info', 'find_files', 'job_status', 'list_jobs', 'git_status',
-  'git_diff', 'git_log', 'git_show', 'git_branches', 'project_summary',
-  'fetch_url', 'get_current_project'
+  'get_file_info', 'find_files', 'git', 'project_summary', 'fetch_url'
 ]);
 const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell'];
 
@@ -69,18 +69,10 @@ const FRIENDLY_TOOL_NAMES = {
   create_directory: 'Create Directory',
   find_files: 'Find Files by Name',
   execute_command: 'Execute Command',
-  start_job: 'Start Background Job',
-  job_status: 'Check Job Status',
-  stop_job: 'Stop Background Job',
-  list_jobs: 'List Background Jobs',
-  git_status: 'Git Status',
-  git_diff: 'Git Diff',
-  git_log: 'Git Commit Log',
-  git_show: 'Show Git Commit',
-  git_branches: 'List Git Branches',
+  background_job: 'Background Job',
+  git: 'Git',
   fetch_url: 'Fetch URL',
   run_preset: 'Run Allowlisted Preset',
-  get_current_project: 'Get Current Project',
   set_project: 'Set Project',
   project_summary: 'Project Summary'
 };
@@ -100,20 +92,12 @@ const TOOL_SUMMARIES = {
   create_directory: 'Create a folder and any missing parent directories.',
   find_files: 'Find files by filename or wildcard path pattern.',
   execute_command: 'Run a shell command inside the project folder (requires Shell ON).',
-  start_job: 'Start a long-running background shell command and return a job id.',
-  job_status: 'Check a background job status and view its recent output.',
-  stop_job: 'Stop a running background job by job id.',
-  list_jobs: 'List active and recent background jobs.',
-  git_status: 'Show short git working tree status and current branch.',
-  git_diff: 'Show git diff for the workspace or a path (supports staged & stat-only).',
-  git_log: 'Show recent git commits with branch decorations.',
-  git_show: 'Show a git commit message and diffstat (or full patch).',
-  git_branches: 'List local and remote git branches.',
+  background_job: 'Start, inspect, list, or stop long-running background shell jobs.',
+  git: 'Run read-only git operations (status, diff, log, show, branches).',
   fetch_url: 'Fetch a public HTTPS URL and extract readable text or raw content.',
   run_preset: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json.',
-  get_current_project: 'Return the active project workspace folder path.',
   set_project: 'Switch the active project folder (available only when jail is off).',
-  project_summary: 'Get a one-shot overview: file counts, stack manifests, tree, and git status.'
+  project_summary: 'Get a one-shot overview: project path, file counts, manifests, tree, and git status.'
 };
 
 function isToolAllowedByScope(tool, scopeSet) {
@@ -126,6 +110,7 @@ function isToolAllowedByScope(tool, scopeSet) {
 
 function requiredScopeForTool(tool) {
   if (SHELL_EXEC_TOOLS.has(tool.name)) return 'mcp:shell';
+  if (SHELL_READ_TOOLS.has(tool.name)) return 'mcp:read';
   if (READ_ONLY_TOOLS.has(tool.name)) return 'mcp:read';
   return 'mcp:write';
 }
@@ -448,7 +433,7 @@ async function pathExists(p) {
   }
 }
 
-function fetchUrl(url, hops = 0, maxDownloadBytes = 500000) {
+function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 30000, deadlineMs = 0) {
   return new Promise((resolve, reject) => {
     if (!/^https:\/\//.test(url)) return reject(new Error('Only https:// URLs are allowed'));
     let parsedUrl;
@@ -461,10 +446,20 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000) {
     if (isPrivateHost(host)) return reject(new Error('Blocked: private/loopback addresses are not allowed'));
     if (hops > 5) return reject(new Error('Too many redirects (limit 5)'));
 
+    const effectiveDeadline = deadlineMs || (Date.now() + totalTimeoutMs);
+    const remainingMs = effectiveDeadline - Date.now();
+    if (remainingMs <= 0) return reject(new Error('Request exceeded total timeout'));
+
     let settled = false;
+    let activeReq = null;
+    const totalTimer = setTimeout(() => {
+      try { activeReq?.destroy(); } catch {}
+      finish(new Error('Request exceeded total timeout'));
+    }, remainingMs);
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
+      clearTimeout(totalTimer);
       if (err) reject(err);
       else resolve(value);
     };
@@ -474,17 +469,23 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000) {
       : dns.promises.lookup(host, { all: true });
 
     resolveTarget.then(addrs => {
+      if (settled) return;
       if (!addrs || !addrs.length) return finish(new Error('DNS lookup returned no addresses'));
       if (addrs.some(a => isPrivateHost(a.address))) {
         return finish(new Error('Blocked: host resolves to a private/loopback address'));
       }
-      const pinned = addrs[0];
+      const validatedAddrs = addrs.map(a => ({ address: a.address, family: a.family }));
       const pinnedLookup = (_hostname, options, cb) => {
-        if (typeof options === 'function') return options(null, pinned.address, pinned.family);
-        if (options && options.all) return cb(null, [{ address: pinned.address, family: pinned.family }]);
-        return cb(null, pinned.address, pinned.family);
+        if (typeof options === 'function') return options(null, validatedAddrs[0].address, validatedAddrs[0].family);
+        if (options && options.all) return cb(null, validatedAddrs);
+        return cb(null, validatedAddrs[0].address, validatedAddrs[0].family);
       };
-      const req = https.get(cleanUrl, { headers: { 'User-Agent': 'easy-mcp' }, timeout: 20000, lookup: pinnedLookup }, (res) => {
+      const req = https.get(cleanUrl, {
+        headers: { 'User-Agent': 'easy-mcp' },
+        timeout: Math.min(20000, Math.max(1, effectiveDeadline - Date.now())),
+        lookup: pinnedLookup,
+        autoSelectFamily: true
+      }, (res) => {
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
           res.resume();
           let nextUrlObj;
@@ -493,23 +494,31 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000) {
           if (nextUrlObj.username || nextUrlObj.password) {
             return finish(new Error('Blocked: redirect target contains embedded credentials'));
           }
-          return fetchUrl(nextUrlObj.toString(), hops + 1, maxDownloadBytes).then(v => finish(null, v), e => finish(e));
+          clearTimeout(totalTimer);
+          return fetchUrl(nextUrlObj.toString(), hops + 1, maxDownloadBytes, totalTimeoutMs, effectiveDeadline).then(v => finish(null, v), e => finish(e));
         }
         const statusCode = res.statusCode || 0;
         const contentType = String(res.headers['content-type'] || '').split(';')[0].trim();
-        let body = '';
-        res.setEncoding('utf8');
+        const chunks = [];
+        let totalBytes = 0;
         res.on('data', d => {
-          body += d;
-          if (body.length >= maxDownloadBytes) {
-            const clipped = body.slice(0, maxDownloadBytes);
+          const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+          const remaining = maxDownloadBytes - totalBytes;
+          if (remaining <= 0) return;
+          if (buf.length >= remaining) {
+            chunks.push(buf.subarray(0, remaining));
+            totalBytes += remaining;
             res.destroy();
-            finish(null, { statusCode, contentType, finalUrl: cleanUrl, body: clipped });
+            finish(null, { statusCode, contentType, finalUrl: cleanUrl, body: Buffer.concat(chunks, totalBytes).toString('utf8') });
+            return;
           }
+          chunks.push(buf);
+          totalBytes += buf.length;
         });
-        res.on('end', () => finish(null, { statusCode, contentType, finalUrl: cleanUrl, body: body.slice(0, maxDownloadBytes) }));
+        res.on('end', () => finish(null, { statusCode, contentType, finalUrl: cleanUrl, body: Buffer.concat(chunks, totalBytes).toString('utf8') }));
         res.on('error', err => finish(err));
       });
+      activeReq = req;
       req.on('timeout', () => { req.destroy(); finish(new Error('Request timed out')); });
       req.on('error', err => finish(err));
     }).catch(err => finish(new Error(`DNS lookup failed: ${err.message}`)));
@@ -585,6 +594,72 @@ function extractFileOutline(text, absPath) {
       const l = lines[i];
       if (/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\b/.test(l)) {
         if (!push(i + 1, l.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  } else if (ext === '.cs') {
+    const csSkip = new Set(['if', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock', 'fixed', 'return', 'new', 'throw', 'await']);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+      if (/^namespace\s+[A-Za-z_][\w.]*\s*[;{]?/.test(trimmed)) {
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      } else if (/^(?:(?:public|internal|private|protected|file|static|abstract|sealed|partial|readonly|ref|unsafe|new)\s+)*(?:record\s+(?:class|struct)|class|struct|interface|enum|delegate)\s+[A-Za-z_][\w<>,\s]*/.test(trimmed)) {
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      } else if (/^\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route|Fact|Theory|Test|TestMethod)\b/.test(trimmed)) {
+        if (!push(i + 1, trimmed)) break;
+      } else if (/^(?:(?:public|internal|private|protected|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial)\s+)+(?:[\w<>?[\],.]+\s+)+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:where\b[^{;]*)?(?:\{|=>|$)/.test(trimmed)) {
+        const m = trimmed.match(/([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(/);
+        if (m && !csSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      } else if (/^(?:(?:public|internal|private|protected|static|virtual|override|abstract|required|new)\s+)+[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\{\s*(?:get|set|init)\b/.test(trimmed)) {
+        if (!push(i + 1, trimmed)) break;
+      }
+    }
+  } else if (ext === '.csproj' || ext === '.fsproj' || ext === '.vbproj') {
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^<(?:TargetFrameworks?|PackageReference|ProjectReference)\b/.test(trimmed)) {
+        if (!push(i + 1, trimmed)) break;
+      }
+    }
+  } else if (ext === '.sln') {
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^Project\s*\(/.test(trimmed)) {
+        if (!push(i + 1, trimmed)) break;
+      }
+    }
+  } else if (ext === '.java') {
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+      if (/^(?:package\s+[A-Za-z_][\w.]*;|(?:(?:public|private|protected|abstract|final|sealed|non-sealed|static)\s+)*(?:class|interface|enum|record)\s+[A-Za-z_]\w*|(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)+(?:<[^>]+>\s+)?[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{?)/.test(trimmed)) {
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  } else if (['.c', '.h', '.cpp', '.hpp', '.cc', '.cxx', '.hh'].includes(ext)) {
+    const cSkip = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof']);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+      if (/^(?:namespace\s+[A-Za-z_]\w*|(?:template\s*<[^>]+>\s*)?(?:class|struct|enum(?:\s+class)?|union)\s+[A-Za-z_]\w*|#define\s+[A-Za-z_]\w*)/.test(trimmed)) {
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      } else if (/^(?:(?:static|inline|virtual|extern|constexpr|const|unsigned|signed|struct)\s+)*[\w:*&<>]+\s+[A-Za-z_~][\w:~]*\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{/.test(trimmed)) {
+        const m = trimmed.match(/([A-Za-z_~]\w*)\s*\(/);
+        if (m && !cSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+      }
+    }
+  } else if (ext === '.sql') {
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|TYPE)\b/i.test(trimmed)) {
+        if (!push(i + 1, trimmed)) break;
+      }
+    }
+  } else if (ext === '.yml' || ext === '.yaml') {
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^[A-Za-z0-9_.-]+\s*:/.test(l)) {
+        if (!push(i + 1, l.trim())) break;
       }
     }
   } else if (['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'].includes(ext)) {
@@ -718,7 +793,8 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
     }
     const { startLine, endLine } = lineSpanAt(text, exactPos[0], o.length);
-    const updated = replaceAll ? text.split(o).join(n) : (text.slice(0, exactPos[0]) + n + text.slice(exactPos[0] + o.length));
+    const effNew = hadCrlf ? n.replace(/\r?\n/g, '\r\n') : n;
+    const updated = replaceAll ? text.split(o).join(effNew) : (text.slice(0, exactPos[0]) + effNew + text.slice(exactPos[0] + o.length));
     return {
       text: updated,
       info: {
@@ -831,6 +907,10 @@ function parseLineRangeItem(lines, item, prefix, relPath) {
   const total = lines.length;
   const hasInsertAfter = item.insert_after_line !== undefined && item.insert_after_line !== null;
   const hasStart = item.start_line !== undefined && item.start_line !== null;
+  const hasEnd = item.end_line !== undefined && item.end_line !== null;
+  if (hasInsertAfter && (hasStart || hasEnd)) {
+    throw new Error(`${prefix}Cannot combine insert_after_line with start_line or end_line.`);
+  }
   if (!hasInsertAfter && !hasStart) {
     throw new Error(`${prefix}Provide either old_text + new_text (search/replace mode) OR start_line[/end_line] or insert_after_line + new_text (line-range mode).`);
   }
@@ -963,9 +1043,15 @@ function formatCallSummary(tool, toolArgs, meta) {
     const s = String(v || '').trim();
     return !s || s === '.' || s === './';
   };
+  const fileNameOf = (p) => {
+    const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!s) return '(unknown)';
+    const parts = s.split('/');
+    return parts[parts.length - 1] || s;
+  };
   switch (tool) {
     case 'read_file': {
-      const p = m.path || a.path || '(unknown)';
+      const p = fileNameOf(m.path || a.path || '(unknown)');
       const hasRange = (m.startLine != null && m.endLine != null && (m.ranged || a.start_line != null || a.end_line != null))
         || (a.start_line != null || a.end_line != null);
       if (hasRange) {
@@ -985,36 +1071,36 @@ function formatCallSummary(tool, toolArgs, meta) {
             : (Array.isArray(a.paths) ? a.paths.map(p => ({ path: p })) : [])));
       const parts = items.slice(0, 3).map(it => {
         const ranged = it.ranged !== false && (it.ranged === true || it.startLine != null || it.endLine != null);
-        return it.path + (ranged && it.startLine != null && it.endLine != null ? ` #${it.startLine} - #${it.endLine}` : '');
+        return fileNameOf(it.path) + (ranged && it.startLine != null && it.endLine != null ? ` #${it.startLine} - #${it.endLine}` : '');
       });
       const more = items.length > 3 ? `, +${items.length - 3} more` : '';
       return `Read ${items.length} file${items.length === 1 ? '' : 's'}${parts.length ? ' : ' + parts.join(', ') + more : ''}`;
     }
     case 'file_outline': {
-      const p = m.path || a.path || '(unknown)';
+      const p = fileNameOf(m.path || a.path || '(unknown)');
       return `Checked outline of ${p}`;
     }
     case 'write_file': {
-      const p = m.path || a.path || '(unknown)';
+      const p = fileNameOf(m.path || a.path || '(unknown)');
       return m.lines > 0 ? `Created ${p} +${m.lines}` : `Created ${p}`;
     }
     case 'write_files': {
-      const list = Array.isArray(m.files)
+      const list = (Array.isArray(m.files)
         ? m.files.map(x => x.path)
-        : (Array.isArray(a.files) ? a.files.map(x => x?.path).filter(Boolean) : []);
+        : (Array.isArray(a.files) ? a.files.map(x => x?.path).filter(Boolean) : [])).map(fileNameOf);
       if (list.length === 1) return `Written to ${list[0]}`;
       const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
       return `Written to ${list.length} files${preview ? ': ' + preview : ''}`;
     }
     case 'edit_file': {
-      const p = m.path || a.path || '(unknown)';
+      const p = fileNameOf(m.path || a.path || '(unknown)');
       const adds = Number(m.addedLines || 0);
       const dels = Number(m.removedLines || 0);
       const stats = [adds > 0 ? `+${adds}` : '', dels > 0 ? `-${dels}` : ''].filter(Boolean).join(' ');
       return `Edited ${p}${stats ? ' ' + stats : ''}`;
     }
     case 'delete_file':
-      return `Deleted ${m.path || a.path || '(unknown)'}`;
+      return `Deleted ${fileNameOf(m.path || a.path || '(unknown)')}`;
     case 'move_file': {
       const from = m.from || a.from || '?';
       const to = m.to || a.to || '?';
@@ -1046,42 +1132,46 @@ function formatCallSummary(tool, toolArgs, meta) {
       return pat ? `Found Files: ${pat}${cnt}` : `Found Files${cnt}`;
     }
     case 'get_file_info':
-      return `Checked file info of ${m.path || a.path || '(unknown)'}`;
+      return `Checked file info of ${fileNameOf(m.path || a.path || '(unknown)')}`;
     case 'execute_command': {
       const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
       return cmd ? `Ran Command: ${cmd}` : 'Ran Command';
     }
-    case 'start_job': {
-      const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
-      return `Started a job${m.id ? ': ' + m.id : (cmd ? ': ' + cmd : '')}`;
+    case 'background_job': {
+      const act = m.action || a.action || '';
+      if (act === 'start') {
+        const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
+        return `Started a job${m.id ? ': ' + m.id : (cmd ? ': ' + cmd : '')}`;
+      }
+      if (act === 'stop') return `Stopped ${m.id || a.id || '(unknown)'}`;
+      if (act === 'status') return `Checked job status for ${m.id || a.id || '(unknown)'}`;
+      if (act === 'list') {
+        if (m.count === 0) return 'Listed jobs : found none';
+        if (m.count != null) return `Listed jobs : found ${m.count} job${m.count === 1 ? '' : 's'}`;
+        return 'Listed jobs';
+      }
+      return `Background job${act ? ': ' + act : ''}`;
     }
-    case 'stop_job':
-      return `Stopped ${m.id || a.id || '(unknown)'}`;
-    case 'job_status':
-      return `Checked job status for ${m.id || a.id || '(unknown)'}`;
-    case 'list_jobs': {
-      if (m.count === 0) return 'Listed jobs : found none';
-      if (m.count != null) return `Listed jobs : found ${m.count} job${m.count === 1 ? '' : 's'}`;
-      return 'Listed jobs';
+    case 'git': {
+      const act = m.action || a.action || '';
+      if (act === 'status') return 'Checked Git status';
+      if (act === 'branches') return 'Listed Git branches';
+      if (act === 'diff') {
+        const p = m.path || a.path || '';
+        const flags = [((m.staged ?? a.staged) ? 'staged' : ''), ((m.stat_only ?? a.stat_only) ? 'stat' : '')].filter(Boolean);
+        return `Checked Git diff${!isDot(p) && p ? ': ' + fileNameOf(p) : ''}${flags.length ? ` (${flags.join(', ')})` : ''}`;
+      }
+      if (act === 'log') {
+        const p = m.path || a.path || '';
+        const lim = m.limit ?? a.limit ?? 20;
+        return `Checked Git log for last ${lim} entries${!isDot(p) && p ? ' (' + fileNameOf(p) + ')' : ''}`;
+      }
+      if (act === 'show') {
+        const cnt = m.commitCount != null ? Number(m.commitCount) : 1;
+        return `Checked recent git commits : ${cnt} ${cnt === 1 ? 'entry' : 'entries'}`;
+      }
+      return `Git${act ? ': ' + act : ''}`;
     }
-    case 'git_status':
-      return 'Checked Git status';
-    case 'git_diff': {
-      const p = m.path || a.path || '';
-      const flags = [((m.staged ?? a.staged) ? 'staged' : ''), ((m.stat_only ?? a.stat_only) ? 'stat' : '')].filter(Boolean);
-      return `Checked Git diff${!isDot(p) && p ? ': ' + p : ''}${flags.length ? ` (${flags.join(', ')})` : ''}`;
-    }
-    case 'git_log': {
-      const p = m.path || a.path || '';
-      const lim = m.limit ?? a.limit ?? 20;
-      return `Checked Git log for last ${lim} entries${!isDot(p) && p ? ' (' + p + ')' : ''}`;
-    }
-    case 'git_show': {
-      const cnt = m.commitCount != null ? Number(m.commitCount) : 1;
-      return `Checked recent git commits : ${cnt} ${cnt === 1 ? 'entry' : 'entries'}`;
-    }
-    case 'git_branches':
-      return 'Listed Git branches';
     case 'project_summary':
       return 'Checked project summary';
     case 'fetch_url': {
@@ -1095,8 +1185,6 @@ function formatCallSummary(tool, toolArgs, meta) {
       const ex = m.exitCode != null ? ` (exit ${m.exitCode})` : '';
       return `Ran preset: ${name}${ex}`;
     }
-    case 'get_current_project':
-      return 'Checked active workspace';
     case 'set_project':
       return `Switched project: ${m.project || a.path || ''}`;
     default:
@@ -1118,18 +1206,25 @@ function createToolRegistry({
   redactSecrets = (s) => String(s ?? ''),
   onCallStarted,
   onCallCompleted,
+  onJobsChanged,
   nextCallId
 }) {
   const MAX_SINGLE_SNAPSHOT_BYTES = snapshots.MAX_SINGLE_SNAPSHOT_BYTES;
   const jobs = new Map();
   let jobSeq = 0;
 
+  function notifyJobsChanged() {
+    try { if (typeof onJobsChanged === 'function') onJobsChanged(); } catch {}
+  }
+
   function pruneFinishedJobs() {
+    const prevSize = jobs.size;
     const finished = [...jobs.values()].filter(j => j.status !== 'running');
     if (finished.length <= MAX_FINISHED_JOBS) return;
     for (const j of finished.slice(0, finished.length - MAX_FINISHED_JOBS)) {
       jobs.delete(j.id);
     }
+    if (prevSize > 0 && jobs.size === 0) notifyJobsChanged();
   }
 
   function killJob(job) {
@@ -1172,7 +1267,9 @@ function createToolRegistry({
     const push = d => { job.log += d.toString(); if (job.log.length > 200000) job.log = job.log.slice(-200000); };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
+    const hadJobs = jobs.size > 0;
     jobs.set(id, job);
+    if (!hadJobs) notifyJobsChanged();
 
     return await new Promise((resolve, reject) => {
       let settled = false;
@@ -1192,6 +1289,7 @@ function createToolRegistry({
           clearTimeout(timer);
           if (code !== 0) {
             jobs.delete(id);
+            if (jobs.size === 0) notifyJobsChanged();
             const detail = redactSecrets(stripAnsi(job.log)).trim();
             return reject(new Error(`Command failed to start (exit ${code ?? -1})${detail ? ': ' + detail : ''}`));
           }
@@ -1207,6 +1305,7 @@ function createToolRegistry({
           settled = true;
           clearTimeout(timer);
           jobs.delete(id);
+          if (jobs.size === 0) notifyJobsChanged();
           return reject(new Error(`Failed to start command: ${err.message}`));
         }
         pruneFinishedJobs();
@@ -1224,30 +1323,122 @@ function createToolRegistry({
   }
 
   function resetJobs() {
+    const hadJobs = jobs.size > 0;
     for (const job of jobs.values()) {
       if (job.status === 'running') killJob(job);
     }
     jobs.clear();
     jobSeq = 0;
+    if (hadJobs) notifyJobsChanged();
   }
 
-  function runCommand(command, timeoutMs = 120000) {
+  const DEFAULT_DETACH_AFTER_MS = 45000;
+
+  function promoteChildToJob(child, label, initialOut) {
+    let running = 0;
+    for (const j of jobs.values()) { if (j.status === 'running') running++; }
+    if (running >= MAX_RUNNING_JOBS) return null;
+    const hadJobs = jobs.size > 0;
+    const id = `job#${++jobSeq}`;
+    const job = {
+      id,
+      command: label,
+      pid: child.pid,
+      startedAt: new Date().toISOString(),
+      status: 'running',
+      exitCode: null,
+      log: initialOut.length > 200000 ? initialOut.slice(-200000) : initialOut
+    };
+    jobs.set(id, job);
+    if (!hadJobs) notifyJobsChanged();
+    return job;
+  }
+
+  function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false) {
     return new Promise((resolve) => {
       const { file, args: sargs } = shellCommand(command);
       const child = spawn(file, sargs, {
-      cwd: getProjectRoot(),
-      env: buildSafeChildEnv(),
-      windowsHide: true,
-      windowsVerbatimArguments: process.platform === 'win32',
-      detached: process.platform !== 'win32'
-    });
+        cwd: getProjectRoot(),
+        env: buildSafeChildEnv(),
+        windowsHide: true,
+        windowsVerbatimArguments: process.platform === 'win32',
+        detached: process.platform !== 'win32'
+      });
       let out = '';
-      const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
+      let settled = false;
+      let detachedJob = null;
+      let forceTimer = null;
+      let detachTimer = null;
+      const done = (res, { keepTimer = false } = {}) => {
+        if (settled) return;
+        settled = true;
+        if (!keepTimer) clearTimeout(timer);
+        if (detachTimer) clearTimeout(detachTimer);
+        if (forceTimer) clearTimeout(forceTimer);
+        resolve(res);
+      };
+      const push = d => {
+        const s = d.toString();
+        if (detachedJob) {
+          detachedJob.log += s;
+          if (detachedJob.log.length > 200000) detachedJob.log = detachedJob.log.slice(-200000);
+          return;
+        }
+        out += s;
+        if (out.length > 300000) out = out.slice(-300000);
+      };
       child.stdout.on('data', push);
       child.stderr.on('data', push);
-      const timer = setTimeout(() => { killJob({ pid: child.pid }); out += '\n[timed out]'; }, timeoutMs);
-      child.on('close', code => { clearTimeout(timer); resolve({ exitCode: code, output: out.trim() }); });
-      child.on('error', err => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
+      const timer = setTimeout(() => {
+        if (detachedJob) {
+          if (detachedJob.status === 'running') {
+            detachedJob.status = 'timed_out';
+            detachedJob.log += '\n[timed out]';
+            killJob(detachedJob);
+            pruneFinishedJobs();
+          }
+          return;
+        }
+        killJob({ pid: child.pid });
+        out += '\n[timed out]';
+        forceTimer = setTimeout(() => {
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          done({ exitCode: -1, output: out.trim() });
+        }, 2500);
+        forceTimer.unref();
+      }, timeoutMs);
+      if (detachAfterMs > 0 && detachAfterMs < timeoutMs) {
+        detachTimer = setTimeout(() => {
+          if (settled) return;
+          const job = promoteChildToJob(child, command, out);
+          if (!job) return;
+          detachedJob = job;
+          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
+          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
+        }, detachAfterMs);
+        if (typeof detachTimer.unref === 'function') detachTimer.unref();
+      }
+      child.on('close', code => {
+        clearTimeout(timer);
+        if (detachedJob) {
+          if (detachedJob.status === 'running') detachedJob.status = 'exited';
+          detachedJob.exitCode = code;
+          pruneFinishedJobs();
+          return;
+        }
+        done({ exitCode: code, output: out.trim() });
+      });
+      child.on('error', err => {
+        clearTimeout(timer);
+        if (detachedJob) {
+          if (detachedJob.status === 'running') detachedJob.status = 'error';
+          detachedJob.log += `\n${err.message}`;
+          pruneFinishedJobs();
+          return;
+        }
+        done({ exitCode: -1, output: err.message });
+      });
     });
   }
 
@@ -1359,7 +1550,7 @@ function createToolRegistry({
     };
   }
 
-  async function runPresetArgv(argv, timeoutMs = 120000) {
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false) {
     if (!Array.isArray(argv) || !argv.length) {
       throw new Error('Preset argv must be a non-empty array');
     }
@@ -1376,22 +1567,90 @@ function createToolRegistry({
         detached: process.platform !== 'win32'
       });
       let out = '';
-      const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
+      let settled = false;
+      let detachedJob = null;
+      let forceTimer = null;
+      let detachTimer = null;
+      const done = (res, { keepTimer = false } = {}) => {
+        if (settled) return;
+        settled = true;
+        if (!keepTimer) clearTimeout(timer);
+        if (detachTimer) clearTimeout(detachTimer);
+        if (forceTimer) clearTimeout(forceTimer);
+        resolve(res);
+      };
+      const push = d => {
+        const s = d.toString();
+        if (detachedJob) {
+          detachedJob.log += s;
+          if (detachedJob.log.length > 200000) detachedJob.log = detachedJob.log.slice(-200000);
+          return;
+        }
+        out += s;
+        if (out.length > 300000) out = out.slice(-300000);
+      };
       child.stdout.on('data', push);
       child.stderr.on('data', push);
-      const timer = setTimeout(() => { killJob({ pid: child.pid }); out += '\n[timed out]'; }, timeoutMs);
-      child.on('close', code => { clearTimeout(timer); resolve({ exitCode: code, output: out.trim() }); });
-      child.on('error', err => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
+      const timer = setTimeout(() => {
+        if (detachedJob) {
+          if (detachedJob.status === 'running') {
+            detachedJob.status = 'timed_out';
+            detachedJob.log += '\n[timed out]';
+            killJob(detachedJob);
+            pruneFinishedJobs();
+          }
+          return;
+        }
+        killJob({ pid: child.pid });
+        out += '\n[timed out]';
+        forceTimer = setTimeout(() => {
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          done({ exitCode: -1, output: out.trim() });
+        }, 2500);
+        forceTimer.unref();
+      }, timeoutMs);
+      if (detachAfterMs > 0 && detachAfterMs < timeoutMs) {
+        detachTimer = setTimeout(() => {
+          if (settled) return;
+          const job = promoteChildToJob(child, jobLabel || argv.join(' '), out);
+          if (!job) return;
+          detachedJob = job;
+          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
+          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
+        }, detachAfterMs);
+        if (typeof detachTimer.unref === 'function') detachTimer.unref();
+      }
+      child.on('close', code => {
+        clearTimeout(timer);
+        if (detachedJob) {
+          if (detachedJob.status === 'running') detachedJob.status = 'exited';
+          detachedJob.exitCode = code;
+          pruneFinishedJobs();
+          return;
+        }
+        done({ exitCode: code, output: out.trim() });
+      });
+      child.on('error', err => {
+        clearTimeout(timer);
+        if (detachedJob) {
+          if (detachedJob.status === 'running') detachedJob.status = 'error';
+          detachedJob.log += `\n${err.message}`;
+          pruneFinishedJobs();
+          return;
+        }
+        done({ exitCode: -1, output: err.message });
+      });
     });
   }
 
-  function runPreset(presetName, timeoutMs = 120000) {
+  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false) {
     const presets = loadPresets();
     const names = Object.keys(presets);
     if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
     const argv = presets[presetName];
     if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
-    return runPresetArgv(argv, timeoutMs);
+    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach);
   }
 
   function runGit(gitArgs, timeoutMs = 30000) {
@@ -1411,6 +1670,310 @@ function createToolRegistry({
     });
   }
 
+  /**
+   * Resolve a trusted system executable from PATH while explicitly excluding
+   * CWD and projectRoot so a cloned repo cannot hijack `rg` or `git`.
+   */
+  async function findSystemBinaryAsync(binName, projectRoot) {
+    const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+    const blockedDirs = [];
+    for (const d of [process.cwd(), projectRoot]) {
+      if (!d) continue;
+      try { blockedDirs.push(norm(await fs.promises.realpath(path.resolve(d)))); }
+      catch { blockedDirs.push(norm(path.resolve(d))); }
+    }
+    const isBlocked = (dir) => {
+      const nd = norm(dir);
+      return blockedDirs.some(b => {
+        if (nd === b) return true;
+        const rootLen = path.parse(b).root.length;
+        if (b.length <= rootLen) return false;
+        return nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+      });
+    };
+    const pathEnv = process.env.PATH || process.env.Path || '';
+    const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+    const seen = new Set();
+    for (const rawEntry of pathEnv.split(path.delimiter)) {
+      const entry = rawEntry.trim().replace(/^"|"$/g, '');
+      if (!entry || !path.isAbsolute(entry)) continue;
+      let dirReal;
+      try { dirReal = await fs.promises.realpath(entry); } catch { continue; }
+      const key = norm(dirReal);
+      if (seen.has(key) || isBlocked(dirReal)) continue;
+      seen.add(key);
+      for (const ext of exts) {
+        const cand = path.join(dirReal, binName + ext);
+        if (!(await isRegularFileAsync(cand))) continue;
+        let binReal = cand;
+        try { binReal = await fs.promises.realpath(cand); } catch {}
+        if (isBlocked(path.dirname(binReal))) continue;
+        return binReal;
+      }
+    }
+    return '';
+  }
+
+  function execSearchProcess(bin, args, cwd, env, timeoutMs = 10000) {
+    return new Promise((resolve) => {
+      const child = spawn(bin, args, {
+        cwd,
+        env,
+        shell: false,
+        windowsHide: true,
+        detached: process.platform !== 'win32'
+      });
+      const chunks = [];
+      let totalBytes = 0;
+      const MAX_BUF = 4 * 1024 * 1024;
+      let cappedBuf = false;
+      let didTimeout = false;
+      let settled = false;
+      let forceTimer = null;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (forceTimer) clearTimeout(forceTimer);
+        resolve(res);
+      };
+      child.stdout.on('data', (d) => {
+        if (cappedBuf) return;
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+        if (totalBytes + buf.length > MAX_BUF) {
+          chunks.push(buf.subarray(0, Math.max(0, MAX_BUF - totalBytes)));
+          totalBytes = MAX_BUF;
+          cappedBuf = true;
+          killJob({ pid: child.pid });
+          return;
+        }
+        chunks.push(buf);
+        totalBytes += buf.length;
+      });
+      child.stderr.resume();
+      const timer = setTimeout(() => {
+        didTimeout = true;
+        killJob({ pid: child.pid });
+        forceTimer = setTimeout(() => {
+          try { child.stdout?.destroy(); } catch {}
+          done({ exitCode: -1, stdout: Buffer.concat(chunks, totalBytes).toString('utf8'), timedOut: true, cappedBuf });
+        }, 1500);
+        forceTimer.unref();
+      }, timeoutMs);
+      child.on('close', (code) => done({ exitCode: code, stdout: Buffer.concat(chunks, totalBytes).toString('utf8'), timedOut: didTimeout, cappedBuf }));
+      child.on('error', () => done({ exitCode: -1, stdout: '', timedOut: false, cappedBuf: false, spawnErr: true }));
+    });
+  }
+
+  async function tryFastSearchAsync({ projectRoot, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, searchRe, needle, protectSecrets, maxMatches, maxOutputChars }) {
+    const env = buildSafeChildEnv();
+    if (!isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(pathGuard.realpathOrAncestor(projectRoot));
+
+    const formatFileGroups = (fileMap, skippedSecretCount, timedOut, cappedBuf, backendName) => {
+      const blocks = [];
+      let totalChars = 0;
+      let matchCount = 0;
+      let charCapped = false;
+      for (const [rel, entry] of fileMap.entries()) {
+        if (matchCount >= maxMatches || charCapped) break;
+        if (!entry.matchCount) continue;
+        const remainingMatches = maxMatches - matchCount;
+        const takeMatches = Math.min(entry.matchCount, remainingMatches);
+        matchCount += takeMatches;
+        if (files_only) {
+          const line = `${rel} (${takeMatches} match${takeMatches === 1 ? '' : 'es'})`;
+          if (blocks.length > 0 && totalChars + line.length + 1 > maxOutputChars) { charCapped = true; break; }
+          blocks.push(line);
+          totalChars += line.length + 1;
+          continue;
+        }
+        const outLines = [`=== ${rel} ===`];
+        let usedMatches = 0;
+        let prevLineNum = -1;
+        for (const row of entry.rows) {
+          if (row.isMatch) {
+            if (usedMatches >= takeMatches) break;
+            usedMatches++;
+          }
+          if (ctx > 0 && prevLineNum >= 0 && row.lineNum > prevLineNum + 1) {
+            outLines.push('--');
+          }
+          const sep = ctx > 0 ? (row.isMatch ? ':' : '-') : ':';
+          const text = ctx > 0 ? row.text.trimEnd().slice(0, 200) : row.text.trim().slice(0, 200);
+          outLines.push(`${row.lineNum}${sep} ${text}`);
+          prevLineNum = row.lineNum;
+        }
+        const block = outLines.join('\n');
+        if (blocks.length > 0 && totalChars + block.length + 2 > maxOutputChars) {
+          charCapped = true;
+          break;
+        }
+        blocks.push(block);
+        totalChars += block.length + 2;
+      }
+      const notes = [];
+      if (matchCount >= maxMatches) notes.push(`results capped at ${maxMatches} matches`);
+      if (charCapped) notes.push(`output capped at ${maxOutputChars.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
+      if (skippedSecretCount > 0) notes.push(`skipped ${skippedSecretCount} protected secret file${skippedSecretCount === 1 ? '' : 's'}`);
+      if (cappedBuf) notes.push('search output buffer capped — pass path or file_pattern to narrow');
+      if (timedOut) notes.push('search timed out; results may be incomplete');
+      const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
+      const sep = files_only ? '\n' : '\n\n';
+      return {
+        text: (blocks.length ? blocks.join(sep) : 'No matches.') + note,
+        meta: { query, path: targetRel, matchCount, filesOnly: !!files_only, backend: backendName }
+      };
+    };
+
+    const matchesFileFilter = (rel) => {
+      if (!fileRe && !fileNeedle) return true;
+      const name = path.posix.basename(rel);
+      return fileRe ? (fileRe.test(rel) || fileRe.test(name)) : rel.toLowerCase().includes(fileNeedle);
+    };
+
+    const cleanTarget = String(targetRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const targetSegments = new Set(cleanTarget && cleanTarget !== '.' ? cleanTarget.split('/').filter(Boolean) : []);
+
+    const hasSkippedDirSegment = (rel) => {
+      const fullNorm = String(rel || '').replace(/\\/g, '/');
+      const fullParts = fullNorm.split('/');
+      for (let i = 0; i < fullParts.length - 1; i++) {
+        if (fullParts[i] === '.git') return true;
+      }
+      let checkRel = fullNorm;
+      if (cleanTarget && cleanTarget !== '.' && checkRel.startsWith(cleanTarget + '/')) {
+        checkRel = checkRel.slice(cleanTarget.length + 1);
+      }
+      const parts = checkRel.split('/');
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (SKIP_DIRS.has(parts[i])) return true;
+      }
+      return false;
+    };
+
+    // Tier 1: ripgrep (`rg`) on system PATH
+    const rgBin = await findSystemBinaryAsync('rg', projectRoot);
+    if (rgBin) {
+      const rgArgs = [
+        '--json', '--hidden', '--no-messages',
+        '--max-filesize', '2M',
+        '--max-depth', String(MAX_WALK_DEPTH),
+        '--glob', '!**/.git/**'
+      ];
+      for (const d of SKIP_DIRS) {
+        if (d !== '.git' && !targetSegments.has(d)) rgArgs.push('--glob', `!**/${d}/**`);
+      }
+      for (const noisy of NOISY_SEARCH_BASENAMES) rgArgs.push('--glob', `!${noisy}`);
+      rgArgs.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map', '--glob', '!*.bundle.js');
+      if (filePattern) {
+        if (/[*?]/.test(filePattern)) {
+          rgArgs.push('--iglob', filePattern);
+        } else if (!/[[\]{}!]/.test(filePattern)) {
+          rgArgs.push('--iglob', filePattern.includes('/') ? `**/*${filePattern}*` : `*${filePattern}*`);
+        }
+      }
+      if (case_insensitive) rgArgs.push('-i');
+      if (!regex) rgArgs.push('-F');
+      if (ctx > 0 && !files_only) rgArgs.push('-C', String(ctx));
+      rgArgs.push('--', query, targetRel || '.');
+
+      const res = await execSearchProcess(rgBin, rgArgs, projectRoot, env, 10000);
+      if (!res.spawnErr && (res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
+        const fileMap = new Map();
+        const skippedSecretFiles = new Set();
+        for (const rawLine of res.stdout.split('\n')) {
+          if (!rawLine || rawLine[0] !== '{') continue;
+          let ev;
+          try { ev = JSON.parse(rawLine); } catch { continue; }
+          if (ev.type !== 'match' && ev.type !== 'context') continue;
+          const rawPath = ev.data?.path?.text;
+          const lineNum = ev.data?.line_number;
+          const lineText = String(ev.data?.lines?.text ?? '').replace(/\r?\n$/, '');
+          if (!rawPath || !Number.isInteger(lineNum)) continue;
+          const rel = pathGuard.relOf(path.resolve(projectRoot, rawPath));
+          if (hasSkippedDirSegment(rel)) continue;
+          if (protectSecrets && isSensitiveRelPath(rel)) {
+            skippedSecretFiles.add(rel);
+            continue;
+          }
+          if (isNoisySearchFile(rel) || !matchesFileFilter(rel)) continue;
+          let entry = fileMap.get(rel);
+          if (!entry) {
+            entry = { matchCount: 0, rows: [] };
+            fileMap.set(rel, entry);
+          }
+          const isMatch = ev.type === 'match';
+          if (isMatch) entry.matchCount++;
+          entry.rows.push({ lineNum, text: lineText, isMatch });
+        }
+        if (!(res.cappedBuf && fileMap.size === 0)) {
+          return formatFileGroups(fileMap, skippedSecretFiles.size, res.timedOut, res.cappedBuf, 'rg');
+        }
+      }
+    }
+
+    // Tier 2: `git grep --untracked` when inside a git repo (skip if regex uses JS/PCRE syntax unsupported by POSIX ERE)
+    const hasNonPosixRegex = regex && /\\(?:[dDwWsSbBxu0-9])|\(\?[=:!<]|[*+?}]\?/.test(query);
+    if (!hasNonPosixRegex && await pathExists(path.join(projectRoot, '.git'))) {
+      const gitBin = await findSystemBinaryAsync('git', projectRoot);
+      if (gitBin) {
+        const gArgs = [
+          '--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false',
+          'grep', '-n', '-z', '-I', '--no-color', '--untracked'
+        ];
+        if (case_insensitive) gArgs.push('-i');
+        gArgs.push(regex ? '-E' : '-F');
+        if (ctx > 0 && !files_only) gArgs.push('-C', String(ctx));
+        gArgs.push('-e', query, '--', targetRel || '.');
+        for (const d of SKIP_DIRS) {
+          if (d !== '.git' && !targetSegments.has(d)) gArgs.push(`:(glob,exclude)**/${d}/**`);
+        }
+        gArgs.push(...LOCKFILE_EXCLUDES);
+
+        const res = await execSearchProcess(gitBin, gArgs, projectRoot, env, 10000);
+        if (!res.spawnErr && (res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
+          const fileMap = new Map();
+          const skippedSecretFiles = new Set();
+          for (const rawLine of res.stdout.split('\n')) {
+            if (!rawLine || rawLine === '--') continue;
+            const z1 = rawLine.indexOf('\0');
+            if (z1 < 0) continue;
+            const z2 = rawLine.indexOf('\0', z1 + 1);
+            if (z2 < 0) continue;
+            const rawPath = rawLine.slice(0, z1);
+            const lineNum = Number(rawLine.slice(z1 + 1, z2));
+            const lineText = rawLine.slice(z2 + 1).replace(/\r$/, '');
+            if (!rawPath || !Number.isInteger(lineNum)) continue;
+            const rel = pathGuard.relOf(path.resolve(projectRoot, rawPath));
+            if (hasSkippedDirSegment(rel)) continue;
+            if (protectSecrets && isSensitiveRelPath(rel)) {
+              skippedSecretFiles.add(rel);
+              continue;
+            }
+            if (isNoisySearchFile(rel) || !matchesFileFilter(rel)) continue;
+            const isMatch = ctx === 0
+              ? true
+              : (searchRe
+                ? searchRe.test(lineText)
+                : (case_insensitive ? lineText.toLowerCase().includes(needle) : lineText.includes(needle)));
+            let entry = fileMap.get(rel);
+            if (!entry) {
+              entry = { matchCount: 0, rows: [] };
+              fileMap.set(rel, entry);
+            }
+            if (isMatch) entry.matchCount++;
+            entry.rows.push({ lineNum, text: lineText, isMatch });
+          }
+          if (!(res.cappedBuf && fileMap.size === 0)) {
+            return formatFileGroups(fileMap, skippedSecretFiles.size, res.timedOut, res.cappedBuf, 'git-grep');
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
   async function loadGitignoreMatcherAsync(root) {
     let raw = '';
     try { raw = await fs.promises.readFile(path.join(root, '.gitignore'), 'utf8'); } catch { return null; }
@@ -1426,10 +1989,12 @@ function createToolRegistry({
       const hasSlash = line.includes('/');
       const reSrc = line
         .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*\*\//g, '(?:.+/)?')
-        .replace(/\*\*/g, '.*')
+        .replace(/\*\*\//g, '\x00')
+        .replace(/\*\*/g, '\x01')
         .replace(/\*/g, '[^/]*')
-        .replace(/\?/g, '[^/]');
+        .replace(/\?/g, '[^/]')
+        .replace(/\x00/g, '(?:.+/)?')
+        .replace(/\x01/g, '.*');
       const re = (anchored || hasSlash)
         ? new RegExp('^' + reSrc + '(?:/.*)?$')
         : new RegExp('(?:^|/)' + reSrc + '(?:/.*)?$');
@@ -1540,6 +2105,20 @@ function createToolRegistry({
       const targets = [...txt.matchAll(/^([A-Za-z0-9_.-]+)\s*:/gm)].map(m => m[1]).filter(t => !t.startsWith('.')).slice(0, 12);
       notes.push(`Makefile${targets.length ? ' · Targets: ' + targets.join(', ') : ''}`);
     } catch {}
+    try {
+      const entries = await fs.promises.readdir(rootDir, { withFileTypes: true });
+      const names = entries.filter(e => e.isFile()).map(e => e.name);
+      const slns = names.filter(n => n.toLowerCase().endsWith('.sln'));
+      const csprojs = names.filter(n => /\.(csproj|fsproj)$/i.test(n));
+      if (slns.length || csprojs.length) {
+        notes.push(`.NET (${[...slns, ...csprojs].slice(0, 4).join(', ')})`);
+      }
+      if (names.includes('pom.xml')) notes.push('Java / Maven (pom.xml)');
+      if (names.includes('build.gradle') || names.includes('build.gradle.kts')) {
+        notes.push(`Gradle (${names.includes('build.gradle.kts') ? 'build.gradle.kts' : 'build.gradle'})`);
+      }
+      if (names.includes('CMakeLists.txt')) notes.push('C/C++ (CMakeLists.txt)');
+    } catch {}
     return notes;
   }
 
@@ -1593,9 +2172,9 @@ function createToolRegistry({
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', minLength: 1 },
-          start_line: { type: 'number' },
-          end_line: { type: 'number' }
+          path: { type: 'string', minLength: 1, description: 'Relative path to the file inside the project folder.' },
+          start_line: { type: 'number', description: 'Optional 1-based starting line number (inclusive).' },
+          end_line: { type: 'number', description: 'Optional 1-based ending line number (inclusive; must be >= start_line).' }
         },
         required: ['path']
       },
@@ -1668,16 +2247,17 @@ function createToolRegistry({
       inputSchema: {
         type: 'object',
         properties: {
-          paths: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          paths: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 }, description: 'List of relative file paths to read in full (up to 20).' },
           ranges: {
             type: 'array',
             minItems: 1,
+            description: 'List of targeted file slices to read (up to 20); takes precedence over paths.',
             items: {
               type: 'object',
               properties: {
-                path: { type: 'string', minLength: 1 },
-                start_line: { type: 'number' },
-                end_line: { type: 'number' }
+                path: { type: 'string', minLength: 1, description: 'Relative file path inside the project.' },
+                start_line: { type: 'number', description: 'Optional 1-based start line (inclusive).' },
+                end_line: { type: 'number', description: 'Optional 1-based end line (inclusive).' }
               },
               required: ['path']
             }
@@ -1740,8 +2320,20 @@ function createToolRegistry({
             const lines = text.replace(/\r\n/g, '\n').split('\n');
             const total = lines.length;
             const start = item.start_line != null ? Math.max(1, Math.floor(Number(item.start_line)) || 1) : 1;
+            const ranged = item.start_line != null || item.end_line != null;
+            if (item.end_line != null) {
+              const rawEndCheck = Math.floor(Number(item.end_line));
+              if (!Number.isFinite(rawEndCheck) || rawEndCheck < start) throw new Error('end_line must be >= start_line');
+            }
+            if (start > total) {
+              readPaths.push(rel);
+              fileMetas.push({ path: rel, startLine: start, endLine: total, ranged });
+              const block = `===== ${rel} (${total} lines — requested start_line ${start} is past end of file) =====`;
+              out.push(block);
+              totalChars += block.length + 2;
+              continue;
+            }
             const rawEnd = item.end_line != null ? Math.floor(Number(item.end_line)) : total;
-            if (!Number.isFinite(rawEnd) || rawEnd < start) throw new Error('end_line must be >= start_line');
             const end = Math.min(total, rawEnd);
             readPaths.push(rel);
             const budget = Math.min(PER_FILE_CHARS, CUMULATIVE_CHARS - totalChars);
@@ -1756,7 +2348,6 @@ function createToolRegistry({
               fileChars += lineStr.length + 1;
               actualEnd = ln;
             }
-            const ranged = item.start_line != null || item.end_line != null;
             fileMetas.push({ path: rel, startLine: start, endLine: actualEnd, ranged });
             const rangeLabel = (ranged || capped)
               ? ` (lines ${start}-${actualEnd} of ${total})`
@@ -1790,10 +2381,10 @@ function createToolRegistry({
     {
       name: 'file_outline',
       category: 'File Read',
-      description: 'Extract structural symbols (functions, classes, methods, exports, headings, or top-level JSON keys) with 1-based line numbers from a file without reading the entire body. Supports JS/TS, Python, Go, Rust, Markdown, JSON, and generic source files.',
+      description: 'Extract structural symbols (functions, classes, methods, exports, headings, or top-level JSON/YAML keys) with 1-based line numbers without reading the entire body. Supports JS/TS, C#/.csproj/.sln, Python, Go, Rust, Java, C/C++, SQL, Markdown, JSON, YAML, and generic source files.',
       inputSchema: {
         type: 'object',
-        properties: { path: { type: 'string', minLength: 1 } },
+        properties: { path: { type: 'string', minLength: 1, description: 'Relative path to the source or config file to outline.' } },
         required: ['path']
       },
       run: async ({ path: p }) => {
@@ -1821,8 +2412,15 @@ function createToolRegistry({
     {
       name: 'write_file',
       category: 'File Write',
-      description: 'Create or overwrite a text file in the project folder.',
-      inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 1 }, content: { type: 'string' } }, required: ['path', 'content'] },
+      description: 'Create or overwrite a text file in the project folder. Automatically creates missing parent directories and records an Undo snapshot.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', minLength: 1, description: 'Relative destination file path inside the project.' },
+          content: { type: 'string', description: 'Full UTF-8 text content to write.' }
+        },
+        required: ['path', 'content']
+      },
       write: true,
       run: async ({ path: p, content }, ctx) => {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
@@ -1869,16 +2467,20 @@ function createToolRegistry({
     {
       name: 'write_files',
       category: 'File Write',
-      description: 'Create or overwrite several text files at once.',
+      description: 'Create or overwrite several text files atomically in one call (rolls back earlier writes if a later write fails).',
       inputSchema: {
         type: 'object',
         properties: {
           files: {
             type: 'array',
             minItems: 1,
+            description: 'Non-empty list of { path, content } files to write.',
             items: {
               type: 'object',
-              properties: { path: { type: 'string', minLength: 1 }, content: { type: 'string' } },
+              properties: {
+                path: { type: 'string', minLength: 1, description: 'Relative destination file path.' },
+                content: { type: 'string', description: 'Full UTF-8 text content to write.' }
+              },
               required: ['path', 'content']
             }
           }
@@ -1890,8 +2492,10 @@ function createToolRegistry({
         if (!Array.isArray(files) || files.length === 0) {
           throw new Error('files must be a non-empty array of { path, content } objects');
         }
-        // Pre-validate every entry before mutating or snapshotting anything on disk
+        // Pre-validate and pre-stat every entry before mutating anything on disk
         const validated = [];
+        const seenAbs = new Set();
+        let snapReason = '';
         for (const f of files) {
           if (!f || typeof f.path !== 'string' || !f.path.trim() || typeof f.content !== 'string') {
             throw new Error('Each entry in files must have a non-empty string path and string content');
@@ -1899,30 +2503,46 @@ function createToolRegistry({
           const abs = pathGuard.resolveInProject(f.path);
           pathGuard.assertNotSensitive(abs);
           pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
-          validated.push({ abs, rel: pathGuard.relOf(abs), content: f.content });
+          const rel = pathGuard.relOf(abs);
+          const normKey = process.platform === 'win32' ? abs.toLowerCase() : abs;
+          if (seenAbs.has(normKey)) {
+            throw new Error(`Duplicate path in write_files: "${rel}"`);
+          }
+          seenAbs.add(normKey);
+          let existed = false;
+          let prevBuf = null;
+          let rollbackBuf = null;
+          try {
+            const st = await fs.promises.stat(abs);
+            if (st.isDirectory()) {
+              const e = new Error('Path is a directory, not a file');
+              e.code = 'EISDIR';
+              throw wrapFsErr(e, rel);
+            }
+            existed = true;
+            if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
+              prevBuf = await fs.promises.readFile(abs);
+              rollbackBuf = prevBuf;
+            } else {
+              if (!snapReason) snapReason = `Previous file ${rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+            }
+          } catch (err) {
+            if (err && err.code !== 'ENOENT') throw wrapFsErr(err, rel);
+          }
+          validated.push({ abs, rel, content: f.content, existed, prevBuf, rollbackBuf });
         }
 
         const metaFiles = [];
         const snapEntries = [];
-        let snapReason = '';
         const linesOut = [];
-        for (const item of validated) {
-          const { abs, rel, content } = item;
-          const existed = await pathExists(abs);
-          let prevBuf = null;
-          if (existed && !snapReason) {
-            try {
-              const st = await fs.promises.stat(abs);
-              if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) prevBuf = await fs.promises.readFile(abs);
-              else snapReason = `Previous file ${rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
-            } catch (e) {
-              snapReason = `Could not snapshot ${rel}: ${e.message}`;
-            }
-          }
-          try {
+        const written = [];
+        try {
+          for (const item of validated) {
+            const { abs, rel, content, existed, prevBuf } = item;
             await fs.promises.mkdir(path.dirname(abs), { recursive: true });
             const newBuf = Buffer.from(content, 'utf8');
             await fs.promises.writeFile(abs, newBuf);
+            written.push(item);
             if (!snapReason) {
               snapEntries.push({ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) });
             }
@@ -1930,9 +2550,21 @@ function createToolRegistry({
             const lines = content.length === 0 ? 0 : content.split('\n').length;
             metaFiles.push({ path: rel, bytes, lines, created: !existed });
             linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
-          } catch (err) {
-            throw wrapFsErr(err, rel);
           }
+        } catch (err) {
+          // Roll back already-written files in reverse order so partial writes don't linger
+          for (let i = written.length - 1; i >= 0; i--) {
+            const w = written[i];
+            try {
+              if (w.existed && w.rollbackBuf !== null) {
+                await fs.promises.writeFile(w.abs, w.rollbackBuf);
+              } else if (!w.existed) {
+                await fs.promises.unlink(w.abs);
+              }
+            } catch {}
+          }
+          const failedItem = validated[written.length];
+          throw wrapFsErr(err, failedItem ? failedItem.rel : '');
         }
         if (ctx?.recordSnapshot) {
           ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
@@ -1947,28 +2579,29 @@ function createToolRegistry({
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', minLength: 1 },
-          old_text: { type: 'string' },
-          new_text: { type: 'string' },
-          replace_all: { type: 'boolean' },
-          start_line: { type: 'number' },
-          end_line: { type: 'number' },
-          insert_after_line: { type: 'number' },
-          expected_start: { type: 'string' },
-          expected_end: { type: 'string' },
+          path: { type: 'string', minLength: 1, description: 'Relative path to the existing file to edit.' },
+          old_text: { type: 'string', description: 'Search/replace mode: exact text to find (cannot combine with line-range params).' },
+          new_text: { type: 'string', description: 'Replacement or inserted text (pass "" in line-range mode to delete lines).' },
+          replace_all: { type: 'boolean', description: 'Search/replace mode: replace every occurrence of old_text instead of requiring a unique match.' },
+          start_line: { type: 'number', description: 'Line-range mode: 1-based first line to replace/delete (cannot combine with old_text or insert_after_line).' },
+          end_line: { type: 'number', description: 'Line-range mode: 1-based last line to replace/delete (inclusive; defaults to start_line).' },
+          insert_after_line: { type: 'number', description: 'Insert mode: 0-based line number after which to insert new_text (0 inserts at top of file).' },
+          expected_start: { type: 'string', description: 'Optional anchor text expected on start_line (or insert_after_line) to prevent stale-line edits.' },
+          expected_end: { type: 'string', description: 'Optional anchor text expected on end_line to prevent stale-line edits.' },
           edits: {
             type: 'array',
+            description: 'Atomic batch of up to 50 edit objects applied to the same file.',
             items: {
               type: 'object',
               properties: {
-                old_text: { type: 'string' },
-                new_text: { type: 'string' },
-                replace_all: { type: 'boolean' },
-                start_line: { type: 'number' },
-                end_line: { type: 'number' },
-                insert_after_line: { type: 'number' },
-                expected_start: { type: 'string' },
-                expected_end: { type: 'string' }
+                old_text: { type: 'string', description: 'Exact text to find in search/replace mode.' },
+                new_text: { type: 'string', description: 'Replacement or inserted text.' },
+                replace_all: { type: 'boolean', description: 'Replace all occurrences of old_text.' },
+                start_line: { type: 'number', description: '1-based start line for line-range replacement/deletion.' },
+                end_line: { type: 'number', description: '1-based end line (inclusive) for line-range replacement/deletion.' },
+                insert_after_line: { type: 'number', description: '0-based line after which to insert new_text.' },
+                expected_start: { type: 'string', description: 'Optional anchor text expected on start_line.' },
+                expected_end: { type: 'string', description: 'Optional anchor text expected on end_line.' }
               },
               required: ['new_text']
             }
@@ -1999,6 +2632,20 @@ function createToolRegistry({
             throw new Error(`File "${rel}" does not exist yet. Use write_file to create it.${await suggestNearbyFilesAsync(abs)}`);
           }
           throw wrapFsErr(err, rel);
+        }
+
+        for (let i = 0; i < list.length; i++) {
+          const it = list[i] || {};
+          const prefix = list.length > 1 ? `Edit #${i + 1}: ` : '';
+          const hasOld = it.old_text !== undefined;
+          const hasLineRange = it.start_line !== undefined || it.end_line !== undefined;
+          const hasInsert = it.insert_after_line !== undefined;
+          if (hasOld && (hasLineRange || hasInsert)) {
+            throw new Error(`${prefix}Cannot combine old_text with start_line, end_line, or insert_after_line.`);
+          }
+          if (hasInsert && hasLineRange) {
+            throw new Error(`${prefix}Cannot combine insert_after_line with start_line or end_line.`);
+          }
         }
 
         const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
@@ -2090,6 +2737,21 @@ function createToolRegistry({
           } else {
             msg = `Edited ${rel} (lines ${e.startLine}–${e.endLine} replaced with ${e.newLines} line${e.newLines === 1 ? '' : 's'})`;
           }
+          if (e.occurrences <= 1) {
+            const updatedLines = text.replace(/\r\n/g, '\n').split('\n');
+            if (updatedLines.length > 0) {
+              const ctxStart = e.mode === 'insert-after'
+                ? Math.max(1, e.afterLine + 1)
+                : Math.max(1, e.startLine || 1);
+              const spanCount = Math.max(1, Math.min(e.newLines || 1, 10));
+              const ctxEnd = Math.min(updatedLines.length, ctxStart + spanCount - 1);
+              const snippet = formatLineContext(updatedLines, Math.min(ctxStart, updatedLines.length), ctxEnd);
+              if (snippet) {
+                const clipped = snippet.length > 1500 ? snippet.slice(0, 1500) + '\n[...]' : snippet;
+                msg += `\n\n${clipped}`;
+              }
+            }
+          }
         }
         return { text: msg, meta: { path: rel, edits: applied, addedLines, removedLines } };
       }
@@ -2101,8 +2763,8 @@ function createToolRegistry({
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string' },
-          depth: { type: 'number' }
+          path: { type: 'string', description: 'Optional relative folder path (defaults to project root ".").' },
+          depth: { type: 'number', description: 'Optional recursion depth from 1 to 4 (default 1).' }
         }
       },
       run: async ({ path: p, depth }) => {
@@ -2152,17 +2814,17 @@ function createToolRegistry({
     {
       name: 'search_files',
       category: 'File Read',
-      description: 'Search file contents across the project (respects .gitignore, skips build/lock/minified/binary files and protected secrets). Results are grouped by file and capped at 200 matches / 25 KB. Supports literal or regex search, case_insensitive, file_pattern, context_lines (0-5), and files_only.',
+      description: 'Search file contents across the project (uses ripgrep or git grep when available, with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file and capped at 200 matches / 25 KB.',
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string', minLength: 1 },
-          path: { type: 'string' },
-          case_insensitive: { type: 'boolean' },
-          regex: { type: 'boolean' },
-          file_pattern: { type: 'string' },
-          context_lines: { type: 'number' },
-          files_only: { type: 'boolean' }
+          query: { type: 'string', minLength: 1, description: 'Text or regex pattern to search for.' },
+          path: { type: 'string', description: 'Optional relative subdirectory or single file path to scope the search.' },
+          case_insensitive: { type: 'boolean', description: 'Match without regard to letter case.' },
+          regex: { type: 'boolean', description: 'Treat query as a regular expression (max 200 chars; unsafe backtracking patterns rejected).' },
+          file_pattern: { type: 'string', description: 'Optional filename glob (e.g. "*.cs") or path substring filter.' },
+          context_lines: { type: 'number', description: 'Optional surrounding context lines (integer 0–5, default 0).' },
+          files_only: { type: 'boolean', description: 'Return only matching file paths and match counts.' }
         },
         required: ['query']
       },
@@ -2174,6 +2836,10 @@ function createToolRegistry({
         let searchRe = null;
         if (regex) {
           if (query.length > 200) throw new Error('Regex query too long (limit 200 chars)');
+          // Guard against catastrophic backtracking (nested quantifiers / overlapping alternations under quantifiers)
+          if (/\((?:[^()\\]|\\.)*[*+?]\s*\)[*+{]|\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[*+{]/.test(query)) {
+            throw new Error('Unsafe regex pattern rejected (nested quantifiers can cause catastrophic backtracking)');
+          }
           try { searchRe = new RegExp(query, case_insensitive ? 'i' : ''); }
           catch (e) { throw new Error(`Invalid regex: ${e.message}`); }
         }
@@ -2194,17 +2860,40 @@ function createToolRegistry({
           throw wrapFsErr(err, p || '.');
         }
         const isDir = baseStat.isDirectory();
-        const { files, truncated } = isDir ? await walkFiles(base) : { files: [base], truncated: false };
         const protectSecrets = isProtectSecrets();
+        const MAX_MATCHES = 200;
+        const MAX_SEARCH_OUTPUT_CHARS = 25000;
+        if (isDir) {
+          const fastResult = await tryFastSearchAsync({
+            projectRoot: getProjectRoot(),
+            targetRel: pathGuard.relOf(base),
+            query,
+            case_insensitive: !!case_insensitive,
+            regex: !!regex,
+            ctx,
+            files_only: !!files_only,
+            filePattern: file_pattern ? String(file_pattern) : '',
+            fileRe,
+            fileNeedle,
+            searchRe,
+            needle,
+            protectSecrets,
+            maxMatches: MAX_MATCHES,
+            maxOutputChars: MAX_SEARCH_OUTPUT_CHARS
+          });
+          if (fastResult) return fastResult;
+        }
+        const { files, truncated } = isDir ? await walkFiles(base) : { files: [base], truncated: false };
         const blocks = [];
         let totalChars = 0;
         let matchCount = 0;
         let skippedSecrets = 0;
         let charCapped = false;
-        const MAX_MATCHES = 200;
-        const MAX_SEARCH_OUTPUT_CHARS = 25000;
+        const SEARCH_DEADLINE_MS = Date.now() + 10000;
+        let timedOut = false;
         for (const f of files) {
           if (matchCount >= MAX_MATCHES || charCapped) break;
+          if (Date.now() > SEARCH_DEADLINE_MS) { timedOut = true; break; }
           const rel = pathGuard.relOf(f);
           if (protectSecrets && (isDir ? isSensitiveRelPath(rel) : pathGuard.isSensitivePath(f))) {
             skippedSecrets++;
@@ -2225,6 +2914,7 @@ function createToolRegistry({
           const lines = text.replace(/\r\n/g, '\n').split('\n');
           const matchedIdx = [];
           for (let i = 0; i < lines.length && matchCount < MAX_MATCHES; i++) {
+            if (searchRe && lines[i].length > 10000) continue;
             const lineHit = searchRe
               ? searchRe.test(lines[i])
               : (case_insensitive ? lines[i].toLowerCase().includes(needle) : lines[i].includes(needle));
@@ -2280,11 +2970,12 @@ function createToolRegistry({
         if (charCapped) notes.push(`output capped at ${MAX_SEARCH_OUTPUT_CHARS.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
         if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
         if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
+        if (timedOut) notes.push('search timed out; results may be incomplete');
         const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
         const sep = files_only ? '\n' : '\n\n';
         return {
           text: (blocks.length ? blocks.join(sep) : 'No matches.') + note,
-          meta: { query, path: pathGuard.relOf(base), matchCount, filesOnly: !!files_only }
+          meta: { query, path: pathGuard.relOf(base), matchCount, filesOnly: !!files_only, backend: 'js' }
         };
       }
     },
@@ -2292,7 +2983,11 @@ function createToolRegistry({
       name: 'get_file_info',
       category: 'File Read',
       description: 'Get size, type and timestamps for a file or folder.',
-      inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 1 } }, required: ['path'] },
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string', minLength: 1, description: 'Relative path to the file or directory.' } },
+        required: ['path']
+      },
       run: async ({ path: p }) => {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
         const abs = pathGuard.resolveInProject(p);
@@ -2316,8 +3011,12 @@ function createToolRegistry({
     {
       name: 'delete_file',
       category: 'File Write',
-      description: 'Delete a single file in the project folder. Fails if the path is a folder or does not exist.',
-      inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 1 } }, required: ['path'] },
+      description: 'Delete a single file in the project folder (reversible via Undo). Fails if the path is a folder or does not exist.',
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string', minLength: 1, description: 'Relative path to the file to delete.' } },
+        required: ['path']
+      },
       write: true,
       run: async ({ path: p }, ctx) => {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
@@ -2360,8 +3059,15 @@ function createToolRegistry({
     {
       name: 'move_file',
       category: 'File Write',
-      description: 'Move or rename a file in the project folder (from -> to). Missing parent folders of the destination are created.',
-      inputSchema: { type: 'object', properties: { from: { type: 'string', minLength: 1 }, to: { type: 'string', minLength: 1 } }, required: ['from', 'to'] },
+      description: 'Move or rename a file or folder in the project folder (from -> to). Missing parent folders of the destination are created.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          from: { type: 'string', minLength: 1, description: 'Relative source path of the file or directory to move.' },
+          to: { type: 'string', minLength: 1, description: 'Relative destination path (missing parent folders are created).' }
+        },
+        required: ['from', 'to']
+      },
       write: true,
       run: async ({ from, to }, ctx) => {
         if (!String(from).trim() || !String(to).trim()) throw new Error('Both from and to must be non-empty paths');
@@ -2423,7 +3129,11 @@ function createToolRegistry({
       name: 'create_directory',
       category: 'File Write',
       description: 'Create a directory (and any missing parents) inside the project folder.',
-      inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 1 } }, required: ['path'] },
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string', minLength: 1, description: 'Relative directory path to create (cannot be ".").' } },
+        required: ['path']
+      },
       write: true,
       run: async ({ path: p }, ctx) => {
         const trimmed = String(p).trim();
@@ -2453,7 +3163,15 @@ function createToolRegistry({
       name: 'find_files',
       category: 'File Read',
       description: 'Find files by name or path (unlike search_files, which searches contents). Supports * and ? wildcards, case-insensitive.',
-      inputSchema: { type: 'object', properties: { pattern: { type: 'string', minLength: 1 }, path: { type: 'string' }, limit: { type: 'number' } }, required: ['pattern'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', minLength: 1, description: 'Filename glob (e.g. "*.test.js") or case-insensitive path substring.' },
+          path: { type: 'string', description: 'Optional relative subdirectory to search within (defaults to ".").' },
+          limit: { type: 'number', description: 'Optional max results to return (integer 1–500, default 200).' }
+        },
+        required: ['pattern']
+      },
       run: async ({ pattern, path: p, limit }) => {
         if (!String(pattern).trim()) throw new Error('pattern must be a non-empty string');
         if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) {
@@ -2490,16 +3208,36 @@ function createToolRegistry({
     {
       name: 'execute_command',
       category: 'Shell',
-      description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and ANSI-stripped output (head+tail sliced if very long). Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
-      inputSchema: { type: 'object', properties: { command: { type: 'string', minLength: 1 }, timeout_ms: { type: 'number' } }, required: ['command'] },
+      description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and ANSI-stripped output (head+tail sliced if very long). Commands still running past detach_after_ms (default 45s) automatically detach into a tracked background_job. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root.' },
+          timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
+          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow command to background_job (0 to disable, default 45000).' }
+        },
+        required: ['command']
+      },
       shell: true,
-      run: async ({ command, timeout_ms }) => {
+      run: async ({ command, timeout_ms, detach_after_ms }) => {
         if (!String(command).trim()) throw new Error('command must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
         }
-        const r = await runCommand(command, timeout_ms !== undefined ? timeout_ms : 120000);
+        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < 0 || detach_after_ms > 600000)) {
+          throw new Error('detach_after_ms must be a number between 0 and 600000');
+        }
+        const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
+        const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
+        const r = await runCommand(command, effTimeout, effDetach, timeout_ms !== undefined);
         const clean = redactSecrets(sliceHeadTail(r.output, 3000, 12000));
+        if (r.detached) {
+          const text = `Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          return {
+            text,
+            meta: { command, detached: true, jobId: r.jobId, pid: r.pid }
+          };
+        }
         const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
         return {
           text,
@@ -2510,241 +3248,220 @@ function createToolRegistry({
       }
     },
     {
-      name: 'start_job',
+      name: 'background_job',
       category: 'Shell',
-      description: 'Start a long-running background command (dev server, watcher). Returns a job id.',
-      inputSchema: { type: 'object', properties: { command: { type: 'string', minLength: 1 } }, required: ['command'] },
-      shell: true,
-      run: async ({ command }) => {
-        if (!String(command).trim()) throw new Error('command must be a non-empty string');
-        const job = await startJob(command);
-        return { text: redactSecrets(`Started ${job.id} (pid ${job.pid}): ${command}`), meta: { id: job.id, pid: job.pid, command } };
-      }
-    },
-    {
-      name: 'job_status',
-      category: 'Shell',
-      description: 'Check a background job status and recent output (ANSI-stripped).',
-      inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1 } }, required: ['id'] },
-      run: ({ id }) => {
-        if (!String(id).trim()) throw new Error('id must be a non-empty string');
-        const job = jobs.get(id);
-        if (!job) throw new Error(`Unknown job: ${id}`);
-        const cleanLog = redactSecrets(stripAnsi(job.log)).slice(-6000);
-        return {
-          text: redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${cleanLog || '(no output yet)'}`),
-          meta: { id: job.id, status: job.status, exitCode: job.exitCode }
-        };
-      }
-    },
-    {
-      name: 'stop_job',
-      category: 'Shell',
-      description: 'Stop a background job.',
-      inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1 } }, required: ['id'] },
-      run: ({ id }) => {
-        if (!String(id).trim()) throw new Error('id must be a non-empty string');
-        const job = jobs.get(id);
-        if (!job) throw new Error(`Unknown job: ${id}`);
-        job.status = 'stopped';
-        killJob(job);
-        pruneFinishedJobs();
-        return { text: `Stopped ${id}`, meta: { id } };
-      }
-    },
-    {
-      name: 'list_jobs',
-      category: 'Shell',
-      description: 'List background jobs.',
-      inputSchema: { type: 'object', properties: {} },
-      run: () => ({
-        text: jobs.size ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${redactSecrets(j.command)}`).join('\n') : 'No jobs.',
-        meta: { count: jobs.size }
-      })
-    },
-    {
-      name: 'git_status',
-      category: 'Git',
-      description: 'Run git status in the project folder.',
-      inputSchema: { type: 'object', properties: {} },
-      run: async () => {
-        const res = await runGit(['status', '--short', '--branch']);
-        if (res.exitCode !== 0) throw new Error(res.output || 'git status failed');
-        return res.output || '(clean)';
-      }
-    },
-    {
-      name: 'git_diff',
-      category: 'Git',
-      description: 'Run git diff in the project folder (optionally for one path). Automatically excludes lockfiles/minified files unless a specific path is passed, and caps output at 25 KB. Supports staged:true (--cached) and stat_only:true (--stat).',
+      description: 'Manage long-running background shell jobs (dev server, watcher). action: "start" (requires command), "status" (requires id), "stop" (requires id), or "list".',
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string' },
-          staged: { type: 'boolean' },
-          stat_only: { type: 'boolean' }
-        }
+          action: { type: 'string', enum: ['start', 'status', 'stop', 'list'], description: 'Operation to perform: start, status, stop, or list.' },
+          command: { type: 'string', minLength: 1, description: 'Shell command to launch (required when action="start").' },
+          id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' }
+        },
+        required: ['action']
       },
-      run: async ({ path: p, staged, stat_only }) => {
-        const rel = p ? pathGuard.resolveGitPath(p) : '';
-        if (p) {
-          const abs = pathGuard.resolveInProject(p);
-          pathGuard.assertNotSensitive(abs);
-          if (isProtectSecrets() && isSensitiveRelPath(rel)) {
-            throw new Error(`Access to sensitive file "${rel}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
-          }
+      run: async ({ action, command, id }) => {
+        if (action === 'start') {
+          if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string for action="start"');
+          const job = await startJob(command);
+          return { text: redactSecrets(`Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', id: job.id, pid: job.pid, command } };
         }
-        const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
-        if (staged) gargs.push('--cached');
-        if (stat_only) gargs.push('--stat');
-
-        let sensitivePaths = [];
-        if (isProtectSecrets()) {
-          const scanArgs = ['diff', '--name-status', '-z'];
-          if (staged) scanArgs.push('--cached');
-          scanArgs.push('--', rel || '.');
-          const scanRes = await runGit(scanArgs);
-          if (scanRes.exitCode === 0) {
-            sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
-          }
+        if (action === 'status') {
+          if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="status"');
+          const job = jobs.get(id);
+          if (!job) throw new Error(`Unknown job: ${id}`);
+          const cleanLog = redactSecrets(stripAnsi(job.log)).slice(-6000);
+          return {
+            text: redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${cleanLog || '(no output yet)'}`),
+            meta: { action: 'status', id: job.id, status: job.status, exitCode: job.exitCode }
+          };
         }
-
-        const secretExcludes = sensitivePaths.map(sp => `:(literal,exclude)${sp}`);
-        if (rel) {
-          gargs.push('--', rel, ...secretExcludes);
-        } else {
-          gargs.push('--', '.', ...LOCKFILE_EXCLUDES, ...secretExcludes);
+        if (action === 'stop') {
+          if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="stop"');
+          const job = jobs.get(id);
+          if (!job) throw new Error(`Unknown job: ${id}`);
+          job.status = 'stopped';
+          killJob(job);
+          pruneFinishedJobs();
+          return { text: `Stopped ${id}`, meta: { action: 'stop', id } };
         }
-
-        const diffRes = await runGit(gargs);
-        if (diffRes.exitCode !== 0) throw new Error(diffRes.output || 'git diff failed');
-        let out = diffRes.output;
-        if (isProtectSecrets()) {
-          out = redactSensitiveDiffOutput(out, sensitivePaths);
+        if (action === 'list') {
+          return {
+            text: jobs.size ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${redactSecrets(j.command)}`).join('\n') : 'No jobs.',
+            meta: { action: 'list', count: jobs.size }
+          };
         }
-        if (!out) out = '(no diff)';
-        if (sensitivePaths.length > 0) {
-          out += `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`;
-        }
-        if (out.length > 25000) {
-          out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass path or stat_only:true to narrow down]';
-        }
-        return {
-          text: out,
-          meta: { path: rel || '', staged: !!staged, stat_only: !!stat_only }
-        };
+        throw new Error(`Invalid action: ${action}`);
       }
     },
     {
-      name: 'git_log',
+      name: 'git',
       category: 'Git',
-      description: 'Show recent git commits (oneline with branch decoration). Optionally limit to one path.',
-      inputSchema: { type: 'object', properties: { limit: { type: 'number' }, path: { type: 'string' } } },
-      run: async ({ limit, path: p }) => {
-        if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
-          throw new Error('limit must be an integer between 1 and 100');
+      description: 'Run read-only git inspection in the project folder. action: "status", "diff" (optional path, staged, stat_only; capped at 25 KB), "log" (optional limit 1-100, path), "show" (optional ref, patch; capped at 25 KB), or "branches".',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['status', 'diff', 'log', 'show', 'branches'], description: 'Git subcommand: status, diff, log, show, or branches.' },
+          path: { type: 'string', description: 'Optional relative file or folder path filter (for diff and log).' },
+          staged: { type: 'boolean', description: 'Show staged (--cached) changes (for action="diff").' },
+          stat_only: { type: 'boolean', description: 'Show compact --stat summary instead of full patch (for action="diff").' },
+          limit: { type: 'number', description: 'Number of commits to return, 1–100, default 20 (for action="log").' },
+          ref: { type: 'string', description: 'Commit hash, branch, tag, or rev spec; defaults to HEAD (for action="show").' },
+          patch: { type: 'boolean', description: 'Include full commit patch in addition to diffstat (for action="show").' }
+        },
+        required: ['action']
+      },
+      run: async ({ action, path: p, staged, stat_only, limit, ref, patch }) => {
+        if (action === 'status') {
+          const res = await runGit(['status', '--short', '--branch']);
+          if (res.exitCode !== 0) throw new Error(res.output || 'git status failed');
+          return { text: res.output || '(clean)', meta: { action: 'status' } };
         }
-        const n = limit !== undefined ? limit : 20;
-        const gargs = ['log', '--oneline', '--decorate', '-n', String(n)];
-        const rel = p ? pathGuard.resolveGitPath(p) : '';
-        if (rel) gargs.push('--', rel);
-        const logRes = await runGit(gargs);
-        if (logRes.exitCode !== 0) throw new Error(logRes.output || 'git log failed');
-        return {
-          text: logRes.output || '(no commits yet)',
-          meta: { limit: n, path: rel || '' }
-        };
-      }
-    },
-    {
-      name: 'git_show',
-      category: 'Git',
-      description: 'Show a git commit (message and diffstat by default). Pass patch:true for the full patch (capped at 25 KB).',
-      inputSchema: { type: 'object', properties: { ref: { type: 'string' }, patch: { type: 'boolean' } } },
-      run: async ({ ref, patch }) => {
-        const rev = (ref === undefined ? 'HEAD' : String(ref)).trim();
-        if (!rev || rev.startsWith('-') || rev.includes('\0') || /[\r\n]/.test(rev)) throw new Error('Invalid git ref');
+        if (action === 'branches') {
+          const res = await runGit(['branch', '-a', '--no-color']);
+          if (res.exitCode !== 0) throw new Error(res.output || 'git branch failed');
+          return { text: res.output || '(no branches)', meta: { action: 'branches' } };
+        }
+        if (action === 'diff') {
+          const rel = p ? pathGuard.resolveGitPath(p) : '';
+          if (p) {
+            const abs = pathGuard.resolveInProject(p);
+            pathGuard.assertNotSensitive(abs);
+            if (isProtectSecrets() && isSensitiveRelPath(rel)) {
+              throw new Error(`Access to sensitive file "${rel}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+            }
+          }
+          const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
+          if (staged) gargs.push('--cached');
+          if (stat_only) gargs.push('--stat');
 
-        let sensitivePaths = [];
-        if (isProtectSecrets()) {
-          const { hasExplicitPath, rawPath } = extractRevPathSpec(rev);
-          if (hasExplicitPath) {
-            const normPath = rawPath.replace(/^(\.\/|\/)+/, '');
-            if (normPath && isSensitiveRelPath(normPath)) {
-              throw new Error(`Access to sensitive file "${normPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
-            }
-          }
-          const typeRes = await runGit(['cat-file', '-t', rev]);
-          const objType = typeRes.exitCode === 0 ? typeRes.stdout.trim() : '';
-          if ((objType === 'blob' || objType === 'tree') && !hasExplicitPath) {
-            throw new Error(`Viewing raw git ${objType} object "${rev}" without a path is blocked by Secret Guard.`);
-          }
-          if (objType === 'tree') {
-            const treeRes = await runGit(['ls-tree', '-r', '--name-only', '-z', rev]);
-            if (treeRes.exitCode === 0) {
-              const entries = treeRes.stdout.split('\0').filter(Boolean);
-              const basePrefix = hasExplicitPath ? rawPath.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '') : '';
-              for (const entry of entries) {
-                const fullRel = basePrefix ? `${basePrefix}/${entry}` : entry;
-                if (isSensitiveRelPath(fullRel)) {
-                  throw new Error(`Viewing git tree "${rev}" containing protected secret file "${fullRel}" is blocked by Secret Guard.`);
-                }
-              }
-            }
-          }
-          if (!hasExplicitPath && (!objType || objType === 'commit' || objType === 'tag')) {
-            const scanRes = await runGit(['show', '--format=', '--name-status', '-m', '-z', rev]);
+          let sensitivePaths = [];
+          if (isProtectSecrets()) {
+            const scanArgs = ['diff', '--name-status', '-z'];
+            if (staged) scanArgs.push('--cached');
+            scanArgs.push('--', rel || '.');
+            const scanRes = await runGit(scanArgs);
             if (scanRes.exitCode === 0) {
               sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
             }
           }
-        }
 
-        const gargs = ['show', '--no-ext-diff', '--no-textconv', '--format=fuller', '--stat'];
-        if (patch) gargs.push('-p');
-        gargs.push(rev);
-        if (sensitivePaths.length > 0) {
-          gargs.push('--', '.', ...sensitivePaths.map(sp => `:(literal,exclude)${sp}`));
+          const secretExcludes = sensitivePaths.map(sp => `:(literal,exclude)${sp}`);
+          if (rel) {
+            gargs.push('--', rel, ...secretExcludes);
+          } else {
+            gargs.push('--', '.', ...LOCKFILE_EXCLUDES, ...secretExcludes);
+          }
+
+          const diffRes = await runGit(gargs);
+          if (diffRes.exitCode !== 0) throw new Error(diffRes.output || 'git diff failed');
+          let out = diffRes.output;
+          if (isProtectSecrets()) {
+            out = redactSensitiveDiffOutput(out, sensitivePaths);
+          }
+          if (!out) out = '(no diff)';
+          if (sensitivePaths.length > 0) {
+            out += `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`;
+          }
+          if (out.length > 25000) {
+            out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass path or stat_only:true to narrow down]';
+          }
+          return {
+            text: out,
+            meta: { action: 'diff', path: rel || '', staged: !!staged, stat_only: !!stat_only }
+          };
         }
-        const showRes = await runGit(gargs);
-        if (showRes.exitCode !== 0) {
-          throw new Error(showRes.output || `git show failed for ref "${rev}"`);
+        if (action === 'log') {
+          if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+            throw new Error('limit must be an integer between 1 and 100');
+          }
+          const n = limit !== undefined ? limit : 20;
+          const gargs = ['log', '--oneline', '--decorate', '-n', String(n)];
+          const rel = p ? pathGuard.resolveGitPath(p) : '';
+          if (rel) gargs.push('--', rel);
+          const logRes = await runGit(gargs);
+          if (logRes.exitCode !== 0) throw new Error(logRes.output || 'git log failed');
+          return {
+            text: logRes.output || '(no commits yet)',
+            meta: { action: 'log', limit: n, path: rel || '' }
+          };
         }
-        const commitMatches = showRes.stdout.match(/^commit [0-9a-f]{40,}/gm);
-        const commitCount = (commitMatches && commitMatches.length) || 1;
-        let out = showRes.output;
-        if (isProtectSecrets() && sensitivePaths.length > 0) {
-          out = redactSensitiveDiffOutput(out, sensitivePaths);
+        if (action === 'show') {
+          const rev = (ref === undefined ? 'HEAD' : String(ref)).trim();
+          if (!rev || rev.startsWith('-') || rev.includes('\0') || /[\r\n]/.test(rev)) throw new Error('Invalid git ref');
+
+          let sensitivePaths = [];
+          if (isProtectSecrets()) {
+            const { hasExplicitPath, rawPath } = extractRevPathSpec(rev);
+            const typeRes = await runGit(['cat-file', '-t', rev]);
+            const objType = typeRes.exitCode === 0 ? typeRes.stdout.trim() : '';
+            if (hasExplicitPath && objType !== 'commit' && objType !== 'tag') {
+              const normPath = rawPath.replace(/^(\.\/|\/)+/, '');
+              if (normPath && isSensitiveRelPath(normPath)) {
+                throw new Error(`Access to sensitive file "${normPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+              }
+            }
+            if ((objType === 'blob' || objType === 'tree') && !hasExplicitPath) {
+              throw new Error(`Viewing raw git ${objType} object "${rev}" without a path is blocked by Secret Guard.`);
+            }
+            if (objType === 'tree') {
+              const treeRes = await runGit(['ls-tree', '-r', '--name-only', '-z', rev]);
+              if (treeRes.exitCode === 0) {
+                const entries = treeRes.stdout.split('\0').filter(Boolean);
+                const basePrefix = hasExplicitPath ? rawPath.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '') : '';
+                for (const entry of entries) {
+                  const fullRel = basePrefix ? `${basePrefix}/${entry}` : entry;
+                  if (isSensitiveRelPath(fullRel)) {
+                    throw new Error(`Viewing git tree "${rev}" containing protected secret file "${fullRel}" is blocked by Secret Guard.`);
+                  }
+                }
+              }
+            }
+            // Always scan commits/tags regardless of hasExplicitPath (e.g. HEAD@{2026-01-01 00:00:00} or HEAD^{/fix:})
+            if (!objType || objType === 'commit' || objType === 'tag') {
+              const scanRes = await runGit(['show', '--format=', '--name-status', '-m', '-z', rev]);
+              if (scanRes.exitCode === 0) {
+                sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
+              }
+            }
+          }
+
+          const gargs = ['show', '--no-ext-diff', '--no-textconv', '--format=fuller', '--stat'];
+          if (patch) gargs.push('-p');
+          gargs.push(rev);
+          if (sensitivePaths.length > 0) {
+            gargs.push('--', '.', ...sensitivePaths.map(sp => `:(literal,exclude)${sp}`));
+          }
+          const showRes = await runGit(gargs);
+          if (showRes.exitCode !== 0) {
+            throw new Error(showRes.output || `git show failed for ref "${rev}"`);
+          }
+          const commitMatches = showRes.stdout.match(/^commit [0-9a-f]{40,}/gm);
+          const commitCount = (commitMatches && commitMatches.length) || 1;
+          let out = showRes.output;
+          if (isProtectSecrets()) {
+            out = redactSensitiveDiffOutput(out, sensitivePaths);
+          }
+          if (!out) out = '(no output)';
+          if (sensitivePaths.length > 0) {
+            out += `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`;
+          }
+          if (out.length > 25000) {
+            out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass patch:false to see diffstat only]';
+          }
+          return {
+            text: out,
+            meta: { action: 'show', ref: rev, patch: !!patch, commitCount }
+          };
         }
-        if (!out) out = '(no output)';
-        if (sensitivePaths.length > 0) {
-          out += `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`;
-        }
-        if (out.length > 25000) {
-          out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass patch:false to see diffstat only]';
-        }
-        return {
-          text: out,
-          meta: { ref: rev, patch: !!patch, commitCount }
-        };
-      }
-    },
-    {
-      name: 'git_branches',
-      category: 'Git',
-      description: 'List local and remote git branches.',
-      inputSchema: { type: 'object', properties: {} },
-      run: async () => {
-        const res = await runGit(['branch', '-a', '--no-color']);
-        if (res.exitCode !== 0) throw new Error(res.output || 'git branch failed');
-        return res.output || '(no branches)';
+        throw new Error(`Invalid action: ${action}`);
       }
     },
     {
       name: 'project_summary',
       category: 'File Read',
-      description: 'Get a one-shot overview of the project: file count, detected manifests/scripts, 2-level directory tree, common file types, and git status. Useful for orienting in a new project with a single call.',
-      inputSchema: { type: 'object', properties: {} },
+      description: 'Get a one-shot overview of the project: workspace path, file count, detected manifests/scripts, 2-level directory tree, common file types, and git status. Useful for orienting in a new project with a single call.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       run: async () => {
         const projectRoot = getProjectRoot();
         const { files, truncated } = await walkFiles(projectRoot);
@@ -2779,9 +3496,9 @@ function createToolRegistry({
       inputSchema: {
         type: 'object',
         properties: {
-          url: { type: 'string', minLength: 1 },
-          max_chars: { type: 'number' },
-          raw: { type: 'boolean' }
+          url: { type: 'string', minLength: 1, description: 'Public https:// URL to fetch (private/loopback hosts blocked).' },
+          max_chars: { type: 'number', description: 'Optional max characters to return (integer 500–100000, default 25000).' },
+          raw: { type: 'boolean', description: 'Return raw response body instead of stripping HTML boilerplate.' }
         },
         required: ['url']
       },
@@ -2813,23 +3530,36 @@ function createToolRegistry({
     {
       name: 'run_preset',
       category: 'Shell',
-      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and head+tail sliced).',
+      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and head+tail sliced). Slow presets still running past detach_after_ms (default 45s) automatically detach into a tracked background_job.',
       inputSchema: {
         type: 'object',
         properties: {
-          name: { type: 'string', minLength: 1 },
-          timeout_ms: { type: 'number' }
+          name: { type: 'string', minLength: 1, description: 'Name of the allowlisted preset to run.' },
+          timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
+          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow preset to background_job (0 to disable, default 45000).' }
         },
         required: ['name']
       },
       preset: true,
-      run: async ({ name, timeout_ms }) => {
+      run: async ({ name, timeout_ms, detach_after_ms }) => {
         if (!String(name).trim()) throw new Error('name must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
         }
-        const r = await runPreset(String(name), timeout_ms !== undefined ? timeout_ms : 120000);
+        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < 0 || detach_after_ms > 600000)) {
+          throw new Error('detach_after_ms must be a number between 0 and 600000');
+        }
+        const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
+        const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
+        const r = await runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined);
         const clean = redactSecrets(sliceHeadTail(r.output, 3000, 12000));
+        if (r.detached) {
+          const text = `Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          return {
+            text,
+            meta: { name, detached: true, jobId: r.jobId, pid: r.pid }
+          };
+        }
         const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
         return {
           text,
@@ -2840,17 +3570,14 @@ function createToolRegistry({
       }
     },
     {
-      name: 'get_current_project',
-      category: 'File Read',
-      description: 'Return the current project folder.',
-      inputSchema: { type: 'object', properties: {} },
-      run: () => ({ text: getProjectRoot(), meta: { project: getProjectRoot() } })
-    },
-    {
       name: 'set_project',
       category: 'File Write',
       description: 'Switch the project folder all tools operate on.',
-      inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 1 } }, required: ['path'] },
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string', minLength: 1, description: 'Absolute or relative path to the new project folder.' } },
+        required: ['path']
+      },
       run: async ({ path: p }) => {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
         const nextRoot = await setProjectAsync(p);
@@ -2881,15 +3608,21 @@ function createToolRegistry({
     const presetNames = Object.keys(loadPresets());
     const disabledTools = getDisabledTools();
     const skipJail = isSkipJail();
+    const readOnly = isReadOnly();
+    const disableShell = isDisableShell();
     const scopes = authCtx && authCtx.scopes ? authCtx.scopes : null;
     return TOOLS.filter(t => {
       if (!skipJail && t.name === 'set_project') return false;
+      if (readOnly && (t.write || t.shell || t.preset)) return false;
+      if (disableShell && t.shell) return false;
+      if (t.name === 'background_job' && (disableShell || readOnly) && jobs.size === 0) return false;
       if (t.name === 'run_preset' && presetNames.length === 0) return false;
       if (disabledTools.has(t.name)) return false;
       if (scopes && !isToolAllowedByScope(t, scopes)) return false;
       return true;
     }).map(t => ({
       name: t.name,
+      title: FRIENDLY_TOOL_NAMES[t.name] || t.name,
       description: t.name === 'run_preset'
         ? `${t.description} Available presets: ${presetNames.join(', ')}.`
         : t.description,
@@ -2935,6 +3668,17 @@ function createToolRegistry({
       if (isDisableShell() && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
       const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
       validateSchemaValue(normalizedArgs, tool.inputSchema, 'arguments');
+      if (name === 'background_job') {
+        const act = normalizedArgs.action;
+        if ((act === 'start' || act === 'stop') && authCtx && authCtx.scopes && !scopeAllowsShell(authCtx.scopes)) {
+          throw new ScopeError(
+            'mcp:shell',
+            `Insufficient OAuth scope for tool "background_job" action "${act}" (requires "mcp:shell", token has "${authCtx.scope || 'none'}")`
+          );
+        }
+        if ((act === 'start' || act === 'stop') && isReadOnly()) throw new Error('Server is read-only (file writes and command execution are blocked)');
+        if (act === 'start' && isDisableShell()) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+      }
       const allowShellScope = !authCtx || !authCtx.scopes || scopeAllowsShell(authCtx.scopes);
       const ctx = {
         callId: id,
@@ -2962,9 +3706,245 @@ function createToolRegistry({
     return res.text;
   }
 
+  // -------------------------------------------------------------------------
+  // MCP Prompts & Resources (read-only workspace orientation & shortcuts)
+  // -------------------------------------------------------------------------
+  const PROMPTS = [
+    {
+      name: 'review-diff',
+      title: 'Review Uncommitted Diff',
+      description: 'Inspect current git changes for bugs, regressions, security issues, and missing tests.',
+      arguments: [
+        { name: 'focus', description: 'Optional focus area (e.g. security, performance, error-handling).', required: false }
+      ]
+    },
+    {
+      name: 'project-tour',
+      title: 'Explain Architecture',
+      description: 'Orient in the active workspace and summarize its structure, entry points, and conventions.',
+      arguments: []
+    },
+    {
+      name: 'run-and-fix',
+      title: 'Run Tests & Fix Failures',
+      description: 'Run the project test suite (using run_preset if available, otherwise execute_command) and fix any failures.',
+      arguments: [
+        { name: 'preset', description: 'Optional preset name to run (defaults to the first test preset if configured).', required: false }
+      ]
+    },
+    {
+      name: 'find-bugs',
+      title: 'Audit File or Folder for Bugs',
+      description: 'Perform a targeted code review of a specific file or subdirectory.',
+      arguments: [
+        { name: 'path', description: 'Relative path to the file or directory to audit.', required: true }
+      ]
+    }
+  ];
+
+  function listPrompts() {
+    return PROMPTS.map(p => ({ ...p }));
+  }
+
+  async function getPrompt(name, promptArgs = {}) {
+    const a = (promptArgs && typeof promptArgs === 'object') ? promptArgs : {};
+    const projectRoot = getProjectRoot();
+    const presets = Object.keys(loadPresets());
+    if (name === 'review-diff') {
+      const focus = typeof a.focus === 'string' && a.focus.trim() ? ` Pay special attention to: ${a.focus.trim()}.` : '';
+      return {
+        description: 'Review uncommitted git changes in the active workspace.',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Review the current uncommitted changes in "${projectRoot}". Start by calling git(action: "status") and git(action: "diff") (and git(action: "diff", staged: true) if staged changes exist). Read surrounding context with read_file where needed, then list concrete bugs, security issues, edge cases, and missing tests.${focus}`
+            }
+          }
+        ]
+      };
+    }
+    if (name === 'project-tour') {
+      return {
+        description: 'Summarize workspace architecture, stack, and key entry points.',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Give a concise technical tour of "${projectRoot}". Call project_summary first, then use file_outline and targeted read_file slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.`
+            }
+          }
+        ]
+      };
+    }
+    if (name === 'run-and-fix') {
+      const chosen = (typeof a.preset === 'string' && a.preset.trim())
+        ? a.preset.trim()
+        : (presets.find(p => /test/i.test(p)) || '');
+      const runnerHint = chosen
+        ? `Run the "${chosen}" preset via run_preset(name: "${chosen}").`
+        : (presets.length
+          ? `Available presets: ${presets.join(', ')}. Use run_preset if one runs tests, otherwise use execute_command if Shell is enabled.`
+          : 'Use execute_command to run the test suite (or ask the user to enable Shell / add a test preset if Shell is off).');
+      return {
+        description: 'Run tests and iteratively fix failures.',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `${runnerHint} Inspect any failing tests, read the relevant source files with read_file, apply minimal fixes with edit_file, and re-run until the test suite passes.`
+            }
+          }
+        ]
+      };
+    }
+    if (name === 'find-bugs') {
+      const target = typeof a.path === 'string' ? a.path.trim() : '';
+      if (!target) throw new Error('Missing required prompt argument: path');
+      return {
+        description: `Audit ${target} for bugs and edge cases.`,
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Audit "${target}" in the active workspace for correctness bugs, security issues, race conditions, and unhandled edge cases. Start with file_outline or list_directory on "${target}", read the implementation in slices, and report concrete findings with exact line numbers and proposed fixes.`
+            }
+          }
+        ]
+      };
+    }
+    throw new Error(`Unknown prompt: ${name}`);
+  }
+
+  const RESOURCE_DOC_CANDIDATES = [
+    'README.md', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod',
+    'Makefile', 'CMakeLists.txt', 'pom.xml', 'build.gradle', 'build.gradle.kts',
+    'tsconfig.json', 'CHANGELOG.md'
+  ];
+
+  function mimeTypeForPath(rel) {
+    const ext = path.extname(String(rel || '')).toLowerCase();
+    if (ext === '.md' || ext === '.mdx') return 'text/markdown';
+    if (ext === '.json') return 'application/json';
+    if (ext === '.html' || ext === '.htm') return 'text/html';
+    if (ext === '.css') return 'text/css';
+    if (ext === '.xml' || ext === '.csproj' || ext === '.fsproj') return 'application/xml';
+    if (ext === '.yml' || ext === '.yaml') return 'application/yaml';
+    return 'text/plain';
+  }
+
+  async function listResources() {
+    const projectRoot = getProjectRoot();
+    const protectSecrets = isProtectSecrets();
+    const items = [
+      {
+        uri: 'easymcp://workspace/summary',
+        name: 'Workspace Summary',
+        description: 'Live overview of the active project: path, file counts, manifests, 2-level tree, and git status.',
+        mimeType: 'text/plain'
+      }
+    ];
+    for (const rel of RESOURCE_DOC_CANDIDATES) {
+      const abs = path.join(projectRoot, rel);
+      if (protectSecrets && (isSensitiveRelPath(rel) || pathGuard.isSensitivePath(abs))) continue;
+      if (await isRegularFileAsync(abs)) {
+        items.push({
+          uri: `easymcp://workspace/file/${encodeURIComponent(rel).replace(/%2F/g, '/')}`,
+          name: rel,
+          description: `Project file ${rel}`,
+          mimeType: mimeTypeForPath(rel)
+        });
+      }
+    }
+    try {
+      const entries = await fs.promises.readdir(projectRoot, { withFileTypes: true });
+      for (const e of entries) {
+        if (!e.isFile()) continue;
+        if (!/\.(sln|csproj|fsproj)$/i.test(e.name)) continue;
+        const abs = path.join(projectRoot, e.name);
+        if (protectSecrets && (isSensitiveRelPath(e.name) || pathGuard.isSensitivePath(abs))) continue;
+        items.push({
+          uri: `easymcp://workspace/file/${encodeURIComponent(e.name)}`,
+          name: e.name,
+          description: `.NET project/solution file ${e.name}`,
+          mimeType: mimeTypeForPath(e.name)
+        });
+      }
+    } catch {}
+    return items;
+  }
+
+  function listResourceTemplates() {
+    return [
+      {
+        uriTemplate: 'easymcp://workspace/file/{path}',
+        name: 'Workspace File',
+        description: 'Read any non-sensitive UTF-8 text file inside the active project folder (capped at 60 KB).',
+        mimeType: 'text/plain'
+      }
+    ];
+  }
+
+  async function readResource(uri) {
+    const rawUri = String(uri || '').trim();
+    if (rawUri === 'easymcp://workspace/summary') {
+      const summaryTool = TOOLS.find(t => t.name === 'project_summary');
+      const res = await summaryTool.run({}, {});
+      return {
+        contents: [
+          { uri: rawUri, mimeType: 'text/plain', text: res.text }
+        ]
+      };
+    }
+    const prefix = 'easymcp://workspace/file/';
+    if (rawUri.startsWith(prefix)) {
+      let relReq;
+      try { relReq = decodeURIComponent(rawUri.slice(prefix.length)); }
+      catch { throw new Error('Invalid resource URI encoding'); }
+      if (!relReq.trim()) throw new Error('Resource file path is empty');
+      const abs = pathGuard.resolveInProject(relReq);
+      pathGuard.assertNotSensitive(abs);
+      const rel = pathGuard.relOf(abs);
+      let text;
+      try {
+        text = await readTextFileAsync(abs, 512 * 1024);
+      } catch (err) {
+        throw wrapFsErr(err, rel);
+      }
+      if (text.length > 60000) {
+        text = text.slice(0, 60000) + '\n\n[truncated at 60,000 chars — use read_file with start_line/end_line for full access]';
+      }
+      return {
+        contents: [
+          { uri: rawUri, mimeType: mimeTypeForPath(rel), text }
+        ]
+      };
+    }
+    throw new Error(`Resource not found: ${rawUri}`);
+  }
+
+  function getJobLog(id) {
+    const job = jobs.get(String(id || ''));
+    if (!job) return null;
+    return {
+      id: job.id,
+      command: job.command,
+      pid: job.pid ?? null,
+      status: job.status,
+      exitCode: job.exitCode ?? null,
+      startedAt: job.startedAt,
+      log: redactSecrets(stripAnsi(job.log)).slice(-30000)
+    };
+  }
+
   return {
     TOOLS,
     jobs,
+    getJobLog,
     pruneFinishedJobs,
     killJob,
     stopAllJobs,
@@ -2973,6 +3953,11 @@ function createToolRegistry({
     toolSummaryOf,
     toolParamsOf,
     toolList,
+    listPrompts,
+    getPrompt,
+    listResources,
+    listResourceTemplates,
+    readResource,
     callTool,
     callToolDetailed
   };
