@@ -238,8 +238,40 @@ test('live server enforces 4-tier OAuth scopes, SSE scope binding, dashboard gat
   const readList = await rpcCall(baseUrl, readGrant.token.access_token, 'tools/list');
   const readToolNames = new Set(readList.result.tools.map(x => x.name));
   assert.ok(readToolNames.has('read_file'));
+  assert.ok(readToolNames.has('batch'));
   assert.equal(readToolNames.has('write_file'), false);
   assert.equal(readToolNames.has('execute_command'), false);
+
+  // batch with mcp:read succeeds on pure-read sub-calls
+  const readBatchOk = await rpcCall(baseUrl, readGrant.token.access_token, 'tools/call', {
+    name: 'batch',
+    arguments: {
+      calls: [
+        { tool: 'read_file', arguments: { path: 'hello.txt' } },
+        { tool: 'list_directory', arguments: { path: '.' } }
+      ]
+    }
+  });
+  assert.equal(readBatchOk.result.isError, false);
+  assert.match(readBatchOk.result.content[0].text, /batch: 2\/2 succeeded/);
+
+  // batch with mcp:read fails fast with ScopeError (mcp:write) if any sub-call writes
+  const readBatchWriteDeny = await fetch(`${baseUrl}/call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${readGrant.token.access_token}` },
+    body: JSON.stringify({
+      name: 'batch',
+      arguments: {
+        calls: [
+          { tool: 'read_file', arguments: { path: 'hello.txt' } },
+          { tool: 'write_file', arguments: { path: 'batch_nope.txt', content: 'denied' } }
+        ]
+      }
+    })
+  });
+  assert.equal(readBatchWriteDeny.status, 403);
+  assert.match(readBatchWriteDeny.headers.get('www-authenticate') || '', /insufficient_scope.*scope="mcp:write"/);
+  assert.equal(fs.existsSync(path.join(workDir, 'batch_nope.txt')), false);
 
   const readJobStartDeny = await rpcCall(baseUrl, readGrant.token.access_token, 'tools/call', {
     name: 'background_job',
@@ -341,6 +373,24 @@ test('live server enforces 4-tier OAuth scopes, SSE scope binding, dashboard gat
   });
   assert.equal(writeShellCall.status, 403);
   assert.match(writeShellCall.headers.get('www-authenticate') || '', /scope="mcp:shell"/);
+
+  // batch with mcp:write fails fast before executing write step #1 if step #2 requires mcp:shell
+  const writeBatchShellDeny = await fetch(`${baseUrl}/call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${writeGrant.token.access_token}` },
+    body: JSON.stringify({
+      name: 'batch',
+      arguments: {
+        calls: [
+          { tool: 'write_file', arguments: { path: 'batch_write_never.txt', content: 'nope' } },
+          { tool: 'execute_command', arguments: { command: 'echo nope' } }
+        ]
+      }
+    })
+  });
+  assert.equal(writeBatchShellDeny.status, 403);
+  assert.match(writeBatchShellDeny.headers.get('www-authenticate') || '', /scope="mcp:shell"/);
+  assert.equal(fs.existsSync(path.join(workDir, 'batch_write_never.txt')), false);
 
   const writeGitBlocked = await rpcCall(baseUrl, writeGrant.token.access_token, 'tools/call', {
     name: 'write_file',

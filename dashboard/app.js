@@ -10,7 +10,8 @@ const TOOL_ICON_CAT = {
   move_file: 'write', create_directory: 'write', set_project: 'write',
   execute_command: 'shell', background_job: 'shell', run_preset: 'shell',
   git: 'git',
-  fetch_url: 'web'
+  fetch_url: 'web',
+  batch: 'workflow'
 };
 
 const TOOL_ICONS = {
@@ -34,7 +35,8 @@ const TOOL_ICONS = {
   background_job: '<polygon points="6 3 20 12 6 21 6 3"/>',
   run_preset: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
   git: '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
-  fetch_url: '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>'
+  fetch_url: '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+  batch: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>'
 };
 const FALLBACK_TOOL_ICON = '<circle cx="12" cy="12" r="4"/>';
 
@@ -285,6 +287,17 @@ function formatCallTableSummaryHtml(c){
     }
     case 'set_project':
       return verb('Switched project') + rest(': ' + (m.project || a.path || ''));
+    case 'batch': {
+      const toolsList = Array.isArray(m.tools)
+        ? m.tools
+        : (Array.isArray(a.calls) ? a.calls.map(x => x?.tool).filter(Boolean) : []);
+      const n = m.totalCount != null ? m.totalCount : toolsList.length;
+      const preview = toolsList.slice(0, 4).join(', ') + (toolsList.length > 4 ? ', +' + (toolsList.length - 4) + ' more' : '');
+      const adds = Number(m.addedLines || 0);
+      const dels = Number(m.removedLines || 0);
+      const statsHtml = (adds > 0 ? ' ' + addSpan('+' + adds) : '') + (dels > 0 ? ' ' + delSpan('-' + dels) : '');
+      return verb('Batch') + rest(' (' + n + ' call' + (n === 1 ? '' : 's') + (preview ? ': ' + preview : '') + ')') + statsHtml;
+    }
     default:
       return esc(c.summary || tool || 'tool');
   }
@@ -634,6 +647,80 @@ function renderStructuredArgs(tool, parsedArgs, meta){
     if (a.pattern) html += detailRow('Pattern', a.pattern);
     if (a.path && a.path !== '.' && a.path !== './') html += detailRow('Scope', a.path);
     if (m.matchCount != null) html += detailRow('Matches', String(m.matchCount));
+  } else if (tool === 'batch') {
+    const modeLabel = m.mode || a.mode || 'parallel_reads';
+    html += detailRow('Mode', modeLabel + (m.stopOnError != null ? ' · stop_on_error: ' + m.stopOnError : ''));
+    if (m.totalCount != null) {
+      const parts = [m.okCount + '/' + m.totalCount + ' succeeded'];
+      if (m.failedCount) parts.push(m.failedCount + ' failed');
+      if (m.skippedCount) parts.push(m.skippedCount + ' skipped');
+      html += detailRow('Outcome', parts.join(', '));
+    }
+    const stepsForView = Array.isArray(m.steps) && m.steps.length
+      ? m.steps
+      : (Array.isArray(a.calls)
+        ? a.calls.map((c, idx) => ({
+            index: idx + 1,
+            id: c?.id || '',
+            tool: c?.tool || '(unknown)',
+            ok: null,
+            skipped: false,
+            ms: null,
+            summary: '',
+            args: c?.arguments || {},
+            meta: null
+          }))
+        : []);
+    if (stepsForView.length) {
+      const cardsHtml = stepsForView.map((st, idx) => {
+        const stTool = st.tool || '(unknown)';
+        const stepNum = st.index || (idx + 1);
+        const pillHtml = st.skipped
+          ? '<span class="pill info">SKIPPED</span>'
+          : (st.ok === true
+            ? '<span class="pill ok">OK</span>'
+            : (st.ok === false
+              ? '<span class="pill err">ERROR</span>'
+              : '<span class="pill run">PENDING</span>'));
+        const idTag = st.id ? ' <span class="muted mono">(' + esc(st.id) + ')</span>' : '';
+        const msTag = st.ms != null ? '<span class="batch-step-ms">' + esc(st.ms) + ' ms</span>' : '';
+        const sumText = st.summary || '';
+        const stArgs = (st.args && typeof st.args === 'object') ? st.args : {};
+        const stMeta = (st.meta && typeof st.meta === 'object') ? st.meta : {};
+        let bodyHtml = '';
+        if (st.error) {
+          bodyHtml += detailTextareaRow('Error', st.error, { variant: 'err', wrap: true, rows: 3 });
+        }
+        if (stTool === 'write_file') {
+          const p = stMeta.path || stArgs.path || '(file)';
+          bodyHtml += detailRow('Target File', p + (stMeta.lines != null ? ' (' + stMeta.lines + ' lines)' : ''), false, p, p);
+          if (typeof stArgs.content === 'string') {
+            bodyHtml += detailHtmlRow('Diff', renderDiffBlock(p, '', stArgs.content, { insertedTruncated: !!stArgs.contentTruncated }));
+          }
+        } else if (stTool === 'write_files' && Array.isArray(stArgs.files)) {
+          const wBlocks = stArgs.files.map(f => renderDiffBlock(f?.path || '(file)', '', String(f?.content ?? ''), { insertedTruncated: !!f?.contentTruncated }));
+          if (wBlocks.length) bodyHtml += detailHtmlRow('Diff', wBlocks.join(''));
+        } else if (stTool !== 'batch') {
+          bodyHtml += renderStructuredArgs(stTool, stArgs, stMeta);
+        }
+        if (!bodyHtml) {
+          bodyHtml = '<div class="muted mono" style="font-size:11px;">No additional step details.</div>';
+        }
+        const openAttr = (st.ok === false || stTool === 'edit_file' || stTool === 'edit_files' || stTool === 'write_file') ? ' open' : '';
+        return '<details class="batch-step-card"' + openAttr + '>' +
+          '<summary class="batch-step-head">' +
+          '<span class="batch-step-idx">#' + esc(stepNum) + '</span>' +
+          toolIconSvg(stTool, st.ok === false ? 'ico-err' : '') +
+          '<strong>' + esc(stTool) + '</strong>' + idTag +
+          pillHtml +
+          '<span class="batch-step-summary" title="' + esc(sumText) + '">' + esc(sumText) + '</span>' +
+          msTag +
+          '</summary>' +
+          '<div class="batch-step-body">' + bodyHtml + '</div>' +
+          '</details>';
+      }).join('');
+      html += detailHtmlRow('Steps (' + stepsForView.length + ')', '<div class="batch-steps-list">' + cardsHtml + '</div>');
+    }
   } else if (tool === 'move_file') {
     if (a.from || a.to) html += detailRow('Move', (a.from || '?') + ' → ' + (a.to || '?'));
   } else if (a.path && a.path !== '.' && a.path !== './') {
@@ -952,7 +1039,8 @@ const CATEGORY_ICON_CLASS = {
   'File Write': 'write',
   'Git': 'git',
   'Web': 'web',
-  'Shell': 'shell'
+  'Shell': 'shell',
+  'Workflow': 'workflow'
 };
 
 function renderToolList(d){
@@ -960,7 +1048,7 @@ function renderToolList(d){
   const labels = d.toolLabels || {};
   const body = document.getElementById('toolDrawerBody');
   const list = d.allTools || [];
-  const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell'];
+  const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'Workflow'];
   const chipsHtml = '<div class="cat-chips">' + cats.map(cat => {
     const inCat = list.filter(t => t.category === cat);
     if (!inCat.length) return '';
@@ -2489,7 +2577,7 @@ function filterRecentCalls(calls, mode, query){
   const q = String(query || '').trim().toLowerCase();
   return list.filter(c => {
     if (mode === 'errors' && c.ok !== false) return false;
-    if (mode === 'writes' && !WRITE_TOOL_NAMES.has(c.tool)) return false;
+    if (mode === 'writes' && !WRITE_TOOL_NAMES.has(c.tool) && !(c.tool === 'batch' && c.meta && c.meta.hasWrites)) return false;
     if (!q) return true;
     const hay = [c.tool, c.summary, c.error, c.args, c.source].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);

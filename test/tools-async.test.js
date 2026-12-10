@@ -421,6 +421,487 @@ test('shell rate limiting, background_job list metadata/active_only, and PowerSh
   }
 });
 
+test('Phase 1: read_files mutual exclusion, deduplication, and 60 KB cap skipped vs failed accounting', async (t) => {
+  const { dir, registry } = setupWorkspace(t);
+
+  // Reject passing both paths and ranges simultaneously
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'alpha\nbeta\ngamma\n');
+  await assert.rejects(
+    registry.callTool('read_files', {
+      paths: ['a.txt'],
+      ranges: [{ path: 'a.txt', start_line: 1, end_line: 2 }]
+    }),
+    /Provide either paths or ranges, not both/
+  );
+
+  // Multi-range reads on the same file only count file size once in totalBytes
+  const multiContent = Array.from({ length: 100 }, (_, i) => `row_${i + 1}: ${'x'.repeat(40)}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(dir, 'multi.txt'), multiContent);
+  const expectedSize = fs.statSync(path.join(dir, 'multi.txt')).size;
+  const rfMulti = await registry.callToolDetailed('read_files', {
+    ranges: [
+      { path: 'multi.txt', start_line: 1, end_line: 5 },
+      { path: 'multi.txt', start_line: 50, end_line: 55 },
+      { path: 'multi.txt', start_line: 90, end_line: 95 }
+    ]
+  });
+  assert.equal(rfMulti.isError, false);
+  assert.equal(rfMulti.meta.totalBytes, expectedSize);
+  assert.equal(rfMulti.meta.skippedCount, 0);
+  assert.equal(rfMulti.meta.partialErrors, 0);
+  assert.match(rfMulti.text, /1\|row_1:/);
+  assert.match(rfMulti.text, /50\|row_50:/);
+  assert.match(rfMulti.text, /90\|row_90:/);
+
+  // Reaching 60 KB cumulative output cap marks remaining entries as skipped (not failed)
+  const bigChunk = Array.from({ length: 200 }, (_, i) => `L${String(i + 1).padStart(3, '0')}:${'Z'.repeat(80)}`).join('\n') + '\n';
+  for (let i = 1; i <= 6; i++) {
+    fs.writeFileSync(path.join(dir, `big_${i}.txt`), bigChunk);
+  }
+  const rfCap = await registry.callToolDetailed('read_files', {
+    paths: ['big_1.txt', 'big_2.txt', 'big_3.txt', 'big_4.txt', 'big_5.txt', 'big_6.txt']
+  });
+  assert.equal(rfCap.isError, false);
+  assert.equal(rfCap.meta.hadError, false);
+  assert.equal(rfCap.meta.partialErrors, 0);
+  assert.ok(rfCap.meta.skippedCount >= 1, `Expected skippedCount >= 1, got ${rfCap.meta.skippedCount}`);
+  assert.match(rfCap.text, /read_files: \d+ succeeded, \d+ skipped due to 60 KB output cap/);
+  assert.doesNotMatch(rfCap.text, /failed/);
+
+  // Mixed success + failure + 60 KB skip reports all three counts accurately
+  const rfMixed = await registry.callToolDetailed('read_files', {
+    paths: ['big_1.txt', 'missing_file.txt', 'big_2.txt', 'big_3.txt', 'big_4.txt', 'big_5.txt', 'big_6.txt']
+  });
+  assert.equal(rfMixed.isError, false);
+  assert.equal(rfMixed.meta.hadError, true);
+  assert.equal(rfMixed.meta.partialErrors, 1);
+  assert.ok(rfMixed.meta.skippedCount >= 1);
+  assert.match(rfMixed.text, /read_files: \d+ succeeded, 1 failed, \d+ skipped due to 60 KB output cap/);
+});
+
+test('Phase 1: edit_file and edit_files automatic line-offset resolution, telemetry, and edge cases', async (t) => {
+  const { dir, registry } = setupWorkspace(t);
+  const makeLines = (n, eol = '\n') => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join(eol) + eol;
+
+  // 1. Pure line-range batch: edit lines 4-6 (+2 lines) + edit line 18 -> lands at line 20
+  fs.writeFileSync(path.join(dir, 'pure.txt'), makeLines(25));
+  const pureRes = await registry.callToolDetailed('edit_file', {
+    path: 'pure.txt',
+    edits: [
+      { start_line: 4, end_line: 6, new_text: 'r4\nr5\nr6\nr7\nr8', expected_start: 'line 4', expected_end: 'line 6' },
+      { start_line: 18, end_line: 18, new_text: 'UPDATED_18', expected_start: 'line 18' }
+    ]
+  });
+  const pureLines = fs.readFileSync(path.join(dir, 'pure.txt'), 'utf8').split('\n');
+  assert.equal(pureLines[19], 'UPDATED_18'); // 1-based line 20
+  assert.equal(pureLines[17], 'line 16');    // original line 16 untouched
+  assert.equal(pureRes.meta.edits[1].finalStartLine, 20);
+  assert.equal(pureRes.meta.edits[1].lineShift, 2);
+  assert.match(pureRes.text, /net \+2 lines/);
+  assert.match(pureRes.text, /orig line 18 -> final line 20 \[shifted \+2\]/);
+
+  // 2. Mixed old_text + start_line batch: Edit #1 (old_text lines 4-6, +2 lines) + Edit #2 (start_line: 18) -> resolves to line 20
+  fs.writeFileSync(path.join(dir, 'mixed1.txt'), makeLines(25));
+  const m1 = await registry.callToolDetailed('edit_file', {
+    path: 'mixed1.txt',
+    edits: [
+      { old_text: 'line 4\nline 5\nline 6', new_text: 'a\nb\nc\nd\ne' },
+      { start_line: 18, end_line: 18, new_text: 'MIXED_18', expected_start: 'line 18' }
+    ]
+  });
+  const m1Lines = fs.readFileSync(path.join(dir, 'mixed1.txt'), 'utf8').split('\n');
+  assert.equal(m1Lines[19], 'MIXED_18');
+  assert.equal(m1Lines[17], 'line 16');
+  assert.equal(m1.meta.edits[1].lineShift, 2);
+  assert.equal(m1.meta.edits[1].finalStartLine, 20);
+
+  // Verify shifted expected_start mismatch includes diagnostic auto-shift note
+  fs.writeFileSync(path.join(dir, 'mixed_err.txt'), makeLines(25));
+  await assert.rejects(
+    registry.callTool('edit_file', {
+      path: 'mixed_err.txt',
+      edits: [
+        { old_text: 'line 4\nline 5\nline 6', new_text: 'a\nb\nc\nd\ne' },
+        { start_line: 18, end_line: 18, new_text: 'X', expected_start: 'WRONG_ANCHOR' }
+      ]
+    }),
+    /original target line 18 auto-shifted by \+2 to line 20/
+  );
+
+  // 3. Mixed old_text deletion (-3 lines) + insert_after_line below -> shifts upward by -3
+  fs.writeFileSync(path.join(dir, 'mixed_del.txt'), makeLines(20));
+  const mDel = await registry.callToolDetailed('edit_file', {
+    path: 'mixed_del.txt',
+    edits: [
+      { old_text: 'line 4\nline 5\nline 6\n', new_text: '' },
+      { insert_after_line: 15, new_text: 'INSERTED_AFTER_15', expected_start: 'line 15' }
+    ]
+  });
+  const mDelLines = fs.readFileSync(path.join(dir, 'mixed_del.txt'), 'utf8').split('\n');
+  assert.equal(mDelLines[11], 'line 15');          // orig line 15 moved to line 12
+  assert.equal(mDelLines[12], 'INSERTED_AFTER_15'); // inserted at line 13
+  assert.equal(mDelLines[13], 'line 16');
+  assert.equal(mDel.meta.edits[1].lineShift, -3);
+  assert.equal(mDel.meta.edits[1].finalStartLine, 13);
+
+  // Edge case: deleting lines 1..17 and editing original line 18 -> shifts to line 1
+  fs.writeFileSync(path.join(dir, 'del_top.txt'), makeLines(20));
+  const topBlock = Array.from({ length: 17 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+  await registry.callTool('edit_file', {
+    path: 'del_top.txt',
+    edits: [
+      { old_text: topBlock, new_text: '' },
+      { start_line: 18, end_line: 18, new_text: 'NOW_LINE_1', expected_start: 'line 18' }
+    ]
+  });
+  const delTopLines = fs.readFileSync(path.join(dir, 'del_top.txt'), 'utf8').split('\n');
+  assert.equal(delTopLines[0], 'NOW_LINE_1');
+  assert.equal(delTopLines[1], 'line 19');
+
+  // 4. Mixed replace_all: true (matches above and below target) + start_line in the middle -> shifts only by occurrences above
+  const repArr = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
+  repArr[1] = 'MARKER';  // line 2
+  repArr[9] = 'MARKER';  // line 10
+  repArr[24] = 'MARKER'; // line 25
+  fs.writeFileSync(path.join(dir, 'rep_all.txt'), repArr.join('\n') + '\n');
+  const repRes = await registry.callToolDetailed('edit_file', {
+    path: 'rep_all.txt',
+    edits: [
+      { old_text: 'MARKER', new_text: 'M_A\nM_B', replace_all: true },
+      { start_line: 18, end_line: 18, new_text: 'MIDDLE_18', expected_start: 'line 18' }
+    ]
+  });
+  const repLines = fs.readFileSync(path.join(dir, 'rep_all.txt'), 'utf8').split('\n');
+  assert.equal(repRes.meta.edits[1].lineShift, 2);
+  assert.equal(repRes.meta.edits[1].finalStartLine, 20);
+  assert.equal(repLines[19], 'MIDDLE_18'); // shifted by +2 (lines 2 & 10), NOT +3
+  assert.equal(repLines[26], 'M_A');       // line 25 shifted by +2 to line 27
+  assert.equal(repLines[27], 'M_B');
+
+  // 5. Out-of-order mixed edits: bottom old_text (+5), top start_line (-2), lower start_line (+3 net)
+  fs.writeFileSync(path.join(dir, 'ooo.txt'), makeLines(35));
+  const oooRes = await registry.callToolDetailed('edit_file', {
+    path: 'ooo.txt',
+    edits: [
+      { old_text: 'line 20\nline 21\nline 22', new_text: 'p1\np2\np3\np4\np5\np6\np7\np8' }, // +5
+      { start_line: 4, end_line: 6, new_text: 'TOP_COLLAPSED', expected_start: 'line 4', expected_end: 'line 6' }, // -2
+      { start_line: 30, end_line: 30, new_text: 'BOTTOM_30', expected_start: 'line 30' }
+    ]
+  });
+  const oooLines = fs.readFileSync(path.join(dir, 'ooo.txt'), 'utf8').split('\n');
+  assert.equal(oooLines[3], 'TOP_COLLAPSED');  // line 4
+  assert.equal(oooLines[17], 'p1');            // orig line 20 shifted by -2 -> line 18
+  assert.equal(oooLines[24], 'p8');            // final end line 25
+  assert.equal(oooLines[32], 'BOTTOM_30');     // orig line 30 shifted by +3 -> line 33
+  assert.equal(oooRes.meta.edits[0].finalStartLine, 18);
+  assert.equal(oooRes.meta.edits[0].finalEndLine, 25);
+  assert.equal(oooRes.meta.edits[1].lineShift, 0);
+  assert.equal(oooRes.meta.edits[2].lineShift, 3);
+  assert.equal(oooRes.meta.edits[2].finalStartLine, 33);
+
+  // 6. Overlapping old_text + start_line rejected without writing to disk
+  const origOverlap = makeLines(15);
+  fs.writeFileSync(path.join(dir, 'overlap.txt'), origOverlap);
+  await assert.rejects(
+    registry.callTool('edit_file', {
+      path: 'overlap.txt',
+      edits: [
+        { old_text: 'line 5\nline 6\nline 7', new_text: 'replaced' },
+        { start_line: 6, end_line: 8, new_text: 'conflict' }
+      ]
+    }),
+    /Overlapping edits detected/
+  );
+  assert.equal(fs.readFileSync(path.join(dir, 'overlap.txt'), 'utf8'), origOverlap);
+
+  // 7. line_coords: 'sequential' disables auto-shifting when requested
+  fs.writeFileSync(path.join(dir, 'seq.txt'), makeLines(10));
+  await registry.callTool('edit_file', {
+    path: 'seq.txt',
+    line_coords: 'sequential',
+    edits: [
+      { old_text: 'line 2', new_text: 'line 2a\nline 2b\nline 2c' }, // +2 lines -> orig line 5 is now line 7
+      { start_line: 7, end_line: 7, new_text: 'SEQ_HIT_ORIG_5', expected_start: 'line 5' }
+    ]
+  });
+  const seqLines = fs.readFileSync(path.join(dir, 'seq.txt'), 'utf8').split('\n');
+  assert.equal(seqLines[6], 'SEQ_HIT_ORIG_5');
+
+  // Invalid line_coords enum value rejected by schema validation
+  await assert.rejects(
+    registry.callTool('edit_file', { path: 'seq.txt', line_coords: 'invalid_mode', old_text: 'line 1', new_text: 'x' }),
+    /Invalid line_coords: expected one of original, sequential/
+  );
+
+  // 8. start_line: 1, end_line: 0 validates expected_start against line 1 + empty file safety
+  fs.writeFileSync(path.join(dir, 'top_anchor.txt'), 'HEADER\nbody\n');
+  await assert.rejects(
+    registry.callTool('edit_file', {
+      path: 'top_anchor.txt',
+      start_line: 1,
+      end_line: 0,
+      expected_start: 'NOT_HEADER',
+      new_text: 'PREPENDED'
+    }),
+    /expected_start mismatch at top/
+  );
+  await registry.callTool('edit_file', {
+    path: 'top_anchor.txt',
+    start_line: 1,
+    end_line: 0,
+    expected_start: 'HEADER',
+    new_text: 'PREPENDED'
+  });
+  assert.equal(fs.readFileSync(path.join(dir, 'top_anchor.txt'), 'utf8'), 'PREPENDED\nHEADER\nbody\n');
+
+  fs.writeFileSync(path.join(dir, 'empty.txt'), '');
+  await assert.rejects(
+    registry.callTool('edit_file', {
+      path: 'empty.txt',
+      insert_after_line: 0,
+      expected_start: 'SOMETHING',
+      new_text: 'first'
+    }),
+    /expected_start mismatch at top/
+  );
+  await registry.callTool('edit_file', {
+    path: 'empty.txt',
+    insert_after_line: 0,
+    new_text: 'first'
+  });
+  assert.equal(fs.readFileSync(path.join(dir, 'empty.txt'), 'utf8'), 'first\n');
+
+  // 9. edit_files interleaved mixed edits across files + CRLF preservation + shift telemetry
+  fs.writeFileSync(path.join(dir, 'ef_a.txt'), makeLines(20, '\r\n'));
+  fs.writeFileSync(path.join(dir, 'ef_b.txt'), makeLines(10, '\n'));
+  const efMixed = await registry.callToolDetailed('edit_files', {
+    edits: [
+      { path: 'ef_a.txt', old_text: 'line 3\nline 4', new_text: 'x1\nx2\nx3\nx4' }, // +2 on CRLF file
+      { path: 'ef_b.txt', old_text: 'line 2', new_text: 'B_TWO' },
+      { path: 'ef_a.txt', start_line: 15, end_line: 15, new_text: 'EF_A_15', expected_start: 'line 15' }
+    ]
+  });
+  const efALines = fs.readFileSync(path.join(dir, 'ef_a.txt'), 'utf8');
+  assert.ok(efALines.includes('\r\n'), 'CRLF must be preserved');
+  assert.equal(efALines.split('\r\n')[16], 'EF_A_15'); // orig line 15 -> line 17
+  assert.match(efMixed.text, /orig line 15 -> final line 17 \[shifted \+2\]/);
+});
+
+test('Phase 2: batch meta-tool wave execution, pre-validation, snapshot merging, and shell sequencing', async (t) => {
+  const completedCalls = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-batch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let seq = 0;
+  const pathGuard = createPathGuard({
+    getProjectRoot: () => dir,
+    isSkipJail: () => false,
+    isDisableShell: () => false,
+    isProtectSecrets: () => true
+  });
+  const snapshots = createSnapshotStore({
+    pathGuard,
+    getProjectRoot: () => dir,
+    pushServerLog: () => {}
+  });
+  const registry = createToolRegistry({
+    pathGuard,
+    snapshots,
+    getProjectRoot: () => dir,
+    setProjectAsync: async () => dir,
+    isReadOnly: () => false,
+    isDisableShell: () => false,
+    isSkipJail: () => false,
+    isProtectSecrets: () => true,
+    getDisabledTools: () => new Set(),
+    loadPresets: () => ({}),
+    nextCallId: () => ++seq,
+    onCallStarted: () => {},
+    onCallCompleted: (tool, ok, ms, extra) => completedCalls.push({ tool, ok, id: extra.id, meta: extra.meta })
+  });
+
+  // batch must NOT be marked readOnlyHint in toolList annotations
+  const batchMetaEntry = registry.toolList().find(x => x.name === 'batch');
+  assert.ok(batchMetaEntry);
+  assert.equal(batchMetaEntry.annotations.readOnlyHint, false);
+  assert.equal(batchMetaEntry.annotations.destructiveHint, true);
+
+  fs.writeFileSync(path.join(dir, 'alpha.txt'), 'hello alpha\nversion=1\n');
+  fs.writeFileSync(path.join(dir, 'beta.txt'), 'hello beta\n');
+
+  // 1. Mixed batch: wave 1 (parallel reads: read_file + search_files), wave 2 (edit_file barrier), wave 3 (read_file verifying updated content)
+  const mixedRes = await registry.callToolDetailed('batch', {
+    calls: [
+      { id: 'r1', tool: 'read_file', arguments: { path: 'alpha.txt' } },
+      { id: 's1', tool: 'search_files', arguments: { query: 'version=1' } },
+      { id: 'e1', tool: 'edit_file', arguments: { path: 'alpha.txt', old_text: 'version=1', new_text: 'version=2\nextra=true' } },
+      { id: 'r2', tool: 'read_file', arguments: { path: 'alpha.txt' } }
+    ]
+  });
+  assert.equal(mixedRes.isError, false);
+  assert.match(mixedRes.text, /^batch: 4\/4 succeeded \(0 failed, 0 skipped\)/);
+  assert.match(mixedRes.text, /=== \[1\/4\] read_file \(r1\) · ok/);
+  assert.match(mixedRes.text, /=== \[4\/4\] read_file \(r2\) · ok[\s\S]*version=2[\s\S]*extra=true/);
+  assert.equal(mixedRes.meta.hasWrites, true);
+  assert.equal(mixedRes.meta.addedLines, 2);
+  assert.equal(mixedRes.meta.removedLines, 1);
+  assert.equal(mixedRes.meta.steps.length, 4);
+  // Only 1 top-level completed call row (sub-calls must not pollute recentCalls)
+  assert.equal(completedCalls.length, 1);
+  assert.equal(completedCalls[0].tool, 'batch');
+
+  // 2. Nested batch rejected up front with zero side effects
+  await assert.rejects(
+    registry.callToolDetailed('batch', {
+      calls: [
+        { tool: 'write_file', arguments: { path: 'nested_should_not_exist.txt', content: 'nope' } },
+        { tool: 'batch', arguments: { calls: [{ tool: 'read_file', arguments: { path: 'alpha.txt' } }] } }
+      ]
+    }),
+    /Nested batch calls are not allowed/
+  );
+  assert.equal(fs.existsSync(path.join(dir, 'nested_should_not_exist.txt')), false);
+
+  // 3. Pre-validation rejects invalid sub-call #2 before executing mutating sub-call #1
+  await assert.rejects(
+    registry.callToolDetailed('batch', {
+      calls: [
+        { tool: 'write_file', arguments: { path: 'preval_should_not_exist.txt', content: 'nope' } },
+        { tool: 'read_file', arguments: {} } // missing required path
+      ]
+    }),
+    /Missing required argument: path/
+  );
+  assert.equal(fs.existsSync(path.join(dir, 'preval_should_not_exist.txt')), false);
+
+  // 4a. Unified Undo snapshot: two edits to the same file revert cleanly to pre-batch state
+  fs.writeFileSync(path.join(dir, 'same.txt'), 'A\nB\nC\n');
+  const beforeSameId = seq;
+  const twoEditsRes = await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'edit_file', arguments: { path: 'same.txt', old_text: 'A', new_text: 'A1' } },
+      { tool: 'edit_file', arguments: { path: 'same.txt', old_text: 'C', new_text: 'C1' } }
+    ]
+  });
+  const twoEditsId = beforeSameId + 1;
+  assert.equal(twoEditsRes.isError, false);
+  assert.equal(fs.readFileSync(path.join(dir, 'same.txt'), 'utf8'), 'A1\nB\nC1\n');
+  assert.equal(snapshots.getSnapshotMeta(twoEditsId).canRevert, true);
+  await snapshots.revertCallSnapshotAsync(twoEditsId, false);
+  assert.equal(fs.readFileSync(path.join(dir, 'same.txt'), 'utf8'), 'A\nB\nC\n');
+
+  // 4b. Unified Undo snapshot: edits across two files (edit existing + create new) revert cleanly
+  fs.writeFileSync(path.join(dir, 'f1.txt'), 'orig1\n');
+  const multiFileId = seq + 1;
+  await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'edit_file', arguments: { path: 'f1.txt', old_text: 'orig1', new_text: 'mod1' } },
+      { tool: 'write_file', arguments: { path: 'f2_created.txt', content: 'brand new\n' } }
+    ]
+  });
+  assert.equal(fs.readFileSync(path.join(dir, 'f1.txt'), 'utf8'), 'mod1\n');
+  assert.equal(fs.existsSync(path.join(dir, 'f2_created.txt')), true);
+  await snapshots.revertCallSnapshotAsync(multiFileId, false);
+  assert.equal(fs.readFileSync(path.join(dir, 'f1.txt'), 'utf8'), 'orig1\n');
+  assert.equal(fs.existsSync(path.join(dir, 'f2_created.txt')), false);
+
+  // 4c. Unified Undo snapshot: edit_file followed by move_file on same file (supersededInBatch avoids false conflict)
+  fs.writeFileSync(path.join(dir, 'move_src.txt'), 'initial move content\n');
+  const editMoveId = seq + 1;
+  const editMoveRes = await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'edit_file', arguments: { path: 'move_src.txt', old_text: 'initial', new_text: 'edited' } },
+      { tool: 'move_file', arguments: { from: 'move_src.txt', to: 'move_dst.txt' } }
+    ]
+  });
+  assert.equal(editMoveRes.isError, false);
+  assert.equal(fs.existsSync(path.join(dir, 'move_src.txt')), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'move_dst.txt'), 'utf8'), 'edited move content\n');
+  await snapshots.revertCallSnapshotAsync(editMoveId, false);
+  assert.equal(fs.existsSync(path.join(dir, 'move_dst.txt')), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'move_src.txt'), 'utf8'), 'initial move content\n');
+
+  // 4d. Unified Undo snapshot: move_file followed by edit_file on destination (supersededDstInBatch avoids false conflict,
+  // while external tampering after batch STILL triggers 409 conflict!)
+  fs.writeFileSync(path.join(dir, 'm2_src.txt'), 'before move\n');
+  const moveEditId = seq + 1;
+  await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'move_file', arguments: { from: 'm2_src.txt', to: 'm2_dst.txt' } },
+      { tool: 'edit_file', arguments: { path: 'm2_dst.txt', old_text: 'before', new_text: 'after' } }
+    ]
+  });
+  assert.equal(fs.readFileSync(path.join(dir, 'm2_dst.txt'), 'utf8'), 'after move\n');
+  // Tamper externally -> must conflict
+  fs.writeFileSync(path.join(dir, 'm2_dst.txt'), 'external tamper\n');
+  await assert.rejects(
+    snapshots.revertCallSnapshotAsync(moveEditId, false),
+    (err) => err && err.statusCode === 409 && err.conflict === true
+  );
+  // Restore post-batch content -> non-force revert now succeeds and restores m2_src.txt
+  fs.writeFileSync(path.join(dir, 'm2_dst.txt'), 'after move\n');
+  await snapshots.revertCallSnapshotAsync(moveEditId, false);
+  assert.equal(fs.existsSync(path.join(dir, 'm2_dst.txt')), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'm2_src.txt'), 'utf8'), 'before move\n');
+
+  // 5. Mid-batch failure with stop_on_error: true still snapshots earlier completed writes & skips remaining steps
+  fs.writeFileSync(path.join(dir, 'partial_w.txt'), 'orig partial\n');
+  const midFailId = seq + 1;
+  const midFailRes = await registry.callToolDetailed('batch', {
+    stop_on_error: true,
+    calls: [
+      { tool: 'edit_file', arguments: { path: 'partial_w.txt', old_text: 'orig', new_text: 'changed' } },
+      { tool: 'read_file', arguments: { path: 'does_not_exist_999.txt' } },
+      { tool: 'write_file', arguments: { path: 'never_reached.txt', content: 'x' } }
+    ]
+  });
+  assert.equal(midFailRes.isError, true);
+  assert.match(midFailRes.text, /^batch: 1\/3 succeeded \(1 failed, 1 skipped\)/);
+  assert.match(midFailRes.text, /=== \[3\/3\] write_file · SKIPPED/);
+  assert.equal(fs.existsSync(path.join(dir, 'never_reached.txt')), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'partial_w.txt'), 'utf8'), 'changed partial\n');
+  assert.equal(snapshots.getSnapshotMeta(midFailId).canRevert, true);
+  await snapshots.revertCallSnapshotAsync(midFailId, false);
+  assert.equal(fs.readFileSync(path.join(dir, 'partial_w.txt'), 'utf8'), 'orig partial\n');
+
+  // 6. Partial read-only failure defaults stop_on_error to false and sets isError: false
+  const partialReadRes = await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'read_file', arguments: { path: 'missing_ro.txt' } },
+      { tool: 'read_file', arguments: { path: 'beta.txt' } }
+    ]
+  });
+  assert.equal(partialReadRes.isError, false);
+  assert.match(partialReadRes.text, /^batch: 1\/2 succeeded \(1 failed, 0 skipped\)/);
+  assert.match(partialReadRes.text, /hello beta/);
+
+  // 7. Fair output budgeting truncates huge step while preserving subsequent step
+  const bigFileContent = Array.from({ length: 400 }, (_, i) => `row_${i}_${'x'.repeat(30)}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(dir, 'huge.txt'), bigFileContent);
+  const budgetRes = await registry.callToolDetailed('batch', {
+    max_output_chars: 8000,
+    calls: [
+      { tool: 'read_file', arguments: { path: 'huge.txt' } },
+      { tool: 'read_file', arguments: { path: 'beta.txt' } }
+    ]
+  });
+  assert.equal(budgetRes.isError, false);
+  assert.match(budgetRes.text, /\[\.\.\. truncated for batch budget\]/);
+  assert.match(budgetRes.text, /hello beta/);
+
+  // 8. Sequential shell commands in batch do not falsely trigger 500ms concurrent shell rate limit
+  const shellBatchRes = await registry.callToolDetailed('batch', {
+    mode: 'sequential',
+    calls: [
+      { tool: 'execute_command', arguments: { command: 'echo BATCH_CMD_1' } },
+      { tool: 'execute_command', arguments: { command: 'echo BATCH_CMD_2' } }
+    ]
+  });
+  assert.equal(shellBatchRes.isError, false);
+  assert.match(shellBatchRes.text, /BATCH_CMD_1/);
+  assert.match(shellBatchRes.text, /BATCH_CMD_2/);
+});
+
 test('all JS files pass syntax check and tools/snapshots avoid fs.*Sync', () => {
   const root = path.resolve(__dirname, '..');
   const jsFiles = [

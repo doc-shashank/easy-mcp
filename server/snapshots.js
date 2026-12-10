@@ -113,6 +113,7 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
     if (!force) {
       const conflicts = [];
       for (const e of snap.entries) {
+        if (e.supersededInBatch) continue;
         if (e.kind === 'file') {
           const existsNow = await pathExists(e.abs);
           if (e.postHash === null) {
@@ -130,11 +131,14 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
             }
           }
         } else if (e.kind === 'move') {
-          const dstExists = await pathExists(e.dstAbs);
-          const srcExists = await pathExists(e.srcAbs);
-          if (!dstExists || srcExists) {
+          const checkSrc = !e.supersededSrcInBatch;
+          const checkDst = !e.supersededDstInBatch;
+          if (!checkSrc && !checkDst) continue;
+          const dstExists = checkDst ? await pathExists(e.dstAbs) : true;
+          const srcExists = checkSrc ? await pathExists(e.srcAbs) : false;
+          if ((checkDst && !dstExists) || (checkSrc && srcExists)) {
             conflicts.push(`${e.srcRel} → ${e.dstRel}`);
-          } else if (e.postHash) {
+          } else if (checkDst && e.postHash) {
             try {
               const curHash = sha256Buf(await fs.promises.readFile(e.dstAbs));
               if (curHash !== e.postHash) conflicts.push(e.dstRel);
