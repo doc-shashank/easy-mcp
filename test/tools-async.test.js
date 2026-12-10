@@ -9,7 +9,7 @@ const { execFileSync } = require('child_process');
 
 const { createPathGuard } = require('../server/security');
 const { createSnapshotStore } = require('../server/snapshots');
-const { createToolRegistry, sliceCommandOutput, findClosestRegion } = require('../server/tools');
+const { DEFAULT_DETACH_AFTER_MS, createToolRegistry, sliceCommandOutput, findClosestRegion } = require('../server/tools');
 
 function setupWorkspace(t, { disableShell = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-async-'));
@@ -181,6 +181,15 @@ test('async file tools, directory traversal, search secret skipping, and snapsho
   }
   for (const entry of registry.toolList()) {
     assert.ok(typeof entry.title === 'string' && entry.title.trim().length > 0, `Missing title in toolList() for ${entry.name}`);
+  }
+
+  // Auto-detach default is 10s (10000ms) across constant and tool schemas
+  assert.equal(DEFAULT_DETACH_AFTER_MS, 10000);
+  for (const toolName of ['execute_command', 'run_preset']) {
+    const tool = registry.TOOLS.find(t => t.name === toolName);
+    assert.ok(tool, `Missing tool ${toolName}`);
+    assert.match(tool.description, /default 10s/);
+    assert.match(tool.inputSchema.properties.detach_after_ms.description, /default 10000/);
   }
 });
 

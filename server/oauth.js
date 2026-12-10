@@ -160,10 +160,17 @@ function createOAuthManager({
   const tokenRequestLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 30, maxGlobal: 60 });
   const tokenFailLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 15, maxGlobal: 30 });
 
+  const EXPIRED_ACCESS_GRACE_MS = 10 * 60 * 1000;
+
   function pruneOAuthTokens() {
     const now = Date.now();
     for (const [hash, rec] of oauthTokens) {
-      if (rec && rec.exp && rec.exp <= now) oauthTokens.delete(hash);
+      if (!rec || !rec.exp) continue;
+      if (rec.type === 'access') {
+        if (rec.exp + EXPIRED_ACCESS_GRACE_MS <= now) oauthTokens.delete(hash);
+      } else if (rec.exp <= now) {
+        oauthTokens.delete(hash);
+      }
     }
   }
   pruneOAuthTokens();
@@ -183,6 +190,16 @@ function createOAuthManager({
     tokenFailLimiter.prune();
   }
 
+  function serializeActiveTokens() {
+    const now = Date.now();
+    const out = {};
+    for (const [hash, rec] of oauthTokens.entries()) {
+      if (!rec || (rec.exp && rec.exp <= now)) continue;
+      out[hash] = rec;
+    }
+    return JSON.stringify(out);
+  }
+
   let oauthSaveQueued = false;
   let oauthSaveInFlight = false;
   async function flushOAuthWrites() {
@@ -193,7 +210,7 @@ function createOAuthManager({
         oauthSaveQueued = false;
         pruneOAuthTokens();
         const clientsSnap = JSON.stringify(Object.fromEntries(oauthClients));
-        const tokensSnap = JSON.stringify(Object.fromEntries(oauthTokens));
+        const tokensSnap = serializeActiveTokens();
         await fs.promises.mkdir(easyMcpHome, { recursive: true, mode: 0o700 });
         for (const [file, data] of [[oauthClientsFile, clientsSnap], [oauthTokensFile, tokensSnap]]) {
           const tmp = file + '.tmp';
@@ -216,9 +233,12 @@ function createOAuthManager({
     pruneOAuthTokens();
     try {
       fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-      for (const [file, map] of [[oauthClientsFile, oauthClients], [oauthTokensFile, oauthTokens]]) {
+      for (const [file, data] of [
+        [oauthClientsFile, JSON.stringify(Object.fromEntries(oauthClients))],
+        [oauthTokensFile, serializeActiveTokens()]
+      ]) {
         const tmp = file + '.tmp';
-        fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(map)), { mode: 0o600 });
+        fs.writeFileSync(tmp, data, { mode: 0o600 });
         fs.renameSync(tmp, file);
         if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
       }
@@ -343,6 +363,12 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
   function sendRateLimited(res, retryAfterSec, msg) {
     res.setHeader('Retry-After', String(retryAfterSec || 60));
     return sendJson(res, 429, { error: 'rate_limited', error_description: msg });
+  }
+
+  function isExpiredOAuthToken(token) {
+    if (!token) return false;
+    const rec = oauthTokens.get(sha256hex(token));
+    return !!(rec && rec.type === 'access' && rec.exp && rec.exp <= Date.now());
   }
 
   function verifyOAuthBearer(token) {
@@ -939,6 +965,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     saveOAuth,
     saveOAuthSync,
     verifyOAuthBearer,
+    isExpiredOAuthToken,
     revokeAllOAuthState,
     revokeOAuthClient,
     decidePendingRequest,

@@ -299,6 +299,15 @@ function formatCallTime(iso){
   return datePart + ' · ' + timePart + ' (' + timeAgo(iso) + ')';
 }
 
+function formatCallTimeHtml(iso){
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (!isFinite(d.getTime())) return esc(String(iso));
+  const datePart = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const timePart = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  return esc(datePart + ' · ' + timePart) + ' (<span data-time-ago="' + esc(iso) + '">' + esc(timeAgo(iso)) + '</span>)';
+}
+
 function shouldShowRawJsonArgs(tool, parsedArgs, rawArgsStr){
   if (parsedArgs === null) {
     const trimmed = String(rawArgsStr || '').trim();
@@ -678,8 +687,8 @@ function renderToolResult(d){
       : '—';
     let out = detailRow('Type', info.type || '—');
     out += detailRow('Size', sizeLabel);
-    if (info.modified) out += detailRow('Modified', formatCallTime(info.modified), false, info.modified);
-    if (info.created) out += detailRow('Created', formatCallTime(info.created), false, info.created);
+    if (info.modified) out += detailHtmlRow('Modified', '<span class="mono" title="' + esc(info.modified) + '">' + formatCallTimeHtml(info.modified) + '</span>');
+    if (info.created) out += detailHtmlRow('Created', '<span class="mono" title="' + esc(info.created) + '">' + formatCallTimeHtml(info.created) + '</span>');
     return out;
   }
   if (resultStr) {
@@ -781,7 +790,7 @@ async function openLiveCall(id){
     let lastOutput = d.output || '';
     body.innerHTML =
       (d.summary ? detailRow('Summary', d.summary) : '') +
-      detailRow('Time', formatCallTime(d.ts), false, d.ts) +
+      detailHtmlRow('Time', '<span class="mono" title="' + esc(d.ts || '') + '">' + formatCallTimeHtml(d.ts) + '</span>') +
       structured +
       '<div class="detail-row">' +
       '<div class="detail-head-row"><div class="k">Live Output</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
@@ -876,7 +885,7 @@ async function openCallDetail(id){
 
     let undoHtml = '';
     if (d.reverted) {
-      undoHtml = detailHtmlRow('Undo / Snapshot', '<span class="pill info">Reverted</span> <span class="mono muted">' + esc(d.revertedAt ? formatCallTime(d.revertedAt) : '') + '</span>');
+      undoHtml = detailHtmlRow('Undo / Snapshot', '<span class="pill info">Reverted</span> <span class="mono muted">' + (d.revertedAt ? formatCallTimeHtml(d.revertedAt) : '') + '</span>');
     } else if (d.canRevert) {
       undoHtml = detailHtmlRow('Undo / Snapshot', '<button type="button" class="btn btn-danger-ghost" style="padding:6px 12px;font-size:11.5px;" onclick="revertCall(' + d.id + ', this)">Revert this change</button>');
     } else if (d.revertNote) {
@@ -892,7 +901,7 @@ async function openCallDetail(id){
     body.innerHTML =
       undoHtml +
       (d.summary ? detailRow('Summary', d.summary) : '') +
-      detailRow('Time', formatCallTime(d.ts), false, d.ts) +
+      detailHtmlRow('Time', '<span class="mono" title="' + esc(d.ts || '') + '">' + formatCallTimeHtml(d.ts) + '</span>') +
       (d.ua ? detailRow('Client (User-Agent)', d.ua, false) : '') +
       structured +
       resultHtml +
@@ -1332,13 +1341,17 @@ function renderOAuthDrawer(d, focusClientId){
     const hostsHtml = hosts.length
       ? '<div class="oauth-client-hosts">' + hosts.map(h => '<span class="oauth-host-chip">' + esc(h) + '</span>').join('') + '</div>'
       : '';
-    const stats = ['Approved ' + timeAgo(c.authorizedAt)];
-    if (c.lastUsedAt) stats.push('Used ' + timeAgo(c.lastUsedAt));
+    const statsHtml = [
+      '<span>Approved <span data-time-ago="' + esc(c.authorizedAt) + '">' + esc(timeAgo(c.authorizedAt)) + '</span></span>'
+    ];
+    if (c.lastUsedAt) {
+      statsHtml.push('<span>Used <span data-time-ago="' + esc(c.lastUsedAt) + '">' + esc(timeAgo(c.lastUsedAt)) + '</span></span>');
+    }
     if (c.accessTokenExpiresAt) {
       const remMs = new Date(c.accessTokenExpiresAt).getTime() - Date.now();
-      if (remMs > 0) stats.push('Access expires in ' + Math.max(1, Math.round(remMs / 3600000)) + 'h');
+      if (remMs > 0) statsHtml.push('<span>' + esc('Access expires in ' + Math.max(1, Math.round(remMs / 3600000)) + 'h') + '</span>');
     } else if (c.hasRefreshToken) {
-      stats.push('Refresh active');
+      statsHtml.push('<span>Refresh active</span>');
     }
     const isFocused = focusClientId && c.id === focusClientId;
     return '<div class="oauth-client-item' + (isFocused ? ' focused' : '') + '" data-oauth-drawer-id="' + esc(c.id) + '">' +
@@ -1348,7 +1361,7 @@ function renderOAuthDrawer(d, focusClientId){
       '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;flex-shrink:0;" data-revoke-client="' + esc(c.id) + '">Revoke</button>' +
       '</div>' +
       hostsHtml +
-      '<div class="oauth-client-stats">' + stats.map(s => '<span>' + esc(s) + '</span>').join('<span>·</span>') + '</div>' +
+      '<div class="oauth-client-stats">' + statsHtml.join('<span>·</span>') + '</div>' +
       '</div>';
   }).join('');
   body.innerHTML = summaryHtml + '<div class="oauth-drawer-list">' + itemsHtml + '</div>';
@@ -1893,6 +1906,13 @@ function renderSecurity(d){
   if (togInc) togInc.checked = !!d.includeTokenInLink;
   const togCf = document.getElementById('togSecCfRotate');
   if (togCf) togCf.checked = !!d.cloudflareRotateToken;
+  const cfAuto = document.getElementById('cfProtoAuto');
+  const cfHttp2 = document.getElementById('cfProtoHttp2');
+  if (cfAuto && cfHttp2) {
+    const proto = d.cloudflareProtocol === 'http2' ? 'http2' : 'auto';
+    cfAuto.classList.toggle('active', proto === 'auto');
+    cfHttp2.classList.toggle('active', proto === 'http2');
+  }
 
   const keys = d.savedKeys || [];
   const kKey = JSON.stringify(keys.map(k => [k.id, k.name, k.isPersistentActive, k.isRuntimeActive, k.createdAt]));
@@ -1908,7 +1928,7 @@ function renderSecurity(d){
         return '<div class="key-item' + (k.isRuntimeActive ? ' active' : '') + '">' +
           '<div class="key-meta">' +
           '<div class="key-name">' + esc(dispName) + ' ' + badges + '</div>' +
-          '<div class="key-preview">Added ' + timeAgo(k.createdAt) + '</div>' +
+          '<div class="key-preview">Added <span data-time-ago="' + esc(k.createdAt) + '">' + esc(timeAgo(k.createdAt)) + '</span></div>' +
           '</div>' +
           '<div class="key-actions">' +
           (!k.isRuntimeActive ? '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;" data-key-select="' + esc(k.id) + '">Use</button>' : '') +
@@ -1920,13 +1940,27 @@ function renderSecurity(d){
   }
 }
 
+function formatOAuthCountdown(expiresAtIso, extraQueued){
+  const expMs = new Date(expiresAtIso).getTime();
+  if (!isFinite(expMs)) return '';
+  const remSec = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
+  const extra = Number(extraQueued) || 0;
+  return 'Expires in ' + Math.floor(remSec / 60) + 'm ' + (remSec % 60) + 's' + (extra > 0 ? ' · +' + extra + ' more queued' : '');
+}
+
 let prevPendingOAuthKey = '';
 function renderPendingOAuth(d){
   const list = (d && d.pendingOAuthRequests) || [];
   const ov = document.getElementById('oauthApprovalOverlay');
   if (!ov) return;
+  const timerEl = document.getElementById('oauthPopTimer');
   if (!list.length) {
     if (ov.style.display !== 'none') ov.style.display = 'none';
+    if (timerEl) {
+      timerEl.removeAttribute('data-expires-at');
+      timerEl.removeAttribute('data-extra-queued');
+      timerEl.textContent = '';
+    }
     prevPendingOAuthKey = '';
     if (document.title !== 'Easy MCP') document.title = 'Easy MCP';
     syncBodyScrollLock();
@@ -1934,9 +1968,12 @@ function renderPendingOAuth(d){
   }
   const req = list[0];
   document.title = 'Approval Needed (' + req.verifyCode + ') — Easy MCP';
-  const remSec = Math.max(0, Math.floor((new Date(req.expiresAt).getTime() - Date.now()) / 1000));
-  const timerEl = document.getElementById('oauthPopTimer');
-  if (timerEl) timerEl.textContent = 'Expires in ' + Math.floor(remSec / 60) + 'm ' + (remSec % 60) + 's' + (list.length > 1 ? ' · +' + (list.length - 1) + ' more queued' : '');
+  const extraQueued = Math.max(0, list.length - 1);
+  if (timerEl) {
+    timerEl.dataset.expiresAt = req.expiresAt || '';
+    timerEl.dataset.extraQueued = String(extraQueued);
+    timerEl.textContent = formatOAuthCountdown(req.expiresAt, extraQueued);
+  }
   const key = req.reqId + '|' + req.verifyCode + '|' + list.length;
   if (key !== prevPendingOAuthKey) {
     prevPendingOAuthKey = key;
@@ -2362,6 +2399,7 @@ if (typeof document !== 'undefined') {
   });
 }
 
+let prevSessionsKey = '';
 function renderSessions(d){
   if (!d) return;
   const hideZero = !!document.getElementById('hideZeroCall')?.checked;
@@ -2369,23 +2407,32 @@ function renderSessions(d){
   const visible = hideZero ? all.filter(s => (s.calls || 0) > 0) : all;
   const hiddenCount = all.length - visible.length;
   document.getElementById('sessionsCount').textContent = '(' + visible.length + (hiddenCount ? ' · ' + hiddenCount + ' hidden' : '') + ')';
+  const sessionsKey = (hideZero ? '1' : '0') + '|' + hiddenCount + '|' + JSON.stringify(visible);
+  if (sessionsKey === prevSessionsKey) return;
+  prevSessionsKey = sessionsKey;
   const sb = document.getElementById('sessionsBody');
   const tbl = sb.closest('table');
   if (tbl) tbl.classList.toggle('is-empty', visible.length === 0);
   sb.innerHTML = visible.length ? visible.map(s =>
     '<tr><td class="mono"><span class="pill info">' + esc(s.kind) + '</span></td>' +
     '<td class="mono" title="' + esc(s.id) + '">' + esc(s.id) + '</td>' +
-    '<td class="mono muted">' + timeAgo(s.createdAt) + '</td>' +
-    '<td class="mono muted">' + timeAgo(s.lastActivity) + '</td>' +
+    '<td class="mono muted" data-time-ago="' + esc(s.createdAt) + '" title="' + esc(s.createdAt) + '">' + esc(timeAgo(s.createdAt)) + '</td>' +
+    '<td class="mono muted" data-time-ago="' + esc(s.lastActivity) + '" title="' + esc(s.lastActivity) + '">' + esc(timeAgo(s.lastActivity)) + '</td>' +
     '<td class="mono">' + s.calls + '</td></tr>'
   ).join('') : '<tr><td colspan="5" class="empty">' + (hiddenCount ? 'No sessions with tool calls (' + hiddenCount + ' 0-call probe' + (hiddenCount === 1 ? '' : 's') + ' hidden).' : 'No active sessions.') + '</td></tr>';
 }
 
 let serverStartedAt = null;
+const liveCallStartMs = new Map();
 function fmtUptime(s){
   if (s < 60) return s + 's';
   if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
   return Math.floor(s/3600) + 'h ' + Math.floor((s%3600)/60) + 'm';
+}
+function formatLiveElapsed(ms){
+  const clamped = Math.max(0, Math.round(Number(ms) || 0));
+  if (clamped < 1000) return clamped + ' ms…';
+  return fmtUptime(Math.floor(clamped / 1000)) + '…';
 }
 function tickUptime(){
   if (!serverStartedAt) return;
@@ -2393,6 +2440,37 @@ function tickUptime(){
   if (!isFinite(started)) return;
   const el = document.getElementById('stUptime');
   if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(Math.floor((Date.now() - started) / 1000));
+}
+function tickLiveTimes(){
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('[data-time-ago]').forEach(el => {
+    const iso = el.getAttribute('data-time-ago');
+    if (!iso) return;
+    const next = timeAgo(iso);
+    if (el.textContent !== next) el.textContent = next;
+  });
+  document.querySelectorAll('[data-live-elapsed]').forEach(el => {
+    const id = Number(el.getAttribute('data-live-elapsed'));
+    let startMs = liveCallStartMs.get(id);
+    if (startMs == null) {
+      const attr = Number(el.getAttribute('data-live-start-ms'));
+      if (isFinite(attr) && attr > 0) startMs = attr;
+    }
+    if (startMs != null && isFinite(startMs)) {
+      const next = formatLiveElapsed(Date.now() - startMs);
+      if (el.textContent !== next) el.textContent = next;
+    }
+  });
+  const timerEl = document.getElementById('oauthPopTimer');
+  if (timerEl && timerEl.dataset && timerEl.dataset.expiresAt) {
+    const next = formatOAuthCountdown(timerEl.dataset.expiresAt, timerEl.dataset.extraQueued);
+    if (next && timerEl.textContent !== next) timerEl.textContent = next;
+  }
+}
+function tickClock(){
+  if (typeof document !== 'undefined' && document.hidden) return;
+  tickUptime();
+  tickLiveTimes();
 }
 
 let prevRecentsKey = '';
@@ -2482,8 +2560,8 @@ async function openJobLogs(jobId){
     : ((d.status === 'exited' && (d.exitCode === 0 || d.exitCode == null)) ? 'ok' : (d.status === 'stopped' ? 'info' : 'err'));
   const jobTimingMarkup = (d) =>
     (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
-    (d.startedAt ? '<span>·</span><span>Started ' + esc(timeAgo(d.startedAt)) + '</span>' : '') +
-    (d.finishedAt ? '<span>·</span><span>Finished ' + esc(timeAgo(d.finishedAt)) + '</span>' : '');
+    (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
+    (d.finishedAt ? '<span>·</span><span>Finished <span data-time-ago="' + esc(d.finishedAt) + '">' + esc(timeAgo(d.finishedAt)) + '</span></span>' : '');
   const jobStatusLabel = (d) =>
     (d.status === 'running' ? spinnerIconSvg() : '') +
     '<span>' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>';
@@ -2558,9 +2636,61 @@ async function openJobLogs(jobId){
   }
 }
 
+function reconcileTableRows(tbody, items, getKey, emptyRowHtml){
+  if (!tbody) return;
+  if (!items.length) {
+    tbody.innerHTML = emptyRowHtml || '';
+    return;
+  }
+  const desiredKeys = new Set(items.map(it => it.key));
+  const existing = new Map();
+  for (const child of [...tbody.children]) {
+    const k = getKey(child);
+    if (!k || !desiredKeys.has(k)) {
+      child.remove();
+    } else {
+      existing.set(k, child);
+    }
+  }
+  let tmp = null;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    let tr = existing.get(it.key);
+    if (tr) {
+      if (tr.dataset.rowState !== it.stateKey) {
+        if (!tmp) tmp = document.createElement('tbody');
+        tmp.innerHTML = it.html;
+        const parsed = tmp.firstElementChild;
+        if (parsed) {
+          tr.className = parsed.className;
+          tr.innerHTML = parsed.innerHTML;
+          tr.dataset.rowState = it.stateKey;
+        }
+      }
+    } else {
+      if (!tmp) tmp = document.createElement('tbody');
+      tmp.innerHTML = it.html;
+      tr = tmp.firstElementChild;
+      if (tr) tr.dataset.rowState = it.stateKey;
+    }
+    if (tr && tbody.children[i] !== tr) {
+      tbody.insertBefore(tr, tbody.children[i] || null);
+    }
+  }
+}
+
 function renderCallsTable(d){
   if (!d) return;
   const activeCalls = d.inFlightCalls || [];
+  const activeIdSet = new Set(activeCalls.map(c => c.id));
+  for (const existingId of [...liveCallStartMs.keys()]) {
+    if (!activeIdSet.has(existingId)) liveCallStartMs.delete(existingId);
+  }
+  for (const c of activeCalls) {
+    if (!liveCallStartMs.has(c.id)) {
+      liveCallStartMs.set(c.id, Date.now() - Math.max(0, Number(c.elapsedMs) || 0));
+    }
+  }
   const filteredActive = filterRecentCalls(activeCalls.map(c => ({ ...c, ok: true })), callsFilterMode, callsSearchQuery);
   const filteredCalls = filterRecentCalls(d.recentCalls || [], callsFilterMode, callsSearchQuery);
   const totalCount = (d.recentCalls || []).length;
@@ -2575,45 +2705,64 @@ function renderCallsTable(d){
   if (callsKey === prevCallsKey) {
     for (const c of filteredActive) {
       const el = document.querySelector('td[data-live-elapsed="' + c.id + '"]');
-      if (el) el.textContent = c.elapsedMs + ' ms…';
+      if (el) {
+        const startMs = liveCallStartMs.get(c.id);
+        const next = formatLiveElapsed(startMs != null ? (Date.now() - startMs) : c.elapsedMs);
+        if (el.textContent !== next) el.textContent = next;
+      }
     }
     return;
   }
   prevCallsKey = callsKey;
   const cb = document.getElementById('callsBody');
-  const liveRows = filteredActive.map(c => {
+  const liveItems = filteredActive.map(c => {
     const detail = c.summary || c.tool;
     const tip = c.tool + (c.sessionId ? ' (session /' + c.sessionId + ')' : '') + ' — ' + detail;
-    return '<tr class="call-row call-live" data-live-call-id="' + c.id + '">' +
-      '<td class="mono muted">#' + c.id + '</td>' +
-      '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
-      '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
-      '<td class="mono" data-live-elapsed="' + c.id + '">' + c.elapsedMs + ' ms…</td>' +
-      '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
-      spinnerIconSvg() +
-      '<span class="call-detail-text mono">' + formatCallTableSummaryHtml({ ...c, ok: true }) + '</span>' +
-      '</button></td></tr>';
+    const startMs = liveCallStartMs.get(c.id) ?? (Date.now() - Math.max(0, Number(c.elapsedMs) || 0));
+    const elapsedText = formatLiveElapsed(Date.now() - startMs);
+    return {
+      key: 'live:' + c.id,
+      stateKey: String(c.summary || c.tool) + '|' + String(c.source || 'MCP'),
+      html: '<tr class="call-row call-live row-live" data-live-call-id="' + c.id + '">' +
+        '<td class="mono muted">#' + c.id + '</td>' +
+        '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
+        '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
+        '<td class="mono" data-live-elapsed="' + c.id + '" data-live-start-ms="' + startMs + '">' + esc(elapsedText) + '</td>' +
+        '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
+        spinnerIconSvg() +
+        '<span class="call-detail-text mono">' + formatCallTableSummaryHtml({ ...c, ok: true }) + '</span>' +
+        '</button></td></tr>'
+    };
   });
-  const doneRows = filteredCalls.map(c => {
+  const doneItems = filteredCalls.map(c => {
     const detail = c.ok ? (c.summary || c.args || '—') : c.error;
     const tip = c.tool + (c.sessionId ? ' (/' + c.sessionId + ')' : '') + ' — ' + detail;
     const textCls = 'call-detail-text mono' + (c.ok ? '' : ' call-detail-err');
     const revPill = c.reverted ? '<span class="pill info" style="flex-shrink:0;">reverted</span>' : '';
-    return '<tr class="call-row" data-call-id="' + c.id + '">' +
-      '<td class="mono muted">#' + c.id + '</td>' +
-      '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
-      '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
-      '<td class="mono">' + c.ms + ' ms</td>' +
-      '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
-      toolIconSvg(c.tool, c.ok ? '' : 'ico-err') +
-      '<span class="' + textCls + '">' + formatCallTableSummaryHtml(c) + '</span>' +
-      revPill +
-      '</button></td></tr>';
+    return {
+      key: 'done:' + c.id,
+      stateKey: (c.reverted ? '1' : '0') + '|' + (c.ok ? '1' : '0'),
+      html: '<tr class="call-row" data-call-id="' + c.id + '">' +
+        '<td class="mono muted">#' + c.id + '</td>' +
+        '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
+        '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
+        '<td class="mono">' + c.ms + ' ms</td>' +
+        '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
+        toolIconSvg(c.tool, c.ok ? '' : 'ico-err') +
+        '<span class="' + textCls + '">' + formatCallTableSummaryHtml(c) + '</span>' +
+        revPill +
+        '</button></td></tr>'
+    };
   });
-  const allRows = [...liveRows, ...doneRows];
+  const allItems = [...liveItems, ...doneItems];
   const callsTbl = cb.closest('table');
-  if (callsTbl) callsTbl.classList.toggle('is-empty', allRows.length === 0);
-  cb.innerHTML = allRows.length ? allRows.join('') : '<tr><td colspan="5" class="empty">' + (totalCount ? 'No tool calls match the current filter.' : 'No tool calls yet.') + '</td></tr>';
+  if (callsTbl) callsTbl.classList.toggle('is-empty', allItems.length === 0);
+  reconcileTableRows(
+    cb,
+    allItems,
+    tr => tr.dataset.liveCallId ? 'live:' + tr.dataset.liveCallId : (tr.dataset.callId ? 'done:' + tr.dataset.callId : ''),
+    '<tr><td colspan="5" class="empty">' + (totalCount ? 'No tool calls match the current filter.' : 'No tool calls yet.') + '</td></tr>'
+  );
 }
 
 function fmtBytesShort(n){
@@ -2718,7 +2867,7 @@ async function tick(){
       te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
     }
     const rb = document.getElementById('tunReconnectBtn');
-    if (rb) rb.style.display = (d.tunnelMode === 'cloudflare' && d.tunnelError && d.tunnelErrorSeverity === 'error') ? 'inline-flex' : 'none';
+    if (rb) rb.style.display = (d.tunnelMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
 
     const pp = document.getElementById('projectPath');
     if (document.activeElement !== pp) pp.value = d.project;
@@ -2742,7 +2891,7 @@ async function tick(){
 
     // Telemetry
     serverStartedAt = d.startedAt || serverStartedAt;
-    tickUptime();
+    tickClock();
     const elCalls = document.getElementById('stCalls'); if (elCalls) elCalls.textContent = d.totalCalls;
     document.getElementById('stErrors').textContent = d.totalErrors;
     document.getElementById('stSessions').textContent = d.activeSessions;
@@ -2804,7 +2953,7 @@ async function tick(){
       const jb = document.getElementById('jobsBody');
       const jTbl = jb.closest('table');
       if (jTbl) jTbl.classList.toggle('is-empty', jobsList.length === 0);
-      jb.innerHTML = jobsList.map(j => {
+      const jobItems = jobsList.map(j => {
         const isRun = j.status === 'running';
         const isOkExit = j.status === 'exited' && (j.exitCode === 0 || j.exitCode == null);
         const pillCls = isRun ? 'run' : (isOkExit ? 'ok' : (j.status === 'stopped' ? 'info' : 'err'));
@@ -2815,13 +2964,24 @@ async function tick(){
           '<button type="button" class="btn" style="padding:4px 8px;font-size:11px;" data-job-logs="' + esc(j.id) + '">Logs</button>' +
           (isRun ? '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:11px;" data-job-id="' + esc(j.id) + '">Stop</button>' : '') +
           '</div>';
-        return '<tr>' +
-          '<td class="mono muted" title="' + (j.pid ? 'PID ' + j.pid : '') + '">' + esc(j.id) + '</td>' +
-          '<td><span class="job-cmd-text mono" title="' + esc(j.command) + '">' + esc(j.command) + '</span></td>' +
-          '<td><span class="pill ' + pillCls + '">' + statusText + '</span></td>' +
-          '<td class="mono muted" title="' + esc(j.startedAt || '') + '">' + (j.startedAt ? esc(timeAgo(j.startedAt)) : '—') + '</td>' +
-          '<td>' + actionHtml + '</td></tr>';
-      }).join('');
+        const rowCls = isRun ? 'job-row job-live row-live' : 'job-row';
+        return {
+          key: 'job:' + j.id,
+          stateKey: [j.status, j.exitCode ?? '', j.pid ?? '', j.command || '', j.startedAt || ''].join('|'),
+          html: '<tr class="' + rowCls + '" data-job-row-id="' + esc(j.id) + '">' +
+            '<td class="mono muted" title="' + (j.pid ? 'PID ' + j.pid : '') + '">' + esc(j.id) + '</td>' +
+            '<td><span class="job-cmd-text mono" title="' + esc(j.command) + '">' + esc(j.command) + '</span></td>' +
+            '<td><span class="pill ' + pillCls + '">' + statusText + '</span></td>' +
+            '<td class="mono muted" title="' + esc(j.startedAt || '') + '"' + (j.startedAt ? ' data-time-ago="' + esc(j.startedAt) + '">' + esc(timeAgo(j.startedAt)) : '>—') + '</td>' +
+            '<td>' + actionHtml + '</td></tr>'
+        };
+      });
+      reconcileTableRows(
+        jb,
+        jobItems,
+        tr => tr.dataset.jobRowId ? 'job:' + tr.dataset.jobRowId : '',
+        ''
+      );
     }
     syncScrollFades();
 
@@ -2833,6 +2993,7 @@ async function tick(){
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
+      tickClock();
       tick();
       if (activeDrawerPoll && typeof activeDrawerPoll.poll === 'function') activeDrawerPoll.poll();
     }
@@ -2854,9 +3015,9 @@ if (typeof document !== 'undefined') {
   } catch (e) {}
 
   tick();
-  tickUptime();
+  tickClock();
   setInterval(tick, 2000);
-  setInterval(tickUptime, 1000);
+  setInterval(tickClock, 1000);
 }
 
 if (typeof module !== 'undefined' && module.exports) {
@@ -2866,6 +3027,7 @@ if (typeof module !== 'undefined' && module.exports) {
     toolIconSvg,
     spinnerIconSvg,
     formatCallTime,
+    formatCallTimeHtml,
     formatCallTableSummaryHtml,
     renderToolList,
     shouldShowRawJsonArgs,
