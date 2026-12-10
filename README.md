@@ -4,7 +4,7 @@
 
 Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). Zero external dependencies, modular Node.js server (`server/` + `dashboard/`), and a local-only web dashboard.
 
-> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.5.2) with 20 consolidated flat-schema tools, hybrid line-range editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
+> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp` — stable `v2.5.2`, with `v2.6.0-beta.1` available as an alternative pre-release) featuring 28 consolidated flat-schema tools across 8 categories, a first-class `batch` meta-tool, hot-switchable Tool Call Profiles, structured C# / .NET tools, a CLI Sandbox with a 3-mode REPL/non-REPL execution engine, automatic line-offset batch editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
 
 ▶️ **Original v2.3.1 Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
 
@@ -16,11 +16,18 @@ Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model 
 
 ## Quickstart
 
-Requires **Node.js 18+**. Run directly on the current folder (or pass a target folder):
+Requires **Node.js 18+**. Run the stable release (`v2.5.2`) directly on the current folder (or pass a target folder):
 
 ```bash
 npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.2.tar.gz
 npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.2.tar.gz /path/to/your/project
+```
+
+Alternatively, you can download and run the **`v2.6.0-beta.1` pre-release** (which adds the `batch` meta-tool, Tool Call Profiles, C# / .NET tools, CLI Sandbox, and automatic line-offset batch editing):
+
+```bash
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.6.0-beta.1.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.6.0-beta.1.tar.gz /path/to/your/project
 ```
 
 Or run from a clone (on Windows, you can also double-click `easy-mcp.bat`):
@@ -43,22 +50,28 @@ Switchable live from the dashboard (saved in `~/.easy-mcp/config.json`):
 
 ---
 
-## Tools the AI Gets (20 Consolidated Tools)
+## Tools the AI Gets (28 Tools Across 8 Categories)
 
-`tools/list` is **policy-aware** (hides write tools in Read-Only mode and shell/job tools when Shell is off), includes MCP `title` labels and per-parameter descriptions, and sends dynamic `initialize.instructions` with the active workspace path, policy state, and available presets. All schemas are flat and Gemini-compatible.
+`tools/list` is **profile-aware** and **policy-aware** (dynamically exposing tools allowed by the active Tool Call Profile, hiding write tools in Read-Only mode, and hiding shell/job tools when Shell is off), includes MCP `title` labels and per-parameter descriptions, and sends dynamic `initialize.instructions` reflecting the active workspace path, active profile, policy state, and available presets or CLI tools. All schemas are flat and Gemini-compatible.
 
 | Category | Tools |
 |---|---|
-| **File Read** | `read_file`, `read_files`, `file_outline`, `list_directory`, `search_files`, `find_files`, `get_file_info`, `project_summary` |
-| **File Write** | `write_file`, `write_files`, `edit_file`, `delete_file`, `move_file`, `create_directory`, `set_project` *(only when jail is off)* |
-| **Git** | `git` (`action`: `status`, `diff`, `log`, `show`, `branches`) |
-| **Web** | `fetch_url` |
-| **Shell** | `execute_command`, `background_job` (`action`: `start`, `status`, `stop`, `list`), `run_preset` *(when presets exist)* |
+| **File Read (8)** | `read_file`, `read_files`, `file_outline`, `list_directory`, `search_files`, `find_files`, `get_file_info`, `project_summary` |
+| **File Write (8)** | `write_file`, `write_files`, `edit_file`, `edit_files`, `delete_file`, `move_file`, `create_directory`, `set_project` *(only when jail is off)* |
+| **Git (1)** | `git` (`action`: `status`, `diff`, `log`, `show`, `branches`) |
+| **Web (1)** | `fetch_url` |
+| **Shell (3)** | `execute_command`, `background_job` (`action`: `start`, `status`, `stop`, `list`), `run_preset` *(when presets exist)* |
+| **C# / .NET (4)** | `dotnet_build`, `dotnet_test`, `dotnet_format`, `dotnet_project` *(active in `C# / .NET` profile)* |
+| **CLI (2)** | `available_paths`, `execute` *(active in `CLI Sandbox` profile)* |
+| **Workflow (1)** | `batch` *(1–15 tool calls per turn)* |
 
 ### Key Tool Capabilities
 
-- **Hybrid `edit_file` with context confirmation** — supports search/replace (`old_text` + `new_text` with 3-pass exact/CRLF/trailing-whitespace matching and closest-region hints) and line-range mode (`start_line`/`end_line` or `insert_after_line`, optional `expected_start`/`expected_end` guards, and line deletion via `new_text: ""`). Atomic `edits: [...]` batches apply pure line-range edits bottom-up and reject overlapping ranges or conflicting mode params. Single-location edits return a compact line-numbered context snippet to avoid extra `read_file` round-trips.
-- **Context-safe reading (`read_file`, `read_files`)** — compact `N|line` output; `read_file` caps at 350 lines / 25 KB (1,000 lines / 60 KB for explicit slices). `read_files` reads up to 20 files or targeted `ranges` (15 KB/file, 60 KB total).
+- **Hybrid `edit_file` & atomic multi-file `edit_files` with automatic line-offset resolution** — supports search/replace (`old_text` + `new_text` with 3-pass exact/CRLF/trailing-whitespace matching and closest-region hints) and line-range mode (`start_line`/`end_line` or `insert_after_line`, optional `expected_start`/`expected_end` guards, and line deletion via `new_text: ""`). Atomic `edits: [...]` batches default to `line_coords: "original"`, automatically shifting line-range and `insert_after_line` coordinates when earlier `old_text` or line-range edits insert or delete lines (including `replace_all` and out-of-order hunks) and returning post-edit shift telemetry, or opt into `line_coords: "sequential"` for running coordinates. `edit_files` applies up to 100 edits across 25 files atomically with one combined Undo snapshot.
+- **Context-safe reading (`read_file`, `read_files`)** — compact `N|line` output; `read_file` caps at 350 lines / 25 KB (1,000 lines / 60 KB for explicit slices). `read_files` enforces mutual exclusion between `paths` and `ranges` (up to 20 entries, 15 KB/file, 60 KB total), deduplicates per-call file reads and byte accounting, and reports distinct `succeeded`, `failed`, and `skipped` counts when the 60 KB budget is reached.
+- **First-class `batch` meta-tool** — runs 1 to 15 tool calls in a single MCP turn with fail-fast pre-validation and OAuth scope enforcement, wave execution (`parallel_reads` up to 5 concurrent workers with sequential write/shell barriers, or strict `sequential` mode), mandatory `>= 100 ms` inter-call pacing plus natural command rate limiting, fair output budgeting across steps, live per-step progress, and unified 1-click Undo snapshot merging (including `edit_file` + `move_file` sequences on the same file).
+- **Tool Call Profiles & C# / .NET Workflow** — persistent `~/.easy-mcp/profiles.json` with hot-switchable built-in profiles (`Default`, `C# / .NET`, `CLI Sandbox`) plus custom profiles, per-project pinning and optional project auto-switch, fail-closed shell/read-only overrides, and structured `dotnet_build`, `dotnet_test`, `dotnet_format`, and `dotnet_project` tools that run with `shell: false` while general Shell stays OFF.
+- **CLI Sandbox (`available_paths`, `execute`) & 3-Mode Execution Engine** — allowlist specific local executables by path and identifier via the native file picker without enabling general Shell. Supports `oneshot` (with optional `input` stdin and auto-detach), `repl` (persistent managed interactive sessions with prompt regex + idle/no-output settle, `session_status`, `reset_session`, `close_session`, and automatic idle reaping), and `auto` (probe + automatic REPL promotion); live REPL sessions are cleaned up automatically on profile switch, folder switch, restart, or shutdown.
 - **Atomic batch writes (`write_files`)** — pre-validates and pre-stats every target, snapshots existing files up front, and rolls back earlier writes if a later write fails.
 - **Fast search (`search_files`, `find_files`)** — `search_files` automatically uses `rg` (ripgrep) → `git grep` → JS fallback (with ReDoS pattern rejection and a 10s deadline), respects `.gitignore` (including `**` globs), skips build/vendor/lock/minified files and protected secrets, and supports `regex`, `case_insensitive`, `file_pattern`, `context_lines` (`0`–`5`), and `files_only`.
 - **Multi-language orientation (`file_outline`, `project_summary`, `list_directory`)** — `file_outline` extracts symbols with line numbers for JS/TS, C# (`.cs`, `.csproj`/`.sln`), Python, Go, Rust, Java, C/C++, SQL, Markdown, JSON, and YAML. `project_summary` returns the workspace path, file counts, detected manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `.sln`/`.csproj`, `pom.xml`, `build.gradle`, `CMakeLists.txt`), 2-level tree, and git status.
@@ -73,9 +86,10 @@ Switchable live from the dashboard (saved in `~/.easy-mcp/config.json`):
 
 - **Connection & Tunnel Controls** — copyable MCP link with **URL Only · OAuth 2.1** (default) vs **URL + Token · Instant** modes, quick-connect guides for Claude/ChatGPT/Gemini, and live Cloudflare/Tailscale switching.
 - **Workspace & Native Folder Picker** — switch active projects on the fly via recent workspaces or the native OS folder dialog (`IFileOpenDialog` on Windows; pre-opened to current project on Windows/macOS/Linux).
+- **Tool Call Profiles (Top-Left `Profiles` Panel)** — left-sliding drawer to switch, create, duplicate, or reset profiles, pin profiles to project folders with auto-switch, configure C# / .NET settings or CLI Sandbox executables (native file picker, live REPL `Stop` controls, and shell-interpreter warning guard), and view active profile override badges on Security toggles and Registered Tools.
 - **Security Policies & Sidepanel** — live toggles for **Read-Only Mode**, **Disable Shell**, **Protect Secrets**, and **Disable Folder Jail** (with confirmation prompts and warning banners for risky changes); **Security** sidepanel for managing named master tokens (`~/.easy-mcp/keys.json`), rotating tokens with session severance, and optional ephemeral Cloudflare rotation.
 - **Manage Presets & Registered Tools** — create/edit/test global or per-project presets with auto-detected manifest suggestions; toggle individual tools or whole categories (persisted and broadcast via `notifications/tools/list_changed`).
-- **Tool Call List & Detail Drawer** — live in-flight status rows, filename-only summaries (last 150 calls), search + `All`/`Writes`/`Errors` filters, and 1-click Markdown audit export. Click any row to inspect full relative paths (with 1-click Copy), **Unified / Split** red-green diffs, raw arguments, outputs, and **1-click Undo / Revert** with hash-based conflict detection (last 30 mutating calls / 20 MB buffer).
+- **Tool Call List & Detail Drawer** — live in-flight status rows, filename-only summaries (last 150 calls), search + `All`/`Writes`/`Errors` filters, and 1-click Markdown audit export. Click any row to inspect full relative paths (with 1-click Copy), expandable `batch` step cards with inline diffs, **Unified / Split** red-green diffs, raw arguments, outputs, and **1-click Undo / Revert** (including unified 1-click Undo for multi-step `batch` mutations) with hash-based conflict detection (last 30 mutating calls / 20 MB buffer).
 - **Live Console, Sessions, Errors & Jobs** — filterable live log drawer, active Streamable HTTP/SSE session list, dedicated Transport/HTTP Errors panel, background job monitor with **Logs** viewer and **Stop** action, and **Quick Restart** (resets state without changing the MCP URL) vs **Full Restart**.
 
 ---
@@ -108,6 +122,7 @@ node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
 - **Local-only Control Plane** — dashboard and `/api/*` routes accept loopback requests without proxy/tunnel headers only, enforce a per-process `X-Easy-Mcp-Admin` header, and set `X-Frame-Options: DENY` + `Content-Security-Policy: frame-ancestors 'none'`.
 - **Folder Jail & `.git` Protection** — rejects path traversal, out-of-root symlinks, and Windows NTFS edge cases (trailing dots/spaces, ADS). While Shell is off (or token lacks `mcp:shell`), writes to `.git`/`.gitmodules`/`.gitattributes` and moving directories containing nested `.git` internals are blocked recursively.
 - **Secret Guard (ON by default)** — blocks file tools and `git` (`diff`/`show`, including colon-containing commit refs, `<rev>:<path>`, and raw blob/tree hashes) from accessing `.env*`, private keys/certs (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_rsa`, `id_ed25519`), `.ssh/*`, `.aws/credentials`, `.npmrc`, and `.netrc`, while allowing safe templates (`.env.example`, `.env.sample`, `.env.template`, `*.pub`).
+- **Profile Fail-Closed Enforcement & CLI Guardrails** — Tool Call Profiles can only tighten (never weaken) global Read-Only or Shell policies (`shellPolicy: 'inherit'` never enables Shell when global Shell is off; `readOnlyOverride: 'inherit'` never permits writes when global Read-Only is on). `dotnet_*` tools reject `-`-prefixed MSBuild argument injection and enforce Folder Jail; CLI Sandbox denylists shell interpreters (`cmd.exe`, `powershell.exe`, `pwsh`, `bash`, `sh`, `zsh`, `wsl.exe`, etc.) unless explicitly confirmed (`allowShellBinary: true`).
 - **Process & Output Hygiene** — strips `EASY_MCP_*` env vars from child processes, redacts master/admin tokens from outputs, verifies process command lines before cleaning up previous instances in `server.pid`, and uses PID-scoped atomic config writes.
 - **SSRF Protection (`fetch_url`)** — `https://` only, rejects embedded credentials, blocks private/loopback/link-local/CGNAT/Tailscale/multicast/IPv6-mapped addresses, pins validated DNS IPs (with dual-stack support), and enforces byte caps plus idle and total timeouts.
 - **The link is the key** — anyone holding your MCP link or master token has the same access as the AI. Keep both private.

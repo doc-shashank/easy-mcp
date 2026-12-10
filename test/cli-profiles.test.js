@@ -645,4 +645,283 @@ test('Phase 4: live server shell-binary confirmation guard, prompt regex validat
   const stopJson = await stopRes.json();
   assert.equal(stopJson.stopped, 1);
   assert.equal(await waitForPidExit(livePid3), true, 'REPL process must exit after /api/cli/repl-stop');
+
+  // 6. Bug B5: Deleting an inactive custom profile & saving unrelated fields/tools on active profile must NOT kill running REPL; modifying/disabling the running CLI tool MUST stop it
+  const call4 = await fetch(`${baseUrl}/call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ name: 'execute', arguments: { identifier: 'myrepl', command: 'pid' } })
+  });
+  assert.equal(call4.status, 200);
+  const livePid4 = Number(String((await call4.json()).result || '').match(/PID:(\d+)/)[1]);
+  assert.equal(isPidAlive(livePid4), true);
+
+  // Create and delete an inactive custom profile -> livePid4 must stay alive
+  const createInactive = await fetch(`${baseUrl}/api/profiles/save`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      profile: {
+        id: 'temp-inactive',
+        name: 'Temp Inactive',
+        kind: 'custom',
+        description: 'Temporary inactive profile'
+      }
+    })
+  });
+  assert.equal(createInactive.status, 200);
+  const delInactive = await fetch(`${baseUrl}/api/profiles/delete`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({ id: 'temp-inactive' })
+  });
+  assert.equal(delInactive.status, 200);
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(isPidAlive(livePid4), true, 'Deleting an inactive custom profile must not kill active REPL');
+
+  // Edit active cli-sandbox description and add a second CLI entry -> livePid4 must stay alive
+  const curState = await (await fetch(`${baseUrl}/api/profiles`, { headers: adminHeaders })).json();
+  const activeSandbox = curState.profiles['cli-sandbox'];
+  const saveUnrelated = await fetch(`${baseUrl}/api/profiles/save`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      profile: {
+        ...activeSandbox,
+        description: 'Updated description without touching myrepl runtime config',
+        cliTools: [
+          ...activeSandbox.cliTools,
+          {
+            identifier: 'other-cli',
+            executablePath: process.execPath,
+            mode: 'oneshot',
+            defaultArgs: ['-e', 'console.log("hi")'],
+            enabled: true
+          }
+        ]
+      }
+    })
+  });
+  assert.equal(saveUnrelated.status, 200);
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(isPidAlive(livePid4), true, 'Adding another CLI entry or changing description must not kill untouched REPL');
+
+  // Modify myrepl defaultArgs (or disable it) -> livePid4 MUST exit
+  const curState2 = await (await fetch(`${baseUrl}/api/profiles`, { headers: adminHeaders })).json();
+  const activeSandbox2 = curState2.profiles['cli-sandbox'];
+  const saveModified = await fetch(`${baseUrl}/api/profiles/save`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      profile: {
+        ...activeSandbox2,
+        cliTools: activeSandbox2.cliTools.map((c) =>
+          c.identifier === 'myrepl' ? { ...c, enabled: false } : c
+        )
+      }
+    })
+  });
+  assert.equal(saveModified.status, 200);
+  assert.equal(await waitForPidExit(livePid4), true, 'Disabling or modifying a running CLI tool must stop its REPL');
+});
+
+test('Phase A regression fixes: auto+input detach, available_paths in batch, runAutoFresh dup/abort, and closeReplSession in-flight', async (t) => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-pa-home-'));
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-pa-proj-'));
+  const fixDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-pa-fix-'));
+  t.after(() => {
+    try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(projDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(fixDir, { recursive: true, force: true }); } catch {}
+  });
+
+  // Slow stdin-reading fixture (Bug B1)
+  const slowStdinScript = path.join(fixDir, 'slow-stdin.js');
+  fs.writeFileSync(slowStdinScript, [
+    "'use strict';",
+    "let buf = '';",
+    "process.stdin.setEncoding('utf8');",
+    "process.stdin.on('data', d => { buf += d; });",
+    "process.stdin.on('end', () => {",
+    "  console.log('GOT:' + buf.trim());",
+    "  setTimeout(() => { console.log('DONE'); process.exit(0); }, 2500);",
+    "});"
+  ].join('\n'), 'utf8');
+
+  // Streaming fixture for Bug B4 (abort after decidedOneshot) and Bug B6 (duplicate-launch guard)
+  const slowStreamScript = path.join(fixDir, 'slow-stream.js');
+  fs.writeFileSync(slowStreamScript, [
+    "'use strict';",
+    "let n = 0;",
+    "const iv = setInterval(() => {",
+    "  n++;",
+    "  console.log('TICK_' + n);",
+    "  if (n >= 40) { clearInterval(iv); process.exit(0); }",
+    "}, 80);"
+  ].join('\n'), 'utf8');
+
+  // Unresponsive REPL fixture (Bug B3)
+  const hangReplScript = path.join(fixDir, 'hang-repl.js');
+  fs.writeFileSync(hangReplScript, [
+    "'use strict';",
+    "const readline = require('readline');",
+    "process.stdout.write('READY\\nmock> ');",
+    "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+    "rl.on('line', (line) => {",
+    "  if (line.trim() === 'hang') {",
+    "    process.stdout.write('HANGING_NOW\\n');",
+    "    setInterval(() => {}, 1000);",
+    "  }",
+    "});"
+  ].join('\n'), 'utf8');
+
+  // Dummy tool inside projectRoot for Bug B2 (available_paths in batch must not redact projectRoot)
+  const insideProjExe = path.join(projDir, 'local-cli.exe');
+  fs.writeFileSync(insideProjExe, 'dummy', 'utf8');
+
+  const mgr = createProfileManager({ easyMcpHome: tmpHome });
+  const cliSandbox = {
+    ...mgr.getProfile('cli-sandbox'),
+    cliTools: [
+      {
+        identifier: 'auto-stdin',
+        executablePath: process.execPath,
+        mode: 'auto',
+        defaultArgs: [slowStdinScript],
+        probeMs: 300,
+        enabled: true
+      },
+      {
+        identifier: 'auto-stream',
+        executablePath: process.execPath,
+        mode: 'auto',
+        defaultArgs: [slowStreamScript],
+        probeMs: 300,
+        enabled: true
+      },
+      {
+        identifier: 'hang-repl',
+        executablePath: process.execPath,
+        mode: 'repl',
+        defaultArgs: [hangReplScript],
+        promptPattern: '^mock>\\s*$',
+        idleTimeoutMs: 250,
+        noOutputSettleMs: 15000,
+        timeoutMs: 15000,
+        exitCommand: 'exit',
+        enabled: true
+      },
+      {
+        identifier: 'in-proj-tool',
+        executablePath: insideProjExe,
+        mode: 'oneshot',
+        defaultArgs: [],
+        enabled: true
+      }
+    ]
+  };
+  mgr.saveProfile(cliSandbox);
+  mgr.activateProfile('cli-sandbox');
+
+  const guard = createPathGuard({
+    getProjectRoot: () => projDir,
+    isSkipJail: () => false,
+    isDisableShell: () => true,
+    isProtectSecrets: () => true
+  });
+  const snaps = createSnapshotStore({ pathGuard: guard, getProjectRoot: () => projDir });
+  let callCounter = 1;
+  const registry = createToolRegistry({
+    pathGuard: guard,
+    snapshots: snaps,
+    getProjectRoot: () => projDir,
+    setProjectAsync: async () => projDir,
+    isReadOnly: () => false,
+    isDisableShell: () => true,
+    isSkipJail: () => false,
+    isProtectSecrets: () => true,
+    getDisabledTools: () => new Set(),
+    getActiveProfile: () => mgr.getActiveProfile(),
+    loadPresets: () => ({}),
+    nextCallId: () => callCounter++,
+    onCallStarted: () => {},
+    onCallCompleted: () => {}
+  });
+  t.after(() => {
+    registry.cliRunner.stopAllReplSessions('test-cleanup');
+    registry.stopAllJobs();
+  });
+
+  // B2: available_paths inside batch preserves executable_path inside projectRoot
+  const batchAvail = await registry.callToolDetailed('batch', {
+    calls: [{ tool: 'available_paths', arguments: {} }]
+  });
+  assert.equal(batchAvail.isError, false);
+  assert.ok(batchAvail.text.includes(insideProjExe), `Expected full path ${insideProjExe} inside batch available_paths output:\n${batchAvail.text}`);
+  assert.ok(batchAvail.text.includes(`Active folder: ${projDir}`), `Expected Active folder: ${projDir} in batch output`);
+
+  // B1: auto mode + input + detach_after_ms returns detached metadata cleanly with isError: false
+  const autoDetach = await registry.callToolDetailed('execute', {
+    identifier: 'auto-stdin',
+    input: 'hello-auto',
+    detach_after_ms: 150
+  });
+  assert.equal(autoDetach.isError, false, `Expected isError: false, got: ${autoDetach.text}`);
+  assert.equal(autoDetach.meta.detached, true);
+  assert.ok(autoDetach.meta.jobId, 'Expected detached jobId in meta');
+  assert.ok(autoDetach.meta.pid > 0, 'Expected detached pid in meta');
+  await registry.callToolDetailed('background_job', { action: 'stop', id: autoDetach.meta.jobId });
+
+  // B6: runAutoFresh duplicate-launch guard rejects identical concurrent auto calls within 2000ms
+  const acDup = new AbortController();
+  const firstAutoP = registry.callToolDetailed('execute', {
+    identifier: 'auto-stream',
+    args: ['--dup-arg'],
+    detach_after_ms: 10000
+  }, '', 'TEST', '', null, { signal: acDup.signal });
+  await new Promise(r => setTimeout(r, 80));
+  await assert.rejects(
+    () => registry.callToolDetailed('execute', {
+      identifier: 'auto-stream',
+      args: ['--dup-arg'],
+      detach_after_ms: 10000
+    }),
+    /Duplicate launch/
+  );
+  acDup.abort();
+  const firstAutoRes = await firstAutoP;
+  if (firstAutoRes.meta?.jobId) {
+    await registry.callToolDetailed('background_job', { action: 'stop', id: firstAutoRes.meta.jobId });
+  }
+
+  // B4: runAutoFresh abort after decidedOneshot promotes child to background job instead of killing
+  const acPromote = new AbortController();
+  const promoteP = registry.callToolDetailed('execute', {
+    identifier: 'auto-stream',
+    args: ['--abort-promote'],
+    detach_after_ms: 10000
+  }, '', 'TEST', '', null, { signal: acPromote.signal });
+  setTimeout(() => acPromote.abort(), 550); // probeMs is 300ms -> decidedOneshot is true by 550ms
+  const promoteRes = await promoteP;
+  assert.equal(promoteRes.isError, false, `Expected promoted background job on abort, got: ${promoteRes.text}`);
+  assert.equal(promoteRes.meta.detached, true);
+  assert.ok(promoteRes.meta.jobId, 'Expected promoted jobId in meta');
+  await registry.callToolDetailed('background_job', { action: 'stop', id: promoteRes.meta.jobId });
+
+  // B3: closeReplSession while a turn is in-flight settles activeTurn promptly without waiting for timeoutMs
+  const startHang = await registry.callToolDetailed('execute', { identifier: 'hang-repl' });
+  assert.equal(startHang.isError, false);
+  const t0 = Date.now();
+  const turnP = registry.callToolDetailed('execute', {
+    identifier: 'hang-repl',
+    command: 'hang',
+    timeout_ms: 15000
+  });
+  await new Promise(r => setTimeout(r, 150));
+  await registry.cliRunner.closeReplSession('cli-sandbox::hang-repl', { reason: 'forced-close-test', graceful: false });
+  const turnRes = await turnP;
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 4000, `Expected in-flight turn to settle promptly on closeReplSession, took ${elapsed}ms`);
+  assert.equal(turnRes.isError, true);
+  assert.match(turnRes.text, /forced-close-test/);
 });

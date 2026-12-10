@@ -1868,9 +1868,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/profiles/save') {
       const body = await readJsonBody(req);
       try {
+        const prevProfile = body?.profile?.id ? profileManager.getProfile(body.profile.id) : null;
         const result = profileManager.saveProfile(body.profile);
         if (result.isActive) {
-          stopActiveReplSessions('profile-updated');
+          if (typeof toolRegistry !== 'undefined' && toolRegistry && toolRegistry.cliRunner) {
+            toolRegistry.cliRunner.stopAffectedReplSessions(result.profile.id, prevProfile, result.profile, 'profile-updated');
+          }
           broadcastToolsListChanged();
         }
         const warnings = [];
@@ -1905,8 +1908,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       try {
         const result = profileManager.deleteProfile(body.id);
-        stopActiveReplSessions('profile-deleted');
-        broadcastToolsListChanged();
+        if (result.fellBackToDefault) {
+          stopActiveReplSessions('profile-deleted');
+          broadcastToolsListChanged();
+        }
         pushServerLog('info', 'server', `Deleted profile "${result.deletedId}"${result.fellBackToDefault ? ' (reverted active profile to Default)' : ''}`);
         const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {

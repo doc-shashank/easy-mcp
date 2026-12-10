@@ -311,6 +311,21 @@ test('Phase 3: profile gating in tools/list, callToolDetailed, batch, OAuth scop
   disableShell = true;
   profileMgr.activateProfile('default');
   assert.equal(registry.toolList().some(x => x.name === 'execute_command'), false);
+
+  // 7. Phase E: profile-aware run-and-fix MCP prompt
+  profileMgr.activateProfile('csharp');
+  const csharpPrompt = await registry.getPrompt('run-and-fix');
+  assert.match(csharpPrompt.messages[0].content.text, /dotnet_test/);
+  assert.match(csharpPrompt.messages[0].content.text, /dotnet_build/);
+
+  profileMgr.activateProfile('cli-sandbox');
+  const cliPrompt = await registry.getPrompt('run-and-fix');
+  assert.match(cliPrompt.messages[0].content.text, /available_paths/);
+  assert.match(cliPrompt.messages[0].content.text, /\bexecute\b/);
+
+  profileMgr.activateProfile('default');
+  const defPrompt = await registry.getPrompt('run-and-fix');
+  assert.match(defPrompt.messages[0].content.text, /execute_command/);
 });
 
 test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, tools/list gating, and project auto-switch', async (t) => {
@@ -381,8 +396,9 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
   assert.equal(actRes.json.summary.activeProfileId, 'csharp');
   assert.equal(actRes.json.summary.activeProfileShellDisabled, true);
 
-  // MCP initialize instructions announce C# / .NET profile and dotnet_* tools
+  // MCP initialize instructions announce C# / .NET profile and dotnet_* tools, and report v2.6.0-beta.1
   const initRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'test', version: '1.0' } } });
+  assert.equal(initRes.result.serverInfo.version, '2.6.0-beta.1');
   assert.match(initRes.result.instructions, /Active profile: C# \/ \.NET/);
   assert.match(initRes.result.instructions, /dotnet_build/);
 
@@ -420,6 +436,7 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
   const swBack = await api('POST', '/api/set-project', { path: dirA });
   assert.equal(swBack.status, 200);
   const dashAfter = await api('GET', '/api/dashboard');
+  assert.equal(dashAfter.json.version, '2.6.0-beta.1');
   assert.equal(dashAfter.json.profilesSummary.activeProfileId, 'csharp');
 
   // Reset built-in & delete custom profile
