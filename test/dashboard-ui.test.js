@@ -36,7 +36,7 @@ async function waitForServer(baseUrl) {
   throw new Error('Timed out waiting for Easy MCP server');
 }
 
-test('dashboard UI helpers cover all 22 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
+test('dashboard UI helpers cover all 26 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
   const dummyGuard = createPathGuard({
     getProjectRoot: () => process.cwd(),
     isSkipJail: () => false,
@@ -60,13 +60,37 @@ test('dashboard UI helpers cover all 22 tools, hide empty/dot args, show filenam
     onCallCompleted: () => {}
   });
 
-  // All 22 consolidated tools (including batch) must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 22);
+  // All 26 consolidated tools (including batch + 4 dotnet_* tools) must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 26);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
     assert.match(ui.toolIconSvg(t.name), /<svg /);
   }
+
+  // C# / .NET UI summaries, structured args, and result rendering
+  const sDotnetBuild = ui.formatCallTableSummaryHtml({
+    tool: 'dotnet_build',
+    ok: true,
+    meta: { target: 'src/App.csproj', configuration: 'Release' }
+  });
+  assert.match(sDotnetBuild, /sum-verb ico-csharp">dotnet build<\/span>.*App\.csproj · Release/);
+  const dotnetBuildArgs = ui.renderStructuredArgs('dotnet_build', { target: 'src/App.csproj', configuration: 'Release', no_restore: true }, { target: 'src/App.csproj', configuration: 'Release' });
+  assert.match(dotnetBuildArgs, /src\/App\.csproj/);
+  assert.match(dotnetBuildArgs, /Release/);
+  const dotnetResultHtml = ui.renderToolResult({ tool: 'dotnet_test', ok: true, meta: { exitCode: 0 }, result: 'Exit code: 0\n\nPassed! - Failed: 0, Passed: 4' });
+  assert.match(dotnetResultHtml, /Exit 0/);
+  assert.match(dotnetResultHtml, /Passed: 4/);
+
+  // Dashboard HTML housekeeping & Profiles left-drawer smoke check
+  const html = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'index.html'), 'utf8');
+  assert.equal((html.match(/id="cfProtoAuto"/g) || []).length, 1, 'cfProtoAuto ID must be unique in dashboard/index.html');
+  assert.equal((html.match(/id="cfProtoHttp2"/g) || []).length, 1, 'cfProtoHttp2 ID must be unique in dashboard/index.html');
+  assert.match(html, /class="fab-stack-left"/);
+  assert.match(html, /id="profilesFab"/);
+  assert.match(html, /id="profilesBadge"/);
+  assert.match(html, /id="profilesDrawerOverlay"/);
+  assert.match(html, /id="profilesDrawer"/);
 
   // batch summary, structured step accordion with inline diffs, and writes filter
   const sBatch = ui.formatCallTableSummaryHtml({

@@ -11,6 +11,13 @@
 <link rel="stylesheet" href="/dashboard/style.css">
 </head>
 <body>
+<div class="fab-stack-left">
+  <button type="button" class="shell-fab" id="profilesFab" onclick="openProfilesDrawer()" title="Manage Tool Call Profiles & active workflow restrictions">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+    <span>Profiles</span>
+    <span class="shell-badge" id="profilesBadge">Default</span>
+  </button>
+</div>
 <div class="fab-stack">
   <button type="button" class="shell-fab" id="consoleFab" onclick="openConsoleDrawer()" title="Open live server & tool execution shell console">
     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -163,7 +170,7 @@
       <div class="toggle-group">
         <div class="toggle-item" data-tip="The AI can read and search files but cannot write, edit, delete, or run shell/preset commands. Good for code review and Q&A sessions.">
           <div class="toggle-meta">
-            <div class="t-title">Read-Only Mode</div>
+            <div class="t-title">Read-Only Mode <span class="pill info profile-override-pill" id="readOnlyProfileOverrideBadge" style="display:none;"></span></div>
             <div class="t-desc">Prohibits all file writes, deletions, and command execution</div>
           </div>
           <label class="switch">
@@ -174,7 +181,7 @@
 
         <div class="toggle-item" data-tip="Shell is off by default. The model reasons and searches on its own cloud VM; Easy MCP only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.">
           <div class="toggle-meta">
-            <div class="t-title">Disable Shell Execution</div>
+            <div class="t-title">Disable Shell Execution <span class="pill info profile-override-pill" id="shellProfileOverrideBadge" style="display:none;"></span></div>
             <div class="t-desc">Shell is OFF by default. Models reason and search on their own cloud VMs — Easy MCP only syncs files. Turn shell on only when the model needs to run tests or a build on this machine.</div>
           </div>
           <label class="switch">
@@ -464,16 +471,6 @@
           <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')">HTTP/2 (TCP)</button>
         </div>
       </div>
-      <div class="toggle-item" style="padding:6px 0;" data-tip="Auto uses QUIC (UDP 7844) and automatically retries over HTTP/2 (TCP) if QUIC is blocked on startup. Lock HTTP/2 (TCP) on restricted VPNs or firewalls.">
-        <div class="toggle-meta">
-          <div class="t-title">Cloudflare Protocol</div>
-          <div class="t-desc">Lock HTTP/2 (TCP) if QUIC/UDP 7844 is blocked</div>
-        </div>
-        <div class="tun-group" style="flex-shrink:0;margin-left:14px;">
-          <button type="button" id="cfProtoAuto" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'auto')">Auto (QUIC)</button>
-          <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')">HTTP/2 (TCP)</button>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -572,6 +569,65 @@
       <button type="button" class="btn" style="padding:3px 9px;font-size:11px;" onclick="loadPresetSuggestions()">Refresh</button>
     </div>
     <div id="presetSuggestions" class="preset-sugg-list"><div class="muted" style="font-size:11.5px;">Scanning project manifests…</div></div>
+  </div>
+</aside>
+
+<div id="profilesDrawerOverlay" onclick="closeProfilesDrawer()"></div>
+<aside id="profilesDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <h2>Tool Call Profiles</h2>
+    <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeProfilesDrawer()">Close</button>
+  </div>
+
+  <div class="sec-section" id="profilesActiveSection">
+    <div class="sec-title">
+      <span>Active Profile</span>
+      <span class="mono muted" id="profilesMetaCount">3 profiles</span>
+    </div>
+    <div id="profilesActiveBanner" class="profile-banner"></div>
+    <div class="profile-binding-row">
+      <label class="check-pill" style="font-size:11.5px;color:var(--text);">
+        <input type="checkbox" id="profilesAutoSwitchCb" onchange="toggleProfileAutoSwitch(this.checked)">
+        <span>Auto-switch profile when changing active folder</span>
+      </label>
+      <button type="button" class="btn" id="profilesPinBtn" style="padding:5px 10px;font-size:11px;" onclick="togglePinCurrentProjectProfile(this)">Pin to folder</button>
+    </div>
+  </div>
+
+  <div class="sec-section">
+    <div class="sec-title">
+      <span>Available Profiles</span>
+      <button type="button" class="btn btn-primary" style="padding:4px 10px;font-size:11px;" onclick="toggleNewProfileCreator()">+ New Profile</button>
+    </div>
+    <div id="newProfileCreator" class="key-form" style="display:none;margin-bottom:12px;">
+      <div style="font-size:12px;font-weight:600;color:var(--text);">Create Profile</div>
+      <div class="preset-form-row">
+        <input type="text" class="input-text" id="newProfileNameInput" maxlength="60" placeholder="Profile name (e.g. Review Only, Unity C#)">
+        <select class="input-text profile-select" id="newProfileKindSelect" style="flex:0 0 155px;">
+          <option value="standard">Standard</option>
+          <option value="csharp">C# / .NET</option>
+          <option value="cli_restricted">CLI Sandbox</option>
+          <option value="custom">Blank Custom</option>
+        </select>
+      </div>
+      <div class="key-form-foot">
+        <span class="muted" style="font-size:11px;">Stored in <code>~/.easy-mcp/profiles.json</code></span>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn" style="padding:5px 10px;font-size:11px;" onclick="toggleNewProfileCreator(false)">Cancel</button>
+          <button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:11px;" onclick="createNewProfileFromTemplate(this)">Create</button>
+        </div>
+      </div>
+      <div id="newProfileMsg" class="profile-form-msg"></div>
+    </div>
+    <div id="profilesList" class="profile-list"></div>
+  </div>
+
+  <div class="sec-section" id="profileEditorSection" style="display:none;">
+    <div class="sec-title">
+      <span id="profileEditorHeading">Configure Profile</span>
+      <span class="mono muted" id="profileEditorIdTag"></span>
+    </div>
+    <div id="profileEditorBody"></div>
   </div>
 </aside>
 

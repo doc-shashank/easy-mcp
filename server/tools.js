@@ -49,13 +49,14 @@ const LOCKFILE_EXCLUDES = [
 ];
 
 const SHELL_EXEC_TOOLS = new Set(['execute_command', 'run_preset']);
+const PROFILE_EXEC_TOOLS = new Set(['dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project']);
 const SHELL_READ_TOOLS = new Set(['background_job']);
 const BATCH_TOOLS = new Set(['batch']);
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_files', 'file_outline', 'list_directory', 'search_files',
   'get_file_info', 'find_files', 'git', 'project_summary', 'fetch_url'
 ]);
-const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'Workflow'];
+const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'Workflow'];
 
 const FRIENDLY_TOOL_NAMES = {
   read_file: 'Read Single File',
@@ -79,6 +80,10 @@ const FRIENDLY_TOOL_NAMES = {
   run_preset: 'Run Allowlisted Preset',
   set_project: 'Set Project',
   project_summary: 'Project Summary',
+  dotnet_build: '.NET Build',
+  dotnet_test: '.NET Test',
+  dotnet_format: '.NET Format',
+  dotnet_project: '.NET Project',
   batch: 'Batch Tool Calls'
 };
 
@@ -104,19 +109,23 @@ const TOOL_SUMMARIES = {
   run_preset: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json.',
   set_project: 'Switch the active project folder (available only when jail is off).',
   project_summary: 'Get a one-shot overview: project path, file counts, manifests, tree, and git status.',
+  dotnet_build: 'Build a .NET solution or project with structured flags (C# / .NET profile).',
+  dotnet_test: 'Run .NET unit tests with optional filter and hang detection (C# / .NET profile).',
+  dotnet_format: 'Format or verify C# code style via dotnet format (C# / .NET profile).',
+  dotnet_project: 'Run dotnet restore, clean, package/reference inspection, sln list, or SDK info.',
   batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo.'
 };
 
 function isToolAllowedByScope(tool, scopeSet) {
   if (!scopeSet) return true;
-  if (SHELL_EXEC_TOOLS.has(tool.name)) return scopeAllowsShell(scopeSet);
+  if (SHELL_EXEC_TOOLS.has(tool.name) || PROFILE_EXEC_TOOLS.has(tool.name)) return scopeAllowsShell(scopeSet);
   if (SHELL_READ_TOOLS.has(tool.name) || BATCH_TOOLS.has(tool.name)) return scopeAllowsRead(scopeSet) || scopeAllowsShell(scopeSet);
   if (READ_ONLY_TOOLS.has(tool.name)) return scopeAllowsRead(scopeSet);
   return scopeAllowsWrite(scopeSet);
 }
 
 function requiredScopeForTool(tool) {
-  if (SHELL_EXEC_TOOLS.has(tool.name)) return 'mcp:shell';
+  if (SHELL_EXEC_TOOLS.has(tool.name) || PROFILE_EXEC_TOOLS.has(tool.name)) return 'mcp:shell';
   if (SHELL_READ_TOOLS.has(tool.name) || BATCH_TOOLS.has(tool.name)) return 'mcp:read';
   if (READ_ONLY_TOOLS.has(tool.name)) return 'mcp:read';
   return 'mcp:write';
@@ -1851,6 +1860,29 @@ function formatCallSummary(tool, toolArgs, meta) {
     }
     case 'set_project':
       return `Switched project: ${m.project || a.path || ''}`;
+    case 'dotnet_build': {
+      const target = m.target || a.target || '';
+      const cfg = m.configuration || a.configuration || '';
+      const bits = [target ? fileNameOf(target) : '', cfg].filter(Boolean).join(' · ');
+      return `dotnet build${bits ? ` (${bits})` : ''}`;
+    }
+    case 'dotnet_test': {
+      const target = m.target || a.target || '';
+      const filt = m.filter || a.filter || '';
+      const bits = [target ? fileNameOf(target) : '', filt ? `filter: ${String(filt).slice(0, 40)}` : ''].filter(Boolean).join(' · ');
+      return `dotnet test${bits ? ` (${bits})` : ''}`;
+    }
+    case 'dotnet_format': {
+      const target = m.target || a.target || '';
+      const verify = (m.verifyNoChanges ?? a.verify_no_changes) ? 'verify' : '';
+      const bits = [target ? fileNameOf(target) : '', verify].filter(Boolean).join(' · ');
+      return `dotnet format${bits ? ` (${bits})` : ''}`;
+    }
+    case 'dotnet_project': {
+      const act = m.action || a.action || '';
+      const target = m.target || a.target || '';
+      return `dotnet ${act || 'project'}${target ? ` (${fileNameOf(target)})` : ''}`;
+    }
     case 'batch': {
       const toolsList = Array.isArray(m.tools)
         ? m.tools
@@ -1877,6 +1909,7 @@ function createToolRegistry({
   isSkipJail,
   isProtectSecrets,
   getDisabledTools,
+  getActiveProfile = () => null,
   loadPresets,
   redactSecrets = (s) => String(s ?? ''),
   onLog = () => {},
@@ -1885,6 +1918,47 @@ function createToolRegistry({
   onJobsChanged,
   nextCallId
 }) {
+  const DEFAULT_FALLBACK_PROFILE = {
+    id: 'default',
+    name: 'Default',
+    kind: 'standard',
+    builtIn: true,
+    shellPolicy: 'inherit',
+    readOnlyOverride: 'inherit',
+    toolPolicy: { mode: 'all_except_disabled', tools: [] }
+  };
+
+  function resolveActiveProfile() {
+    try {
+      const p = typeof getActiveProfile === 'function' ? getActiveProfile() : null;
+      if (p && typeof p === 'object') return p;
+    } catch {}
+    return DEFAULT_FALLBACK_PROFILE;
+  }
+
+  function getEffectivePolicy(profile = resolveActiveProfile()) {
+    const effReadOnly = isReadOnly() || profile.readOnlyOverride === 'force_read_only';
+    const effDisableShell = isDisableShell() || profile.shellPolicy === 'disabled';
+    return { profile, effReadOnly, effDisableShell };
+  }
+
+  function isToolBlockedByProfile(tool, profile = resolveActiveProfile()) {
+    if (Array.isArray(tool.profileKinds) && !tool.profileKinds.includes(profile.kind)) {
+      return 'kind_mismatch';
+    }
+    if (profile.toolPolicy && profile.toolPolicy.mode === 'allowlist') {
+      const allowed = Array.isArray(profile.toolPolicy.tools) ? profile.toolPolicy.tools : [];
+      if (!allowed.includes(tool.name)) return 'not_in_allowlist';
+    }
+    return null;
+  }
+
+  function permittedProfileExecTools(profile = resolveActiveProfile()) {
+    const disabledTools = getDisabledTools();
+    return TOOLS
+      .filter(t => t.profileExec && !isToolBlockedByProfile(t, profile) && !disabledTools.has(t.name))
+      .map(t => t.name);
+  }
   const MAX_SINGLE_SNAPSHOT_BYTES = snapshots.MAX_SINGLE_SNAPSHOT_BYTES;
   const jobs = new Map();
   let jobSeq = 0;
@@ -2393,7 +2467,7 @@ function createToolRegistry({
           pruneFinishedJobs();
           return;
         }
-        done({ exitCode: -1, output: err.message });
+        done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
       });
     });
   }
@@ -2651,7 +2725,7 @@ function createToolRegistry({
           pruneFinishedJobs();
           return;
         }
-        done({ exitCode: -1, output: err.message });
+        done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
       });
     });
   }
@@ -5025,6 +5099,190 @@ function createToolRegistry({
       }
     },
     {
+      name: 'dotnet_build',
+      category: 'C# / .NET',
+      profileKinds: ['csharp'],
+      profileExec: true,
+      description: 'Build a .NET solution or C# project using dotnet build (shell: false, structured flags). Auto-detaches to background_job if the build exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: 'Optional relative path to a .sln, .slnx, or .csproj inside the project folder (defaults to profile defaultTarget or project root).' },
+          configuration: { type: 'string', enum: ['Debug', 'Release'], description: 'Build configuration: "Debug" or "Release" (defaults to profile defaultConfiguration).' },
+          no_restore: { type: 'boolean', description: 'Skip implicit NuGet restore (--no-restore).' },
+          verbosity: { type: 'string', enum: ['quiet', 'minimal', 'normal', 'detailed'], description: 'MSBuild verbosity level (default "minimal").' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ target, configuration, no_restore, verbosity, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const dotnetBin = await resolveDotnetBinary(profile);
+        const relTarget = resolveDotnetTarget(target, profile);
+        const cfg = configuration || profile?.csharpConfig?.defaultConfiguration || 'Debug';
+        const verb = verbosity || 'minimal';
+        const argv = buildDotnetArgv('build', { dotnetBin, relTarget, configuration: cfg, noRestore: !!no_restore, verbosity: verb });
+        return runDotnetCommand(argv, {
+          toolLabel: 'dotnet_build',
+          dotnetBin,
+          timeoutMs: timeout_ms,
+          detachAfterMs: detach_after_ms,
+          maxOutputChars: max_output_chars,
+          metaExtra: { target: relTarget || '', configuration: cfg, noRestore: !!no_restore, verbosity: verb },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'dotnet_test',
+      category: 'C# / .NET',
+      profileKinds: ['csharp'],
+      profileExec: true,
+      description: 'Run .NET unit tests using dotnet test with optional test filter and hang timeout (shell: false). Auto-detaches to background_job if execution exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: 'Optional relative path to a .sln, .slnx, or .csproj inside the project folder (defaults to profile defaultTarget or project root).' },
+          filter: { type: 'string', description: 'Optional dotnet test --filter expression (single-line, no NUL bytes).' },
+          configuration: { type: 'string', enum: ['Debug', 'Release'], description: 'Build/test configuration: "Debug" or "Release" (defaults to profile defaultConfiguration).' },
+          no_build: { type: 'boolean', description: 'Skip building before running tests (--no-build).' },
+          verbosity: { type: 'string', enum: ['quiet', 'minimal', 'normal', 'detailed'], description: 'Test runner verbosity level (default "minimal").' },
+          blame_hang_timeout: { type: 'string', description: 'Optional per-test hang timeout such as "30s", "5000ms", or "2m" (--blame-hang-timeout).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ target, filter, configuration, no_build, verbosity, blame_hang_timeout, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const dotnetBin = await resolveDotnetBinary(profile);
+        const relTarget = resolveDotnetTarget(target, profile);
+        const cfg = configuration || profile?.csharpConfig?.defaultConfiguration || 'Debug';
+        const verb = verbosity || 'minimal';
+        if (filter !== undefined) {
+          if (typeof filter !== 'string' || !filter.trim() || /[\r\n\0]/.test(filter)) {
+            throw new Error('filter must be a single-line non-empty string without NUL bytes');
+          }
+        }
+        if (blame_hang_timeout !== undefined) {
+          if (typeof blame_hang_timeout !== 'string' || !/^\d+(ms|s|m)$/.test(blame_hang_timeout.trim())) {
+            throw new Error('blame_hang_timeout must match /^\\d+(ms|s|m)$/ (e.g. "30s", "5000ms", "2m")');
+          }
+        }
+        const argv = buildDotnetArgv('test', {
+          dotnetBin,
+          relTarget,
+          configuration: cfg,
+          verbosity: verb,
+          noBuild: !!no_build,
+          filter: filter ? filter.trim() : '',
+          blameHangTimeout: blame_hang_timeout ? blame_hang_timeout.trim() : ''
+        });
+        return runDotnetCommand(argv, {
+          toolLabel: 'dotnet_test',
+          dotnetBin,
+          timeoutMs: timeout_ms,
+          detachAfterMs: detach_after_ms,
+          maxOutputChars: max_output_chars,
+          metaExtra: { target: relTarget || '', configuration: cfg, filter: filter ? filter.trim() : '', noBuild: !!no_build },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'dotnet_format',
+      category: 'C# / .NET',
+      profileKinds: ['csharp'],
+      profileExec: true,
+      description: 'Format C# code or verify formatting compliance with dotnet format (shell: false).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: 'Optional relative path to a .sln, .slnx, or .csproj inside the project folder (defaults to profile defaultTarget or project root).' },
+          verify_no_changes: { type: 'boolean', description: 'Check formatting without modifying files (--verify-no-changes).' },
+          severity: { type: 'string', enum: ['info', 'warn', 'error'], description: 'Minimum diagnostic severity to fix or report ("info", "warn", or "error").' },
+          include: {
+            type: 'array',
+            maxItems: 25,
+            items: { type: 'string', minLength: 1 },
+            description: 'Optional list of up to 25 relative file or directory paths to include (--include).'
+          },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ target, verify_no_changes, severity, include, timeout_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const dotnetBin = await resolveDotnetBinary(profile);
+        const forMutation = !verify_no_changes;
+        const relTarget = resolveDotnetTarget(target, profile, { forMutation });
+        const validatedIncludes = [];
+        if (Array.isArray(include) && include.length) {
+          for (const rawInc of include) {
+            validatedIncludes.push(resolveDotnetPathArg(rawInc, 'include', { forMutation }));
+          }
+        }
+        const argv = buildDotnetArgv('format', {
+          dotnetBin,
+          relTarget,
+          verifyNoChanges: !!verify_no_changes,
+          severity: severity || '',
+          include: validatedIncludes
+        });
+        return runDotnetCommand(argv, {
+          toolLabel: 'dotnet_format',
+          dotnetBin,
+          timeoutMs: timeout_ms,
+          detachAfterMs: DEFAULT_DETACH_AFTER_MS,
+          maxOutputChars: max_output_chars,
+          metaExtra: { target: relTarget || '', verifyNoChanges: !!verify_no_changes, severity: severity || '', includeCount: validatedIncludes.length },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'dotnet_project',
+      category: 'C# / .NET',
+      profileKinds: ['csharp'],
+      profileExec: true,
+      description: 'Inspect or maintain .NET projects: restore, clean, list_packages (with optional outdated), list_references, sln_list, or info.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['restore', 'clean', 'list_packages', 'list_references', 'sln_list', 'info'], description: 'Project action to run: restore, clean, list_packages, list_references, sln_list, or info.' },
+          target: { type: 'string', description: 'Optional relative path to a .sln, .slnx, or .csproj inside the project folder (ignored for action="info").' },
+          outdated: { type: 'boolean', description: 'Show outdated NuGet packages (valid only for action="list_packages").' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        },
+        required: ['action']
+      },
+      run: async ({ action, target, outdated, timeout_ms, max_output_chars }, ctx) => {
+        if (outdated && action !== 'list_packages') {
+          throw new Error('outdated is only supported when action="list_packages"');
+        }
+        const profile = resolveActiveProfile();
+        const dotnetBin = await resolveDotnetBinary(profile);
+        const relTarget = action === 'info' ? null : resolveDotnetTarget(target, profile);
+        const argv = buildDotnetArgv('project', {
+          dotnetBin,
+          action,
+          relTarget,
+          outdated: !!outdated
+        });
+        return runDotnetCommand(argv, {
+          toolLabel: `dotnet_project:${action}`,
+          dotnetBin,
+          timeoutMs: timeout_ms,
+          detachAfterMs: DEFAULT_DETACH_AFTER_MS,
+          maxOutputChars: max_output_chars,
+          metaExtra: { action, target: relTarget || '', outdated: !!outdated },
+          ctx
+        });
+      }
+    },
+    {
       name: 'batch',
       category: 'Workflow',
       description: 'Execute 1 to 15 Easy MCP tool calls in a single turn. All sub-calls are pre-validated before step 1 runs. By default (mode: "parallel_reads"), consecutive read-only steps execute concurrently (up to 5 at once) while write/shell steps run sequentially as barriers. All file mutations in the batch merge into a single 1-click Undo snapshot. Nested batch calls are not allowed.',
@@ -5494,6 +5752,127 @@ function createToolRegistry({
     };
   }
 
+  async function resolveDotnetBinary(profile) {
+    const raw = (profile && profile.csharpConfig && typeof profile.csharpConfig.dotnetPath === 'string')
+      ? profile.csharpConfig.dotnetPath.trim()
+      : 'dotnet';
+    const bin = raw || 'dotnet';
+    if (/[\r\n\0]/.test(bin)) {
+      throw new Error('Invalid dotnetPath configured in C# / .NET profile');
+    }
+    if (path.isAbsolute(bin)) {
+      let st;
+      try {
+        st = await fs.promises.stat(bin);
+      } catch {
+        throw new Error(`dotnet executable not found at "${bin}" — verify dotnetPath in the C# / .NET profile settings.`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`Configured dotnetPath "${bin}" is not a file — verify dotnetPath in the C# / .NET profile settings.`);
+      }
+    }
+    return bin;
+  }
+
+  function resolveDotnetPathArg(rawPath, fieldName, { forMutation = false } = {}) {
+    if (typeof rawPath !== 'string' || !rawPath.trim() || /[\r\n\0]/.test(rawPath)) {
+      throw new Error(`Invalid ${fieldName}: must be a single-line non-empty relative path`);
+    }
+    const trimmed = rawPath.trim();
+    if (trimmed.startsWith('-')) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}": paths must not start with "-"`);
+    }
+    const abs = pathGuard.resolveInProject(trimmed);
+    pathGuard.assertNotSensitive(abs);
+    if (forMutation) pathGuard.assertNotGitInternal(abs);
+    const rel = pathGuard.relOf(abs);
+    if (rel === '.' || !rel) return '.';
+    return rel.startsWith('-') ? `./${rel}` : rel;
+  }
+
+  function resolveDotnetTarget(rawTarget, profile, { forMutation = false } = {}) {
+    const picked = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim())
+      ? String(rawTarget).trim()
+      : String(profile?.csharpConfig?.defaultTarget || '').trim();
+    if (!picked) return null;
+    const rel = resolveDotnetPathArg(picked, 'target', { forMutation });
+    return rel === '.' ? null : rel;
+  }
+
+  function buildDotnetArgv(kind, opts = {}) {
+    const bin = opts.dotnetBin || 'dotnet';
+    const targetArgs = opts.relTarget ? [opts.relTarget] : [];
+    if (kind === 'build') {
+      const cfg = opts.configuration || 'Debug';
+      const verb = opts.verbosity || 'minimal';
+      return [
+        bin, 'build', ...targetArgs, '--nologo', '-c', cfg, '-v', verb,
+        ...(opts.noRestore ? ['--no-restore'] : [])
+      ];
+    }
+    if (kind === 'test') {
+      const cfg = opts.configuration || 'Debug';
+      const verb = opts.verbosity || 'minimal';
+      return [
+        bin, 'test', ...targetArgs, '--nologo', '-c', cfg, '-v', verb,
+        ...(opts.noBuild ? ['--no-build'] : []),
+        ...(opts.filter ? ['--filter', opts.filter] : []),
+        ...(opts.blameHangTimeout ? ['--blame-hang-timeout', opts.blameHangTimeout] : [])
+      ];
+    }
+    if (kind === 'format') {
+      const inc = Array.isArray(opts.include) && opts.include.length ? ['--include', ...opts.include] : [];
+      return [
+        bin, 'format', ...targetArgs,
+        ...(opts.verifyNoChanges ? ['--verify-no-changes'] : []),
+        ...(opts.severity ? ['--severity', opts.severity] : []),
+        ...inc
+      ];
+    }
+    if (kind === 'project') {
+      const act = opts.action;
+      if (act === 'restore') return [bin, 'restore', ...targetArgs];
+      if (act === 'clean') return [bin, 'clean', ...targetArgs, '--nologo'];
+      if (act === 'list_packages') return [bin, 'list', ...targetArgs, 'package', ...(opts.outdated ? ['--outdated'] : [])];
+      if (act === 'list_references') return [bin, 'list', ...targetArgs, 'reference'];
+      if (act === 'sln_list') return [bin, 'sln', ...targetArgs, 'list'];
+      if (act === 'info') return [bin, '--info'];
+      throw new Error(`Invalid dotnet_project action: ${act}`);
+    }
+    throw new Error(`Unknown dotnet argv kind: ${kind}`);
+  }
+
+  async function runDotnetCommand(argv, { toolLabel, dotnetBin, timeoutMs, detachAfterMs, maxOutputChars, metaExtra = {}, ctx } = {}) {
+    const effTimeout = timeoutMs !== undefined ? Math.min(Math.max(1000, Number(timeoutMs) || 120000), 600000) : 120000;
+    const effDetach = detachAfterMs !== undefined ? Math.min(Math.max(0, Number(detachAfterMs) || 0), 600000) : DEFAULT_DETACH_AFTER_MS;
+    const maxOut = maxOutputChars !== undefined ? Math.min(Math.max(2000, Number(maxOutputChars) || 20000), 60000) : 20000;
+    const label = `${toolLabel} (${argv.join(' ')})`;
+    const r = await runPresetArgv(argv, effTimeout, effDetach, label, false, {
+      signal: ctx?.signal || null,
+      appendLiveOutput: ctx?.appendLiveOutput || null,
+      onDetachedJob: ctx?.onDetachedJob || null
+    });
+    if (r.exitCode === -1 && (r.errorCode === 'ENOENT' || /\bENOENT\b/i.test(String(r.output || '')))) {
+      throw new Error(`dotnet executable not found ("${dotnetBin}") — verify dotnetPath in the C# / .NET profile settings.`);
+    }
+    const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
+    const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
+    if (r.detached) {
+      const text = `${warnPrefix}${toolLabel} is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+      return {
+        text,
+        meta: { ...metaExtra, detached: true, jobId: r.jobId, pid: r.pid }
+      };
+    }
+    const text = `${warnPrefix}Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+    return {
+      text,
+      meta: { ...metaExtra, exitCode: r.exitCode },
+      isError: r.exitCode !== 0,
+      error: r.exitCode !== 0 ? text : ''
+    };
+  }
+
   function validateToolInvocation(name, toolArgs, authCtx = null, opts = {}) {
     const argFieldPrefix = opts.argFieldPrefix || 'arguments';
     if (opts.disallowBatch && name === 'batch') {
@@ -5508,10 +5887,29 @@ function createToolRegistry({
         `Insufficient OAuth scope for tool "${name}" (requires "${reqScope}", token has "${authCtx.scope || 'none'}")`
       );
     }
+    const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
+    const profileBlockReason = isToolBlockedByProfile(tool, profile);
+    if (profileBlockReason) {
+      const execAlt = name === 'execute_command' ? permittedProfileExecTools(profile) : [];
+      const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
+      throw new Error(`Tool "${name}" is not enabled in the active profile "${profile.name}".${hint}`);
+    }
     if (getDisabledTools().has(name)) throw new Error(`Tool "${name}" is currently disabled in the Easy MCP dashboard`);
     if (name === 'set_project' && !isSkipJail()) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
-    if (isReadOnly() && (tool.write || tool.shell || tool.preset)) throw new Error('Server is read-only (file writes and command execution are blocked)');
-    if (isDisableShell() && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+    if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
+      if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
+        throw new Error(`Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
+      }
+      throw new Error('Server is read-only (file writes and command execution are blocked)');
+    }
+    if (effDisableShell && tool.shell) {
+      if (profile.shellPolicy === 'disabled') {
+        const execAlt = permittedProfileExecTools(profile);
+        const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
+        throw new Error(`Tool "${name}" is disabled by the active profile "${profile.name}".${hint}`);
+      }
+      throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+    }
     const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
     validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
     if (name === 'background_job') {
@@ -5522,8 +5920,20 @@ function createToolRegistry({
           `Insufficient OAuth scope for tool "background_job" action "${act}" (requires "mcp:shell", token has "${authCtx.scope || 'none'}")`
         );
       }
-      if ((act === 'start' || act === 'stop') && isReadOnly()) throw new Error('Server is read-only (file writes and command execution are blocked)');
-      if (act === 'start' && isDisableShell()) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+      if ((act === 'start' || act === 'stop') && effReadOnly) {
+        if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
+          throw new Error(`Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
+        }
+        throw new Error('Server is read-only (file writes and command execution are blocked)');
+      }
+      if (act === 'start' && effDisableShell) {
+        if (profile.shellPolicy === 'disabled') {
+          const execAlt = permittedProfileExecTools(profile);
+          const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
+          throw new Error(`Tool "background_job" action "start" is disabled by the active profile "${profile.name}".${hint}`);
+        }
+        throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+      }
     }
     return { tool, normalizedArgs };
   }
@@ -5556,23 +5966,46 @@ function createToolRegistry({
     }));
   }
 
+  function isToolVisibleInProfile(t, { profile, effReadOnly, effDisableShell, disabledTools, skipJail, presetNames, scopes }) {
+    if (isToolBlockedByProfile(t, profile)) return false;
+    if (!skipJail && t.name === 'set_project') return false;
+    if (effReadOnly && (t.write || t.shell || t.preset || t.profileExec)) return false;
+    if (effDisableShell && t.shell) return false;
+    if (t.name === 'background_job' && (effDisableShell || effReadOnly) && jobs.size === 0) return false;
+    if (t.name === 'run_preset' && presetNames.length === 0) return false;
+    if (disabledTools.has(t.name)) return false;
+    if (scopes && !isToolAllowedByScope(t, scopes)) return false;
+    return true;
+  }
+
+  function getToolVisibility(t) {
+    const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
+    const profileReason = isToolBlockedByProfile(t, profile);
+    const profileShellBlocked = !profileReason && profile.shellPolicy === 'disabled' && !!t.shell;
+    const profileReadOnlyBlocked = !profileReason && profile.readOnlyOverride === 'force_read_only' && !!(t.write || t.shell || t.preset || t.profileExec);
+    return {
+      profileBlocked: !!(profileReason || profileShellBlocked || profileReadOnlyBlocked),
+      profileBlockReason: profileReason || (profileShellBlocked ? 'profile_shell_disabled' : (profileReadOnlyBlocked ? 'profile_read_only' : null)),
+      effReadOnly,
+      effDisableShell
+    };
+  }
+
   function toolList(authCtx = null) {
     const presetNames = Object.keys(loadPresets());
     const disabledTools = getDisabledTools();
     const skipJail = isSkipJail();
-    const readOnly = isReadOnly();
-    const disableShell = isDisableShell();
+    const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
     const scopes = authCtx && authCtx.scopes ? authCtx.scopes : null;
-    return TOOLS.filter(t => {
-      if (!skipJail && t.name === 'set_project') return false;
-      if (readOnly && (t.write || t.shell || t.preset)) return false;
-      if (disableShell && t.shell) return false;
-      if (t.name === 'background_job' && (disableShell || readOnly) && jobs.size === 0) return false;
-      if (t.name === 'run_preset' && presetNames.length === 0) return false;
-      if (disabledTools.has(t.name)) return false;
-      if (scopes && !isToolAllowedByScope(t, scopes)) return false;
-      return true;
-    }).map(t => ({
+    return TOOLS.filter(t => isToolVisibleInProfile(t, {
+      profile,
+      effReadOnly,
+      effDisableShell,
+      disabledTools,
+      skipJail,
+      presetNames,
+      scopes
+    })).map(t => ({
       name: t.name,
       title: FRIENDLY_TOOL_NAMES[t.name] || t.name,
       description: t.name === 'run_preset'
@@ -5896,6 +6329,10 @@ function createToolRegistry({
     stopAllJobs,
     resetJobs,
     runPresetDirect: runPresetArgv,
+    buildDotnetArgv,
+    resolveDotnetTarget,
+    getToolVisibility,
+    getEffectivePolicy,
     toolSummaryOf,
     toolParamsOf,
     toolList,
@@ -5912,6 +6349,7 @@ function createToolRegistry({
 module.exports = {
   DEFAULT_DETACH_AFTER_MS,
   SHELL_EXEC_TOOLS,
+  PROFILE_EXEC_TOOLS,
   SHELL_READ_TOOLS,
   READ_ONLY_TOOLS,
   TOOL_CATEGORIES,
