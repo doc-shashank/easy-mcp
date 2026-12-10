@@ -8,6 +8,7 @@ const dns = require('dns');
 const { spawn, execFile } = require('child_process');
 const {
   ScopeError,
+  sha256hex,
   sha256Buf,
   isSensitiveRelPath,
   isPrivateHost,
@@ -61,6 +62,7 @@ const FRIENDLY_TOOL_NAMES = {
   write_file: 'Write Single File',
   write_files: 'Write Multiple Files',
   edit_file: 'Edit File',
+  edit_files: 'Edit Multiple Files',
   list_directory: 'List Directory',
   search_files: 'Search Files',
   get_file_info: 'Get File Info',
@@ -84,6 +86,7 @@ const TOOL_SUMMARIES = {
   write_file: 'Create or overwrite a single text file inside the project folder.',
   write_files: 'Create or overwrite multiple text files atomically in one call.',
   edit_file: 'Apply search/replace or line-range edits (with optional batch edits).',
+  edit_files: 'Apply search/replace or line-range edits atomically across multiple files.',
   list_directory: 'List files and subdirectories in a folder with compact sizes.',
   search_files: 'Search file contents across the project with optional regex and filters.',
   get_file_info: 'Get size, file/directory type, and timestamps for a path.',
@@ -214,6 +217,68 @@ function sliceHeadTail(str, headChars = 3000, tailChars = 12000) {
   const omitted = clean.slice(headChars, clean.length - tailChars);
   const omittedLines = omitted.split('\n').length;
   return `${clean.slice(0, headChars)}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLines.toLocaleString('en-US')} lines) ...]\n\n${clean.slice(clean.length - tailChars)}`;
+}
+
+const DIAGNOSTIC_LINE_PATTERNS = [
+  /:\s*(?:fatal\s+)?error(?:\s+[A-Z0-9]+)?:/i,
+  /\berror\s+TS\d+:/i,
+  /^error(?:\[E\d+\])?:/,
+  /^\s*(?:FAIL|FAILED|AssertionError|Unhandled exception|Traceback)\b/i
+];
+
+function isDiagnosticLine(line) {
+  const s = String(line || '');
+  if (!s.trim()) return false;
+  for (const re of DIAGNOSTIC_LINE_PATTERNS) {
+    if (re.test(s)) return true;
+  }
+  return false;
+}
+
+function sliceCommandOutput(str, maxChars = 20000) {
+  const clean = stripAnsi(str);
+  const cap = Math.max(2000, Math.min(60000, Number(maxChars) || 20000));
+  if (clean.length <= cap) return clean;
+
+  const headChars = Math.min(3000, Math.floor(cap * 0.15));
+  const tailChars = Math.min(11000, Math.floor(cap * 0.55));
+  const diagBudget = Math.max(1500, cap - headChars - tailChars - 350);
+
+  const head = clean.slice(0, headChars);
+  const tail = clean.slice(clean.length - tailChars);
+  const omitted = clean.slice(headChars, clean.length - tailChars);
+  const omittedLinesArr = omitted.split('\n');
+  const omittedLinesCount = omittedLinesArr.length;
+  const headLineOffset = head.split('\n').length;
+
+  const diagLines = [];
+  const seenDiag = new Set();
+  let diagChars = 0;
+  let totalDiagMatches = 0;
+  for (let i = 0; i < omittedLinesArr.length; i++) {
+    const rawLine = omittedLinesArr[i];
+    if (!isDiagnosticLine(rawLine)) continue;
+    totalDiagMatches++;
+    const key = rawLine.trim();
+    if (seenDiag.has(key)) continue;
+    seenDiag.add(key);
+    const lineNum = headLineOffset + i;
+    const formatted = `L${lineNum}: ${rawLine.trimEnd().slice(0, 400)}`;
+    if (diagLines.length > 0 && diagChars + formatted.length + 1 > diagBudget) break;
+    if (formatted.length > diagBudget) {
+      diagLines.push(formatted.slice(0, diagBudget - 3) + '...');
+      diagChars += diagBudget;
+      break;
+    }
+    diagLines.push(formatted);
+    diagChars += formatted.length + 1;
+  }
+
+  if (diagLines.length > 0) {
+    const extraNote = totalDiagMatches > diagLines.length ? ` (showing ${diagLines.length} unique of ${totalDiagMatches} total)` : '';
+    return `${head}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLinesCount.toLocaleString('en-US')} lines); extracted ${diagLines.length} error/failure diagnostic line(s) from middle${extraNote} ...]\n${diagLines.join('\n')}\n[... end extracted diagnostics ...]\n\n${tail}`;
+  }
+  return `${head}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLinesCount.toLocaleString('en-US')} lines) ...]\n\n${tail}`;
 }
 
 function decodeHtmlEntities(str) {
@@ -712,53 +777,100 @@ function findAllOccurrences(haystack, needle) {
 
 function findClosestRegion(normText, normOld) {
   const fileLines = normText.split('\n');
-  if (!fileLines.length || (fileLines.length === 1 && fileLines[0] === '')) return null;
+  const totalLines = fileLines.length;
+  if (!totalLines || (totalLines === 1 && fileLines[0] === '')) return null;
   const oldLines = normOld.split('\n');
-  const trimmedOldSet = new Set(oldLines.map(l => l.trim()).filter(Boolean));
+  const isBoilerplateLine = (s) => !s || s.length < 4 || /^[{}\[\]();,]+$/.test(s);
+  const trimmedOldSet = new Set(oldLines.map(l => l.trim()).filter(l => !isBoilerplateLine(l)));
   const trimmedOldArr = [...trimmedOldSet];
-  const tokens = new Set((normOld.match(/[A-Za-z0-9_$-]{3,}/g) || []).map(t => t.toLowerCase()));
-  if (!trimmedOldArr.length && !tokens.size) return null;
+  const oldToks = new Set((normOld.match(/[A-Za-z0-9_$-]{3,}/g) || []).map(t => t.toLowerCase()));
+  if (!trimmedOldArr.length && !oldToks.size) return null;
 
-  const scores = new Float64Array(fileLines.length);
-  for (let i = 0; i < fileLines.length; i++) {
+  // Document frequency across lines in the file for IDF weighting
+  const df = new Map();
+  const lineTokenSets = new Array(totalLines);
+  for (let i = 0; i < totalLines; i++) {
+    const raw = fileLines[i];
+    const toks = raw.match(/[A-Za-z0-9_$-]{3,}/g);
+    if (!toks) { lineTokenSets[i] = null; continue; }
+    const set = new Set();
+    for (const t of toks) {
+      const low = t.toLowerCase();
+      if (!set.has(low)) {
+        set.add(low);
+        df.set(low, (df.get(low) || 0) + 1);
+      }
+    }
+    lineTokenSets[i] = set;
+  }
+  const idfOf = (tok) => Math.log2((totalLines + 1) / ((df.get(tok) || 0) + 1));
+
+  // Compute max plausible token score from old_text to calibrate confidence threshold
+  const oldIdfs = [...oldToks]
+    .filter(t => df.has(t))
+    .map(t => idfOf(t))
+    .sort((a, b) => b - a);
+  const maxTokenSignal = oldIdfs.slice(0, 8).reduce((s, v) => s + v, 0);
+
+  const scores = new Float64Array(totalLines);
+  const hasExactNonBoilerplate = new Uint8Array(totalLines);
+  for (let i = 0; i < totalLines; i++) {
     const trimmed = fileLines[i].trim();
     if (!trimmed) continue;
     let s = 0;
-    if (trimmedOldSet.has(trimmed)) s += 12;
-    else {
-      for (const ol of trimmedOldArr) {
-        if (ol.length >= 4 && (trimmed.includes(ol) || ol.includes(trimmed))) {
-          s += 6;
-          break;
+    if (!isBoilerplateLine(trimmed)) {
+      if (trimmedOldSet.has(trimmed)) {
+        s += 12;
+        hasExactNonBoilerplate[i] = 1;
+      } else {
+        for (const ol of trimmedOldArr) {
+          if (ol.length >= 6 && (trimmed.includes(ol) || ol.includes(trimmed))) {
+            s += 6;
+            break;
+          }
         }
       }
     }
-    if (tokens.size) {
-      const lineToks = trimmed.match(/[A-Za-z0-9_$-]{3,}/g) || [];
-      let hits = 0;
-      for (const t of lineToks) {
-        if (tokens.has(t.toLowerCase())) hits++;
+    const lineSet = lineTokenSets[i];
+    if (lineSet && oldToks.size) {
+      let tokScore = 0;
+      for (const tok of oldToks) {
+        if (lineSet.has(tok)) {
+          const w = idfOf(tok);
+          // Discount ultra-common tokens appearing in >30% of lines
+          if ((df.get(tok) || 0) / totalLines <= 0.3 || totalLines <= 12) {
+            tokScore += w;
+          }
+        }
       }
-      s += Math.min(hits, 6);
+      s += Math.min(tokScore, 12);
     }
     scores[i] = s;
   }
 
-  const winSize = Math.min(fileLines.length, Math.max(Math.min(oldLines.length + 4, 14), 6));
+  const winSize = Math.min(totalLines, Math.max(Math.min(oldLines.length + 4, 14), 6));
   let curSum = 0;
-  for (let i = 0; i < winSize; i++) curSum += scores[i];
+  let curExact = 0;
+  for (let i = 0; i < winSize; i++) {
+    curSum += scores[i];
+    curExact += hasExactNonBoilerplate[i];
+  }
   let bestSum = curSum;
+  let bestExact = curExact;
   let bestStart = 0;
-  for (let i = winSize; i < fileLines.length; i++) {
+  for (let i = winSize; i < totalLines; i++) {
     curSum += scores[i] - scores[i - winSize];
+    curExact += hasExactNonBoilerplate[i] - hasExactNonBoilerplate[i - winSize];
     if (curSum > bestSum) {
       bestSum = curSum;
+      bestExact = curExact;
       bestStart = i - winSize + 1;
     }
   }
-  if (bestSum <= 0) return null;
+  const minThreshold = bestExact > 0 ? 6 : Math.max(2.5, Math.min(8, maxTokenSignal * 0.35));
+  if (bestSum < minThreshold) return null;
   const startLine = bestStart + 1;
-  const endLine = Math.min(fileLines.length, bestStart + winSize);
+  const endLine = Math.min(totalLines, bestStart + winSize);
   const snippet = fileLines
     .slice(bestStart, endLine)
     .map((l, idx) => `  ${String(startLine + idx).padStart(4)} | ${l.length > 160 ? l.slice(0, 157) + '...' : l}`)
@@ -879,16 +991,28 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
     };
   }
 
+  const newAlreadyNote = (() => {
+    const trimmedNew = normNew.trim();
+    if (!trimmedNew || (trimmedNew.length < 8 && !trimmedNew.includes('\n'))) return '';
+    const newPos = findAllOccurrences(normText, normNew);
+    if (!newPos.length) return '';
+    const spans = newPos.slice(0, 3).map(pos => {
+      const sp = lineSpanAt(normText, pos, normNew.length);
+      return sp.startLine === sp.endLine ? `line ${sp.startLine}` : `lines ${sp.startLine}–${sp.endLine}`;
+    });
+    return `\nNote: new_text already appears on disk at ${spans.join(', ')} — this edit may already be applied.`;
+  })();
+
   const closest = findClosestRegion(normText, normOld);
   if (closest) {
     throw new Error(
       `${prefix}old_text not found in ${relPath} (${fileLines.length} lines). Closest region on disk (lines ${closest.startLine}–${closest.endLine}):\n` +
-      `${closest.snippet}\n` +
+      `${closest.snippet}${newAlreadyNote}\n` +
       `Hint: The file may have changed or never been written. Call read_file to inspect the current content, or retry edit_file using the exact lines above.`
     );
   }
   throw new Error(
-    `${prefix}old_text not found in ${relPath} (${fileLines.length} lines).\n` +
+    `${prefix}old_text not found in ${relPath} (${fileLines.length} lines).${newAlreadyNote}\n` +
     `Hint: The file may have changed or never been written. Call read_file to inspect the current content before retrying edit_file.`
   );
 }
@@ -1099,6 +1223,17 @@ function formatCallSummary(tool, toolArgs, meta) {
       const stats = [adds > 0 ? `+${adds}` : '', dels > 0 ? `-${dels}` : ''].filter(Boolean).join(' ');
       return `Edited ${p}${stats ? ' ' + stats : ''}`;
     }
+    case 'edit_files': {
+      const list = (Array.isArray(m.files)
+        ? m.files.map(x => x.path)
+        : (Array.isArray(a.edits) ? [...new Set(a.edits.map(x => x?.path).filter(Boolean))] : [])).map(fileNameOf);
+      const adds = Number(m.addedLines || 0);
+      const dels = Number(m.removedLines || 0);
+      const stats = [adds > 0 ? `+${adds}` : '', dels > 0 ? `-${dels}` : ''].filter(Boolean).join(' ');
+      if (list.length === 1) return `Edited ${list[0]}${stats ? ' ' + stats : ''}`;
+      const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
+      return `Edited ${list.length} files${preview ? ': ' + preview : ''}${stats ? ' (' + stats + ')' : ''}`;
+    }
     case 'delete_file':
       return `Deleted ${fileNameOf(m.path || a.path || '(unknown)')}`;
     case 'move_file': {
@@ -1204,6 +1339,7 @@ function createToolRegistry({
   getDisabledTools,
   loadPresets,
   redactSecrets = (s) => String(s ?? ''),
+  onLog = () => {},
   onCallStarted,
   onCallCompleted,
   onJobsChanged,
@@ -1212,6 +1348,175 @@ function createToolRegistry({
   const MAX_SINGLE_SNAPSHOT_BYTES = snapshots.MAX_SINGLE_SNAPSHOT_BYTES;
   const jobs = new Map();
   let jobSeq = 0;
+
+  // Per-file async mutex to serialize concurrent mutations to the same file
+  const fileLockChains = new Map();
+  async function withFileLock(absPaths, fn) {
+    const list = Array.isArray(absPaths) ? absPaths : [absPaths];
+    const keys = [...new Set(list.filter(Boolean).map(p => (process.platform === 'win32' ? p.toLowerCase() : p)))].sort();
+    if (!keys.length) return await fn();
+    const prevPromises = keys.map(k => fileLockChains.get(k) || Promise.resolve());
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const waitAll = Promise.all(prevPromises).catch(() => {});
+    const chainTail = waitAll.then(() => gate);
+    for (const k of keys) fileLockChains.set(k, chainTail);
+    await waitAll;
+    try {
+      return await fn();
+    } finally {
+      release();
+      for (const k of keys) {
+        if (fileLockChains.get(k) === chainTail) fileLockChains.delete(k);
+      }
+    }
+  }
+
+  // Idempotent retry cache for edit_file / edit_files (handles retries with new JSON-RPC IDs)
+  const EDIT_IDEMPOTENT_TTL_MS = 30000;
+  const EDIT_IDEMPOTENT_MAX = 100;
+  const recentEditOutcomes = new Map();
+
+  function pruneEditOutcomes() {
+    const now = Date.now();
+    for (const [k, v] of recentEditOutcomes.entries()) {
+      if (now - v.ts > EDIT_IDEMPOTENT_TTL_MS) recentEditOutcomes.delete(k);
+    }
+    while (recentEditOutcomes.size > EDIT_IDEMPOTENT_MAX) {
+      const oldest = recentEditOutcomes.keys().next().value;
+      if (oldest === undefined) break;
+      recentEditOutcomes.delete(oldest);
+    }
+  }
+
+  function makeEditCacheKey(sessionId, toolName, argsObj) {
+    try {
+      return sha256hex(JSON.stringify([sessionId || '', toolName, argsObj || {}]));
+    } catch {
+      return '';
+    }
+  }
+
+  function recordIdempotentEditResult(cacheKey, result, postHashes) {
+    if (!cacheKey || !postHashes || postHashes.size === 0) return;
+    recentEditOutcomes.set(cacheKey, { ts: Date.now(), result, postHashes });
+    pruneEditOutcomes();
+  }
+
+  async function tryGetIdempotentEditResult(cacheKey) {
+    if (!cacheKey) return null;
+    pruneEditOutcomes();
+    const cached = recentEditOutcomes.get(cacheKey);
+    if (!cached) return null;
+    const ageMs = Date.now() - cached.ts;
+    if (ageMs > EDIT_IDEMPOTENT_TTL_MS) {
+      recentEditOutcomes.delete(cacheKey);
+      return null;
+    }
+    for (const [absPath, expectedHash] of cached.postHashes.entries()) {
+      try {
+        const curBuf = await fs.promises.readFile(absPath);
+        if (sha256Buf(curBuf) !== expectedHash) return null;
+      } catch {
+        return null;
+      }
+    }
+    return {
+      ...cached.result,
+      text: `${cached.result.text}\n\n[note: idempotent retry — this exact edit was already applied ${ageMs}ms ago and the file on disk still matches]`
+    };
+  }
+
+  // Async .gitattributes EOL cache (per projectRoot, 10s TTL)
+  let gitAttrEolCache = { root: '', ts: 0, eol: null };
+  async function getRepoGitattributesEolAsync(projectRoot) {
+    const now = Date.now();
+    if (gitAttrEolCache.root === projectRoot && now - gitAttrEolCache.ts < 10000) {
+      return gitAttrEolCache.eol;
+    }
+    let eol = null;
+    try {
+      const raw = await fs.promises.readFile(path.join(projectRoot, '.gitattributes'), 'utf8');
+      if (/(?:^|\s)eol=crlf\b/im.test(raw)) eol = '\r\n';
+      else if (/(?:^|\s)eol=lf\b/im.test(raw)) eol = '\n';
+    } catch {}
+    gitAttrEolCache = { root: projectRoot, ts: now, eol };
+    return eol;
+  }
+
+  async function detectPreferredEolAsync(prevBuf, projectRoot) {
+    if (Buffer.isBuffer(prevBuf) && prevBuf.length > 0) {
+      const s = prevBuf.toString('utf8');
+      const totalLf = (s.match(/\n/g) || []).length;
+      if (totalLf > 0) {
+        const crlfCount = (s.match(/\r\n/g) || []).length;
+        const lfOnlyCount = totalLf - crlfCount;
+        if (crlfCount > 0 && crlfCount >= lfOnlyCount) return '\r\n';
+        if (lfOnlyCount > 0) return '\n';
+      }
+    }
+    return await getRepoGitattributesEolAsync(projectRoot);
+  }
+
+  function normalizeEol(content, targetEol) {
+    if (!targetEol) return content;
+    if (targetEol === '\r\n') return content.replace(/\r?\n/g, '\r\n');
+    if (targetEol === '\n') return content.replace(/\r\n/g, '\n');
+    return content;
+  }
+
+  const activeShellRuns = new Map();
+  let shellRunSeq = 0;
+
+  function normalizeShellCmd(cmd) {
+    return String(cmd || '').trim().replace(/\s+/g, ' ');
+  }
+
+  function formatDurationMs(ms) {
+    const n = Math.max(0, Number(ms) || 0);
+    return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
+  }
+
+  function releaseShellRun(runId) {
+    if (runId != null) activeShellRuns.delete(runId);
+  }
+
+  function releaseShellRunByJobId(jobId) {
+    if (!jobId) return;
+    for (const [k, entry] of activeShellRuns.entries()) {
+      if (entry.jobId === jobId) activeShellRuns.delete(k);
+    }
+  }
+
+  function checkAndRegisterShellRun(cmdNorm, rawCmd) {
+    const now = Date.now();
+    let latestAny = null;
+    let latestSame = null;
+    for (const entry of activeShellRuns.values()) {
+      if (!latestAny || entry.startedAt > latestAny.startedAt) latestAny = entry;
+      if (entry.cmdNorm === cmdNorm && (!latestSame || entry.startedAt > latestSame.startedAt)) latestSame = entry;
+    }
+    let overlapWarning = '';
+    if (latestSame) {
+      const elapsed = now - latestSame.startedAt;
+      if (elapsed < 2000) {
+        const ref = latestSame.jobId ? `, ${latestSame.jobId}` : '';
+        throw new Error(`Rate limited: the exact same command is already running (started ${elapsed}ms ago${ref}, pid ${latestSame.pid ?? 'unknown'}). Wait ${2000 - elapsed}ms or inspect it via background_job before re-running.`);
+      }
+      const ref = latestSame.jobId ? `, ${latestSame.jobId}` : '';
+      overlapWarning = `[Warning: an identical command was already running (started ${(elapsed / 1000).toFixed(1)}s ago${ref}, pid ${latestSame.pid ?? 'unknown'}) when this command started.]`;
+    }
+    if (latestAny) {
+      const elapsed = now - latestAny.startedAt;
+      if (elapsed < 500) {
+        throw new Error(`Rate limited: another command ("${String(latestAny.rawCmd || '').slice(0, 60)}") started ${elapsed}ms ago and is still running. Wait ${500 - elapsed}ms before starting a new command.`);
+      }
+    }
+    const runId = ++shellRunSeq;
+    const entry = { runId, cmdNorm, rawCmd: String(rawCmd || ''), startedAt: now, pid: null, jobId: null };
+    activeShellRuns.set(runId, entry);
+    return { runId, entry, overlapWarning };
+  }
 
   function notifyJobsChanged() {
     try { if (typeof onJobsChanged === 'function') onJobsChanged(); } catch {}
@@ -1228,6 +1533,7 @@ function createToolRegistry({
   }
 
   function killJob(job) {
+    if (job && job.id) releaseShellRunByJobId(job.id);
     if (!job || !job.pid) return;
     if (process.platform === 'win32') {
       try { execFile('taskkill', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true }, () => {}); return; } catch {}
@@ -1242,28 +1548,78 @@ function createToolRegistry({
     }, 1500).unref();
   }
 
-  function shellCommand(command) {
+  async function resolveShellCommandAsync(command, shellOpt = 'auto') {
+    const mode = shellOpt || 'auto';
+    const projectRoot = getProjectRoot();
+    if (mode === 'powershell') {
+      const pwshBin = await findSystemBinaryAsync('pwsh', projectRoot);
+      const file = pwshBin || (process.platform === 'win32' ? 'powershell.exe' : 'pwsh');
+      const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${command}`;
+      const encoded = Buffer.from(script, 'utf16le').toString('base64');
+      return {
+        file,
+        args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        windowsVerbatimArguments: false
+      };
+    }
+    if (mode === 'cmd') {
+      if (process.platform !== 'win32') throw new Error('shell="cmd" is only available on Windows');
+      return { file: 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true };
+    }
+    if (mode === 'bash') {
+      const bashBin = await findSystemBinaryAsync('bash', projectRoot);
+      return { file: bashBin || 'bash', args: ['-c', command], windowsVerbatimArguments: false };
+    }
+    if (mode === 'sh') {
+      if (process.platform === 'win32') {
+        const shBin = await findSystemBinaryAsync('sh', projectRoot);
+        if (!shBin) throw new Error('sh executable not found on PATH');
+        return { file: shBin, args: ['-c', command], windowsVerbatimArguments: false };
+      }
+      return { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
+    }
+    // auto
     return process.platform === 'win32'
-      ? { file: 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`] }
-      : { file: '/bin/sh', args: ['-c', command] };
+      ? { file: 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true }
+      : { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
   }
 
-  async function startJob(command) {
+  async function startJob(command, shellOpt = 'auto') {
     let running = 0;
     for (const j of jobs.values()) { if (j.status === 'running') running++; }
     if (running >= MAX_RUNNING_JOBS) {
       throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
     }
+    const normCmd = normalizeShellCmd(command);
+    const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(normCmd, command);
+    let spec;
+    try {
+      spec = await resolveShellCommandAsync(command, shellOpt);
+    } catch (err) {
+      releaseShellRun(runId);
+      throw err;
+    }
     const id = `job#${++jobSeq}`;
-    const { file, args: sargs } = shellCommand(command);
-    const child = spawn(file, sargs, {
+    const child = spawn(spec.file, spec.args, {
       cwd: getProjectRoot(),
       env: buildSafeChildEnv(),
       windowsHide: true,
-      windowsVerbatimArguments: process.platform === 'win32',
+      windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
       detached: process.platform !== 'win32'
     });
-    const job = { id, command, pid: child.pid, startedAt: new Date().toISOString(), status: 'running', exitCode: null, log: '' };
+    runEntry.pid = child.pid;
+    runEntry.jobId = id;
+    const job = {
+      id,
+      command,
+      pid: child.pid,
+      startedAt: new Date(runEntry.startedAt).toISOString(),
+      finishedAt: null,
+      status: 'running',
+      exitCode: null,
+      log: '',
+      overlapWarning
+    };
     const push = d => { job.log += d.toString(); if (job.log.length > 200000) job.log = job.log.slice(-200000); };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
@@ -1282,7 +1638,9 @@ function createToolRegistry({
       if (typeof timer.unref === 'function') timer.unref();
 
       child.on('close', code => {
+        releaseShellRun(runId);
         if (job.status === 'running') job.status = 'exited';
+        if (!job.finishedAt) job.finishedAt = new Date().toISOString();
         job.exitCode = code;
         if (!settled) {
           settled = true;
@@ -1299,7 +1657,9 @@ function createToolRegistry({
         pruneFinishedJobs();
       });
       child.on('error', err => {
+        releaseShellRun(runId);
         if (job.status === 'running') job.status = 'error';
+        if (!job.finishedAt) job.finishedAt = new Date().toISOString();
         job.log += `\n${err.message}`;
         if (!settled) {
           settled = true;
@@ -1317,6 +1677,7 @@ function createToolRegistry({
     for (const job of jobs.values()) {
       if (job.status === 'running') {
         job.status = 'stopped';
+        if (!job.finishedAt) job.finishedAt = new Date().toISOString();
         killJob(job);
       }
     }
@@ -1328,13 +1689,14 @@ function createToolRegistry({
       if (job.status === 'running') killJob(job);
     }
     jobs.clear();
+    activeShellRuns.clear();
     jobSeq = 0;
     if (hadJobs) notifyJobsChanged();
   }
 
   const DEFAULT_DETACH_AFTER_MS = 45000;
 
-  function promoteChildToJob(child, label, initialOut) {
+  function promoteChildToJob(child, label, initialOut, startedAtMs = Date.now()) {
     let running = 0;
     for (const j of jobs.values()) { if (j.status === 'running') running++; }
     if (running >= MAX_RUNNING_JOBS) return null;
@@ -1344,7 +1706,8 @@ function createToolRegistry({
       id,
       command: label,
       pid: child.pid,
-      startedAt: new Date().toISOString(),
+      startedAt: new Date(startedAtMs).toISOString(),
+      finishedAt: null,
       status: 'running',
       exitCode: null,
       log: initialOut.length > 200000 ? initialOut.slice(-200000) : initialOut
@@ -1354,28 +1717,48 @@ function createToolRegistry({
     return job;
   }
 
-  function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false) {
-    return new Promise((resolve) => {
-      const { file, args: sargs } = shellCommand(command);
-      const child = spawn(file, sargs, {
+  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto' } = {}) {
+    if (signal && signal.aborted) {
+      throw new Error('Request aborted before command started');
+    }
+    const normCmd = normalizeShellCmd(command);
+    const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(normCmd, command);
+    let spec;
+    try {
+      spec = await resolveShellCommandAsync(command, shell);
+    } catch (err) {
+      releaseShellRun(runId);
+      throw err;
+    }
+    return await new Promise((resolve) => {
+      const child = spawn(spec.file, spec.args, {
         cwd: getProjectRoot(),
         env: buildSafeChildEnv(),
         windowsHide: true,
-        windowsVerbatimArguments: process.platform === 'win32',
+        windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
         detached: process.platform !== 'win32'
       });
+      runEntry.pid = child.pid;
       let out = '';
       let settled = false;
       let detachedJob = null;
       let forceTimer = null;
       let detachTimer = null;
+      let onAbort = null;
+      const cleanupSignal = () => {
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+          onAbort = null;
+        }
+      };
       const done = (res, { keepTimer = false } = {}) => {
         if (settled) return;
         settled = true;
+        cleanupSignal();
         if (!keepTimer) clearTimeout(timer);
         if (detachTimer) clearTimeout(detachTimer);
         if (forceTimer) clearTimeout(forceTimer);
-        resolve(res);
+        resolve({ ...res, overlapWarning });
       };
       const push = d => {
         const s = d.toString();
@@ -1390,9 +1773,11 @@ function createToolRegistry({
       child.stdout.on('data', push);
       child.stderr.on('data', push);
       const timer = setTimeout(() => {
+        releaseShellRun(runId);
         if (detachedJob) {
           if (detachedJob.status === 'running') {
             detachedJob.status = 'timed_out';
+            if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
             detachedJob.log += '\n[timed out]';
             killJob(detachedJob);
             pruneFinishedJobs();
@@ -1411,18 +1796,40 @@ function createToolRegistry({
       if (detachAfterMs > 0 && detachAfterMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
-          const job = promoteChildToJob(child, command, out);
+          const job = promoteChildToJob(child, command, out, runEntry.startedAt);
           if (!job) return;
           detachedJob = job;
+          runEntry.jobId = job.id;
           if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
           done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
         }, detachAfterMs);
         if (typeof detachTimer.unref === 'function') detachTimer.unref();
       }
+      if (signal) {
+        onAbort = () => {
+          if (settled || detachedJob) return;
+          const job = promoteChildToJob(child, command, out, runEntry.startedAt);
+          if (job) {
+            detachedJob = job;
+            runEntry.jobId = job.id;
+            if (typeof timer.unref === 'function') timer.unref();
+            onLog('warn', `Client disconnected mid-command — promoted PID ${child.pid} to ${job.id}`);
+            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
+          } else {
+            releaseShellRun(runId);
+            killJob({ pid: child.pid });
+            onLog('warn', `Client disconnected mid-command and max background jobs reached — terminated PID ${child.pid}`);
+            done({ exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       child.on('close', code => {
+        releaseShellRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'exited';
+          if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
           pruneFinishedJobs();
           return;
@@ -1430,9 +1837,11 @@ function createToolRegistry({
         done({ exitCode: code, output: out.trim() });
       });
       child.on('error', err => {
+        releaseShellRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'error';
+          if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.log += `\n${err.message}`;
           pruneFinishedJobs();
           return;
@@ -1550,13 +1959,25 @@ function createToolRegistry({
     };
   }
 
-  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false) {
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '' } = {}) {
     if (!Array.isArray(argv) || !argv.length) {
       throw new Error('Preset argv must be a non-empty array');
     }
+    if (signal && signal.aborted) {
+      throw new Error('Request aborted before preset started');
+    }
     const projectRoot = getProjectRoot();
     const [rawFile, ...pargs] = argv;
-    const spec = await resolveWin32PresetSpawn(rawFile, pargs, projectRoot);
+    const rawCmd = jobLabel || argv.join(' ');
+    const cmdNorm = presetName ? `preset:${presetName}` : normalizeShellCmd(rawCmd);
+    const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(cmdNorm, rawCmd);
+    let spec;
+    try {
+      spec = await resolveWin32PresetSpawn(rawFile, pargs, projectRoot);
+    } catch (err) {
+      releaseShellRun(runId);
+      throw err;
+    }
     return await new Promise((resolve) => {
       const child = spawn(spec.file, spec.args, {
         cwd: projectRoot,
@@ -1566,18 +1987,27 @@ function createToolRegistry({
         windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
         detached: process.platform !== 'win32'
       });
+      runEntry.pid = child.pid;
       let out = '';
       let settled = false;
       let detachedJob = null;
       let forceTimer = null;
       let detachTimer = null;
+      let onAbort = null;
+      const cleanupSignal = () => {
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+          onAbort = null;
+        }
+      };
       const done = (res, { keepTimer = false } = {}) => {
         if (settled) return;
         settled = true;
+        cleanupSignal();
         if (!keepTimer) clearTimeout(timer);
         if (detachTimer) clearTimeout(detachTimer);
         if (forceTimer) clearTimeout(forceTimer);
-        resolve(res);
+        resolve({ ...res, overlapWarning });
       };
       const push = d => {
         const s = d.toString();
@@ -1592,9 +2022,11 @@ function createToolRegistry({
       child.stdout.on('data', push);
       child.stderr.on('data', push);
       const timer = setTimeout(() => {
+        releaseShellRun(runId);
         if (detachedJob) {
           if (detachedJob.status === 'running') {
             detachedJob.status = 'timed_out';
+            if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
             detachedJob.log += '\n[timed out]';
             killJob(detachedJob);
             pruneFinishedJobs();
@@ -1613,18 +2045,40 @@ function createToolRegistry({
       if (detachAfterMs > 0 && detachAfterMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
-          const job = promoteChildToJob(child, jobLabel || argv.join(' '), out);
+          const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
           if (!job) return;
           detachedJob = job;
+          runEntry.jobId = job.id;
           if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
           done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
         }, detachAfterMs);
         if (typeof detachTimer.unref === 'function') detachTimer.unref();
       }
+      if (signal) {
+        onAbort = () => {
+          if (settled || detachedJob) return;
+          const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
+          if (job) {
+            detachedJob = job;
+            runEntry.jobId = job.id;
+            if (typeof timer.unref === 'function') timer.unref();
+            onLog('warn', `Client disconnected mid-preset — promoted PID ${child.pid} to ${job.id}`);
+            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
+          } else {
+            releaseShellRun(runId);
+            killJob({ pid: child.pid });
+            onLog('warn', `Client disconnected mid-preset and max background jobs reached — terminated PID ${child.pid}`);
+            done({ exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       child.on('close', code => {
+        releaseShellRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'exited';
+          if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
           pruneFinishedJobs();
           return;
@@ -1632,9 +2086,11 @@ function createToolRegistry({
         done({ exitCode: code, output: out.trim() });
       });
       child.on('error', err => {
+        releaseShellRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'error';
+          if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.log += `\n${err.message}`;
           pruneFinishedJobs();
           return;
@@ -1644,22 +2100,22 @@ function createToolRegistry({
     });
   }
 
-  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false) {
+  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null } = {}) {
     const presets = loadPresets();
     const names = Object.keys(presets);
     if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
     const argv = presets[presetName];
     if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
-    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach);
+    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach, { signal, presetName });
   }
 
-  function runGit(gitArgs, timeoutMs = 30000) {
+  function runGit(gitArgs, timeoutMs = 30000, cwd = getProjectRoot()) {
     const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
     const env = buildSafeChildEnv();
     const projectRoot = getProjectRoot();
     if (!isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(pathGuard.realpathOrAncestor(projectRoot));
     return new Promise((resolve) => {
-      execFile('git', safeArgs, { cwd: projectRoot, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
+      execFile('git', safeArgs, { cwd, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
         if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine', stdout: '' });
         resolve({
           exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0,
@@ -1765,7 +2221,60 @@ function createToolRegistry({
     });
   }
 
-  async function tryFastSearchAsync({ projectRoot, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, searchRe, needle, protectSecrets, maxMatches, maxOutputChars }) {
+  async function findGitRepoRootAsync(startAbs, projectRoot) {
+    const rootCanon = pathGuard.realpathOrAncestor(projectRoot);
+    let cur = pathGuard.realpathOrAncestor(startAbs);
+    for (;;) {
+      if (await pathExists(path.join(cur, '.git'))) return cur;
+      const isRoot = process.platform === 'win32'
+        ? cur.toLowerCase() === rootCanon.toLowerCase()
+        : cur === rootCanon;
+      if (isRoot) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return '';
+  }
+
+  async function discoverSubmoduleRootsAsync(projectRoot, targetAbs, gitBin, env) {
+    const subs = [];
+    if (!(await pathExists(path.join(projectRoot, '.gitmodules')))) return subs;
+    const res = await execSearchProcess(
+      gitBin,
+      ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', 'submodule', 'status', '--recursive'],
+      projectRoot,
+      env,
+      5000
+    );
+    if (res.spawnErr || res.exitCode !== 0 || !res.stdout) return subs;
+    const targetNorm = process.platform === 'win32' ? path.resolve(targetAbs).toLowerCase() : path.resolve(targetAbs);
+    const seen = new Set();
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const m = rawLine.match(/^\s*[-+U ]?[0-9a-f]{40,}\s+(.+?)(?:\s+\([^)]*\))?$/i);
+      if (!m) continue;
+      const subRel = m[1].trim();
+      if (!subRel) continue;
+      let subAbs;
+      try {
+        subAbs = pathGuard.resolveInProject(subRel);
+      } catch {
+        continue;
+      }
+      if (!(await pathExists(path.join(subAbs, '.git')))) continue;
+      const subNorm = process.platform === 'win32' ? subAbs.toLowerCase() : subAbs;
+      const prefix = targetNorm.endsWith(path.sep) ? targetNorm : targetNorm + path.sep;
+      if (subNorm === targetNorm || subNorm.startsWith(prefix)) {
+        if (!seen.has(subNorm)) {
+          seen.add(subNorm);
+          subs.push(subAbs);
+        }
+      }
+    }
+    return subs;
+  }
+
+  async function tryFastSearchAsync({ projectRoot, targetAbs, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, searchRe, needle, protectSecrets, maxMatches, maxMatchesPerFile, offset, maxOutputChars }) {
     const env = buildSafeChildEnv();
     if (!isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(pathGuard.realpathOrAncestor(projectRoot));
 
@@ -1774,17 +2283,24 @@ function createToolRegistry({
       let totalChars = 0;
       let matchCount = 0;
       let charCapped = false;
-      for (const [rel, entry] of fileMap.entries()) {
+      const entriesWithMatches = [...fileMap.entries()].filter(([, e]) => e && e.matchCount > 0);
+      const totalMatchingFiles = entriesWithMatches.length;
+      let displayedFiles = 0;
+      for (let idx = offset; idx < entriesWithMatches.length; idx++) {
+        const [rel, entry] = entriesWithMatches[idx];
         if (matchCount >= maxMatches || charCapped) break;
-        if (!entry.matchCount) continue;
         const remainingMatches = maxMatches - matchCount;
-        const takeMatches = Math.min(entry.matchCount, remainingMatches);
-        matchCount += takeMatches;
+        const fileCap = Math.min(maxMatchesPerFile, remainingMatches);
+        const takeMatches = Math.min(entry.matchCount, fileCap);
+        const perFileTruncated = entry.matchCount > takeMatches && takeMatches === maxMatchesPerFile && maxMatchesPerFile < remainingMatches;
         if (files_only) {
-          const line = `${rel} (${takeMatches} match${takeMatches === 1 ? '' : 'es'})`;
+          const shownCnt = perFileTruncated ? entry.matchCount : takeMatches;
+          const line = `${rel} (${shownCnt} match${shownCnt === 1 ? '' : 'es'})`;
           if (blocks.length > 0 && totalChars + line.length + 1 > maxOutputChars) { charCapped = true; break; }
+          matchCount += takeMatches;
           blocks.push(line);
           totalChars += line.length + 1;
+          displayedFiles++;
           continue;
         }
         const outLines = [`=== ${rel} ===`];
@@ -1803,25 +2319,37 @@ function createToolRegistry({
           outLines.push(`${row.lineNum}${sep} ${text}`);
           prevLineNum = row.lineNum;
         }
+        if (perFileTruncated) {
+          const extra = entry.matchCount - takeMatches;
+          outLines.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or increase max_matches_per_file)`);
+        }
         const block = outLines.join('\n');
         if (blocks.length > 0 && totalChars + block.length + 2 > maxOutputChars) {
           charCapped = true;
           break;
         }
+        matchCount += takeMatches;
         blocks.push(block);
         totalChars += block.length + 2;
+        displayedFiles++;
       }
+      const starvedFiles = Math.max(0, totalMatchingFiles - offset - displayedFiles);
       const notes = [];
+      if (offset > 0) notes.push(`skipped first ${offset} matching file(s) via offset`);
       if (matchCount >= maxMatches) notes.push(`results capped at ${maxMatches} matches`);
       if (charCapped) notes.push(`output capped at ${maxOutputChars.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
+      if (starvedFiles > 0) notes.push(`${starvedFiles} more matching file${starvedFiles === 1 ? '' : 's'} omitted — pass offset=${offset + displayedFiles} to continue`);
       if (skippedSecretCount > 0) notes.push(`skipped ${skippedSecretCount} protected secret file${skippedSecretCount === 1 ? '' : 's'}`);
       if (cappedBuf) notes.push('search output buffer capped — pass path or file_pattern to narrow');
       if (timedOut) notes.push('search timed out; results may be incomplete');
       const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
       const sep = files_only ? '\n' : '\n\n';
+      const emptyMsg = offset > 0 && totalMatchingFiles > 0
+        ? `No matches at offset ${offset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
+        : 'No matches.';
       return {
-        text: (blocks.length ? blocks.join(sep) : 'No matches.') + note,
-        meta: { query, path: targetRel, matchCount, filesOnly: !!files_only, backend: backendName }
+        text: (blocks.length ? blocks.join(sep) : emptyMsg) + note,
+        meta: { query, path: targetRel, matchCount, totalMatchingFiles, offset, backend: backendName, filesOnly: !!files_only }
       };
     };
 
@@ -1912,28 +2440,53 @@ function createToolRegistry({
       }
     }
 
-    // Tier 2: `git grep --untracked` when inside a git repo (skip if regex uses JS/PCRE syntax unsupported by POSIX ERE)
+    // Tier 2: `git grep --untracked` across nearest git repo and any submodules inside targetAbs
     const hasNonPosixRegex = regex && /\\(?:[dDwWsSbBxu0-9])|\(\?[=:!<]|[*+?}]\?/.test(query);
-    if (!hasNonPosixRegex && await pathExists(path.join(projectRoot, '.git'))) {
+    const nearestGitRoot = !hasNonPosixRegex ? await findGitRepoRootAsync(targetAbs || projectRoot, projectRoot) : '';
+    if (!hasNonPosixRegex && nearestGitRoot) {
       const gitBin = await findSystemBinaryAsync('git', projectRoot);
       if (gitBin) {
-        const gArgs = [
-          '--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false',
-          'grep', '-n', '-z', '-I', '--no-color', '--untracked'
-        ];
-        if (case_insensitive) gArgs.push('-i');
-        gArgs.push(regex ? '-E' : '-F');
-        if (ctx > 0 && !files_only) gArgs.push('-C', String(ctx));
-        gArgs.push('-e', query, '--', targetRel || '.');
-        for (const d of SKIP_DIRS) {
-          if (d !== '.git' && !targetSegments.has(d)) gArgs.push(`:(glob,exclude)**/${d}/**`);
+        const repoRoots = [nearestGitRoot];
+        const rootCanon = pathGuard.realpathOrAncestor(projectRoot);
+        const isSuperRoot = (process.platform === 'win32' ? nearestGitRoot.toLowerCase() === rootCanon.toLowerCase() : nearestGitRoot === rootCanon);
+        if (isSuperRoot) {
+          const subs = await discoverSubmoduleRootsAsync(projectRoot, targetAbs || projectRoot, gitBin, env);
+          for (const s of subs) {
+            const sNorm = process.platform === 'win32' ? s.toLowerCase() : s;
+            const nNorm = process.platform === 'win32' ? nearestGitRoot.toLowerCase() : nearestGitRoot;
+            if (sNorm !== nNorm) repoRoots.push(s);
+          }
         }
-        gArgs.push(...LOCKFILE_EXCLUDES);
 
-        const res = await execSearchProcess(gitBin, gArgs, projectRoot, env, 10000);
-        if (!res.spawnErr && (res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
-          const fileMap = new Map();
-          const skippedSecretFiles = new Set();
+        const fileMap = new Map();
+        const skippedSecretFiles = new Set();
+        let anyTimedOut = false;
+        let anyCappedBuf = false;
+        let anySucceeded = false;
+
+        for (const repoRoot of repoRoots) {
+          const relFromRepo = path.relative(repoRoot, targetAbs || projectRoot).split(path.sep).join('/');
+          const subTarget = (!relFromRepo || relFromRepo === '.' || relFromRepo.startsWith('..')) ? '.' : relFromRepo;
+          const gArgs = [
+            '--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false',
+            'grep', '-n', '-z', '-I', '--no-color', '--untracked'
+          ];
+          if (case_insensitive) gArgs.push('-i');
+          gArgs.push(regex ? '-E' : '-F');
+          if (ctx > 0 && !files_only) gArgs.push('-C', String(ctx));
+          gArgs.push('-e', query, '--', subTarget);
+          for (const d of SKIP_DIRS) {
+            if (d !== '.git' && !targetSegments.has(d)) gArgs.push(`:(glob,exclude)**/${d}/**`);
+          }
+          gArgs.push(...LOCKFILE_EXCLUDES);
+
+          const res = await execSearchProcess(gitBin, gArgs, repoRoot, env, 10000);
+          if (res.spawnErr || !(res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
+            continue;
+          }
+          anySucceeded = true;
+          if (res.timedOut) anyTimedOut = true;
+          if (res.cappedBuf) anyCappedBuf = true;
           for (const rawLine of res.stdout.split('\n')) {
             if (!rawLine || rawLine === '--') continue;
             const z1 = rawLine.indexOf('\0');
@@ -1944,9 +2497,10 @@ function createToolRegistry({
             const lineNum = Number(rawLine.slice(z1 + 1, z2));
             const lineText = rawLine.slice(z2 + 1).replace(/\r$/, '');
             if (!rawPath || !Number.isInteger(lineNum)) continue;
-            const rel = pathGuard.relOf(path.resolve(projectRoot, rawPath));
+            const absHit = path.resolve(repoRoot, rawPath);
+            const rel = pathGuard.relOf(absHit);
             if (hasSkippedDirSegment(rel)) continue;
-            if (protectSecrets && isSensitiveRelPath(rel)) {
+            if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
               skippedSecretFiles.add(rel);
               continue;
             }
@@ -1964,9 +2518,9 @@ function createToolRegistry({
             if (isMatch) entry.matchCount++;
             entry.rows.push({ lineNum, text: lineText, isMatch });
           }
-          if (!(res.cappedBuf && fileMap.size === 0)) {
-            return formatFileGroups(fileMap, skippedSecretFiles.size, res.timedOut, res.cappedBuf, 'git-grep');
-          }
+        }
+        if (anySucceeded && !(anyCappedBuf && fileMap.size === 0)) {
+          return formatFileGroups(fileMap, skippedSecretFiles.size, anyTimedOut, anyCappedBuf, 'git-grep');
         }
       }
     }
@@ -2365,16 +2919,23 @@ function createToolRegistry({
             totalChars += block.length + 2;
           }
         }
+        const successCount = readPaths.length;
+        const errorCount = items.length - successCount;
+        const allFailed = hadError && successCount === 0;
+        const header = (hadError && successCount > 0)
+          ? `read_files: ${successCount} succeeded, ${errorCount} failed (see [error] entries below)\n\n`
+          : '';
         return {
-          text: out.join('\n\n'),
+          text: header + out.join('\n\n'),
           meta: {
             paths: readPaths.length ? readPaths : items.map(x => String(x.path)),
             files: fileMetas.length ? fileMetas : items.map(x => ({ path: String(x.path), startLine: x.start_line, endLine: x.end_line, ranged: x.start_line != null || x.end_line != null })),
             totalBytes,
-            hadError
+            hadError,
+            partialErrors: (hadError && successCount > 0) ? errorCount : 0
           },
-          isError: hadError,
-          error: hadError ? firstError : ''
+          isError: allFailed,
+          error: allFailed ? firstError : ''
         };
       }
     },
@@ -2429,39 +2990,44 @@ function createToolRegistry({
         pathGuard.assertNotSensitive(abs);
         pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = pathGuard.relOf(abs);
-        const existed = await pathExists(abs);
-        let prevBuf = null;
-        let snapReason = '';
-        if (existed) {
+        const projectRoot = getProjectRoot();
+        return await withFileLock(abs, async () => {
+          const existed = await pathExists(abs);
+          let prevBuf = null;
+          let snapReason = '';
+          if (existed) {
+            try {
+              const st = await fs.promises.stat(abs);
+              if (st.isDirectory()) throw wrapFsErr({ code: 'EISDIR' }, rel);
+              if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) prevBuf = await fs.promises.readFile(abs);
+              else snapReason = `Previous file exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+            } catch (e) {
+              if (e.message && e.message.startsWith('Path is a directory')) throw e;
+              snapReason = `Could not snapshot previous file: ${e.message}`;
+            }
+          }
           try {
-            const st = await fs.promises.stat(abs);
-            if (st.isDirectory()) throw wrapFsErr({ code: 'EISDIR' }, rel);
-            if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) prevBuf = await fs.promises.readFile(abs);
-            else snapReason = `Previous file exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
-          } catch (e) {
-            if (e.message && e.message.startsWith('Path is a directory')) throw e;
-            snapReason = `Could not snapshot previous file: ${e.message}`;
+            const targetEol = await detectPreferredEolAsync(prevBuf, projectRoot);
+            const finalContent = normalizeEol(content, targetEol);
+            await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+            const newBuf = Buffer.from(finalContent, 'utf8');
+            await fs.promises.writeFile(abs, newBuf);
+            if (ctx?.recordSnapshot) {
+              ctx.recordSnapshot(
+                snapReason ? [] : [{ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) }],
+                snapReason
+              );
+            }
+            const bytes = newBuf.length;
+            const lines = finalContent.length === 0 ? 0 : finalContent.split('\n').length;
+            return {
+              text: `${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`,
+              meta: { path: rel, bytes, lines, created: !existed }
+            };
+          } catch (err) {
+            throw wrapFsErr(err, rel);
           }
-        }
-        try {
-          await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-          const newBuf = Buffer.from(content, 'utf8');
-          await fs.promises.writeFile(abs, newBuf);
-          if (ctx?.recordSnapshot) {
-            ctx.recordSnapshot(
-              snapReason ? [] : [{ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) }],
-              snapReason
-            );
-          }
-          const bytes = newBuf.length;
-          const lines = content.length === 0 ? 0 : content.split('\n').length;
-          return {
-            text: `${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`,
-            meta: { path: rel, bytes, lines, created: !existed }
-          };
-        } catch (err) {
-          throw wrapFsErr(err, rel);
-        }
+        });
       }
     },
     {
@@ -2492,10 +3058,8 @@ function createToolRegistry({
         if (!Array.isArray(files) || files.length === 0) {
           throw new Error('files must be a non-empty array of { path, content } objects');
         }
-        // Pre-validate and pre-stat every entry before mutating anything on disk
-        const validated = [];
+        const preChecked = [];
         const seenAbs = new Set();
-        let snapReason = '';
         for (const f of files) {
           if (!f || typeof f.path !== 'string' || !f.path.trim() || typeof f.content !== 'string') {
             throw new Error('Each entry in files must have a non-empty string path and string content');
@@ -2509,67 +3073,78 @@ function createToolRegistry({
             throw new Error(`Duplicate path in write_files: "${rel}"`);
           }
           seenAbs.add(normKey);
-          let existed = false;
-          let prevBuf = null;
-          let rollbackBuf = null;
-          try {
-            const st = await fs.promises.stat(abs);
-            if (st.isDirectory()) {
-              const e = new Error('Path is a directory, not a file');
-              e.code = 'EISDIR';
-              throw wrapFsErr(e, rel);
+          preChecked.push({ abs, rel, content: f.content });
+        }
+        const projectRoot = getProjectRoot();
+        return await withFileLock(preChecked.map(x => x.abs), async () => {
+          const validated = [];
+          let snapReason = '';
+          for (const item of preChecked) {
+            const { abs, rel, content } = item;
+            let existed = false;
+            let prevBuf = null;
+            let rollbackBuf = null;
+            try {
+              const st = await fs.promises.stat(abs);
+              if (st.isDirectory()) {
+                const e = new Error('Path is a directory, not a file');
+                e.code = 'EISDIR';
+                throw wrapFsErr(e, rel);
+              }
+              existed = true;
+              if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
+                prevBuf = await fs.promises.readFile(abs);
+                rollbackBuf = prevBuf;
+              } else {
+                if (!snapReason) snapReason = `Previous file ${rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+              }
+            } catch (err) {
+              if (err && err.code !== 'ENOENT') throw wrapFsErr(err, rel);
             }
-            existed = true;
-            if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
-              prevBuf = await fs.promises.readFile(abs);
-              rollbackBuf = prevBuf;
-            } else {
-              if (!snapReason) snapReason = `Previous file ${rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+            const targetEol = await detectPreferredEolAsync(prevBuf, projectRoot);
+            const finalContent = normalizeEol(content, targetEol);
+            validated.push({ abs, rel, content: finalContent, existed, prevBuf, rollbackBuf });
+          }
+
+          const metaFiles = [];
+          const snapEntries = [];
+          const linesOut = [];
+          const written = [];
+          try {
+            for (const item of validated) {
+              const { abs, rel, content, existed, prevBuf } = item;
+              await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+              const newBuf = Buffer.from(content, 'utf8');
+              await fs.promises.writeFile(abs, newBuf);
+              written.push(item);
+              if (!snapReason) {
+                snapEntries.push({ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) });
+              }
+              const bytes = newBuf.length;
+              const lines = content.length === 0 ? 0 : content.split('\n').length;
+              metaFiles.push({ path: rel, bytes, lines, created: !existed });
+              linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
             }
           } catch (err) {
-            if (err && err.code !== 'ENOENT') throw wrapFsErr(err, rel);
-          }
-          validated.push({ abs, rel, content: f.content, existed, prevBuf, rollbackBuf });
-        }
-
-        const metaFiles = [];
-        const snapEntries = [];
-        const linesOut = [];
-        const written = [];
-        try {
-          for (const item of validated) {
-            const { abs, rel, content, existed, prevBuf } = item;
-            await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-            const newBuf = Buffer.from(content, 'utf8');
-            await fs.promises.writeFile(abs, newBuf);
-            written.push(item);
-            if (!snapReason) {
-              snapEntries.push({ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) });
+            // Roll back already-written files in reverse order so partial writes don't linger
+            for (let i = written.length - 1; i >= 0; i--) {
+              const w = written[i];
+              try {
+                if (w.existed && w.rollbackBuf !== null) {
+                  await fs.promises.writeFile(w.abs, w.rollbackBuf);
+                } else if (!w.existed) {
+                  await fs.promises.unlink(w.abs);
+                }
+              } catch {}
             }
-            const bytes = newBuf.length;
-            const lines = content.length === 0 ? 0 : content.split('\n').length;
-            metaFiles.push({ path: rel, bytes, lines, created: !existed });
-            linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
+            const failedItem = validated[written.length];
+            throw wrapFsErr(err, failedItem ? failedItem.rel : '');
           }
-        } catch (err) {
-          // Roll back already-written files in reverse order so partial writes don't linger
-          for (let i = written.length - 1; i >= 0; i--) {
-            const w = written[i];
-            try {
-              if (w.existed && w.rollbackBuf !== null) {
-                await fs.promises.writeFile(w.abs, w.rollbackBuf);
-              } else if (!w.existed) {
-                await fs.promises.unlink(w.abs);
-              }
-            } catch {}
+          if (ctx?.recordSnapshot) {
+            ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
           }
-          const failedItem = validated[written.length];
-          throw wrapFsErr(err, failedItem ? failedItem.rel : '');
-        }
-        if (ctx?.recordSnapshot) {
-          ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
-        }
-        return { text: linesOut.join('\n'), meta: { files: metaFiles } };
+          return { text: linesOut.join('\n'), meta: { files: metaFiles } };
+        });
       }
     },
     {
@@ -2624,15 +3199,7 @@ function createToolRegistry({
         pathGuard.assertNotSensitive(abs);
         pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = pathGuard.relOf(abs);
-        let origText;
-        try {
-          origText = await readTextFileAsync(abs);
-        } catch (err) {
-          if (err && err.code === 'ENOENT') {
-            throw new Error(`File "${rel}" does not exist yet. Use write_file to create it.${await suggestNearbyFilesAsync(abs)}`);
-          }
-          throw wrapFsErr(err, rel);
-        }
+        const projectRoot = getProjectRoot();
 
         for (let i = 0; i < list.length; i++) {
           const it = list[i] || {};
@@ -2648,112 +3215,378 @@ function createToolRegistry({
           }
         }
 
-        const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
-        const allLineMode = list.length > 0 && list.every(isLineItem);
-        let text = origText;
-        const applied = [];
+        const cacheKey = makeEditCacheKey(ctx?.sessionId, 'edit_file', { path: rel, list, replace_all: !!replace_all });
 
-        if (allLineMode) {
-          const hadCrlf = /\r\n/.test(origText);
-          const origLines = origText.replace(/\r\n/g, '\n').split('\n');
-          const parsed = list.map((item, idx) => ({
-            idx,
-            spec: parseLineRangeItem(origLines, item, list.length > 1 ? `Edit #${idx + 1}: ` : '', rel)
-          }));
-          for (let i = 0; i < parsed.length; i++) {
-            for (let j = i + 1; j < parsed.length; j++) {
-              const a = parsed[i].spec;
-              const b = parsed[j].spec;
-              let overlap = false;
-              if (a.mode === 'line-range' && b.mode === 'line-range') {
-                overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
-              } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
-                overlap = a.afterLine === b.afterLine;
-              } else {
-                const ins = a.mode === 'insert-after' ? a : b;
-                const rng = a.mode === 'line-range' ? a : b;
-                overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
-              }
-              if (overlap) {
-                throw new Error(`Overlapping line edits detected between Edit #${parsed[i].idx + 1} and Edit #${parsed[j].idx + 1} in ${rel}. Combine them or use non-overlapping ranges.`);
-              }
+        return await withFileLock(abs, async () => {
+          let origText;
+          try {
+            origText = await readTextFileAsync(abs);
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              throw new Error(`File "${rel}" does not exist yet. Use write_file to create it.${await suggestNearbyFilesAsync(abs)}`);
             }
+            throw wrapFsErr(err, rel);
           }
-          const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
-          let curLines = origLines;
-          const infoByIdx = new Array(list.length);
-          for (const entry of ordered) {
-            const res = applyParsedLineEdit(curLines, entry.spec);
-            curLines = res.lines;
-            infoByIdx[entry.idx] = res.info;
-          }
-          for (const info of infoByIdx) applied.push(info);
-          text = curLines.join('\n');
-          if (hadCrlf) text = text.replace(/\n/g, '\r\n');
-        } else {
-          for (let i = 0; i < list.length; i++) {
-            const item = list[i];
-            const prefix = list.length > 1 ? `Edit #${i + 1}: ` : '';
-            if (item && item.old_text !== undefined) {
-              const o = item.old_text;
-              const n = item.new_text;
-              const repAll = !!(item.replace_all ?? replace_all);
-              if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
-              if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
-              const res = applySingleEdit(text, o, n, repAll, prefix, rel);
-              text = res.text;
-              applied.push(res.info);
+
+          const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
+          const allLineMode = list.length > 0 && list.every(isLineItem);
+          let text = origText;
+          const applied = [];
+
+          try {
+            if (allLineMode) {
+              const hadCrlf = /\r\n/.test(origText);
+              const origLines = origText.replace(/\r\n/g, '\n').split('\n');
+              const parsed = list.map((item, idx) => ({
+                idx,
+                spec: parseLineRangeItem(origLines, item, list.length > 1 ? `Edit #${idx + 1}: ` : '', rel)
+              }));
+              for (let i = 0; i < parsed.length; i++) {
+                for (let j = i + 1; j < parsed.length; j++) {
+                  const a = parsed[i].spec;
+                  const b = parsed[j].spec;
+                  let overlap = false;
+                  if (a.mode === 'line-range' && b.mode === 'line-range') {
+                    overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
+                  } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
+                    overlap = a.afterLine === b.afterLine;
+                  } else {
+                    const ins = a.mode === 'insert-after' ? a : b;
+                    const rng = a.mode === 'line-range' ? a : b;
+                    overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
+                  }
+                  if (overlap) {
+                    throw new Error(`Overlapping line edits detected between Edit #${parsed[i].idx + 1} and Edit #${parsed[j].idx + 1} in ${rel}. Combine them or use non-overlapping ranges.`);
+                  }
+                }
+              }
+              const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
+              let curLines = origLines;
+              const infoByIdx = new Array(list.length);
+              for (const entry of ordered) {
+                const res = applyParsedLineEdit(curLines, entry.spec);
+                curLines = res.lines;
+                infoByIdx[entry.idx] = res.info;
+              }
+              for (const info of infoByIdx) applied.push(info);
+              text = curLines.join('\n');
+              if (hadCrlf) text = text.replace(/\n/g, '\r\n');
             } else {
-              const res = applyLineRangeEdit(text, item || {}, prefix, rel);
-              text = res.text;
-              applied.push(res.info);
+              for (let i = 0; i < list.length; i++) {
+                const item = list[i];
+                const prefix = list.length > 1 ? `Edit #${i + 1}: ` : '';
+                if (item && item.old_text !== undefined) {
+                  const o = item.old_text;
+                  const n = item.new_text;
+                  const repAll = !!(item.replace_all ?? replace_all);
+                  if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
+                  if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
+                  const res = applySingleEdit(text, o, n, repAll, prefix, rel);
+                  text = res.text;
+                  applied.push(res.info);
+                } else {
+                  const res = applyLineRangeEdit(text, item || {}, prefix, rel);
+                  text = res.text;
+                  applied.push(res.info);
+                }
+              }
+            }
+          } catch (editErr) {
+            const msg = String(editErr?.message || '');
+            if (msg.includes('old_text not found') || msg.includes('expected_start mismatch') || msg.includes('expected_end mismatch')) {
+              const idemp = await tryGetIdempotentEditResult(cacheKey);
+              if (idemp) return idemp;
+            }
+            throw editErr;
+          }
+
+          if (!/\n/.test(origText) && /\n/.test(text)) {
+            const attrEol = await getRepoGitattributesEolAsync(projectRoot);
+            if (attrEol) text = normalizeEol(text, attrEol);
+          }
+
+          const newBuf = Buffer.from(text, 'utf8');
+          const postHash = sha256Buf(newBuf);
+          await fs.promises.writeFile(abs, newBuf);
+          if (ctx?.recordSnapshot) {
+            const prevBuf = Buffer.from(origText, 'utf8');
+            if (prevBuf.length <= MAX_SINGLE_SNAPSHOT_BYTES) {
+              ctx.recordSnapshot([{ kind: 'file', abs, rel, existed: true, prevBuf, postHash }]);
+            } else {
+              ctx.recordSnapshot([], `File exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`);
             }
           }
-        }
-
-        const newBuf = Buffer.from(text, 'utf8');
-        await fs.promises.writeFile(abs, newBuf);
-        if (ctx?.recordSnapshot) {
-          const prevBuf = Buffer.from(origText, 'utf8');
-          if (prevBuf.length <= MAX_SINGLE_SNAPSHOT_BYTES) {
-            ctx.recordSnapshot([{ kind: 'file', abs, rel, existed: true, prevBuf, postHash: sha256Buf(newBuf) }]);
+          const addedLines = applied.reduce((s, e) => s + (e.addedLines || 0), 0);
+          const removedLines = applied.reduce((s, e) => s + (e.removedLines || 0), 0);
+          let msg;
+          if (applied.length > 1) {
+            msg = `Edited ${rel} (${applied.length} edits applied)`;
           } else {
-            ctx.recordSnapshot([], `File exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`);
-          }
-        }
-        const addedLines = applied.reduce((s, e) => s + (e.addedLines || 0), 0);
-        const removedLines = applied.reduce((s, e) => s + (e.removedLines || 0), 0);
-        let msg;
-        if (applied.length > 1) {
-          msg = `Edited ${rel} (${applied.length} edits applied)`;
-        } else {
-          const e = applied[0];
-          if (e.mode === 'insert-after') {
-            msg = `Edited ${rel} (inserted ${e.newLines} line${e.newLines === 1 ? '' : 's'} after line ${e.afterLine})`;
-          } else if (e.occurrences > 1) {
-            msg = `Edited ${rel} (${e.occurrences} occurrences replaced)`;
-          } else if (e.newLines === 0) {
-            msg = `Edited ${rel} (deleted lines ${e.startLine}–${e.endLine})`;
-          } else {
-            msg = `Edited ${rel} (lines ${e.startLine}–${e.endLine} replaced with ${e.newLines} line${e.newLines === 1 ? '' : 's'})`;
-          }
-          if (e.occurrences <= 1) {
-            const updatedLines = text.replace(/\r\n/g, '\n').split('\n');
-            if (updatedLines.length > 0) {
-              const ctxStart = e.mode === 'insert-after'
-                ? Math.max(1, e.afterLine + 1)
-                : Math.max(1, e.startLine || 1);
-              const spanCount = Math.max(1, Math.min(e.newLines || 1, 10));
-              const ctxEnd = Math.min(updatedLines.length, ctxStart + spanCount - 1);
-              const snippet = formatLineContext(updatedLines, Math.min(ctxStart, updatedLines.length), ctxEnd);
-              if (snippet) {
-                const clipped = snippet.length > 1500 ? snippet.slice(0, 1500) + '\n[...]' : snippet;
-                msg += `\n\n${clipped}`;
+            const e = applied[0];
+            if (e.mode === 'insert-after') {
+              msg = `Edited ${rel} (inserted ${e.newLines} line${e.newLines === 1 ? '' : 's'} after line ${e.afterLine})`;
+            } else if (e.occurrences > 1) {
+              msg = `Edited ${rel} (${e.occurrences} occurrences replaced)`;
+            } else if (e.newLines === 0) {
+              msg = `Edited ${rel} (deleted lines ${e.startLine}–${e.endLine})`;
+            } else {
+              msg = `Edited ${rel} (lines ${e.startLine}–${e.endLine} replaced with ${e.newLines} line${e.newLines === 1 ? '' : 's'})`;
+            }
+            if (e.occurrences <= 1) {
+              const updatedLines = text.replace(/\r\n/g, '\n').split('\n');
+              if (updatedLines.length > 0) {
+                const ctxStart = e.mode === 'insert-after'
+                  ? Math.max(1, e.afterLine + 1)
+                  : Math.max(1, e.startLine || 1);
+                const spanCount = Math.max(1, Math.min(e.newLines || 1, 10));
+                const ctxEnd = Math.min(updatedLines.length, ctxStart + spanCount - 1);
+                const snippet = formatLineContext(updatedLines, Math.min(ctxStart, updatedLines.length), ctxEnd);
+                if (snippet) {
+                  const clipped = snippet.length > 1500 ? snippet.slice(0, 1500) + '\n[...]' : snippet;
+                  msg += `\n\n${clipped}`;
+                }
               }
             }
           }
+          const resObj = { text: msg, meta: { path: rel, edits: applied, addedLines, removedLines } };
+          recordIdempotentEditResult(cacheKey, resObj, new Map([[abs, postHash]]));
+          return resObj;
+        });
+      }
+    },
+    {
+      name: 'edit_files',
+      category: 'File Write',
+      description: 'Apply search/replace or line-range edits atomically across multiple files (up to 25 unique files and 100 total edits). Computes all edits in memory before writing anything on disk, preserves CRLF/LF per file, and records one combined Undo snapshot.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          edits: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            description: 'Atomic batch of edits across one or more files (up to 25 unique files, 100 total edits).',
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string', minLength: 1, description: 'Relative file path inside the project.' },
+                old_text: { type: 'string', description: 'Search/replace mode: exact text to find (cannot combine with line-range params).' },
+                new_text: { type: 'string', description: 'Replacement or inserted text (pass "" in line-range mode to delete lines).' },
+                replace_all: { type: 'boolean', description: 'Replace all occurrences of old_text instead of requiring a unique match.' },
+                start_line: { type: 'number', description: '1-based start line for line-range replacement/deletion.' },
+                end_line: { type: 'number', description: '1-based end line (inclusive) for line-range replacement/deletion.' },
+                insert_after_line: { type: 'number', description: '0-based line after which to insert new_text (0 inserts at top of file).' },
+                expected_start: { type: 'string', description: 'Optional anchor text expected on start_line (or insert_after_line).' },
+                expected_end: { type: 'string', description: 'Optional anchor text expected on end_line.' }
+              },
+              required: ['path', 'new_text']
+            }
+          }
+        },
+        required: ['edits']
+      },
+      write: true,
+      run: async ({ edits }, ctx) => {
+        if (!Array.isArray(edits) || edits.length === 0) {
+          throw new Error('edits must be a non-empty array of edit objects');
         }
-        return { text: msg, meta: { path: rel, edits: applied, addedLines, removedLines } };
+        if (edits.length > 100) {
+          throw new Error('Too many edits in edit_files (limit 100)');
+        }
+        const projectRoot = getProjectRoot();
+        const fileGroups = new Map();
+        const normalizedForCache = [];
+        for (let i = 0; i < edits.length; i++) {
+          const it = edits[i] || {};
+          const prefix = `Edit #${i + 1}: `;
+          if (typeof it.path !== 'string' || !it.path.trim()) {
+            throw new Error(`${prefix}path must be a non-empty string`);
+          }
+          const hasOld = it.old_text !== undefined;
+          const hasLineRange = it.start_line !== undefined || it.end_line !== undefined;
+          const hasInsert = it.insert_after_line !== undefined;
+          if (hasOld && (hasLineRange || hasInsert)) {
+            throw new Error(`${prefix}Cannot combine old_text with start_line, end_line, or insert_after_line.`);
+          }
+          if (hasInsert && hasLineRange) {
+            throw new Error(`${prefix}Cannot combine insert_after_line with start_line or end_line.`);
+          }
+          const abs = pathGuard.resolveInProject(it.path);
+          pathGuard.assertNotSensitive(abs);
+          pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
+          const rel = pathGuard.relOf(abs);
+          const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+          let grp = fileGroups.get(key);
+          if (!grp) {
+            if (fileGroups.size >= 25) {
+              throw new Error('Too many unique files in edit_files (limit 25)');
+            }
+            grp = { abs, rel, items: [] };
+            fileGroups.set(key, grp);
+          }
+          grp.items.push({ globalIdx: i, item: it });
+          normalizedForCache.push({ ...it, path: rel });
+        }
+
+        const cacheKey = makeEditCacheKey(ctx?.sessionId, 'edit_files', { edits: normalizedForCache });
+        const lockPaths = [...fileGroups.values()].map(g => g.abs);
+
+        return await withFileLock(lockPaths, async () => {
+          const prepared = [];
+          try {
+            for (const grp of fileGroups.values()) {
+              const { abs, rel, items } = grp;
+              let origText;
+              try {
+                origText = await readTextFileAsync(abs);
+              } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                  throw new Error(`File "${rel}" does not exist yet. Use write_file to create it.${await suggestNearbyFilesAsync(abs)}`);
+                }
+                throw wrapFsErr(err, rel);
+              }
+
+              const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
+              const allLineMode = items.length > 0 && items.every(entry => isLineItem(entry.item));
+              let text = origText;
+              const applied = [];
+
+              if (allLineMode) {
+                const hadCrlf = /\r\n/.test(origText);
+                const origLines = origText.replace(/\r\n/g, '\n').split('\n');
+                const parsed = items.map(entry => ({
+                  globalIdx: entry.globalIdx,
+                  spec: parseLineRangeItem(origLines, entry.item, `Edit #${entry.globalIdx + 1} (${rel}): `, rel)
+                }));
+                for (let i = 0; i < parsed.length; i++) {
+                  for (let j = i + 1; j < parsed.length; j++) {
+                    const a = parsed[i].spec;
+                    const b = parsed[j].spec;
+                    let overlap = false;
+                    if (a.mode === 'line-range' && b.mode === 'line-range') {
+                      overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
+                    } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
+                      overlap = a.afterLine === b.afterLine;
+                    } else {
+                      const ins = a.mode === 'insert-after' ? a : b;
+                      const rng = a.mode === 'line-range' ? a : b;
+                      overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
+                    }
+                    if (overlap) {
+                      throw new Error(`Overlapping line edits detected between Edit #${parsed[i].globalIdx + 1} and Edit #${parsed[j].globalIdx + 1} in ${rel}.`);
+                    }
+                  }
+                }
+                const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
+                let curLines = origLines;
+                const infoByPos = new Map();
+                for (const entry of ordered) {
+                  const res = applyParsedLineEdit(curLines, entry.spec);
+                  curLines = res.lines;
+                  infoByPos.set(entry.globalIdx, res.info);
+                }
+                for (const entry of items) applied.push(infoByPos.get(entry.globalIdx));
+                text = curLines.join('\n');
+                if (hadCrlf) text = text.replace(/\n/g, '\r\n');
+              } else {
+                for (const entry of items) {
+                  const it = entry.item;
+                  const prefix = `Edit #${entry.globalIdx + 1} (${rel}): `;
+                  if (it && it.old_text !== undefined) {
+                    const o = it.old_text;
+                    const n = it.new_text;
+                    const repAll = !!it.replace_all;
+                    if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
+                    if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
+                    const res = applySingleEdit(text, o, n, repAll, prefix, rel);
+                    text = res.text;
+                    applied.push(res.info);
+                  } else {
+                    const res = applyLineRangeEdit(text, it || {}, prefix, rel);
+                    text = res.text;
+                    applied.push(res.info);
+                  }
+                }
+              }
+
+              if (!/\n/.test(origText) && /\n/.test(text)) {
+                const attrEol = await getRepoGitattributesEolAsync(projectRoot);
+                if (attrEol) text = normalizeEol(text, attrEol);
+              }
+              const prevBuf = Buffer.from(origText, 'utf8');
+              const newBuf = Buffer.from(text, 'utf8');
+              prepared.push({
+                abs,
+                rel,
+                prevBuf,
+                newBuf,
+                postHash: sha256Buf(newBuf),
+                edits: applied,
+                addedLines: applied.reduce((s, e) => s + (e.addedLines || 0), 0),
+                removedLines: applied.reduce((s, e) => s + (e.removedLines || 0), 0)
+              });
+            }
+          } catch (editErr) {
+            const msg = String(editErr?.message || '');
+            if (msg.includes('old_text not found') || msg.includes('expected_start mismatch') || msg.includes('expected_end mismatch')) {
+              const idemp = await tryGetIdempotentEditResult(cacheKey);
+              if (idemp) return idemp;
+            }
+            throw editErr;
+          }
+
+          const written = [];
+          const snapEntries = [];
+          let snapReason = '';
+          const postHashes = new Map();
+          try {
+            for (const f of prepared) {
+              await fs.promises.writeFile(f.abs, f.newBuf);
+              written.push(f);
+              postHashes.set(f.abs, f.postHash);
+              if (!snapReason) {
+                if (f.prevBuf.length <= MAX_SINGLE_SNAPSHOT_BYTES) {
+                  snapEntries.push({ kind: 'file', abs: f.abs, rel: f.rel, existed: true, prevBuf: f.prevBuf, postHash: f.postHash });
+                } else {
+                  snapReason = `File ${f.rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+                }
+              }
+            }
+          } catch (err) {
+            for (let i = written.length - 1; i >= 0; i--) {
+              const w = written[i];
+              try { await fs.promises.writeFile(w.abs, w.prevBuf); } catch {}
+            }
+            const failedItem = prepared[written.length];
+            throw wrapFsErr(err, failedItem ? failedItem.rel : '');
+          }
+
+          if (ctx?.recordSnapshot) {
+            ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
+          }
+
+          const addedLines = prepared.reduce((s, f) => s + f.addedLines, 0);
+          const removedLines = prepared.reduce((s, f) => s + f.removedLines, 0);
+          const linesOut = prepared.map(f => {
+            const delta = [f.addedLines ? `+${f.addedLines}` : '', f.removedLines ? `-${f.removedLines}` : ''].filter(Boolean).join(' ');
+            return `Edited ${f.rel} (${f.edits.length} edit${f.edits.length === 1 ? '' : 's'}${delta ? ', ' + delta : ''})`;
+          });
+          const resObj = {
+            text: linesOut.join('\n'),
+            meta: {
+              files: prepared.map(f => ({
+                path: f.rel,
+                edits: f.edits,
+                addedLines: f.addedLines,
+                removedLines: f.removedLines
+              })),
+              addedLines,
+              removedLines
+            }
+          };
+          recordIdempotentEditResult(cacheKey, resObj, postHashes);
+          return resObj;
+        });
       }
     },
     {
@@ -2814,7 +3647,7 @@ function createToolRegistry({
     {
       name: 'search_files',
       category: 'File Read',
-      description: 'Search file contents across the project (uses ripgrep or git grep when available, with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file and capped at 200 matches / 25 KB.',
+      description: 'Search file contents across the project (uses ripgrep or git grep when available, including git submodules, with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file with per-file caps and pagination (offset).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2824,14 +3657,22 @@ function createToolRegistry({
           regex: { type: 'boolean', description: 'Treat query as a regular expression (max 200 chars; unsafe backtracking patterns rejected).' },
           file_pattern: { type: 'string', description: 'Optional filename glob (e.g. "*.cs") or path substring filter.' },
           context_lines: { type: 'number', description: 'Optional surrounding context lines (integer 0–5, default 0).' },
-          files_only: { type: 'boolean', description: 'Return only matching file paths and match counts.' }
+          files_only: { type: 'boolean', description: 'Return only matching file paths and match counts.' },
+          max_matches_per_file: { type: 'number', description: 'Optional max matches shown per file (integer 1–200; defaults to 20 when searching a directory).' },
+          offset: { type: 'number', description: 'Optional number of matching files to skip for pagination (integer >= 0, default 0).' }
         },
         required: ['query']
       },
-      run: async ({ query, path: p, case_insensitive, regex, file_pattern, context_lines, files_only }) => {
+      run: async ({ query, path: p, case_insensitive, regex, file_pattern, context_lines, files_only, max_matches_per_file, offset }) => {
         if (typeof query !== 'string' || !query.length) throw new Error('query must be a non-empty string');
         if (context_lines !== undefined && (!Number.isInteger(context_lines) || context_lines < 0 || context_lines > 5)) {
           throw new Error('context_lines must be an integer between 0 and 5');
+        }
+        if (max_matches_per_file !== undefined && (!Number.isInteger(max_matches_per_file) || max_matches_per_file < 1 || max_matches_per_file > 200)) {
+          throw new Error('max_matches_per_file must be an integer between 1 and 200');
+        }
+        if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
+          throw new Error('offset must be a non-negative integer');
         }
         let searchRe = null;
         if (regex) {
@@ -2863,9 +3704,12 @@ function createToolRegistry({
         const protectSecrets = isProtectSecrets();
         const MAX_MATCHES = 200;
         const MAX_SEARCH_OUTPUT_CHARS = 25000;
+        const effPerFileCap = max_matches_per_file !== undefined ? max_matches_per_file : (isDir ? 20 : MAX_MATCHES);
+        const effOffset = offset !== undefined ? offset : 0;
         if (isDir) {
           const fastResult = await tryFastSearchAsync({
             projectRoot: getProjectRoot(),
+            targetAbs: base,
             targetRel: pathGuard.relOf(base),
             query,
             case_insensitive: !!case_insensitive,
@@ -2879,20 +3723,18 @@ function createToolRegistry({
             needle,
             protectSecrets,
             maxMatches: MAX_MATCHES,
+            maxMatchesPerFile: effPerFileCap,
+            offset: effOffset,
             maxOutputChars: MAX_SEARCH_OUTPUT_CHARS
           });
           if (fastResult) return fastResult;
         }
         const { files, truncated } = isDir ? await walkFiles(base) : { files: [base], truncated: false };
-        const blocks = [];
-        let totalChars = 0;
-        let matchCount = 0;
+        const matchedEntries = [];
         let skippedSecrets = 0;
-        let charCapped = false;
         const SEARCH_DEADLINE_MS = Date.now() + 10000;
         let timedOut = false;
         for (const f of files) {
-          if (matchCount >= MAX_MATCHES || charCapped) break;
           if (Date.now() > SEARCH_DEADLINE_MS) { timedOut = true; break; }
           const rel = pathGuard.relOf(f);
           if (protectSecrets && (isDir ? isSensitiveRelPath(rel) : pathGuard.isSensitivePath(f))) {
@@ -2913,33 +3755,50 @@ function createToolRegistry({
           if (!quickHit) continue;
           const lines = text.replace(/\r\n/g, '\n').split('\n');
           const matchedIdx = [];
-          for (let i = 0; i < lines.length && matchCount < MAX_MATCHES; i++) {
+          for (let i = 0; i < lines.length; i++) {
             if (searchRe && lines[i].length > 10000) continue;
             const lineHit = searchRe
               ? searchRe.test(lines[i])
               : (case_insensitive ? lines[i].toLowerCase().includes(needle) : lines[i].includes(needle));
-            if (lineHit) {
-              matchedIdx.push(i);
-              matchCount++;
-            }
+            if (lineHit) matchedIdx.push(i);
           }
           if (!matchedIdx.length) continue;
+          matchedEntries.push({ rel, lines, matchedIdx });
+        }
+
+        const totalMatchingFiles = matchedEntries.length;
+        const blocks = [];
+        let totalChars = 0;
+        let matchCount = 0;
+        let charCapped = false;
+        let displayedFiles = 0;
+        for (let idx = effOffset; idx < matchedEntries.length; idx++) {
+          if (matchCount >= MAX_MATCHES || charCapped) break;
+          const { rel, lines, matchedIdx } = matchedEntries[idx];
+          const remainingMatches = MAX_MATCHES - matchCount;
+          const fileCap = Math.min(effPerFileCap, remainingMatches);
+          const takeMatches = Math.min(matchedIdx.length, fileCap);
+          const perFileTruncated = matchedIdx.length > takeMatches && takeMatches === effPerFileCap && effPerFileCap < remainingMatches;
+          const shownIdx = matchedIdx.slice(0, takeMatches);
           if (files_only) {
-            const entry = `${rel} (${matchedIdx.length} match${matchedIdx.length === 1 ? '' : 'es'})`;
+            const shownCnt = perFileTruncated ? matchedIdx.length : takeMatches;
+            const entry = `${rel} (${shownCnt} match${shownCnt === 1 ? '' : 'es'})`;
             if (blocks.length > 0 && totalChars + entry.length + 1 > MAX_SEARCH_OUTPUT_CHARS) { charCapped = true; break; }
+            matchCount += takeMatches;
             blocks.push(entry);
             totalChars += entry.length + 1;
+            displayedFiles++;
             continue;
           }
           const fileLinesOut = [`=== ${rel} ===`];
           if (ctx === 0) {
-            for (const i of matchedIdx) {
+            for (const i of shownIdx) {
               fileLinesOut.push(`${i + 1}: ${lines[i].trim().slice(0, 200)}`);
             }
           } else {
-            const matchSet = new Set(matchedIdx);
+            const matchSet = new Set(shownIdx);
             const ranges = [];
-            for (const i of matchedIdx) {
+            for (const i of shownIdx) {
               const s = Math.max(0, i - ctx);
               const e = Math.min(lines.length - 1, i + ctx);
               if (ranges.length && s <= ranges[ranges.length - 1][1] + 1) {
@@ -2957,25 +3816,37 @@ function createToolRegistry({
               }
             }
           }
+          if (perFileTruncated) {
+            const extra = matchedIdx.length - takeMatches;
+            fileLinesOut.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or increase max_matches_per_file)`);
+          }
           const block = fileLinesOut.join('\n');
           if (blocks.length > 0 && totalChars + block.length + 2 > MAX_SEARCH_OUTPUT_CHARS) {
             charCapped = true;
             break;
           }
+          matchCount += takeMatches;
           blocks.push(block);
           totalChars += block.length + 2;
+          displayedFiles++;
         }
+        const starvedFiles = Math.max(0, totalMatchingFiles - effOffset - displayedFiles);
         const notes = [];
+        if (effOffset > 0) notes.push(`skipped first ${effOffset} matching file(s) via offset`);
         if (matchCount >= MAX_MATCHES) notes.push(`results capped at ${MAX_MATCHES} matches`);
         if (charCapped) notes.push(`output capped at ${MAX_SEARCH_OUTPUT_CHARS.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
+        if (starvedFiles > 0) notes.push(`${starvedFiles} more matching file${starvedFiles === 1 ? '' : 's'} omitted — pass offset=${effOffset + displayedFiles} to continue`);
         if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
         if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
         if (timedOut) notes.push('search timed out; results may be incomplete');
         const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
         const sep = files_only ? '\n' : '\n\n';
+        const emptyMsg = effOffset > 0 && totalMatchingFiles > 0
+          ? `No matches at offset ${effOffset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
+          : 'No matches.';
         return {
-          text: (blocks.length ? blocks.join(sep) : 'No matches.') + note,
-          meta: { query, path: pathGuard.relOf(base), matchCount, filesOnly: !!files_only, backend: 'js' }
+          text: (blocks.length ? blocks.join(sep) : emptyMsg) + note,
+          meta: { query, path: pathGuard.relOf(base), matchCount, totalMatchingFiles, offset: effOffset, filesOnly: !!files_only, backend: 'js' }
         };
       }
     },
@@ -3208,18 +4079,20 @@ function createToolRegistry({
     {
       name: 'execute_command',
       category: 'Shell',
-      description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and ANSI-stripped output (head+tail sliced if very long). Commands still running past detach_after_ms (default 45s) automatically detach into a tracked background_job. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
+      description: 'Run a shell command inside the project folder (cmd by default on Windows, or pass shell:"powershell" to avoid cmd.exe quoting traps; sh elsewhere). Returns exit code and ANSI-stripped output (preserving middle compiler/test error diagnostics when sliced). Commands still running past detach_after_ms (default 45s) automatically detach into a tracked background_job. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
       inputSchema: {
         type: 'object',
         properties: {
           command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow command to background_job (0 to disable, default 45000).' }
+          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow command to background_job (0 to disable, default 45000).' },
+          shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes.' },
+          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' }
         },
         required: ['command']
       },
       shell: true,
-      run: async ({ command, timeout_ms, detach_after_ms }) => {
+      run: async ({ command, timeout_ms, detach_after_ms, shell, max_output_chars }, ctx) => {
         if (!String(command).trim()) throw new Error('command must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
@@ -3227,21 +4100,26 @@ function createToolRegistry({
         if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < 0 || detach_after_ms > 600000)) {
           throw new Error('detach_after_ms must be a number between 0 and 600000');
         }
+        if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
+          throw new Error('max_output_chars must be an integer between 2000 and 60000');
+        }
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
         const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
-        const r = await runCommand(command, effTimeout, effDetach, timeout_ms !== undefined);
-        const clean = redactSecrets(sliceHeadTail(r.output, 3000, 12000));
+        const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
+        const r = await runCommand(command, effTimeout, effDetach, timeout_ms !== undefined, { signal: ctx?.signal || null, shell: shell || 'auto' });
+        const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
+        const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.detached) {
-          const text = `Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          const text = `${warnPrefix}Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
           return {
             text,
-            meta: { command, detached: true, jobId: r.jobId, pid: r.pid }
+            meta: { command, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' }
           };
         }
-        const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        const text = `${warnPrefix}Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
         return {
           text,
-          meta: { command, exitCode: r.exitCode },
+          meta: { command, exitCode: r.exitCode, shell: shell || 'auto' },
           isError: r.exitCode !== 0,
           error: r.exitCode !== 0 ? text : ''
         };
@@ -3250,30 +4128,34 @@ function createToolRegistry({
     {
       name: 'background_job',
       category: 'Shell',
-      description: 'Manage long-running background shell jobs (dev server, watcher). action: "start" (requires command), "status" (requires id), "stop" (requires id), or "list".',
+      description: 'Manage long-running background shell jobs (dev server, watcher). action: "start" (requires command), "status" (requires id), "stop" (requires id), or "list" (optional active_only).',
       inputSchema: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['start', 'status', 'stop', 'list'], description: 'Operation to perform: start, status, stop, or list.' },
           command: { type: 'string', minLength: 1, description: 'Shell command to launch (required when action="start").' },
-          id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' }
+          id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' },
+          shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override when action="start".' },
+          active_only: { type: 'boolean', description: 'When action="list", return only currently running jobs.' }
         },
         required: ['action']
       },
-      run: async ({ action, command, id }) => {
+      run: async ({ action, command, id, shell, active_only }) => {
         if (action === 'start') {
           if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string for action="start"');
-          const job = await startJob(command);
-          return { text: redactSecrets(`Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', id: job.id, pid: job.pid, command } };
+          const job = await startJob(command, shell || 'auto');
+          const warnPrefix = job.overlapWarning ? `${job.overlapWarning}\n\n` : '';
+          return { text: redactSecrets(`${warnPrefix}Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', id: job.id, pid: job.pid, command, shell: shell || 'auto' } };
         }
         if (action === 'status') {
           if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="status"');
           const job = jobs.get(id);
           if (!job) throw new Error(`Unknown job: ${id}`);
           const cleanLog = redactSecrets(stripAnsi(job.log)).slice(-6000);
+          const finLine = job.finishedAt ? `\nFinished: ${job.finishedAt}` : '';
           return {
-            text: redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${cleanLog || '(no output yet)'}`),
-            meta: { action: 'status', id: job.id, status: job.status, exitCode: job.exitCode }
+            text: redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}${finLine}\n\n${cleanLog || '(no output yet)'}`),
+            meta: { action: 'status', id: job.id, status: job.status, exitCode: job.exitCode, startedAt: job.startedAt, finishedAt: job.finishedAt ?? null }
           };
         }
         if (action === 'stop') {
@@ -3281,14 +4163,29 @@ function createToolRegistry({
           const job = jobs.get(id);
           if (!job) throw new Error(`Unknown job: ${id}`);
           job.status = 'stopped';
+          if (!job.finishedAt) job.finishedAt = new Date().toISOString();
           killJob(job);
           pruneFinishedJobs();
           return { text: `Stopped ${id}`, meta: { action: 'stop', id } };
         }
         if (action === 'list') {
+          const allJobs = [...jobs.values()];
+          const filtered = active_only ? allJobs.filter(j => j.status === 'running') : allJobs;
+          const nowMs = Date.now();
+          const lines = filtered.map(j => {
+            const startMs = Date.parse(j.startedAt) || nowMs;
+            const endMs = j.finishedAt ? (Date.parse(j.finishedAt) || nowMs) : nowMs;
+            const dur = formatDurationMs(endMs - startMs);
+            const parts = [j.status];
+            if (j.exitCode !== null && j.exitCode !== undefined) parts.push(`exit ${j.exitCode}`);
+            if (j.status === 'running' && j.pid) parts.push(`pid ${j.pid}`);
+            if (j.startedAt) parts.push(`started ${j.startedAt}`);
+            parts.push(j.status === 'running' ? `elapsed ${dur}` : `duration ${dur}`);
+            return `${j.id} [${parts.join(', ')}] — ${redactSecrets(j.command)}`;
+          });
           return {
-            text: jobs.size ? [...jobs.values()].map(j => `${j.id}: ${j.status} — ${redactSecrets(j.command)}`).join('\n') : 'No jobs.',
-            meta: { action: 'list', count: jobs.size }
+            text: lines.length ? lines.join('\n') : 'No jobs.',
+            meta: { action: 'list', count: filtered.length, totalCount: allJobs.length, activeOnly: !!active_only }
           };
         }
         throw new Error(`Invalid action: ${action}`);
@@ -3297,12 +4194,13 @@ function createToolRegistry({
     {
       name: 'git',
       category: 'Git',
-      description: 'Run read-only git inspection in the project folder. action: "status", "diff" (optional path, staged, stat_only; capped at 25 KB), "log" (optional limit 1-100, path), "show" (optional ref, patch; capped at 25 KB), or "branches".',
+      description: 'Run read-only git inspection in the project folder or a nested submodule (via repo_path). action: "status", "diff" (optional path, staged, stat_only; capped at 25 KB), "log" (optional limit 1-100, path), "show" (optional ref, patch; capped at 25 KB), or "branches".',
       inputSchema: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['status', 'diff', 'log', 'show', 'branches'], description: 'Git subcommand: status, diff, log, show, or branches.' },
-          path: { type: 'string', description: 'Optional relative file or folder path filter (for diff and log).' },
+          repo_path: { type: 'string', description: 'Optional relative path to a git submodule or nested repository inside the project folder (defaults to project root).' },
+          path: { type: 'string', description: 'Optional relative file or folder path filter (for diff and log; relative to repo_path when repo_path is set).' },
           staged: { type: 'boolean', description: 'Show staged (--cached) changes (for action="diff").' },
           stat_only: { type: 'boolean', description: 'Show compact --stat summary instead of full patch (for action="diff").' },
           limit: { type: 'number', description: 'Number of commits to return, 1–100, default 20 (for action="log").' },
@@ -3311,24 +4209,50 @@ function createToolRegistry({
         },
         required: ['action']
       },
-      run: async ({ action, path: p, staged, stat_only, limit, ref, patch }) => {
+      run: async ({ action, repo_path, path: p, staged, stat_only, limit, ref, patch }) => {
+        let repoAbs = getProjectRoot();
+        let repoRel = '.';
+        if (repo_path !== undefined && String(repo_path).trim()) {
+          repoAbs = pathGuard.resolveInProject(repo_path);
+          let st;
+          try {
+            st = await fs.promises.stat(repoAbs);
+          } catch (err) {
+            throw wrapFsErr(err, repo_path);
+          }
+          if (!st.isDirectory()) throw new Error(`repo_path is not a directory: ${repo_path}`);
+          repoRel = pathGuard.relOf(repoAbs);
+        }
+        const repoCanon = pathGuard.realpathOrAncestor(repoAbs);
+        const resolveRepoFilterPath = (rawP) => {
+          if (String(rawP).includes('\0')) throw new Error('Invalid path');
+          const cand = path.isAbsolute(String(rawP))
+            ? pathGuard.resolveInProject(rawP)
+            : pathGuard.resolveInProject(path.join(repoAbs, String(rawP)));
+          const relRepo = path.relative(repoCanon, cand).split(path.sep).join('/');
+          if (relRepo === '..' || relRepo.startsWith('../') || path.isAbsolute(relRepo) || relRepo.startsWith(':')) {
+            throw new Error(`Path escapes repository "${repoRel}": ${rawP}`);
+          }
+          return { abs: cand, relRepo: (relRepo === '' || relRepo === '.') ? '.' : relRepo, relProj: pathGuard.relOf(cand) };
+        };
+
         if (action === 'status') {
-          const res = await runGit(['status', '--short', '--branch']);
+          const res = await runGit(['status', '--short', '--branch'], 30000, repoAbs);
           if (res.exitCode !== 0) throw new Error(res.output || 'git status failed');
-          return { text: res.output || '(clean)', meta: { action: 'status' } };
+          return { text: res.output || '(clean)', meta: { action: 'status', repoPath: repoRel } };
         }
         if (action === 'branches') {
-          const res = await runGit(['branch', '-a', '--no-color']);
+          const res = await runGit(['branch', '-a', '--no-color'], 30000, repoAbs);
           if (res.exitCode !== 0) throw new Error(res.output || 'git branch failed');
-          return { text: res.output || '(no branches)', meta: { action: 'branches' } };
+          return { text: res.output || '(no branches)', meta: { action: 'branches', repoPath: repoRel } };
         }
         if (action === 'diff') {
-          const rel = p ? pathGuard.resolveGitPath(p) : '';
-          if (p) {
-            const abs = pathGuard.resolveInProject(p);
-            pathGuard.assertNotSensitive(abs);
-            if (isProtectSecrets() && isSensitiveRelPath(rel)) {
-              throw new Error(`Access to sensitive file "${rel}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+          const resolvedP = p ? resolveRepoFilterPath(p) : null;
+          const rel = resolvedP ? resolvedP.relRepo : '';
+          if (resolvedP) {
+            pathGuard.assertNotSensitive(resolvedP.abs);
+            if (isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
+              throw new Error(`Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
             }
           }
           const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
@@ -3340,7 +4264,7 @@ function createToolRegistry({
             const scanArgs = ['diff', '--name-status', '-z'];
             if (staged) scanArgs.push('--cached');
             scanArgs.push('--', rel || '.');
-            const scanRes = await runGit(scanArgs);
+            const scanRes = await runGit(scanArgs, 30000, repoAbs);
             if (scanRes.exitCode === 0) {
               sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
             }
@@ -3353,7 +4277,7 @@ function createToolRegistry({
             gargs.push('--', '.', ...LOCKFILE_EXCLUDES, ...secretExcludes);
           }
 
-          const diffRes = await runGit(gargs);
+          const diffRes = await runGit(gargs, 30000, repoAbs);
           if (diffRes.exitCode !== 0) throw new Error(diffRes.output || 'git diff failed');
           let out = diffRes.output;
           if (isProtectSecrets()) {
@@ -3368,7 +4292,7 @@ function createToolRegistry({
           }
           return {
             text: out,
-            meta: { action: 'diff', path: rel || '', staged: !!staged, stat_only: !!stat_only }
+            meta: { action: 'diff', repoPath: repoRel, path: rel || '', staged: !!staged, stat_only: !!stat_only }
           };
         }
         if (action === 'log') {
@@ -3377,13 +4301,14 @@ function createToolRegistry({
           }
           const n = limit !== undefined ? limit : 20;
           const gargs = ['log', '--oneline', '--decorate', '-n', String(n)];
-          const rel = p ? pathGuard.resolveGitPath(p) : '';
+          const resolvedP = p ? resolveRepoFilterPath(p) : null;
+          const rel = resolvedP ? resolvedP.relRepo : '';
           if (rel) gargs.push('--', rel);
-          const logRes = await runGit(gargs);
+          const logRes = await runGit(gargs, 30000, repoAbs);
           if (logRes.exitCode !== 0) throw new Error(logRes.output || 'git log failed');
           return {
             text: logRes.output || '(no commits yet)',
-            meta: { action: 'log', limit: n, path: rel || '' }
+            meta: { action: 'log', repoPath: repoRel, limit: n, path: rel || '' }
           };
         }
         if (action === 'show') {
@@ -3393,11 +4318,12 @@ function createToolRegistry({
           let sensitivePaths = [];
           if (isProtectSecrets()) {
             const { hasExplicitPath, rawPath } = extractRevPathSpec(rev);
-            const typeRes = await runGit(['cat-file', '-t', rev]);
+            const typeRes = await runGit(['cat-file', '-t', rev], 30000, repoAbs);
             const objType = typeRes.exitCode === 0 ? typeRes.stdout.trim() : '';
             if (hasExplicitPath && objType !== 'commit' && objType !== 'tag') {
               const normPath = rawPath.replace(/^(\.\/|\/)+/, '');
-              if (normPath && isSensitiveRelPath(normPath)) {
+              const projNorm = normPath ? pathGuard.relOf(path.resolve(repoAbs, normPath)) : '';
+              if (normPath && (isSensitiveRelPath(normPath) || (projNorm && isSensitiveRelPath(projNorm)))) {
                 throw new Error(`Access to sensitive file "${normPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
               }
             }
@@ -3405,13 +4331,14 @@ function createToolRegistry({
               throw new Error(`Viewing raw git ${objType} object "${rev}" without a path is blocked by Secret Guard.`);
             }
             if (objType === 'tree') {
-              const treeRes = await runGit(['ls-tree', '-r', '--name-only', '-z', rev]);
+              const treeRes = await runGit(['ls-tree', '-r', '--name-only', '-z', rev], 30000, repoAbs);
               if (treeRes.exitCode === 0) {
                 const entries = treeRes.stdout.split('\0').filter(Boolean);
                 const basePrefix = hasExplicitPath ? rawPath.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '') : '';
                 for (const entry of entries) {
                   const fullRel = basePrefix ? `${basePrefix}/${entry}` : entry;
-                  if (isSensitiveRelPath(fullRel)) {
+                  const projRel = pathGuard.relOf(path.resolve(repoAbs, fullRel));
+                  if (isSensitiveRelPath(fullRel) || isSensitiveRelPath(projRel)) {
                     throw new Error(`Viewing git tree "${rev}" containing protected secret file "${fullRel}" is blocked by Secret Guard.`);
                   }
                 }
@@ -3419,7 +4346,7 @@ function createToolRegistry({
             }
             // Always scan commits/tags regardless of hasExplicitPath (e.g. HEAD@{2026-01-01 00:00:00} or HEAD^{/fix:})
             if (!objType || objType === 'commit' || objType === 'tag') {
-              const scanRes = await runGit(['show', '--format=', '--name-status', '-m', '-z', rev]);
+              const scanRes = await runGit(['show', '--format=', '--name-status', '-m', '-z', rev], 30000, repoAbs);
               if (scanRes.exitCode === 0) {
                 sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
               }
@@ -3432,7 +4359,7 @@ function createToolRegistry({
           if (sensitivePaths.length > 0) {
             gargs.push('--', '.', ...sensitivePaths.map(sp => `:(literal,exclude)${sp}`));
           }
-          const showRes = await runGit(gargs);
+          const showRes = await runGit(gargs, 30000, repoAbs);
           if (showRes.exitCode !== 0) {
             throw new Error(showRes.output || `git show failed for ref "${rev}"`);
           }
@@ -3451,7 +4378,7 @@ function createToolRegistry({
           }
           return {
             text: out,
-            meta: { action: 'show', ref: rev, patch: !!patch, commitCount }
+            meta: { action: 'show', repoPath: repoRel, ref: rev, patch: !!patch, commitCount }
           };
         }
         throw new Error(`Invalid action: ${action}`);
@@ -3530,18 +4457,19 @@ function createToolRegistry({
     {
       name: 'run_preset',
       category: 'Shell',
-      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and head+tail sliced). Slow presets still running past detach_after_ms (default 45s) automatically detach into a tracked background_job.',
+      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and sliced while preserving middle compiler/test error diagnostics). Slow presets still running past detach_after_ms (default 45s) automatically detach into a tracked background_job.',
       inputSchema: {
         type: 'object',
         properties: {
           name: { type: 'string', minLength: 1, description: 'Name of the allowlisted preset to run.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow preset to background_job (0 to disable, default 45000).' }
+          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow preset to background_job (0 to disable, default 45000).' },
+          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' }
         },
         required: ['name']
       },
       preset: true,
-      run: async ({ name, timeout_ms, detach_after_ms }) => {
+      run: async ({ name, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
         if (!String(name).trim()) throw new Error('name must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
@@ -3549,18 +4477,23 @@ function createToolRegistry({
         if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < 0 || detach_after_ms > 600000)) {
           throw new Error('detach_after_ms must be a number between 0 and 600000');
         }
+        if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
+          throw new Error('max_output_chars must be an integer between 2000 and 60000');
+        }
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
         const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
-        const r = await runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined);
-        const clean = redactSecrets(sliceHeadTail(r.output, 3000, 12000));
+        const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
+        const r = await runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined, { signal: ctx?.signal || null });
+        const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
+        const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.detached) {
-          const text = `Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          const text = `${warnPrefix}Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
           return {
             text,
             meta: { name, detached: true, jobId: r.jobId, pid: r.pid }
           };
         }
-        const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        const text = `${warnPrefix}Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
         return {
           text,
           meta: { name, exitCode: r.exitCode },
@@ -3633,7 +4566,7 @@ function createToolRegistry({
     }));
   }
 
-  async function callToolDetailed(name, toolArgs, sessionId, source, userAgent, authCtx = null) {
+  async function callToolDetailed(name, toolArgs, sessionId, source, userAgent, authCtx = null, opts = {}) {
     const t0 = Date.now();
     const id = nextCallId();
     const ts = new Date().toISOString();
@@ -3682,6 +4615,8 @@ function createToolRegistry({
       const allowShellScope = !authCtx || !authCtx.scopes || scopeAllowsShell(authCtx.scopes);
       const ctx = {
         callId: id,
+        sessionId: sessionId || '',
+        signal: opts?.signal || null,
         allowShellScope,
         recordSnapshot: (entries, unavailableReason) => snapshots.recordCallSnapshot(id, name, entries, unavailableReason)
       };
@@ -3937,6 +4872,7 @@ function createToolRegistry({
       status: job.status,
       exitCode: job.exitCode ?? null,
       startedAt: job.startedAt,
+      finishedAt: job.finishedAt ?? null,
       log: redactSecrets(stripAnsi(job.log)).slice(-30000)
     };
   }
@@ -3971,6 +4907,8 @@ module.exports = {
   FRIENDLY_TOOL_NAMES,
   TOOL_SUMMARIES,
   countLineDiff,
+  sliceCommandOutput,
+  findClosestRegion,
   validateSchemaValue,
   isToolAllowedByScope,
   requiredScopeForTool,
