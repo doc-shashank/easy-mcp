@@ -36,7 +36,7 @@ async function waitForServer(baseUrl) {
   throw new Error('Timed out waiting for Easy MCP server');
 }
 
-test('dashboard UI helpers cover all 26 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
+test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
   const dummyGuard = createPathGuard({
     getProjectRoot: () => process.cwd(),
     isSkipJail: () => false,
@@ -60,13 +60,37 @@ test('dashboard UI helpers cover all 26 tools, hide empty/dot args, show filenam
     onCallCompleted: () => {}
   });
 
-  // All 26 consolidated tools (including batch + 4 dotnet_* tools) must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 26);
+  // All 28 consolidated tools (including batch + 4 dotnet_* tools + 2 CLI sandbox tools) must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 28);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
     assert.match(ui.toolIconSvg(t.name), /<svg /);
   }
+
+  // CLI Sandbox UI summaries, structured args, and result rendering
+  const sAvailPaths = ui.formatCallTableSummaryHtml({
+    tool: 'available_paths',
+    ok: true,
+    meta: { count: 2 }
+  });
+  assert.match(sAvailPaths, /sum-verb ico-cli">Listed CLI paths<\/span>.*\(2\)/);
+  const sExecRepl = ui.formatCallTableSummaryHtml({
+    tool: 'execute',
+    ok: true,
+    args: JSON.stringify({ identifier: 'myrepl', command: 'get x' }),
+    meta: { identifier: 'myrepl', mode: 'repl' }
+  });
+  assert.match(sExecRepl, /sum-verb ico-cli">CLI myrepl<\/span>.*\[REPL\]: get x/);
+  const execArgsHtml = ui.renderStructuredArgs('execute', { identifier: 'myrepl', command: 'get x' }, { identifier: 'myrepl', mode: 'repl', pid: 4321, promoted: true });
+  assert.match(execArgsHtml, /myrepl/);
+  assert.match(execArgsHtml, /repl \(auto-promoted\)/);
+  assert.match(execArgsHtml, /4321/);
+  const execResultHtml = ui.renderToolResult({ tool: 'execute', ok: true, meta: { mode: 'oneshot', exitCode: 0 }, result: 'Exit code: 0\n\nhello cli' });
+  assert.match(execResultHtml, /Exit 0/);
+  assert.match(execResultHtml, /hello cli/);
+  const availResultHtml = ui.renderToolResult({ tool: 'available_paths', ok: true, meta: { count: 1 }, result: 'Active profile: CLI Sandbox' });
+  assert.match(availResultHtml, /Available CLI Paths/);
 
   // C# / .NET UI summaries, structured args, and result rendering
   const sDotnetBuild = ui.formatCallTableSummaryHtml({

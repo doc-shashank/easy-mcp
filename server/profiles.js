@@ -14,6 +14,154 @@ const SHELL_POLICIES = ['inherit', 'disabled'];
 const READ_ONLY_OVERRIDES = ['inherit', 'force_read_only'];
 const TOOL_POLICY_MODES = ['all_except_disabled', 'allowlist'];
 const DOTNET_CONFIGURATIONS = ['Debug', 'Release'];
+const CLI_MODES = ['oneshot', 'repl', 'auto'];
+const VALID_CLI_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const UNSAFE_REGEX_RE = /\((?:[^()\\]|\\.)*[*+?]\s*\)[*+{]|\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[*+{]/;
+const SHELL_BINARY_BASENAMES = new Set([
+  'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh',
+  'bash', 'bash.exe', 'sh', 'sh.exe', 'zsh', 'fish',
+  'wsl.exe', 'wscript.exe', 'cscript.exe', 'mshta.exe'
+]);
+
+function isShellBinaryPath(execPath) {
+  const raw = String(execPath || '').trim();
+  if (!raw) return false;
+  const base = path.basename(raw.replace(/\\/g, '/')).toLowerCase();
+  return SHELL_BINARY_BASENAMES.has(base);
+}
+
+function validatePromptPattern(pattern) {
+  const raw = String(pattern ?? '').trim();
+  if (!raw) return '';
+  if (raw.length > 200) throw new Error('promptPattern too long (limit 200 chars)');
+  if (/[\r\n\0]/.test(raw)) throw new Error('promptPattern must be a single line without NUL characters');
+  if (UNSAFE_REGEX_RE.test(raw)) {
+    throw new Error('Unsafe promptPattern regex rejected (nested quantifiers can cause catastrophic backtracking)');
+  }
+  try {
+    new RegExp(raw);
+  } catch (err) {
+    throw new Error(`Invalid promptPattern regex: ${err.message}`);
+  }
+  return raw;
+}
+
+function normalizeCliInt(val, def, min, max, fieldName, strict) {
+  if (val === undefined || val === null || val === '') return def;
+  const n = Number(val);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    if (strict) throw new Error(`${fieldName} must be an integer between ${min} and ${max}`);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+  return n;
+}
+
+function normalizeCliTool(raw, { strict = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('CLI tool entry must be an object');
+  }
+  const identifier = String(raw.identifier ?? '').trim();
+  if (!VALID_CLI_IDENTIFIER_RE.test(identifier)) {
+    throw new Error('CLI tool identifier must match /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/');
+  }
+
+  const executablePath = String(raw.executablePath ?? '').trim();
+  if (!executablePath || /[\r\n\0]/.test(executablePath) || executablePath.length > 1024) {
+    throw new Error(`CLI tool "${identifier}": executablePath must be a single-line non-empty absolute path`);
+  }
+  if (!path.isAbsolute(executablePath)) {
+    throw new Error(`CLI tool "${identifier}": executablePath must be an absolute filesystem path`);
+  }
+
+  const rawMode = raw.mode !== undefined ? String(raw.mode).trim().toLowerCase() : 'oneshot';
+  let mode = rawMode;
+  if (!CLI_MODES.includes(mode)) {
+    if (strict) throw new Error(`CLI tool "${identifier}": mode must be one of ${CLI_MODES.join(', ')}`);
+    mode = 'oneshot';
+  }
+
+  const defaultArgs = [];
+  if (raw.defaultArgs !== undefined) {
+    if (!Array.isArray(raw.defaultArgs)) {
+      if (strict) throw new Error(`CLI tool "${identifier}": defaultArgs must be an array of strings`);
+    } else {
+      if (strict && raw.defaultArgs.length > 32) {
+        throw new Error(`CLI tool "${identifier}": defaultArgs may contain at most 32 items`);
+      }
+      for (const a of raw.defaultArgs.slice(0, 32)) {
+        if (typeof a !== 'string') {
+          if (strict) throw new Error(`CLI tool "${identifier}": every defaultArgs item must be a string`);
+          continue;
+        }
+        if (/[\r\n\0]/.test(a) || a.length > 512) {
+          if (strict) throw new Error(`CLI tool "${identifier}": defaultArgs items must be single-line strings <= 512 chars`);
+          continue;
+        }
+        if (!a.length) {
+          if (strict) throw new Error(`CLI tool "${identifier}": defaultArgs items cannot be empty strings`);
+          continue;
+        }
+        defaultArgs.push(a);
+      }
+    }
+  }
+
+  let promptPattern = '';
+  if (raw.promptPattern !== undefined && String(raw.promptPattern).trim()) {
+    try {
+      promptPattern = validatePromptPattern(raw.promptPattern);
+    } catch (err) {
+      if (strict) throw new Error(`CLI tool "${identifier}": ${err.message}`);
+      promptPattern = '';
+    }
+  }
+
+  const idleTimeoutMs = normalizeCliInt(raw.idleTimeoutMs, 500, 100, 10000, `CLI tool "${identifier}" idleTimeoutMs`, strict);
+  const noOutputSettleMs = normalizeCliInt(raw.noOutputSettleMs, 1200, 300, 15000, `CLI tool "${identifier}" noOutputSettleMs`, strict);
+  const probeMs = normalizeCliInt(raw.probeMs, 1500, 300, 10000, `CLI tool "${identifier}" probeMs`, strict);
+  const timeoutMs = normalizeCliInt(raw.timeoutMs, 60000, 1000, 300000, `CLI tool "${identifier}" timeoutMs`, strict);
+  const maxSessionIdleMs = normalizeCliInt(raw.maxSessionIdleMs, 600000, 30000, 3600000, `CLI tool "${identifier}" maxSessionIdleMs`, strict);
+
+  const rawExit = raw.exitCommand !== undefined ? String(raw.exitCommand).trim() : 'exit';
+  if (/[\r\n\0]/.test(rawExit) || rawExit.length > 64) {
+    if (strict) throw new Error(`CLI tool "${identifier}": exitCommand must be a single-line string <= 64 chars`);
+  }
+  const exitCommand = (/[\r\n\0]/.test(rawExit) ? 'exit' : rawExit.slice(0, 64));
+
+  const rawDesc = raw.description !== undefined ? String(raw.description).trim() : '';
+  if (rawDesc.length > 200 || /\0/.test(rawDesc)) {
+    if (strict) throw new Error(`CLI tool "${identifier}": description must be <= 200 characters`);
+  }
+  const description = rawDesc.replace(/\0/g, '').slice(0, 200);
+
+  const enabled = raw.enabled === undefined ? true : !!raw.enabled;
+  const allowShellBinary = !!raw.allowShellBinary;
+
+  if (strict && isShellBinaryPath(executablePath) && !allowShellBinary) {
+    const base = path.basename(executablePath.replace(/\\/g, '/'));
+    throw new Error(
+      `CLI tool "${identifier}" points to shell interpreter "${base}", which bypasses CLI Sandbox restrictions. Confirm allowShellBinary: true to explicitly allow it.`
+    );
+  }
+
+  return {
+    identifier,
+    executablePath,
+    mode,
+    defaultArgs,
+    promptPattern,
+    idleTimeoutMs,
+    noOutputSettleMs,
+    probeMs,
+    exitCommand,
+    timeoutMs,
+    maxSessionIdleMs,
+    description,
+    enabled,
+    ...(allowShellBinary ? { allowShellBinary: true } : {})
+  };
+}
 
 const BUILT_IN_PROFILES = Object.freeze({
   default: Object.freeze({
@@ -196,10 +344,29 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
     if (strict && rawCli.length > MAX_CLI_TOOLS) {
       throw new Error(`A profile may configure at most ${MAX_CLI_TOOLS} CLI tools`);
     }
-    out.cliTools = rawCli
-      .filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry))
-      .slice(0, MAX_CLI_TOOLS)
-      .map(entry => JSON.parse(JSON.stringify(entry)));
+    const normalizedCli = [];
+    const seenIds = new Set();
+    for (const entry of rawCli.slice(0, MAX_CLI_TOOLS)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        if (strict) throw new Error('Each cliTools entry must be an object');
+        continue;
+      }
+      let normEntry;
+      try {
+        normEntry = normalizeCliTool(entry, { strict });
+      } catch (err) {
+        if (strict) throw err;
+        continue;
+      }
+      const lowId = normEntry.identifier.toLowerCase();
+      if (seenIds.has(lowId)) {
+        if (strict) throw new Error(`Duplicate CLI tool identifier "${normEntry.identifier}" (identifiers must be unique case-insensitively)`);
+        continue;
+      }
+      seenIds.add(lowId);
+      normalizedCli.push(normEntry);
+    }
+    out.cliTools = normalizedCli;
   }
 
   return out;
@@ -378,7 +545,7 @@ function createProfileManager({
     return null;
   }
 
-  function getSummary(projectRoot) {
+  function getSummary(projectRoot, { replRunningCount = 0 } = {}) {
     const active = getActiveProfile();
     return {
       activeProfileId: active.id,
@@ -389,7 +556,7 @@ function createProfileManager({
       profilesCount: Object.keys(state.profiles).length,
       autoSwitchByProject: !!state.autoSwitchByProject,
       currentProjectPinnedProfileId: getPinnedProfileIdForProject(projectRoot),
-      replRunningCount: 0
+      replRunningCount: Number(replRunningCount) || 0
     };
   }
 
@@ -560,7 +727,13 @@ module.exports = {
   READ_ONLY_OVERRIDES,
   TOOL_POLICY_MODES,
   DOTNET_CONFIGURATIONS,
+  CLI_MODES,
+  VALID_CLI_IDENTIFIER_RE,
+  SHELL_BINARY_BASENAMES,
   BUILT_IN_PROFILES,
+  isShellBinaryPath,
+  validatePromptPattern,
+  normalizeCliTool,
   normalizeProfile,
   createProfileManager
 };
