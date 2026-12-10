@@ -37,6 +37,35 @@ const MAX_TREE_ENTRIES = 500;
 const MAX_FINISHED_JOBS = 20;
 const MAX_RUNNING_JOBS = 10;
 const DEFAULT_DETACH_AFTER_MS = 10000;
+const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
+
+function sleepAbortable(ms, signal) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (signal && signal.aborted) return Promise.resolve(false);
+  if (delay <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(false);
+    };
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+      resolve(true);
+    }, delay);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
 
 const NOISY_SEARCH_BASENAMES = new Set([
   'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'cargo.lock',
@@ -5422,6 +5451,26 @@ function createToolRegistry({
         let hasWrites = false;
         let totalAddedLines = 0;
         let totalRemovedLines = 0;
+        let pacerChain = Promise.resolve();
+        let lastSubcallMarkAt = 0;
+
+        async function waitForBatchSubcallSlot() {
+          const slotPromise = pacerChain.then(async () => {
+            if (ctx?.signal?.aborted) return false;
+            if (lastSubcallMarkAt > 0) {
+              while (true) {
+                const rem = (lastSubcallMarkAt + BATCH_SUBCALL_MIN_INTERVAL_MS) - Date.now();
+                if (rem <= 0) break;
+                const ok = await sleepAbortable(rem, ctx?.signal || null);
+                if (!ok || ctx?.signal?.aborted) return false;
+              }
+            }
+            lastSubcallMarkAt = Date.now();
+            return true;
+          });
+          pacerChain = slotPromise.then(() => {}, () => {});
+          return slotPromise;
+        }
 
         const compactStepArgs = (toolName, argsObj) => {
           const src = (argsObj && typeof argsObj === 'object') ? argsObj : {};
@@ -5466,6 +5515,7 @@ function createToolRegistry({
             skipped: true,
             skipReason: reason,
             ms: 0,
+            offsetMs: null,
             text: `Skipped (${reason})`,
             error: '',
             summary: `Skipped (${reason})`,
@@ -5481,6 +5531,8 @@ function createToolRegistry({
             ctx.appendLiveOutput(`[${stepNum}/${totalCount}] Starting ${label}...\n`);
           }
           const stT0 = Date.now();
+          const offsetMs = stT0 - batchT0;
+          lastSubcallMarkAt = Math.max(lastSubcallMarkAt, stT0);
           let detachedJobId = null;
           const subCtx = {
             callId: ctx?.callId || 0,
@@ -5529,6 +5581,7 @@ function createToolRegistry({
               ok,
               skipped: false,
               ms,
+              offsetMs,
               text: res.text,
               error: ok ? '' : (res.error || res.text),
               summary: detachedJobId ? `${summary} (detached: ${detachedJobId})` : summary,
@@ -5552,6 +5605,7 @@ function createToolRegistry({
               ok: false,
               skipped: false,
               ms,
+              offsetMs,
               text: `Error: ${safeMsg}`,
               error: safeMsg,
               summary: `Error: ${safeMsg.slice(0, 120)}`,
@@ -5585,7 +5639,17 @@ function createToolRegistry({
                   markSkipped(st, 'stopped on prior error');
                   continue;
                 }
+                const proceed = await waitForBatchSubcallSlot();
+                if (!proceed || ctx?.signal?.aborted) {
+                  markSkipped(st, 'aborted');
+                  continue;
+                }
+                if (stoppedByError) {
+                  markSkipped(st, 'stopped on prior error');
+                  continue;
+                }
                 await runStep(st);
+                lastSubcallMarkAt = Math.max(lastSubcallMarkAt, Date.now());
               }
             } else {
               let cursor = 0;
@@ -5596,6 +5660,15 @@ function createToolRegistry({
                   if (pos >= wave.steps.length) break;
                   const st = wave.steps[pos];
                   if (ctx?.signal?.aborted) {
+                    markSkipped(st, 'aborted');
+                    continue;
+                  }
+                  if (stoppedByError) {
+                    markSkipped(st, 'stopped on prior error');
+                    continue;
+                  }
+                  const proceed = await waitForBatchSubcallSlot();
+                  if (!proceed || ctx?.signal?.aborted) {
                     markSkipped(st, 'aborted');
                     continue;
                   }
@@ -5635,6 +5708,8 @@ function createToolRegistry({
         const sections = [];
         let firstErrorMsg = '';
 
+        const BATCH_KEEP_PROJECT_ROOT_TOOLS = new Set(['available_paths', 'project_summary']);
+
         for (let i = 0; i < totalCount; i++) {
           const r = stepResults[i];
           const remainingSteps = totalCount - i;
@@ -5644,7 +5719,9 @@ function createToolRegistry({
           const stepHeader = `=== [${i + 1}/${totalCount}] ${r.tool}${idTag}${statusTag} (${r.ms}ms) ===`;
           let body = r.skipped
             ? `Skipped (${r.skipReason || 'stopped on prior error'})`
-            : redactSecrets(redactProjectRoot(r.text || '', projectRoot, canonicalRoot));
+            : (r.ok && BATCH_KEEP_PROJECT_ROOT_TOOLS.has(r.tool)
+              ? redactSecrets(r.text || '')
+              : redactSecrets(redactProjectRoot(r.text || '', projectRoot, canonicalRoot)));
           if (!r.skipped && body.length > stepCap) {
             body = body.slice(0, stepCap).trimEnd() + '\n[... truncated for batch budget]';
           }
@@ -5660,6 +5737,7 @@ function createToolRegistry({
         const meta = {
           mode: effMode,
           stopOnError,
+          subcallMinIntervalMs: BATCH_SUBCALL_MIN_INTERVAL_MS,
           totalCount,
           okCount,
           failedCount,
@@ -5675,6 +5753,7 @@ function createToolRegistry({
             ok: r.ok,
             skipped: r.skipped,
             ms: r.ms,
+            offsetMs: r.offsetMs ?? null,
             summary: r.summary,
             error: r.error ? String(r.error).slice(0, 600) : '',
             args: r.compactArgs,
@@ -6301,7 +6380,7 @@ function createToolRegistry({
     {
       name: 'run-and-fix',
       title: 'Run Tests & Fix Failures',
-      description: 'Run the project test suite (using run_preset if available, otherwise execute_command) and fix any failures.',
+      description: 'Run the project test suite using the active profile\'s test runner (dotnet_test, allowlisted CLI execute, run_preset, or execute_command) and fix any failures.',
       arguments: [
         { name: 'preset', description: 'Optional preset name to run (defaults to the first test preset if configured).', required: false }
       ]
@@ -6354,14 +6433,24 @@ function createToolRegistry({
       };
     }
     if (name === 'run-and-fix') {
+      const activeProfile = resolveActiveProfile();
       const chosen = (typeof a.preset === 'string' && a.preset.trim())
         ? a.preset.trim()
         : (presets.find(p => /test/i.test(p)) || '');
-      const runnerHint = chosen
-        ? `Run the "${chosen}" preset via run_preset(name: "${chosen}").`
-        : (presets.length
-          ? `Available presets: ${presets.join(', ')}. Use run_preset if one runs tests, otherwise use execute_command if Shell is enabled.`
-          : 'Use execute_command to run the test suite (or ask the user to enable Shell / add a test preset if Shell is off).');
+      let runnerHint;
+      if (activeProfile.kind === 'csharp') {
+        runnerHint = 'Run the test suite with dotnet_test (and run dotnet_build if compilation fails).';
+      } else if (activeProfile.kind === 'cli_restricted') {
+        runnerHint = chosen
+          ? `Call available_paths to inspect the allowlisted CLI tools and run tests via execute (or run the "${chosen}" preset via run_preset(name: "${chosen}")).`
+          : 'Call available_paths to inspect the allowlisted CLI tools and run the project test suite via execute (or run_preset if a test preset is configured).';
+      } else {
+        runnerHint = chosen
+          ? `Run the "${chosen}" preset via run_preset(name: "${chosen}").`
+          : (presets.length
+            ? `Available presets: ${presets.join(', ')}. Use run_preset if one runs tests, otherwise use execute_command if Shell is enabled.`
+            : 'Use execute_command to run the test suite (or ask the user to enable Shell / add a test preset if Shell is off).');
+      }
       return {
         description: 'Run tests and iteratively fix failures.',
         messages: [

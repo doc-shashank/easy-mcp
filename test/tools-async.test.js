@@ -900,6 +900,134 @@ test('Phase 2: batch meta-tool wave execution, pre-validation, snapshot merging,
   assert.equal(shellBatchRes.isError, false);
   assert.match(shellBatchRes.text, /BATCH_CMD_1/);
   assert.match(shellBatchRes.text, /BATCH_CMD_2/);
+
+  // 9. project_summary inside batch preserves Project: workspace path (Bug B2)
+  const projSumBatch = await registry.callToolDetailed('batch', {
+    calls: [{ tool: 'project_summary', arguments: {} }]
+  });
+  assert.equal(projSumBatch.isError, false);
+  assert.ok(projSumBatch.text.includes(`Project: ${dir}`), `Expected Project: ${dir} in batch output`);
+});
+
+test('Phase C: batch >=100ms sub-call pacing, abort responsiveness, and natural command rate limiting', async (t) => {
+  const { dir, registry } = setupWorkspace(t, { disableShell: false });
+  t.after(() => {
+    registry.stopAllJobs();
+  });
+
+  fs.writeFileSync(path.join(dir, 'p1.txt'), 'one\n');
+  fs.writeFileSync(path.join(dir, 'p2.txt'), 'two\n');
+  fs.writeFileSync(path.join(dir, 'p3.txt'), 'three\n');
+
+  // 1. Sequential mode enforces >= 100ms between consecutive sub-calls
+  const seqT0 = Date.now();
+  const seqBatch = await registry.callToolDetailed('batch', {
+    mode: 'sequential',
+    calls: [
+      { tool: 'read_file', arguments: { path: 'p1.txt' } },
+      { tool: 'read_file', arguments: { path: 'p2.txt' } },
+      { tool: 'read_file', arguments: { path: 'p3.txt' } }
+    ]
+  });
+  const seqElapsed = Date.now() - seqT0;
+  assert.equal(seqBatch.isError, false);
+  assert.equal(seqBatch.meta.subcallMinIntervalMs, 100);
+  assert.ok(seqElapsed >= 200, `Expected sequential 3-step batch to take >= 200ms, took ${seqElapsed}ms`);
+  assert.ok(seqBatch.meta.steps[1].offsetMs - seqBatch.meta.steps[0].offsetMs >= 100,
+    `Expected gap >= 100ms between steps 0 and 1, got ${seqBatch.meta.steps[1].offsetMs - seqBatch.meta.steps[0].offsetMs}ms`);
+  assert.ok(seqBatch.meta.steps[2].offsetMs - seqBatch.meta.steps[1].offsetMs >= 100,
+    `Expected gap >= 100ms between steps 1 and 2, got ${seqBatch.meta.steps[2].offsetMs - seqBatch.meta.steps[1].offsetMs}ms`);
+
+  // 2. parallel_reads mode staggers sub-call dispatches by >= 100ms
+  const parT0 = Date.now();
+  const parBatch = await registry.callToolDetailed('batch', {
+    mode: 'parallel_reads',
+    calls: [
+      { tool: 'read_file', arguments: { path: 'p1.txt' } },
+      { tool: 'read_file', arguments: { path: 'p2.txt' } },
+      { tool: 'read_file', arguments: { path: 'p3.txt' } }
+    ]
+  });
+  const parElapsed = Date.now() - parT0;
+  assert.equal(parBatch.isError, false);
+  assert.equal(parBatch.meta.subcallMinIntervalMs, 100);
+  assert.ok(parElapsed >= 200, `Expected parallel_reads 3-step batch to take >= 200ms, took ${parElapsed}ms`);
+  const sortedOffsets = parBatch.meta.steps.map(s => s.offsetMs).sort((a, b) => a - b);
+  assert.ok(sortedOffsets[1] - sortedOffsets[0] >= 100,
+    `Expected staggered gap >= 100ms between parallel dispatches 0 and 1, got ${sortedOffsets[1] - sortedOffsets[0]}ms`);
+  assert.ok(sortedOffsets[2] - sortedOffsets[1] >= 100,
+    `Expected staggered gap >= 100ms between parallel dispatches 1 and 2, got ${sortedOffsets[2] - sortedOffsets[1]}ms`);
+
+  // 3. Single-step batch incurs no artificial 100ms pacing delay
+  const singleBatch = await registry.callToolDetailed('batch', {
+    calls: [{ tool: 'read_file', arguments: { path: 'p1.txt' } }]
+  });
+  assert.equal(singleBatch.isError, false);
+  assert.ok(singleBatch.meta.steps[0].offsetMs < 50,
+    `Expected single-step batch to start immediately without 100ms wait, offsetMs=${singleBatch.meta.steps[0].offsetMs}`);
+
+  // 4. Abort during 100ms pacing wait skips remaining steps promptly without hanging
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  const abortT0 = Date.now();
+  const abortBatch = await registry.callToolDetailed('batch', {
+    mode: 'sequential',
+    calls: [
+      { tool: 'read_file', arguments: { path: 'p1.txt' } },
+      { tool: 'read_file', arguments: { path: 'p2.txt' } },
+      { tool: 'read_file', arguments: { path: 'p3.txt' } },
+      { tool: 'read_file', arguments: { path: 'p1.txt' } }
+    ]
+  }, '', 'TEST', '', null, { signal: ac.signal });
+  const abortElapsed = Date.now() - abortT0;
+  assert.ok(abortElapsed < 350, `Expected aborted batch to settle promptly, took ${abortElapsed}ms`);
+  assert.ok(abortBatch.meta.skippedCount >= 2, `Expected remaining steps skipped on abort, got skippedCount=${abortBatch.meta.skippedCount}`);
+  assert.match(abortBatch.text, /SKIPPED[\s\S]*Skipped \(aborted\)/);
+
+  // 5. Natural command rate limiting inside batch: different command within 500ms
+  const cmdSlowA = `"${process.execPath}" -e "setTimeout(()=>{}, 4000)"`;
+  const cmdOther = `"${process.execPath}" -e "console.log('OTHER_CMD')"`;
+  const rlDiff = await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'background_job', arguments: { action: 'start', command: cmdSlowA } },
+      { tool: 'execute_command', arguments: { command: cmdOther } }
+    ]
+  });
+  const diffJobId = rlDiff.meta.steps[0]?.meta?.id;
+  if (diffJobId) {
+    try { await registry.callTool('background_job', { action: 'stop', id: diffJobId }); } catch {}
+  }
+  assert.equal(rlDiff.meta.steps[0].ok, true);
+  assert.equal(rlDiff.meta.steps[1].ok, false);
+  assert.match(rlDiff.meta.steps[1].error, /Rate limited: another command/);
+
+  // 6. Natural command rate limiting inside batch: identical command within 2000ms
+  const cmdSlowB = `"${process.execPath}" -e "setTimeout(()=>{}, 4001)"`;
+  const rlSame = await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'background_job', arguments: { action: 'start', command: cmdSlowB } },
+      { tool: 'execute_command', arguments: { command: cmdSlowB } }
+    ]
+  });
+  const sameJobId = rlSame.meta.steps[0]?.meta?.id;
+  if (sameJobId) {
+    try { await registry.callTool('background_job', { action: 'stop', id: sameJobId }); } catch {}
+  }
+  assert.equal(rlSame.meta.steps[0].ok, true);
+  assert.equal(rlSame.meta.steps[1].ok, false);
+  assert.match(rlSame.meta.steps[1].error, /Rate limited: the exact same command is already running/);
+
+  // 7. Fast sequential commands in batch succeed cleanly after >= 100ms pacing
+  const fastCmds = await registry.callToolDetailed('batch', {
+    calls: [
+      { tool: 'execute_command', arguments: { command: 'echo PACE_CMD_1' } },
+      { tool: 'execute_command', arguments: { command: 'echo PACE_CMD_2' } }
+    ]
+  });
+  assert.equal(fastCmds.isError, false);
+  assert.match(fastCmds.text, /PACE_CMD_1/);
+  assert.match(fastCmds.text, /PACE_CMD_2/);
+  assert.ok(fastCmds.meta.steps[1].offsetMs - fastCmds.meta.steps[0].offsetMs >= 100);
 });
 
 test('all JS files pass syntax check and tools/snapshots avoid fs.*Sync', () => {

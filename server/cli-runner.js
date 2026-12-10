@@ -28,6 +28,23 @@ function createCliRunner({
   const replSessions = new Map();
   const activeOneshotLaunches = new Map();
 
+  function acquireOneshotLaunchGuard(identifier, fullArgs) {
+    const dupKey = `${String(identifier || '').toLowerCase()}::${JSON.stringify(fullArgs || [])}`;
+    const existingLaunch = activeOneshotLaunches.get(dupKey);
+    const startedAt = Date.now();
+    if (existingLaunch && (startedAt - existingLaunch.startedAt) < DUPLICATE_LAUNCH_WINDOW_MS) {
+      throw new Error(`Duplicate launch of "${identifier}" with identical arguments is already running (started ${startedAt - existingLaunch.startedAt}ms ago).`);
+    }
+    const launchRecord = { startedAt };
+    activeOneshotLaunches.set(dupKey, launchRecord);
+    const release = () => {
+      if (activeOneshotLaunches.get(dupKey) === launchRecord) {
+        activeOneshotLaunches.delete(dupKey);
+      }
+    };
+    return { release, startedAt };
+  }
+
   function sessionKeyOf(profileId, identifier) {
     return `${String(profileId || 'default').toLowerCase()}::${String(identifier || '').toLowerCase()}`;
   }
@@ -144,6 +161,7 @@ function createCliRunner({
     const session = replSessions.get(key);
     if (!session) return { closed: false, pid: null };
     removeSessionRecord(session);
+    session.closedByHost = true;
     const pid = session.pid;
     if (session.exited) {
       return { closed: true, pid };
@@ -173,11 +191,107 @@ function createCliRunner({
         return { closed: true, pid };
       }
     }
-    if (!session.exited && pid) {
-      try { killJob({ pid }); } catch {}
-      onLog('info', `CLI REPL "${session.identifier}" (pid ${pid}) terminated (${reason})`);
+    if (!session.exited) {
+      try {
+        if (session.child && session.child.stdin && !session.child.stdin.destroyed) {
+          session.child.stdin.end();
+        }
+      } catch {}
+      try { session.child?.stdout?.destroy(); } catch {}
+      try { session.child?.stderr?.destroy(); } catch {}
+      try { session.child?.unref?.(); } catch {}
+      if (session.activeTurn && typeof session.activeTurn.onForceClose === 'function') {
+        try { session.activeTurn.onForceClose(reason); } catch {}
+      }
+      if (pid) {
+        try { killJob({ pid }); } catch {}
+        onLog('info', `CLI REPL "${session.identifier}" (pid ${pid}) terminated (${reason})`);
+      }
     }
     return { closed: true, pid };
+  }
+
+  function hasCliRuntimeConfigChanged(prevEntry, nextEntry) {
+    if (!prevEntry || !nextEntry) return true;
+    if (String(prevEntry.executablePath || '') !== String(nextEntry.executablePath || '')) return true;
+    if (String(prevEntry.mode || '') !== String(nextEntry.mode || '')) return true;
+    if (JSON.stringify(prevEntry.defaultArgs || []) !== JSON.stringify(nextEntry.defaultArgs || [])) return true;
+    if (String(prevEntry.promptPattern || '') !== String(nextEntry.promptPattern || '')) return true;
+    if (String(prevEntry.exitCommand ?? '') !== String(nextEntry.exitCommand ?? '')) return true;
+    if (Number(prevEntry.idleTimeoutMs) !== Number(nextEntry.idleTimeoutMs)) return true;
+    if (Number(prevEntry.noOutputSettleMs) !== Number(nextEntry.noOutputSettleMs)) return true;
+    if (Number(prevEntry.timeoutMs) !== Number(nextEntry.timeoutMs)) return true;
+    if (Number(prevEntry.maxSessionIdleMs) !== Number(nextEntry.maxSessionIdleMs)) return true;
+    return false;
+  }
+
+  function stopAffectedReplSessions(profileId, prevProfile, nextProfile, reason = 'profile-updated') {
+    const pidKey = String(profileId || '').trim().toLowerCase();
+    const matching = [...replSessions.values()].filter(
+      (s) => String(s.profileId || '').trim().toLowerCase() === pidKey
+    );
+    if (!matching.length) return 0;
+
+    const stopAllForProfile = !nextProfile
+      || nextProfile.kind !== 'cli_restricted'
+      || nextProfile.readOnlyOverride === 'force_read_only';
+
+    const nextMap = new Map();
+    if (!stopAllForProfile && Array.isArray(nextProfile.cliTools)) {
+      for (const entry of nextProfile.cliTools) {
+        if (entry && entry.identifier) {
+          nextMap.set(String(entry.identifier).toLowerCase(), entry);
+        }
+      }
+    }
+
+    const prevMap = new Map();
+    if (prevProfile && Array.isArray(prevProfile.cliTools)) {
+      for (const entry of prevProfile.cliTools) {
+        if (entry && entry.identifier) {
+          prevMap.set(String(entry.identifier).toLowerCase(), entry);
+        }
+      }
+    }
+
+    const affected = [];
+    for (const session of matching) {
+      if (stopAllForProfile) {
+        affected.push(session);
+        continue;
+      }
+      const idKey = String(session.identifier || '').toLowerCase();
+      const nextEntry = nextMap.get(idKey);
+      const baseEntry = session.entry || prevMap.get(idKey) || null;
+      if (!nextEntry || nextEntry.enabled === false || hasCliRuntimeConfigChanged(baseEntry, nextEntry)) {
+        affected.push(session);
+      }
+    }
+
+    if (!affected.length) return 0;
+
+    for (const session of affected) {
+      replSessions.delete(session.key);
+      session.closedByHost = true;
+      if (session.activeTurn && typeof session.activeTurn.onForceClose === 'function') {
+        try { session.activeTurn.onForceClose(reason); } catch {}
+      }
+      if (!session.exited && session.pid) {
+        try {
+          if (session.child && session.child.stdin && !session.child.stdin.destroyed) {
+            session.child.stdin.end();
+          }
+        } catch {}
+        try { session.child?.stdout?.destroy(); } catch {}
+        try { session.child?.stderr?.destroy(); } catch {}
+        try { session.child?.unref?.(); } catch {}
+        try { killJob({ pid: session.pid }); } catch {}
+      }
+    }
+
+    onLog('info', `Stopped ${affected.length} affected CLI REPL session(s) (${reason})`);
+    try { onReplStateChanged(); } catch {}
+    return affected.length;
   }
 
   function stopAllReplSessions(reason = 'reset') {
@@ -599,20 +713,7 @@ function createCliRunner({
     const projectRoot = getProjectRoot();
     await assertExecutableFileAsync(entry.executablePath, entry.identifier);
     const fullArgs = [...(entry.defaultArgs || []), ...(callArgs || [])];
-    const dupKey = `${entry.identifier.toLowerCase()}::${JSON.stringify(fullArgs)}`;
-    const existingLaunch = activeOneshotLaunches.get(dupKey);
-    const now = Date.now();
-    if (existingLaunch && (now - existingLaunch.startedAt) < DUPLICATE_LAUNCH_WINDOW_MS) {
-      throw new Error(`Duplicate launch of "${entry.identifier}" with identical arguments is already running (started ${now - existingLaunch.startedAt}ms ago).`);
-    }
-    const launchRecord = { startedAt: now };
-    activeOneshotLaunches.set(dupKey, launchRecord);
-
-    const releaseDup = () => {
-      if (activeOneshotLaunches.get(dupKey) === launchRecord) {
-        activeOneshotLaunches.delete(dupKey);
-      }
-    };
+    const { release: releaseDup, startedAt: now } = acquireOneshotLaunchGuard(entry.identifier, fullArgs);
 
     let spec;
     try {
@@ -778,7 +879,14 @@ function createCliRunner({
     const projectRoot = getProjectRoot();
     await assertExecutableFileAsync(entry.executablePath, entry.identifier);
     const fullArgs = [...(entry.defaultArgs || []), ...(callArgs || [])];
-    const spec = await resolveWin32PresetSpawn(entry.executablePath, fullArgs, projectRoot);
+    const { release: releaseDup, startedAt: spawnStartedAt } = acquireOneshotLaunchGuard(entry.identifier, fullArgs);
+    let spec;
+    try {
+      spec = await resolveWin32PresetSpawn(entry.executablePath, fullArgs, projectRoot);
+    } catch (err) {
+      releaseDup();
+      throw err;
+    }
 
     const effTimeout = Math.min(Math.max(1000, Number(timeoutMs ?? entry.timeoutMs ?? 60000)), 300000);
     const effDetach = detachAfterMs !== undefined
@@ -787,17 +895,22 @@ function createCliRunner({
     const probeMs = Math.min(Math.max(300, Number(entry.probeMs) || 1500), 10000);
     const promptRe = compilePromptRegex(entry.promptPattern);
     const jobLabel = `cli:${entry.identifier}${fullArgs.length ? ' ' + fullArgs.join(' ') : ''}`;
-    const spawnStartedAt = Date.now();
 
-    const child = spawn(spec.file, spec.args, {
-      cwd: projectRoot,
-      env: getUnbufferedEnv(),
-      shell: false,
-      windowsHide: true,
-      windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
+    let child;
+    try {
+      child = spawn(spec.file, spec.args, {
+        cwd: projectRoot,
+        env: getUnbufferedEnv(),
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    } catch (err) {
+      releaseDup();
+      throw err;
+    }
     if (child.stdin) child.stdin.on('error', () => {});
 
     const probeResult = await new Promise((resolve) => {
@@ -837,6 +950,7 @@ function createCliRunner({
         if (detachTimer) clearTimeout(detachTimer);
         if (forceTimer) clearTimeout(forceTimer);
         if (!keepListeners) cleanupListeners();
+        releaseDup();
         resolve(res);
       };
 
@@ -983,6 +1097,18 @@ function createCliRunner({
       if (signal) {
         onAbort = () => {
           if (settled || detachedJob) return;
+          if (decidedOneshot && typeof promoteChildToJob === 'function') {
+            const job = promoteChildToJob(child, jobLabel, out, spawnStartedAt);
+            if (job) {
+              detachedJob = job;
+              if (typeof onDetachedJob === 'function') {
+                try { onDetachedJob(job.id); } catch {}
+              }
+              if (typeof hardTimer.unref === 'function') hardTimer.unref();
+              finish({ promoted: false, mode: 'oneshot', exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true, keepListeners: true });
+              return;
+            }
+          }
           killJob({ pid: child.pid });
           finish({ promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
         };
@@ -1289,6 +1415,14 @@ function createCliRunner({
         onDetachedJob: ctx.onDetachedJob
       });
       const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
+      if (r.detached) {
+        const text = `CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+        return {
+          text,
+          meta: { identifier: entry.identifier, action, mode: 'oneshot', detached: true, jobId: r.jobId, pid: r.pid },
+          isError: false
+        };
+      }
       const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
       return {
         text,
@@ -1349,6 +1483,7 @@ function createCliRunner({
     getSessionFor,
     closeReplSession,
     stopAllReplSessions,
+    stopAffectedReplSessions,
     executeCli
   };
 }

@@ -1856,7 +1856,7 @@ async function refreshProfilesMetaFromApi(){
     }
     if (profileEditorDraft && profileEditorDraft.kind === 'cli_restricted') {
       const sub = document.getElementById('profCliSubpanel');
-      if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+      if (sub && !cliToolFormOpen) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
     }
   } catch {}
 }
@@ -2580,6 +2580,7 @@ function syncDraftFromEditorInputs(){
       allowRun: !!(profileEditorDraft.csharpConfig && profileEditorDraft.csharpConfig.allowRun)
     };
   }
+  if (cliToolFormOpen) syncCliToolDraftFromInputs();
 }
 
 async function browseProfileDotnetPath(btn){
@@ -2592,6 +2593,15 @@ async function browseProfileDotnetPath(btn){
       body: '{}'
     });
     const d = await res.json();
+    if (res.ok && d && d.status === 'cancelled') return;
+    if (res.ok && d && d.status === 'busy') {
+      setProfileEditorMsg('A file picker dialog is already open.');
+      return;
+    }
+    if (res.ok && d && d.status === 'timeout') {
+      setProfileEditorMsg('File picker timed out.');
+      return;
+    }
     if (!res.ok || !d.success) {
       setProfileEditorMsg(d.error || 'Native file picker is not available yet — enter the dotnet path manually.');
       return;
@@ -3672,6 +3682,7 @@ if (typeof document !== 'undefined') {
     const cliToggleBtn = e.target.closest('#profileEditorBody button[data-cli-toggle]');
     if (cliToggleBtn && profileEditorDraft) {
       syncDraftFromEditorInputs();
+      if (cliToolFormOpen) syncCliToolDraftFromInputs();
       const idx = Number(cliToggleBtn.dataset.cliToggle);
       const entry = (profileEditorDraft.cliTools || [])[idx];
       if (entry) {
@@ -3685,6 +3696,7 @@ if (typeof document !== 'undefined') {
     const cliDelBtn = e.target.closest('#profileEditorBody button[data-cli-delete]');
     if (cliDelBtn && profileEditorDraft) {
       syncDraftFromEditorInputs();
+      if (cliToolFormOpen) syncCliToolDraftFromInputs();
       const idx = Number(cliDelBtn.dataset.cliDelete);
       const list = profileEditorDraft.cliTools || [];
       if (idx >= 0 && idx < list.length) {
@@ -3693,6 +3705,8 @@ if (typeof document !== 'undefined') {
           cliToolFormOpen = false;
           cliToolEditIndex = -1;
           cliToolDraft = null;
+        } else if (cliToolEditIndex > idx) {
+          cliToolEditIndex--;
         }
         const sub = document.getElementById('profCliSubpanel');
         if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);

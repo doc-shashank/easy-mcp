@@ -115,6 +115,22 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
   assert.match(html, /id="profilesBadge"/);
   assert.match(html, /id="profilesDrawerOverlay"/);
   assert.match(html, /id="profilesDrawer"/);
+  assert.doesNotMatch(html, /id="stTools">20</, '#stTools must not hardcode stale 20');
+  assert.match(html, /id="stTools">—</, '#stTools should use dynamic placeholder before first tick');
+
+  // Phase B frontend regression guards in dashboard/app.js
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
+  const refreshFn = appJs.slice(appJs.indexOf('async function refreshProfilesMetaFromApi'), appJs.indexOf('function profileKindLabel'));
+  assert.match(refreshFn, /if \(sub && !cliToolFormOpen\)/, 'refreshProfilesMetaFromApi must not wipe open CLI form');
+  const syncFn = appJs.slice(appJs.indexOf('function syncDraftFromEditorInputs'), appJs.indexOf('async function browseProfileDotnetPath'));
+  assert.match(syncFn, /if \(cliToolFormOpen\) syncCliToolDraftFromInputs\(\)/, 'syncDraftFromEditorInputs must preserve open CLI form inputs');
+  const browseDotnetFn = appJs.slice(appJs.indexOf('async function browseProfileDotnetPath'), appJs.indexOf('async function activateProfileById'));
+  assert.match(browseDotnetFn, /d\.status === 'cancelled'/, 'browseProfileDotnetPath must ignore cancelled picker silently');
+  assert.match(browseDotnetFn, /d\.status === 'busy'/, 'browseProfileDotnetPath must handle busy picker status');
+  assert.match(browseDotnetFn, /d\.status === 'timeout'/, 'browseProfileDotnetPath must handle timeout picker status');
+  const delBlock = appJs.slice(appJs.indexOf('const cliDelBtn ='), appJs.indexOf('const cliCancelBtn ='));
+  assert.match(delBlock, /cliToolEditIndex--/, 'cliDelBtn must decrement cliToolEditIndex when deleting earlier entry');
+  assert.match(delBlock, /syncCliToolDraftFromInputs\(\)/, 'cliDelBtn must sync open CLI form before re-rendering');
 
   // batch summary, structured step accordion with inline diffs, and writes filter
   const sBatch = ui.formatCallTableSummaryHtml({
