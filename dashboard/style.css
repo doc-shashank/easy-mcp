@@ -721,7 +721,7 @@
   .calls-table, .jobs-table { table-layout: fixed; width: 100%; }
   .calls-table th, .calls-table td, .jobs-table th, .jobs-table td { white-space: nowrap; }
   .calls-table td:last-child, .jobs-table td:nth-child(2) { overflow: hidden; }
-  .call-row[data-call-id] { cursor: pointer; }
+  .call-row[data-call-id], .call-row[data-live-call-id] { cursor: pointer; }
   .call-detail-trigger {
     display: flex;
     align-items: center;
@@ -776,8 +776,8 @@
   .tool-ico.ico-err { color: var(--err-text); }
   @keyframes emcpSpin { to { transform: rotate(360deg); } }
   @keyframes liveSweep {
-    0% { background-position: 100% 0; }
-    100% { background-position: -100% 0; }
+    0%   { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
   }
   .call-spinner {
     display: inline-flex;
@@ -787,10 +787,24 @@
     color: #60a5fa;
   }
   .call-spinner svg { animation: emcpSpin 0.85s linear infinite; }
-  tr.call-live td {
-    background-image: linear-gradient(90deg, rgba(59, 130, 246, 0.02) 0%, rgba(59, 130, 246, 0.11) 50%, rgba(59, 130, 246, 0.02) 100%);
-    background-size: 200% 100%;
-    animation: liveSweep 1.6s linear infinite;
+  tr.call-live {
+    position: relative;
+    transform: translateZ(0);
+    clip-path: inset(0);
+  }
+  tr.call-live::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(59, 130, 246, 0.14) 50%,
+      transparent 100%
+    );
+    animation: liveSweep 1.8s linear infinite;
+    will-change: transform;
   }
   .pill {
     display: inline-block; padding: 2px 8px; border-radius: 999px;

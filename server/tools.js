@@ -1717,7 +1717,7 @@ function createToolRegistry({
     return job;
   }
 
-  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto' } = {}) {
+  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null } = {}) {
     if (signal && signal.aborted) {
       throw new Error('Request aborted before command started');
     }
@@ -1762,6 +1762,9 @@ function createToolRegistry({
       };
       const push = d => {
         const s = d.toString();
+        if (typeof appendLiveOutput === 'function') {
+          try { appendLiveOutput(s); } catch {}
+        }
         if (detachedJob) {
           detachedJob.log += s;
           if (detachedJob.log.length > 200000) detachedJob.log = detachedJob.log.slice(-200000);
@@ -1800,6 +1803,9 @@ function createToolRegistry({
           if (!job) return;
           detachedJob = job;
           runEntry.jobId = job.id;
+          if (typeof onDetachedJob === 'function') {
+            try { onDetachedJob(job.id); } catch {}
+          }
           if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
           done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
         }, detachAfterMs);
@@ -1812,6 +1818,9 @@ function createToolRegistry({
           if (job) {
             detachedJob = job;
             runEntry.jobId = job.id;
+            if (typeof onDetachedJob === 'function') {
+              try { onDetachedJob(job.id); } catch {}
+            }
             if (typeof timer.unref === 'function') timer.unref();
             onLog('warn', `Client disconnected mid-command — promoted PID ${child.pid} to ${job.id}`);
             done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
@@ -1959,7 +1968,7 @@ function createToolRegistry({
     };
   }
 
-  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '' } = {}) {
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null } = {}) {
     if (!Array.isArray(argv) || !argv.length) {
       throw new Error('Preset argv must be a non-empty array');
     }
@@ -2011,6 +2020,9 @@ function createToolRegistry({
       };
       const push = d => {
         const s = d.toString();
+        if (typeof appendLiveOutput === 'function') {
+          try { appendLiveOutput(s); } catch {}
+        }
         if (detachedJob) {
           detachedJob.log += s;
           if (detachedJob.log.length > 200000) detachedJob.log = detachedJob.log.slice(-200000);
@@ -2049,6 +2061,9 @@ function createToolRegistry({
           if (!job) return;
           detachedJob = job;
           runEntry.jobId = job.id;
+          if (typeof onDetachedJob === 'function') {
+            try { onDetachedJob(job.id); } catch {}
+          }
           if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
           done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
         }, detachAfterMs);
@@ -2061,6 +2076,9 @@ function createToolRegistry({
           if (job) {
             detachedJob = job;
             runEntry.jobId = job.id;
+            if (typeof onDetachedJob === 'function') {
+              try { onDetachedJob(job.id); } catch {}
+            }
             if (typeof timer.unref === 'function') timer.unref();
             onLog('warn', `Client disconnected mid-preset — promoted PID ${child.pid} to ${job.id}`);
             done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
@@ -2100,13 +2118,13 @@ function createToolRegistry({
     });
   }
 
-  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null } = {}) {
+  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, appendLiveOutput = null, onDetachedJob = null } = {}) {
     const presets = loadPresets();
     const names = Object.keys(presets);
     if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
     const argv = presets[presetName];
     if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
-    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach, { signal, presetName });
+    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach, { signal, presetName, appendLiveOutput, onDetachedJob });
   }
 
   function runGit(gitArgs, timeoutMs = 30000, cwd = getProjectRoot()) {
@@ -4106,7 +4124,12 @@ function createToolRegistry({
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
         const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
-        const r = await runCommand(command, effTimeout, effDetach, timeout_ms !== undefined, { signal: ctx?.signal || null, shell: shell || 'auto' });
+        const r = await runCommand(command, effTimeout, effDetach, timeout_ms !== undefined, {
+          signal: ctx?.signal || null,
+          shell: shell || 'auto',
+          appendLiveOutput: ctx?.appendLiveOutput || null,
+          onDetachedJob: ctx?.onDetachedJob || null
+        });
         const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.detached) {
@@ -4483,7 +4506,11 @@ function createToolRegistry({
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
         const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
-        const r = await runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined, { signal: ctx?.signal || null });
+        const r = await runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined, {
+          signal: ctx?.signal || null,
+          appendLiveOutput: ctx?.appendLiveOutput || null,
+          onDetachedJob: ctx?.onDetachedJob || null
+        });
         const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.detached) {
@@ -4570,19 +4597,24 @@ function createToolRegistry({
     const t0 = Date.now();
     const id = nextCallId();
     const ts = new Date().toISOString();
-    let argsPreview = '';
-    try { argsPreview = JSON.stringify(toolArgs ?? {}).slice(0, 400); } catch { argsPreview = String(toolArgs).slice(0, 400); }
-    onCallStarted({
+    let argsFull = '';
+    try { argsFull = JSON.stringify(toolArgs ?? {}).slice(0, 20000); } catch { argsFull = String(toolArgs).slice(0, 20000); }
+    const argsPreview = argsFull.slice(0, 400);
+    const liveEntry = {
       id,
       ts,
       startedAt: t0,
       tool: String(name || '(unknown)'),
       summary: formatCallSummary(name, toolArgs, null),
       args: argsPreview,
+      argsFull,
+      liveLog: '',
+      detachedJobId: null,
       sessionId: sessionId ? String(sessionId).slice(0, 8) : '',
       source: source || 'MCP',
       ua: String(userAgent || '').slice(0, 200)
-    });
+    };
+    onCallStarted(liveEntry);
     const projectRoot = getProjectRoot();
     const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
     try {
@@ -4613,11 +4645,26 @@ function createToolRegistry({
         if (act === 'start' && isDisableShell()) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
       }
       const allowShellScope = !authCtx || !authCtx.scopes || scopeAllowsShell(authCtx.scopes);
+      const MAX_LIVE_LOG_CHARS = 100000;
+      const appendLiveOutput = (chunk) => {
+        if (!chunk) return;
+        const s = String(chunk);
+        if (!s) return;
+        liveEntry.liveLog += s;
+        if (liveEntry.liveLog.length > MAX_LIVE_LOG_CHARS) {
+          liveEntry.liveLog = liveEntry.liveLog.slice(-MAX_LIVE_LOG_CHARS);
+        }
+      };
+      const onDetachedJob = (jobId) => {
+        if (jobId) liveEntry.detachedJobId = jobId;
+      };
       const ctx = {
         callId: id,
         sessionId: sessionId || '',
         signal: opts?.signal || null,
         allowShellScope,
+        appendLiveOutput,
+        onDetachedJob,
         recordSnapshot: (entries, unavailableReason) => snapshots.recordCallSnapshot(id, name, entries, unavailableReason)
       };
       const raw = await tool.run(normalizedArgs, ctx);
@@ -4907,6 +4954,7 @@ module.exports = {
   FRIENDLY_TOOL_NAMES,
   TOOL_SUMMARIES,
   countLineDiff,
+  stripAnsi,
   sliceCommandOutput,
   findClosestRegion,
   validateSchemaValue,

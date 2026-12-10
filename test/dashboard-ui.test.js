@@ -274,6 +274,19 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.match(css, /--ico-read:\s*#7dd3fc/);
   assert.match(css, /--ico-git:\s*#c4b5fd/);
   assert.match(css, /--ico-web:\s*#f5f0eb/);
+  assert.match(css, /tr\.call-live\s*\{[\s\S]*?clip-path:\s*inset\(0\)/);
+  assert.match(css, /tr\.call-live::after\s*\{[\s\S]*?animation:\s*liveSweep/);
+  assert.match(css, /@keyframes liveSweep\s*\{\s*0%\s*\{\s*transform:\s*translateX\(-100%\)/);
+  assert.doesNotMatch(css, /tr\.call-live td\s*\{/);
+
+  const appJsRes = await fetch(`${baseUrl}/dashboard/app.js`);
+  assert.equal(appJsRes.status, 200);
+  const appJs = await appJsRes.text();
+  assert.match(appJs, /data-live-call-id/);
+  assert.match(appJs, /data-live-elapsed/);
+  assert.match(appJs, /function openLiveCall\(/);
+  assert.match(appJs, /let activeDrawerPoll = null/);
+  assert.doesNotMatch(appJs, /live:' \+ activeCalls\.map\(c => c\.id \+ ':' \+ c\.elapsedMs\)/);
 
   const callToolHttp = async (name, args = {}) => {
     const r = await fetch(`${baseUrl}/call`, {
@@ -335,6 +348,47 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   const bigEditDet = await (await fetch(`${baseUrl}/api/call-details?id=${bigEditRec.id}`, {
     headers: { 'X-Easy-Mcp-Admin': adminSecret }
   })).json();
+  assert.equal(bigEditDet.running, false);
   assert.equal(bigEditDet.meta.edits[0].removedTruncated, true);
   assert.equal(bigEditDet.meta.edits[0].insertedTruncated, true);
+
+  // Live streaming output in /api/call-details while execute_command is running
+  const slowCmdPromise = callToolHttp('execute_command', {
+    command: `"${process.execPath}" -e "console.log('LIVE_CHUNK_1'); setTimeout(() => { console.log('LIVE_CHUNK_2'); }, 450);"`
+  });
+  let liveCallId = null;
+  let seenChunk1 = false;
+  const liveDeadline = Date.now() + 5000;
+  while (Date.now() < liveDeadline) {
+    const dLive = await (await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { 'X-Easy-Mcp-Admin': adminSecret }
+    })).json();
+    const match = (dLive.inFlightCalls || []).find(c => c.tool === 'execute_command');
+    if (match) {
+      liveCallId = match.id;
+      const liveDetRes = await fetch(`${baseUrl}/api/call-details?id=${liveCallId}`, {
+        headers: { 'X-Easy-Mcp-Admin': adminSecret }
+      });
+      if (liveDetRes.status === 200) {
+        const liveDet = await liveDetRes.json();
+        if (liveDet.running === true && String(liveDet.output || '').includes('LIVE_CHUNK_1')) {
+          seenChunk1 = true;
+          assert.equal(typeof liveDet.elapsedMs, 'number');
+          break;
+        }
+      }
+    }
+    await new Promise(r => setTimeout(r, 60));
+  }
+  const slowCmdRes = await slowCmdPromise;
+  assert.equal(slowCmdRes.success, true);
+  assert.ok(liveCallId !== null, 'Expected live in-flight execute_command call in /api/dashboard');
+  assert.equal(seenChunk1, true, 'Expected /api/call-details to stream LIVE_CHUNK_1 while running');
+
+  const doneDet = await (await fetch(`${baseUrl}/api/call-details?id=${liveCallId}`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.equal(doneDet.running, false);
+  assert.equal(doneDet.ok, true);
+  assert.match(doneDet.result, /LIVE_CHUNK_2/);
 });

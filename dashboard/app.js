@@ -730,7 +730,107 @@ function syncBodyScrollLock(){
   });
   document.body.classList.toggle('scroll-locked', anyDrawer || anyModal);
 }
+let activeDrawerPoll = null;
+function stopDrawerPoll(){
+  if (activeDrawerPoll) {
+    clearInterval(activeDrawerPoll.timer);
+    activeDrawerPoll = null;
+  }
+}
+async function openLiveCall(id){
+  stopDrawerPoll();
+  const drawer = document.getElementById('callDrawer');
+  const overlay = document.getElementById('callDrawerOverlay');
+  const headMeta = document.getElementById('callDrawerHeaderMeta');
+  const body = document.getElementById('callDrawerBody');
+  if (headMeta) headMeta.innerHTML = '<div class="muted mono" style="font-size:11px;">Loading live output…</div>';
+  body.innerHTML = '';
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  overlay.style.display = 'block';
+  syncBodyScrollLock();
+  try {
+    const r = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Not found');
+    if (d.detachedJobId) return openJobLogs(d.detachedJobId);
+    if (!d.running) return openCallDetail(id);
+
+    const labels = (lastDashboard && lastDashboard.toolLabels) || {};
+    const canonicalName = labels[d.tool] || d.tool;
+    if (headMeta) {
+      const sessMeta = d.sessionId ? '<span>·</span><span>Session ' + esc(d.sessionId) + '</span>' : '';
+      headMeta.innerHTML =
+        '<div class="call-head-title">' +
+        toolIconSvg(d.tool) +
+        '<strong>' + esc(canonicalName) + '</strong> ' +
+        '<span class="pill info">' + esc(d.tool) + '</span>' +
+        '</div>' +
+        '<div class="call-head-meta">' +
+        '<span>#' + d.id + '</span><span>·</span>' +
+        '<span class="pill run" id="liveDrawerStatus">' + spinnerIconSvg() + '<span>running</span></span><span>·</span>' +
+        '<span id="liveDrawerElapsed">' + (d.elapsedMs ?? 0) + ' ms</span><span>·</span>' +
+        '<span>' + esc(d.source || 'MCP') + '</span>' +
+        sessMeta +
+        '</div>';
+    }
+
+    let parsedArgs = null;
+    try { parsedArgs = JSON.parse(d.args || '{}'); } catch (e) {}
+    const structured = renderStructuredArgs(d.tool, parsedArgs, null);
+    let lastOutput = d.output || '';
+    body.innerHTML =
+      (d.summary ? detailRow('Summary', d.summary) : '') +
+      detailRow('Time', formatCallTime(d.ts), false, d.ts) +
+      structured +
+      '<div class="detail-row">' +
+      '<div class="detail-head-row"><div class="k">Live Output</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
+      '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="14" spellcheck="false">' +
+      esc(lastOutput || '(waiting for output…)') + '</textarea></div></div>';
+
+    const initTa = document.getElementById('liveLogOutput');
+    if (initTa) initTa.scrollTop = initTa.scrollHeight;
+
+    let inFlight = false;
+    const poll = async () => {
+      if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
+      inFlight = true;
+      try {
+        const pr = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+        if (!activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
+        const pd = await pr.json();
+        if (!pr.ok) { stopDrawerPoll(); return; }
+        if (pd.detachedJobId) { stopDrawerPoll(); return openJobLogs(pd.detachedJobId); }
+        if (!pd.running) { stopDrawerPoll(); return openCallDetail(id); }
+        const elEl = document.getElementById('liveDrawerElapsed');
+        if (elEl) elEl.textContent = (pd.elapsedMs ?? 0) + ' ms';
+        const nextOut = pd.output || '';
+        if (nextOut !== lastOutput) {
+          lastOutput = nextOut;
+          const ta = document.getElementById('liveLogOutput');
+          if (ta) {
+            const nearBottom = (ta.scrollHeight - ta.scrollTop - ta.clientHeight) < 24;
+            ta.value = nextOut || '(waiting for output…)';
+            if (nearBottom) ta.scrollTop = ta.scrollHeight;
+          }
+        }
+      } catch {} finally {
+        inFlight = false;
+      }
+    };
+    activeDrawerPoll = {
+      kind: 'live-call',
+      targetId: id,
+      poll,
+      timer: setInterval(poll, 600)
+    };
+  } catch (e) {
+    if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
+    body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
+  }
+}
 async function openCallDetail(id){
+  stopDrawerPoll();
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
@@ -745,6 +845,7 @@ async function openCallDetail(id){
     const r = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Not found');
+    if (d.running) return openLiveCall(id);
 
     const labels = (lastDashboard && lastDashboard.toolLabels) || {};
     const canonicalName = labels[d.tool] || d.tool;
@@ -803,6 +904,7 @@ async function openCallDetail(id){
   }
 }
 function closeCallDetail(){
+  stopDrawerPoll();
   const drawer = document.getElementById('callDrawer');
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
@@ -2170,6 +2272,8 @@ if (typeof document !== 'undefined') {
     if (btn) stopJob(btn.dataset.jobId);
   });
   document.getElementById('callsBody').addEventListener('click', (e) => {
+    const liveRow = e.target.closest('tr.call-row[data-live-call-id]');
+    if (liveRow) return openLiveCall(Number(liveRow.dataset.liveCallId));
     const row = e.target.closest('tr.call-row[data-call-id]');
     if (row) openCallDetail(Number(row.dataset.callId));
   });
@@ -2362,6 +2466,7 @@ function exportCallHistory(btn){
 }
 
 async function openJobLogs(jobId){
+  stopDrawerPoll();
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
@@ -2372,27 +2477,81 @@ async function openJobLogs(jobId){
   drawer.setAttribute('aria-hidden', 'false');
   overlay.style.display = 'block';
   syncBodyScrollLock();
+  const jobPillClass = (d) => d.status === 'running'
+    ? 'run'
+    : ((d.status === 'exited' && (d.exitCode === 0 || d.exitCode == null)) ? 'ok' : (d.status === 'stopped' ? 'info' : 'err'));
+  const jobTimingMarkup = (d) =>
+    (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
+    (d.startedAt ? '<span>·</span><span>Started ' + esc(timeAgo(d.startedAt)) + '</span>' : '') +
+    (d.finishedAt ? '<span>·</span><span>Finished ' + esc(timeAgo(d.finishedAt)) + '</span>' : '');
+  const jobStatusLabel = (d) =>
+    (d.status === 'running' ? spinnerIconSvg() : '') +
+    '<span>' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>';
   try {
     const r = await fetch('/api/job-logs?id=' + encodeURIComponent(jobId), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
     if (!r.ok || !d.success) throw new Error(d.error || 'Job not found');
-    const isRun = d.status === 'running';
-    const pillCls = isRun ? 'run' : ((d.status === 'exited' && (d.exitCode === 0 || d.exitCode == null)) ? 'ok' : (d.status === 'stopped' ? 'info' : 'err'));
+    const pillCls = jobPillClass(d);
     if (headMeta) {
       headMeta.innerHTML =
         '<div class="call-head-title">' +
         toolIconSvg('background_job') +
         '<strong>Background Job</strong> <span class="pill info">' + esc(d.id) + '</span></div>' +
         '<div class="call-head-meta">' +
-        '<span class="pill ' + pillCls + '">' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>' +
-        (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
-        (d.startedAt ? '<span>·</span><span>Started ' + esc(timeAgo(d.startedAt)) + '</span>' : '') +
-        (d.finishedAt ? '<span>·</span><span>Finished ' + esc(timeAgo(d.finishedAt)) + '</span>' : '') +
+        '<span class="pill ' + pillCls + '" id="jobDrawerStatus">' + jobStatusLabel(d) + '</span>' +
+        '<span id="jobDrawerTiming" style="display:inline-flex;align-items:center;gap:6px;">' + jobTimingMarkup(d) + '</span>' +
         '</div>';
     }
+    let lastLog = d.log || '';
     body.innerHTML =
       detailTextareaRow('Command', d.command || '', { rows: 2, wrap: true, copyable: true }) +
-      detailTextareaRow('Output Log', d.log || '(no output yet)', { rows: 14, wrap: true, copyable: true });
+      '<div class="detail-row">' +
+      '<div class="detail-head-row"><div class="k">Output Log</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
+      '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="14" spellcheck="false">' +
+      esc(lastLog || '(no output yet)') + '</textarea></div></div>';
+
+    const initTa = document.getElementById('liveLogOutput');
+    if (initTa) initTa.scrollTop = initTa.scrollHeight;
+
+    if (d.status === 'running') {
+      let inFlight = false;
+      const poll = async () => {
+        if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
+        inFlight = true;
+        try {
+          const pr = await fetch('/api/job-logs?id=' + encodeURIComponent(jobId), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+          if (!activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
+          const pd = await pr.json();
+          if (!pr.ok || !pd.success) { stopDrawerPoll(); return; }
+          const stEl = document.getElementById('jobDrawerStatus');
+          if (stEl) {
+            stEl.className = 'pill ' + jobPillClass(pd);
+            stEl.innerHTML = jobStatusLabel(pd);
+          }
+          const tmEl = document.getElementById('jobDrawerTiming');
+          if (tmEl) tmEl.innerHTML = jobTimingMarkup(pd);
+          const nextLog = pd.log || '';
+          if (nextLog !== lastLog) {
+            lastLog = nextLog;
+            const ta = document.getElementById('liveLogOutput');
+            if (ta) {
+              const nearBottom = (ta.scrollHeight - ta.scrollTop - ta.clientHeight) < 24;
+              ta.value = nextLog || '(no output yet)';
+              if (nearBottom) ta.scrollTop = ta.scrollHeight;
+            }
+          }
+          if (pd.status !== 'running') stopDrawerPoll();
+        } catch {} finally {
+          inFlight = false;
+        }
+      };
+      activeDrawerPoll = {
+        kind: 'job',
+        targetId: jobId,
+        poll,
+        timer: setInterval(poll, 600)
+      };
+    }
   } catch (e) {
     if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
@@ -2402,32 +2561,38 @@ async function openJobLogs(jobId){
 function renderCallsTable(d){
   if (!d) return;
   const activeCalls = d.inFlightCalls || [];
+  const filteredActive = filterRecentCalls(activeCalls.map(c => ({ ...c, ok: true })), callsFilterMode, callsSearchQuery);
   const filteredCalls = filterRecentCalls(d.recentCalls || [], callsFilterMode, callsSearchQuery);
   const totalCount = (d.recentCalls || []).length;
   const countLabel = (callsFilterMode !== 'all' || callsSearchQuery.trim())
     ? '(' + filteredCalls.length + '/' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')'
     : '(' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')';
   document.getElementById('callsCount').textContent = countLabel;
+  const liveIdsKey = filteredActive.map(c => c.id).join(',');
+  const doneKey = filteredCalls.length ? (filteredCalls[0].id + ':' + filteredCalls.length) : '0';
   const revIds = filteredCalls.filter(c => c.reverted).map(c => c.id).join(',');
-  const callsKey = callsFilterMode + '|' + callsSearchQuery + '|' + (activeCalls.length
-    ? ('live:' + activeCalls.map(c => c.id + ':' + c.elapsedMs).join(',') + '|rev:' + revIds)
-    : ((filteredCalls.length ? (filteredCalls[0].id + ':' + filteredCalls.length) : '0') + '|rev:' + revIds));
-  if (callsKey === prevCallsKey) return;
+  const callsKey = callsFilterMode + '|' + callsSearchQuery + '|live:' + liveIdsKey + '|done:' + doneKey + '|rev:' + revIds;
+  if (callsKey === prevCallsKey) {
+    for (const c of filteredActive) {
+      const el = document.querySelector('td[data-live-elapsed="' + c.id + '"]');
+      if (el) el.textContent = c.elapsedMs + ' ms…';
+    }
+    return;
+  }
   prevCallsKey = callsKey;
   const cb = document.getElementById('callsBody');
-  const filteredActive = filterRecentCalls(activeCalls.map(c => ({ ...c, ok: true })), callsFilterMode, callsSearchQuery);
   const liveRows = filteredActive.map(c => {
     const detail = c.summary || c.tool;
     const tip = c.tool + (c.sessionId ? ' (session /' + c.sessionId + ')' : '') + ' — ' + detail;
-    return '<tr class="call-row call-live">' +
+    return '<tr class="call-row call-live" data-live-call-id="' + c.id + '">' +
       '<td class="mono muted">#' + c.id + '</td>' +
       '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
       '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
-      '<td class="mono">' + c.elapsedMs + ' ms…</td>' +
-      '<td><div class="call-detail-trigger" title="' + esc(tip) + '">' +
+      '<td class="mono" data-live-elapsed="' + c.id + '">' + c.elapsedMs + ' ms…</td>' +
+      '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
       spinnerIconSvg() +
       '<span class="call-detail-text mono">' + formatCallTableSummaryHtml({ ...c, ok: true }) + '</span>' +
-      '</div></td></tr>';
+      '</button></td></tr>';
   });
   const doneRows = filteredCalls.map(c => {
     const detail = c.ok ? (c.summary || c.args || '—') : c.error;
@@ -2666,7 +2831,12 @@ async function tick(){
 }
 
 if (typeof document !== 'undefined') {
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      tick();
+      if (activeDrawerPoll && typeof activeDrawerPoll.poll === 'function') activeDrawerPoll.poll();
+    }
+  });
 }
 
 function closeIntro(){
