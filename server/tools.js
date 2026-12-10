@@ -50,11 +50,12 @@ const LOCKFILE_EXCLUDES = [
 
 const SHELL_EXEC_TOOLS = new Set(['execute_command', 'run_preset']);
 const SHELL_READ_TOOLS = new Set(['background_job']);
+const BATCH_TOOLS = new Set(['batch']);
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_files', 'file_outline', 'list_directory', 'search_files',
   'get_file_info', 'find_files', 'git', 'project_summary', 'fetch_url'
 ]);
-const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell'];
+const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'Workflow'];
 
 const FRIENDLY_TOOL_NAMES = {
   read_file: 'Read Single File',
@@ -77,7 +78,8 @@ const FRIENDLY_TOOL_NAMES = {
   fetch_url: 'Fetch URL',
   run_preset: 'Run Allowlisted Preset',
   set_project: 'Set Project',
-  project_summary: 'Project Summary'
+  project_summary: 'Project Summary',
+  batch: 'Batch Tool Calls'
 };
 
 const TOOL_SUMMARIES = {
@@ -101,20 +103,21 @@ const TOOL_SUMMARIES = {
   fetch_url: 'Fetch a public HTTPS URL and extract readable text or raw content.',
   run_preset: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json.',
   set_project: 'Switch the active project folder (available only when jail is off).',
-  project_summary: 'Get a one-shot overview: project path, file counts, manifests, tree, and git status.'
+  project_summary: 'Get a one-shot overview: project path, file counts, manifests, tree, and git status.',
+  batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo.'
 };
 
 function isToolAllowedByScope(tool, scopeSet) {
   if (!scopeSet) return true;
   if (SHELL_EXEC_TOOLS.has(tool.name)) return scopeAllowsShell(scopeSet);
-  if (SHELL_READ_TOOLS.has(tool.name)) return scopeAllowsRead(scopeSet) || scopeAllowsShell(scopeSet);
+  if (SHELL_READ_TOOLS.has(tool.name) || BATCH_TOOLS.has(tool.name)) return scopeAllowsRead(scopeSet) || scopeAllowsShell(scopeSet);
   if (READ_ONLY_TOOLS.has(tool.name)) return scopeAllowsRead(scopeSet);
   return scopeAllowsWrite(scopeSet);
 }
 
 function requiredScopeForTool(tool) {
   if (SHELL_EXEC_TOOLS.has(tool.name)) return 'mcp:shell';
-  if (SHELL_READ_TOOLS.has(tool.name)) return 'mcp:read';
+  if (SHELL_READ_TOOLS.has(tool.name) || BATCH_TOOLS.has(tool.name)) return 'mcp:read';
   if (READ_ONLY_TOOLS.has(tool.name)) return 'mcp:read';
   return 'mcp:write';
 }
@@ -372,9 +375,7 @@ function validateSchemaValue(value, schema, fieldPath = 'arguments') {
     if (schema.minLength !== undefined && value.length < schema.minLength) {
       throw new Error(`Invalid ${fieldPath}: must be at least ${schema.minLength} character(s)`);
     }
-    return;
-  }
-  if (t === 'number' || t === 'integer') {
+  } else if (t === 'number' || t === 'integer') {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw new Error(`Invalid ${fieldPath}: expected ${t}`);
     }
@@ -387,13 +388,9 @@ function validateSchemaValue(value, schema, fieldPath = 'arguments') {
     if (schema.maximum !== undefined && value > schema.maximum) {
       throw new Error(`Invalid ${fieldPath}: must be <= ${schema.maximum}`);
     }
-    return;
-  }
-  if (t === 'boolean') {
+  } else if (t === 'boolean') {
     if (typeof value !== 'boolean') throw new Error(`Invalid ${fieldPath}: expected boolean`);
-    return;
-  }
-  if (t === 'array') {
+  } else if (t === 'array') {
     if (!Array.isArray(value)) throw new Error(`Invalid ${fieldPath}: expected array`);
     if (schema.minItems !== undefined && value.length < schema.minItems) {
       throw new Error(`Invalid ${fieldPath}: expected at least ${schema.minItems} item(s)`);
@@ -406,9 +403,7 @@ function validateSchemaValue(value, schema, fieldPath = 'arguments') {
         validateSchemaValue(value[i], schema.items, `${fieldPath}[${i}]`);
       }
     }
-    return;
-  }
-  if (t === 'object') {
+  } else if (t === 'object') {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error(`Invalid ${fieldPath}: expected object`);
     }
@@ -434,6 +429,9 @@ function validateSchemaValue(value, schema, fieldPath = 'arguments') {
         }
       }
     }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    throw new Error(`Invalid ${fieldPath}: expected one of ${schema.enum.join(', ')}`);
   }
 }
 
@@ -895,6 +893,40 @@ function buildDiffTextMeta(removedStr, insertedStr, occurrences = 1) {
   };
 }
 
+function computeMatchHunkSpan(srcText, pos, normOld, normNew, rawLen = normOld.length) {
+  const raw = lineSpanAt(srcText, pos, rawLen);
+  const oldLines = normOld.split('\n').length;
+  const newLines = normNew.split('\n').length;
+  const delta = newLines - oldLines;
+
+  let startLine = raw.startLine;
+  let endLine = raw.endLine;
+  let isInsertOnly = false;
+
+  const atLineStart = pos === 0 || srcText[pos - 1] === '\n';
+  if (normOld.endsWith('\n') && (normNew.endsWith('\n') || (normNew === '' && atLineStart))) {
+    endLine -= 1;
+  }
+  if (normOld.startsWith('\n') && normNew.startsWith('\n')) {
+    startLine += 1;
+  }
+  if (endLine < startLine) {
+    isInsertOnly = true;
+    startLine = endLine;
+  }
+
+  return {
+    startLine,
+    endLine,
+    rawStartLine: raw.startLine,
+    rawEndLine: raw.endLine,
+    oldLines,
+    newLines,
+    delta,
+    isInsertOnly
+  };
+}
+
 function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   const hadCrlf = /\r\n/.test(text);
 
@@ -905,13 +937,17 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       const lines = exactPos.map(pos => text.slice(0, pos).split('\n').length);
       throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
     }
+    const normOld1 = o.replace(/\r\n/g, '\n');
+    const normNew1 = n.replace(/\r\n/g, '\n');
+    const spans = exactPos.map(pos => computeMatchHunkSpan(text, pos, normOld1, normNew1, o.length));
     const { startLine, endLine } = lineSpanAt(text, exactPos[0], o.length);
     const effNew = hadCrlf ? n.replace(/\r?\n/g, '\r\n') : n;
     const updated = replaceAll ? text.split(o).join(effNew) : (text.slice(0, exactPos[0]) + effNew + text.slice(exactPos[0] + o.length));
     return {
       text: updated,
+      spans,
       info: {
-        startLine, endLine, oldLines: o.split('\n').length, newLines: n.split('\n').length,
+        startLine, endLine, oldLines: normOld1.split('\n').length, newLines: normNew1.split('\n').length,
         occurrences: exactPos.length, mode: 'exact',
         ...buildDiffTextMeta(o, n, exactPos.length)
       }
@@ -928,11 +964,13 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       const lines = normPos.map(pos => normText.slice(0, pos).split('\n').length);
       throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
     }
+    const spans = normPos.map(pos => computeMatchHunkSpan(normText, pos, normOld, normNew, normOld.length));
     const { startLine, endLine } = lineSpanAt(normText, normPos[0], normOld.length);
     let updated = replaceAll ? normText.split(normOld).join(normNew) : (normText.slice(0, normPos[0]) + normNew + normText.slice(normPos[0] + normOld.length));
     if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
     return {
       text: updated,
+      spans,
       info: {
         startLine, endLine, oldLines: normOld.split('\n').length, newLines: normNew.split('\n').length,
         occurrences: normPos.length, mode: 'eol-normalized',
@@ -965,6 +1003,16 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
     }
     const newLinesArr = normNew.split('\n');
+    const spans = matchedStarts.map(st => ({
+      startLine: st + 1,
+      endLine: st + trimmedOldLines.length,
+      rawStartLine: st + 1,
+      rawEndLine: st + trimmedOldLines.length,
+      oldLines: trimmedOldLines.length,
+      newLines: newLinesArr.length,
+      delta: newLinesArr.length - trimmedOldLines.length,
+      isInsertOnly: false
+    }));
     const outLines = [];
     let cursor = 0;
     for (const st of matchedStarts) {
@@ -976,6 +1024,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
     if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
     return {
       text: updated,
+      spans,
       info: {
         startLine: matchedStarts[0] + 1,
         endLine: matchedStarts[0] + trimmedOldLines.length,
@@ -1085,10 +1134,17 @@ function parseLineRangeItem(lines, item, prefix, relPath) {
       throw new Error(`${prefix}start_line (${start}) is out of bounds for ${relPath} (1..${total + 1}).`);
     }
     const after = start - 1;
-    if (expectedStart && after > 0) {
-      const anchor = lines[after - 1] ?? '';
-      if (anchor.trim() !== expectedStart && !anchor.trim().includes(expectedStart)) {
-        throw new Error(`${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
+    if (expectedStart) {
+      if (after === 0) {
+        const firstLine = lines[0] ?? '';
+        if (firstLine.trim() !== expectedStart && !firstLine.trim().includes(expectedStart)) {
+          throw new Error(`${prefix}expected_start mismatch at top of ${relPath}:\nExpected: ${expectedStart}\nActual:\n${formatLineContext(lines, 1, 2)}`);
+        }
+      } else {
+        const anchor = lines[after - 1] ?? '';
+        if (anchor.trim() !== expectedStart && !anchor.trim().includes(expectedStart)) {
+          throw new Error(`${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
+        }
       }
     }
     return {
@@ -1159,6 +1215,478 @@ function applyLineRangeEdit(text, item, prefix, relPath) {
   let updated = res.lines.join('\n');
   if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
   return { text: updated, info: res.info };
+}
+
+function sortAppliedHunks(hunks) {
+  hunks.sort((a, b) => {
+    const ka = a.isInsertOnly ? a.origStart + 0.5 : a.origStart;
+    const kb = b.isInsertOnly ? b.origStart + 0.5 : b.origStart;
+    return ka - kb;
+  });
+}
+
+function formatHunkOrigSpan(h) {
+  if (h.isInsertOnly) return `insert after line ${h.origStart}`;
+  return h.origStart === h.origEnd ? `line ${h.origStart}` : `lines ${h.origStart}–${h.origEnd}`;
+}
+
+function recordCurrentBufferHunk(appliedHunks, span, editLabel) {
+  let runningDelta = 0;
+  const mapped = appliedHunks.map((h) => {
+    let curStart, curEnd, curLen;
+    if (h.isInsertOnly) {
+      curLen = h.delta;
+      curStart = h.origStart + runningDelta + 1;
+      curEnd = h.origStart + runningDelta + curLen;
+    } else {
+      const origLen = h.origEnd - h.origStart + 1;
+      curLen = origLen + h.delta;
+      curStart = h.origStart + runningDelta;
+      curEnd = curStart + curLen - 1;
+    }
+    const entry = { h, curStart, curEnd, curLen, deltaBefore: runningDelta, deltaAfter: runningDelta + h.delta };
+    runningDelta += h.delta;
+    return entry;
+  });
+
+  const mStart = span.startLine;
+  const mEnd = span.endLine;
+  const mDelta = span.delta;
+
+  if (span.isInsertOnly) {
+    const above = [];
+    const overlapped = [];
+    for (const e of mapped) {
+      if (e.curLen > 0) {
+        if (e.curEnd <= mStart) above.push(e);
+        else if (e.curStart <= mStart && mStart < e.curEnd) overlapped.push(e);
+      } else if (e.curStart <= mStart) {
+        above.push(e);
+      }
+    }
+    if (overlapped.length > 0) {
+      const target = overlapped[0].h;
+      target.delta += mDelta;
+      return { origStart: target.origStart, origEnd: target.origEnd, isInsertOnly: target.isInsertOnly };
+    }
+    const deltaBefore = above.length ? above[above.length - 1].deltaAfter : 0;
+    const origAfter = mStart - deltaBefore;
+    const existingInsert = appliedHunks.find(h => h.isInsertOnly && h.origStart === origAfter);
+    if (existingInsert) {
+      existingInsert.delta += mDelta;
+    } else {
+      appliedHunks.push({ origStart: origAfter, origEnd: origAfter, delta: mDelta, editLabel, isInsertOnly: true });
+      sortAppliedHunks(appliedHunks);
+    }
+    return { origStart: origAfter, origEnd: origAfter, isInsertOnly: true };
+  }
+
+  const above = [];
+  const overlapped = [];
+  for (const e of mapped) {
+    if (e.curLen > 0 ? e.curEnd < mStart : e.curStart <= mStart) {
+      above.push(e);
+    } else if (e.curStart <= mEnd) {
+      overlapped.push(e);
+    }
+  }
+
+  const deltaBefore = above.length ? above[above.length - 1].deltaAfter : 0;
+  if (overlapped.length === 0) {
+    const origStart = mStart - deltaBefore;
+    const origEnd = mEnd - deltaBefore;
+    appliedHunks.push({ origStart, origEnd, delta: mDelta, editLabel, isInsertOnly: false });
+    sortAppliedHunks(appliedHunks);
+    return { origStart, origEnd, isInsertOnly: false };
+  }
+
+  if (overlapped.length === 1 && overlapped[0].h.isInsertOnly && mStart >= overlapped[0].curStart && mEnd <= overlapped[0].curEnd) {
+    const target = overlapped[0].h;
+    target.delta += mDelta;
+    return { origStart: target.origStart, origEnd: target.origEnd, isInsertOnly: true };
+  }
+
+  const first = overlapped[0];
+  const last = overlapped[overlapped.length - 1];
+  const origStart = (first.curLen === 0 || mStart < first.curStart)
+    ? (mStart - deltaBefore)
+    : (first.h.isInsertOnly ? first.h.origStart + 1 : first.h.origStart);
+  const origEnd = (last.curLen === 0 || mEnd > last.curEnd)
+    ? (mEnd - last.deltaAfter)
+    : last.h.origEnd;
+  const combinedDelta = mDelta + overlapped.reduce((s, e) => s + e.h.delta, 0);
+
+  const toRemove = new Set(overlapped.map(e => e.h));
+  for (let i = appliedHunks.length - 1; i >= 0; i--) {
+    if (toRemove.has(appliedHunks[i])) appliedHunks.splice(i, 1);
+  }
+  appliedHunks.push({ origStart, origEnd, delta: combinedDelta, editLabel, isInsertOnly: false });
+  sortAppliedHunks(appliedHunks);
+  return { origStart, origEnd, isInsertOnly: false };
+}
+
+function applyFileEditBatch(origText, items, relPath, {
+  defaultReplaceAll = false,
+  prefixOf = (idx) => (items.length > 1 ? `Edit #${idx + 1}: ` : ''),
+  labelOf = (idx) => `Edit #${idx + 1}`,
+  lineCoordsMode = 'original'
+} = {}) {
+  const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
+  const allLineMode = items.length > 0 && items.every(isLineItem);
+
+  // Case 3: Explicit sequential coordinate mode (no bottom-up sort, no auto-shifting)
+  if (lineCoordsMode === 'sequential') {
+    let text = origText;
+    const applied = [];
+    let netDelta = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i] || {};
+      const prefix = prefixOf(i);
+      if (item.old_text !== undefined) {
+        const o = item.old_text;
+        const n = item.new_text;
+        const repAll = !!(item.replace_all ?? defaultReplaceAll);
+        if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
+        if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
+        const res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+        text = res.text;
+        const delta = res.spans.reduce((s, sp) => s + sp.delta, 0);
+        netDelta += delta;
+        res.info.origStartLine = res.info.startLine;
+        res.info.origEndLine = res.info.endLine;
+        res.info.finalStartLine = res.info.startLine;
+        res.info.finalEndLine = res.info.startLine + Math.max(0, res.info.newLines - 1);
+        res.info.lineShift = 0;
+        res.info.delta = delta;
+        applied.push(res.info);
+      } else {
+        const res = applyLineRangeEdit(text, item, prefix, relPath);
+        text = res.text;
+        const delta = res.info.newLines - res.info.oldLines;
+        netDelta += delta;
+        res.info.origStartLine = res.info.startLine;
+        res.info.origEndLine = res.info.mode === 'insert-after' ? res.info.afterLine : res.info.endLine;
+        if (res.info.mode === 'insert-after') res.info.origAfterLine = res.info.afterLine;
+        res.info.finalStartLine = res.info.startLine;
+        res.info.finalEndLine = (res.info.mode === 'line-range' && res.info.newLines === 0)
+          ? res.info.startLine - 1
+          : (res.info.startLine + Math.max(0, res.info.newLines - 1));
+        res.info.lineShift = 0;
+        res.info.delta = delta;
+        applied.push(res.info);
+      }
+    }
+    return { text, applied, netDelta };
+  }
+
+  // Case 1: Pure line-range / insert-after batch in original coordinates (bottom-up splicing)
+  if (allLineMode) {
+    const hadCrlf = /\r\n/.test(origText);
+    const origLines = origText.replace(/\r\n/g, '\n').split('\n');
+    const parsed = items.map((item, idx) => ({
+      idx,
+      label: labelOf(idx),
+      spec: parseLineRangeItem(origLines, item, prefixOf(idx), relPath)
+    }));
+    for (let i = 0; i < parsed.length; i++) {
+      for (let j = i + 1; j < parsed.length; j++) {
+        const a = parsed[i].spec;
+        const b = parsed[j].spec;
+        let overlap = false;
+        if (a.mode === 'line-range' && b.mode === 'line-range') {
+          overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
+        } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
+          overlap = a.afterLine === b.afterLine;
+        } else {
+          const ins = a.mode === 'insert-after' ? a : b;
+          const rng = a.mode === 'line-range' ? a : b;
+          overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
+        }
+        if (overlap) {
+          throw new Error(`Overlapping line edits detected between ${parsed[i].label} and ${parsed[j].label} in ${relPath}. Combine them or use non-overlapping ranges.`);
+        }
+      }
+    }
+
+    const asc = [...parsed].sort((a, b) => a.spec.sortKey - b.spec.sortKey);
+    const coordByIdx = new Array(items.length);
+    let runningDelta = 0;
+    for (const entry of asc) {
+      const spec = entry.spec;
+      const normNew = spec.newText.replace(/\r\n/g, '\n');
+      const newLinesCount = (spec.mode === 'line-range' && normNew === '') ? 0 : normNew.split('\n').length;
+      const oldLinesCount = spec.deleteCount;
+      const delta = newLinesCount - oldLinesCount;
+      const lineShift = runningDelta;
+      let origStartLine, origEndLine, finalStartLine, finalEndLine;
+      if (spec.mode === 'insert-after') {
+        origStartLine = spec.afterLine + 1;
+        origEndLine = spec.afterLine;
+        finalStartLine = spec.afterLine + runningDelta + 1;
+        finalEndLine = spec.afterLine + runningDelta + newLinesCount;
+      } else if (newLinesCount === 0) {
+        origStartLine = spec.startLine;
+        origEndLine = spec.endLine;
+        finalStartLine = spec.startLine + runningDelta;
+        finalEndLine = finalStartLine - 1;
+      } else {
+        origStartLine = spec.startLine;
+        origEndLine = spec.endLine;
+        finalStartLine = spec.startLine + runningDelta;
+        finalEndLine = finalStartLine + newLinesCount - 1;
+      }
+      coordByIdx[entry.idx] = {
+        origStartLine,
+        origEndLine,
+        origAfterLine: spec.mode === 'insert-after' ? spec.afterLine : undefined,
+        finalStartLine,
+        finalEndLine,
+        lineShift,
+        delta
+      };
+      runningDelta += delta;
+    }
+
+    const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
+    let curLines = origLines;
+    const infoByIdx = new Array(items.length);
+    for (const entry of ordered) {
+      const res = applyParsedLineEdit(curLines, entry.spec);
+      curLines = res.lines;
+      Object.assign(res.info, coordByIdx[entry.idx]);
+      infoByIdx[entry.idx] = res.info;
+    }
+    let text = curLines.join('\n');
+    if (hadCrlf) text = text.replace(/\n/g, '\r\n');
+    return { text, applied: infoByIdx, netDelta: runningDelta };
+  }
+
+  // Case 2: Mixed (old_text + line-range/insert-after) or pure old_text batch in original coordinates
+  const origTotal = origText.replace(/\r\n/g, '\n').split('\n').length;
+  let text = origText;
+  const appliedHunks = [];
+  const applied = [];
+  const editRecords = [];
+
+  const origToCurrentShift = (origAnchor, isInsertAfter) => {
+    let shift = 0;
+    for (const h of appliedHunks) {
+      if (isInsertAfter) {
+        if (h.origEnd < origAnchor || (!h.isInsertOnly && h.origEnd === origAnchor)) {
+          shift += h.delta;
+        }
+      } else if (h.origEnd < origAnchor) {
+        shift += h.delta;
+      }
+    }
+    return shift;
+  };
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i] || {};
+    const prefix = prefixOf(i);
+    const editLabel = labelOf(i);
+
+    if (item.old_text !== undefined) {
+      const o = item.old_text;
+      const n = item.new_text;
+      const repAll = !!(item.replace_all ?? defaultReplaceAll);
+      if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
+      if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
+      const res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+      text = res.text;
+
+      // Map matched spans descending so lower spans do not disturb current-buffer indices of upper spans
+      const mappedSpans = new Array(res.spans.length);
+      for (let s = res.spans.length - 1; s >= 0; s--) {
+        mappedSpans[s] = recordCurrentBufferHunk(appliedHunks, res.spans[s], editLabel);
+      }
+      const firstMapped = mappedSpans[0];
+      const totalDelta = res.spans.reduce((acc, sp) => acc + sp.delta, 0);
+      res.info.origStartLine = firstMapped.isInsertOnly ? firstMapped.origStart + 1 : firstMapped.origStart;
+      res.info.origEndLine = firstMapped.origEnd;
+      res.info.lineShift = 0;
+      res.info.delta = totalDelta;
+      applied.push(res.info);
+      editRecords.push({
+        info: res.info,
+        isInsertAfter: firstMapped.isInsertOnly,
+        origAfter: firstMapped.isInsertOnly ? firstMapped.origStart : undefined,
+        origStart: firstMapped.origStart,
+        origEnd: firstMapped.origEnd,
+        firstSpanDelta: res.spans[0].delta
+      });
+    } else {
+      const hasInsertAfter = item.insert_after_line !== undefined && item.insert_after_line !== null;
+      const hasStart = item.start_line !== undefined && item.start_line !== null;
+      const hasEnd = item.end_line !== undefined && item.end_line !== null;
+      if (hasInsertAfter && (hasStart || hasEnd)) {
+        throw new Error(`${prefix}Cannot combine insert_after_line with start_line or end_line.`);
+      }
+      if (!hasInsertAfter && !hasStart) {
+        throw new Error(`${prefix}Provide either old_text + new_text (search/replace mode) OR start_line[/end_line] or insert_after_line + new_text (line-range mode).`);
+      }
+      if (typeof item.new_text !== 'string') {
+        throw new Error(`${prefix}new_text must be a string`);
+      }
+
+      let isInsertAfter = false;
+      let isShorthandInsert = false;
+      let origAfter = 0;
+      let origStart = 0;
+      let origEnd = 0;
+
+      if (hasInsertAfter) {
+        origAfter = Math.floor(Number(item.insert_after_line));
+        if (!Number.isFinite(origAfter) || origAfter < 0 || origAfter > origTotal) {
+          throw new Error(`${prefix}insert_after_line (${item.insert_after_line}) is out of bounds for ${relPath} (0..${origTotal}).`);
+        }
+        isInsertAfter = true;
+      } else {
+        origStart = Math.floor(Number(item.start_line));
+        origEnd = hasEnd ? Math.floor(Number(item.end_line)) : origStart;
+        if (!Number.isFinite(origStart) || !Number.isFinite(origEnd)) {
+          throw new Error(`${prefix}start_line and end_line must be integers`);
+        }
+        if (origEnd === origStart - 1) {
+          if (origStart < 1 || origStart > origTotal + 1) {
+            throw new Error(`${prefix}start_line (${origStart}) is out of bounds for ${relPath} (1..${origTotal + 1}).`);
+          }
+          isInsertAfter = true;
+          isShorthandInsert = true;
+          origAfter = origStart - 1;
+        } else if (origStart < 1 || origEnd < origStart || origEnd > origTotal) {
+          throw new Error(`${prefix}Line range ${origStart}..${origEnd} is out of bounds for ${relPath} (1..${origTotal}).`);
+        }
+      }
+
+      // Overlap detection against prior hunks in original coordinates
+      for (const h of appliedHunks) {
+        let overlap = false;
+        if (isInsertAfter) {
+          overlap = h.isInsertOnly
+            ? (h.origStart === origAfter)
+            : (origAfter >= h.origStart && origAfter < h.origEnd);
+        } else {
+          overlap = h.isInsertOnly
+            ? (h.origStart >= origStart && h.origStart < origEnd)
+            : (h.origStart <= origEnd && origStart <= h.origEnd);
+        }
+        if (overlap) {
+          const curDesc = isInsertAfter
+            ? `insert after line ${origAfter}`
+            : (origStart === origEnd ? `line ${origStart}` : `lines ${origStart}–${origEnd}`);
+          throw new Error(`Overlapping edits detected between ${h.editLabel} (original ${formatHunkOrigSpan(h)}) and ${editLabel} (original ${curDesc}) in ${relPath}. Combine them or use non-overlapping ranges.`);
+        }
+      }
+
+      const shift = origToCurrentShift(isInsertAfter ? origAfter : origStart, isInsertAfter);
+      if (isInsertAfter ? (origAfter + shift < 0) : (origStart + shift < 1)) {
+        throw new Error(`${prefix}Auto-shifted target line became out of bounds in ${relPath}.`);
+      }
+
+      const adjItem = { ...item };
+      if (hasInsertAfter) {
+        adjItem.insert_after_line = origAfter + shift;
+      } else if (isShorthandInsert) {
+        adjItem.start_line = origStart + shift;
+        adjItem.end_line = origEnd + shift;
+      } else {
+        adjItem.start_line = origStart + shift;
+        adjItem.end_line = origEnd + shift;
+      }
+
+      let res;
+      try {
+        res = applyLineRangeEdit(text, adjItem, prefix, relPath);
+      } catch (err) {
+        const emsg = String(err?.message || '');
+        if (shift !== 0 && (emsg.includes('expected_start mismatch') || emsg.includes('expected_end mismatch'))) {
+          const signedShift = shift > 0 ? `+${shift}` : String(shift);
+          const isEndErr = emsg.includes('expected_end mismatch');
+          const origTarget = isEndErr ? origEnd : (isInsertAfter ? origAfter : origStart);
+          const shiftedTarget = origTarget + shift;
+          throw new Error(`${emsg}\n(Note: original target line ${origTarget} auto-shifted by ${signedShift} to line ${shiftedTarget})`);
+        }
+        throw err;
+      }
+
+      text = res.text;
+      const delta = res.info.newLines - res.info.oldLines;
+      if (isInsertAfter) {
+        appliedHunks.push({ origStart: origAfter, origEnd: origAfter, delta, editLabel, isInsertOnly: true });
+      } else {
+        appliedHunks.push({ origStart, origEnd, delta, editLabel, isInsertOnly: false });
+      }
+      sortAppliedHunks(appliedHunks);
+
+      res.info.origStartLine = isInsertAfter ? origAfter + 1 : origStart;
+      res.info.origEndLine = isInsertAfter ? origAfter : origEnd;
+      if (isInsertAfter) res.info.origAfterLine = origAfter;
+      res.info.lineShift = shift;
+      res.info.delta = delta;
+      applied.push(res.info);
+      editRecords.push({
+        info: res.info,
+        isInsertAfter,
+        origAfter: isInsertAfter ? origAfter : undefined,
+        origStart: isInsertAfter ? origAfter : origStart,
+        origEnd: isInsertAfter ? origAfter : origEnd,
+        firstSpanDelta: delta
+      });
+    }
+  }
+
+  // Post-pass final coordinate calculation so out-of-order edits reflect shifts from later edits above them
+  for (const rec of editRecords) {
+    if (rec.isInsertAfter) {
+      const fShift = origToCurrentShift(rec.origAfter, true);
+      rec.info.finalStartLine = rec.origAfter + fShift + 1;
+      rec.info.finalEndLine = rec.origAfter + fShift + rec.info.newLines;
+    } else {
+      const fShift = origToCurrentShift(rec.origStart, false);
+      const effNewLines = (rec.origEnd - rec.origStart + 1) + rec.firstSpanDelta;
+      rec.info.finalStartLine = rec.origStart + fShift;
+      rec.info.finalEndLine = effNewLines <= 0
+        ? rec.info.finalStartLine - 1
+        : (rec.info.finalStartLine + effNewLines - 1);
+    }
+  }
+
+  const netDelta = appliedHunks.reduce((s, h) => s + h.delta, 0);
+  return { text, applied, netDelta };
+}
+
+function formatEditShiftBullets(applied, indent = '') {
+  const MAX_LINES = 20;
+  const shown = applied.slice(0, MAX_LINES);
+  const out = [];
+  for (let i = 0; i < shown.length; i++) {
+    const e = shown[i];
+    const label = `Edit #${i + 1}`;
+    const signed = (n) => (n > 0 ? `+${n}` : String(n));
+    const deltaStr = e.delta ? ` (${signed(e.delta)} line${Math.abs(e.delta) === 1 ? '' : 's'})` : '';
+    if (e.occurrences > 1) {
+      out.push(`${indent}- ${label}: ${e.occurrences} occurrences replaced${deltaStr}`);
+      continue;
+    }
+    const origSpan = e.mode === 'insert-after'
+      ? `after line ${e.origAfterLine ?? e.afterLine}`
+      : (e.origStartLine === e.origEndLine ? `line ${e.origStartLine}` : `lines ${e.origStartLine}–${e.origEndLine}`);
+    const isDeleted = e.finalEndLine < e.finalStartLine;
+    const finalSpan = isDeleted
+      ? 'deleted'
+      : (e.finalStartLine === e.finalEndLine ? `line ${e.finalStartLine}` : `lines ${e.finalStartLine}–${e.finalEndLine}`);
+    const effShift = e.lineShift || (e.mode === 'insert-after'
+      ? (e.finalStartLine - ((e.origAfterLine ?? e.afterLine) + 1))
+      : (e.finalStartLine - e.origStartLine));
+    const shiftNote = effShift ? ` [shifted ${signed(effShift)}]` : '';
+    out.push(`${indent}- ${label}: orig ${origSpan} -> ${isDeleted ? 'deleted' : `final ${finalSpan}`}${shiftNote}${deltaStr}`);
+  }
+  if (applied.length > MAX_LINES) {
+    out.push(`${indent}... (+${applied.length - MAX_LINES} more)`);
+  }
+  return out;
 }
 
 function formatCallSummary(tool, toolArgs, meta) {
@@ -1323,6 +1851,17 @@ function formatCallSummary(tool, toolArgs, meta) {
     }
     case 'set_project':
       return `Switched project: ${m.project || a.path || ''}`;
+    case 'batch': {
+      const toolsList = Array.isArray(m.tools)
+        ? m.tools
+        : (Array.isArray(a.calls) ? a.calls.map(x => x?.tool).filter(Boolean) : []);
+      const n = m.totalCount != null ? m.totalCount : toolsList.length;
+      const preview = toolsList.slice(0, 4).join(', ') + (toolsList.length > 4 ? `, +${toolsList.length - 4} more` : '');
+      const adds = Number(m.addedLines || 0);
+      const dels = Number(m.removedLines || 0);
+      const stats = [adds > 0 ? `+${adds}` : '', dels > 0 ? `-${dels}` : ''].filter(Boolean).join(' ');
+      return `Batch (${n} call${n === 1 ? '' : 's'}${preview ? ': ' + preview : ''})${stats ? ' ' + stats : ''}`;
+    }
     default:
       return String(tool || 'tool');
   }
@@ -2822,7 +3361,7 @@ function createToolRegistry({
           ranges: {
             type: 'array',
             minItems: 1,
-            description: 'List of targeted file slices to read (up to 20); takes precedence over paths.',
+            description: 'List of targeted file slices to read (up to 20); mutually exclusive with paths.',
             items: {
               type: 'object',
               properties: {
@@ -2836,13 +3375,18 @@ function createToolRegistry({
         }
       },
       run: async ({ paths, ranges }) => {
+        const hasPaths = Array.isArray(paths) && paths.length > 0;
+        const hasRanges = Array.isArray(ranges) && ranges.length > 0;
+        if (hasPaths && hasRanges) {
+          throw new Error('Provide either paths or ranges, not both.');
+        }
         const items = [];
-        if (Array.isArray(ranges) && ranges.length) {
+        if (hasRanges) {
           for (const r of ranges) {
             if (!r || typeof r.path !== 'string' || !r.path.trim()) throw new Error('Each entry in ranges must have a non-empty string path');
             items.push({ path: r.path, start_line: r.start_line, end_line: r.end_line });
           }
-        } else if (Array.isArray(paths) && paths.length) {
+        } else if (hasPaths) {
           for (const p of paths) {
             if (typeof p !== 'string' || !p.trim()) throw new Error('Each entry in paths must be a non-empty string');
             items.push({ path: p });
@@ -2862,34 +3406,44 @@ function createToolRegistry({
         const out = [];
         const readPaths = [];
         const fileMetas = [];
-        let hadError = false;
+        const fileCache = new Map();
+        let successCount = 0;
+        let failedCount = 0;
+        let skippedCount = 0;
         let firstError = '';
         for (const item of items) {
           const p = item.path;
           if (totalChars >= CUMULATIVE_CHARS) {
+            skippedCount++;
             out.push(`===== ${p} =====\n[skipped: cumulative 60 KB output limit reached]`);
             continue;
           }
           try {
             const abs = pathGuard.resolveInProject(p);
             pathGuard.assertNotSensitive(abs);
-            const rel = pathGuard.relOf(abs);
-            const st = await fs.promises.stat(abs);
-            if (st.isDirectory()) {
-              const err = new Error('Path is a directory, not a file');
-              err.code = 'EISDIR';
-              throw err;
+            const cacheKey = process.platform === 'win32' ? abs.toLowerCase() : abs;
+            let cached = fileCache.get(cacheKey);
+            if (!cached) {
+              const rel = pathGuard.relOf(abs);
+              const st = await fs.promises.stat(abs);
+              if (st.isDirectory()) {
+                const err = new Error('Path is a directory, not a file');
+                err.code = 'EISDIR';
+                throw err;
+              }
+              if (st.size > MAX_READ_BYTES) {
+                throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB, limit 10 MB)`);
+              }
+              if (totalBytes + st.size > MAX_READ_FILES_TOTAL_BYTES) {
+                throw new Error(`Cumulative read_files size limit (${MAX_READ_FILES_TOTAL_BYTES / 1048576} MB) exceeded`);
+              }
+              const text = bufferToUtf8Text(await fs.promises.readFile(abs));
+              totalBytes += st.size;
+              const lines = text.replace(/\r\n/g, '\n').split('\n');
+              cached = { rel, lines, total: lines.length };
+              fileCache.set(cacheKey, cached);
             }
-            if (st.size > MAX_READ_BYTES) {
-              throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB, limit 10 MB)`);
-            }
-            if (totalBytes + st.size > MAX_READ_FILES_TOTAL_BYTES) {
-              throw new Error(`Cumulative read_files size limit (${MAX_READ_FILES_TOTAL_BYTES / 1048576} MB) exceeded`);
-            }
-            totalBytes += st.size;
-            const text = bufferToUtf8Text(await fs.promises.readFile(abs));
-            const lines = text.replace(/\r\n/g, '\n').split('\n');
-            const total = lines.length;
+            const { rel, lines, total } = cached;
             const start = item.start_line != null ? Math.max(1, Math.floor(Number(item.start_line)) || 1) : 1;
             const ranged = item.start_line != null || item.end_line != null;
             if (item.end_line != null) {
@@ -2897,6 +3451,7 @@ function createToolRegistry({
               if (!Number.isFinite(rawEndCheck) || rawEndCheck < start) throw new Error('end_line must be >= start_line');
             }
             if (start > total) {
+              successCount++;
               readPaths.push(rel);
               fileMetas.push({ path: rel, startLine: start, endLine: total, ranged });
               const block = `===== ${rel} (${total} lines — requested start_line ${start} is past end of file) =====`;
@@ -2906,6 +3461,7 @@ function createToolRegistry({
             }
             const rawEnd = item.end_line != null ? Math.floor(Number(item.end_line)) : total;
             const end = Math.min(total, rawEnd);
+            successCount++;
             readPaths.push(rel);
             const budget = Math.min(PER_FILE_CHARS, CUMULATIVE_CHARS - totalChars);
             const formatted = [];
@@ -2928,7 +3484,7 @@ function createToolRegistry({
             out.push(block);
             totalChars += block.length + 2;
           } catch (e) {
-            hadError = true;
+            failedCount++;
             const cleanErr = sanitizeFsError(e, p, projectRoot, canonicalRoot);
             if (!firstError) firstError = cleanErr;
             const block = `===== ${p} =====\n[error] ${cleanErr}`;
@@ -2936,12 +3492,17 @@ function createToolRegistry({
             totalChars += block.length + 2;
           }
         }
-        const successCount = readPaths.length;
-        const errorCount = items.length - successCount;
-        const allFailed = hadError && successCount === 0;
-        const header = (hadError && successCount > 0)
-          ? `read_files: ${successCount} succeeded, ${errorCount} failed (see [error] entries below)\n\n`
-          : '';
+        const hadError = failedCount > 0;
+        const allFailed = failedCount > 0 && successCount === 0;
+        let header = '';
+        if (skippedCount > 0) {
+          const parts = [`${successCount} succeeded`];
+          if (failedCount > 0) parts.push(`${failedCount} failed`);
+          parts.push(`${skippedCount} skipped due to 60 KB output cap`);
+          header = `read_files: ${parts.join(', ')}\n\n`;
+        } else if (failedCount > 0 && successCount > 0) {
+          header = `read_files: ${successCount} succeeded, ${failedCount} failed (see [error] entries below)\n\n`;
+        }
         return {
           text: header + out.join('\n\n'),
           meta: {
@@ -2949,7 +3510,8 @@ function createToolRegistry({
             files: fileMetas.length ? fileMetas : items.map(x => ({ path: String(x.path), startLine: x.start_line, endLine: x.end_line, ranged: x.start_line != null || x.end_line != null })),
             totalBytes,
             hadError,
-            partialErrors: (hadError && successCount > 0) ? errorCount : 0
+            partialErrors: (failedCount > 0 && successCount > 0) ? failedCount : 0,
+            skippedCount
           },
           isError: allFailed,
           error: allFailed ? firstError : ''
@@ -3167,7 +3729,7 @@ function createToolRegistry({
     {
       name: 'edit_file',
       category: 'File Write',
-      description: 'Edit a file using either search/replace (old_text + new_text with exact/CRLF/trailing-ws matching) OR line-range mode (start_line[/end_line] or insert_after_line + new_text, with optional expected_start/expected_end safety guards). Pass edits: [...] for atomic multi-edits (pure line-range batches apply bottom-up automatically; mixed batches apply sequentially). Passing new_text: "" in line-range mode cleanly deletes those lines.',
+      description: 'Edit a file using either search/replace (old_text + new_text with exact/CRLF/trailing-ws matching) OR line-range mode (start_line[/end_line] or insert_after_line + new_text, with optional expected_start/expected_end safety guards). Pass edits: [...] for atomic multi-edits — by default (line_coords: "original"), line numbers are always evaluated against the pre-call file and auto-shifted when earlier edits insert or delete lines. Passing new_text: "" in line-range mode cleanly deletes those lines.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3180,6 +3742,11 @@ function createToolRegistry({
           insert_after_line: { type: 'number', description: 'Insert mode: 0-based line number after which to insert new_text (0 inserts at top of file).' },
           expected_start: { type: 'string', description: 'Optional anchor text expected on start_line (or insert_after_line) to prevent stale-line edits.' },
           expected_end: { type: 'string', description: 'Optional anchor text expected on end_line to prevent stale-line edits.' },
+          line_coords: {
+            type: 'string',
+            enum: ['original', 'sequential'],
+            description: 'Coordinate basis for line-range / insert_after_line edits in a batch: "original" (default) evaluates all line numbers against the pre-call file and auto-shifts when earlier edits insert or delete lines; "sequential" applies edits in array order against the live mutated buffer without auto-shifting.'
+          },
           edits: {
             type: 'array',
             description: 'Atomic batch of up to 50 edit objects applied to the same file.',
@@ -3202,8 +3769,9 @@ function createToolRegistry({
         required: ['path']
       },
       write: true,
-      run: async ({ path: p, old_text, new_text, replace_all, start_line, end_line, insert_after_line, expected_start, expected_end, edits }, ctx) => {
+      run: async ({ path: p, old_text, new_text, replace_all, start_line, end_line, insert_after_line, expected_start, expected_end, line_coords, edits }, ctx) => {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
+        const lineCoordsMode = line_coords === 'sequential' ? 'sequential' : 'original';
         let list;
         if (edits !== undefined) {
           if (!Array.isArray(edits) || edits.length === 0) throw new Error('edits must be a non-empty array of edit objects');
@@ -3232,7 +3800,7 @@ function createToolRegistry({
           }
         }
 
-        const cacheKey = makeEditCacheKey(ctx?.sessionId, 'edit_file', { path: rel, list, replace_all: !!replace_all });
+        const cacheKey = makeEditCacheKey(ctx?.sessionId, 'edit_file', { path: rel, list, replace_all: !!replace_all, line_coords: lineCoordsMode });
 
         return await withFileLock(abs, async () => {
           let origText;
@@ -3245,69 +3813,20 @@ function createToolRegistry({
             throw wrapFsErr(err, rel);
           }
 
-          const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
-          const allLineMode = list.length > 0 && list.every(isLineItem);
           let text = origText;
-          const applied = [];
+          let applied = [];
+          let netDelta = 0;
 
           try {
-            if (allLineMode) {
-              const hadCrlf = /\r\n/.test(origText);
-              const origLines = origText.replace(/\r\n/g, '\n').split('\n');
-              const parsed = list.map((item, idx) => ({
-                idx,
-                spec: parseLineRangeItem(origLines, item, list.length > 1 ? `Edit #${idx + 1}: ` : '', rel)
-              }));
-              for (let i = 0; i < parsed.length; i++) {
-                for (let j = i + 1; j < parsed.length; j++) {
-                  const a = parsed[i].spec;
-                  const b = parsed[j].spec;
-                  let overlap = false;
-                  if (a.mode === 'line-range' && b.mode === 'line-range') {
-                    overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
-                  } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
-                    overlap = a.afterLine === b.afterLine;
-                  } else {
-                    const ins = a.mode === 'insert-after' ? a : b;
-                    const rng = a.mode === 'line-range' ? a : b;
-                    overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
-                  }
-                  if (overlap) {
-                    throw new Error(`Overlapping line edits detected between Edit #${parsed[i].idx + 1} and Edit #${parsed[j].idx + 1} in ${rel}. Combine them or use non-overlapping ranges.`);
-                  }
-                }
-              }
-              const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
-              let curLines = origLines;
-              const infoByIdx = new Array(list.length);
-              for (const entry of ordered) {
-                const res = applyParsedLineEdit(curLines, entry.spec);
-                curLines = res.lines;
-                infoByIdx[entry.idx] = res.info;
-              }
-              for (const info of infoByIdx) applied.push(info);
-              text = curLines.join('\n');
-              if (hadCrlf) text = text.replace(/\n/g, '\r\n');
-            } else {
-              for (let i = 0; i < list.length; i++) {
-                const item = list[i];
-                const prefix = list.length > 1 ? `Edit #${i + 1}: ` : '';
-                if (item && item.old_text !== undefined) {
-                  const o = item.old_text;
-                  const n = item.new_text;
-                  const repAll = !!(item.replace_all ?? replace_all);
-                  if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
-                  if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
-                  const res = applySingleEdit(text, o, n, repAll, prefix, rel);
-                  text = res.text;
-                  applied.push(res.info);
-                } else {
-                  const res = applyLineRangeEdit(text, item || {}, prefix, rel);
-                  text = res.text;
-                  applied.push(res.info);
-                }
-              }
-            }
+            const batchRes = applyFileEditBatch(origText, list, rel, {
+              defaultReplaceAll: !!replace_all,
+              prefixOf: (idx) => (list.length > 1 ? `Edit #${idx + 1}: ` : ''),
+              labelOf: (idx) => `Edit #${idx + 1}`,
+              lineCoordsMode
+            });
+            text = batchRes.text;
+            applied = batchRes.applied;
+            netDelta = batchRes.netDelta;
           } catch (editErr) {
             const msg = String(editErr?.message || '');
             if (msg.includes('old_text not found') || msg.includes('expected_start mismatch') || msg.includes('expected_end mismatch')) {
@@ -3337,7 +3856,9 @@ function createToolRegistry({
           const removedLines = applied.reduce((s, e) => s + (e.removedLines || 0), 0);
           let msg;
           if (applied.length > 1) {
-            msg = `Edited ${rel} (${applied.length} edits applied)`;
+            const netNote = netDelta !== 0 ? `, net ${netDelta > 0 ? `+${netDelta}` : netDelta} line${Math.abs(netDelta) === 1 ? '' : 's'}` : '';
+            const bullets = formatEditShiftBullets(applied);
+            msg = `Edited ${rel} (${applied.length} edits applied${netNote})\n${bullets.join('\n')}`;
           } else {
             const e = applied[0];
             if (e.mode === 'insert-after') {
@@ -3374,10 +3895,15 @@ function createToolRegistry({
     {
       name: 'edit_files',
       category: 'File Write',
-      description: 'Apply search/replace or line-range edits atomically across multiple files (up to 25 unique files and 100 total edits). Computes all edits in memory before writing anything on disk, preserves CRLF/LF per file, and records one combined Undo snapshot.',
+      description: 'Apply search/replace or line-range edits atomically across multiple files (up to 25 unique files and 100 total edits). By default (line_coords: "original"), line numbers per file are evaluated against the pre-call file and auto-shifted when earlier edits insert or delete lines. Computes all edits in memory before writing anything on disk, preserves CRLF/LF per file, and records one combined Undo snapshot.',
       inputSchema: {
         type: 'object',
         properties: {
+          line_coords: {
+            type: 'string',
+            enum: ['original', 'sequential'],
+            description: 'Coordinate basis for line-range / insert_after_line edits per file: "original" (default) evaluates all line numbers against each pre-call file and auto-shifts when earlier edits insert or delete lines; "sequential" applies edits in array order against the live mutated buffer without auto-shifting.'
+          },
           edits: {
             type: 'array',
             minItems: 1,
@@ -3403,13 +3929,14 @@ function createToolRegistry({
         required: ['edits']
       },
       write: true,
-      run: async ({ edits }, ctx) => {
+      run: async ({ edits, line_coords }, ctx) => {
         if (!Array.isArray(edits) || edits.length === 0) {
           throw new Error('edits must be a non-empty array of edit objects');
         }
         if (edits.length > 100) {
           throw new Error('Too many edits in edit_files (limit 100)');
         }
+        const lineCoordsMode = line_coords === 'sequential' ? 'sequential' : 'original';
         const projectRoot = getProjectRoot();
         const fileGroups = new Map();
         const normalizedForCache = [];
@@ -3445,7 +3972,7 @@ function createToolRegistry({
           normalizedForCache.push({ ...it, path: rel });
         }
 
-        const cacheKey = makeEditCacheKey(ctx?.sessionId, 'edit_files', { edits: normalizedForCache });
+        const cacheKey = makeEditCacheKey(ctx?.sessionId, 'edit_files', { edits: normalizedForCache, line_coords: lineCoordsMode });
         const lockPaths = [...fileGroups.values()].map(g => g.abs);
 
         return await withFileLock(lockPaths, async () => {
@@ -3463,68 +3990,14 @@ function createToolRegistry({
                 throw wrapFsErr(err, rel);
               }
 
-              const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
-              const allLineMode = items.length > 0 && items.every(entry => isLineItem(entry.item));
-              let text = origText;
-              const applied = [];
-
-              if (allLineMode) {
-                const hadCrlf = /\r\n/.test(origText);
-                const origLines = origText.replace(/\r\n/g, '\n').split('\n');
-                const parsed = items.map(entry => ({
-                  globalIdx: entry.globalIdx,
-                  spec: parseLineRangeItem(origLines, entry.item, `Edit #${entry.globalIdx + 1} (${rel}): `, rel)
-                }));
-                for (let i = 0; i < parsed.length; i++) {
-                  for (let j = i + 1; j < parsed.length; j++) {
-                    const a = parsed[i].spec;
-                    const b = parsed[j].spec;
-                    let overlap = false;
-                    if (a.mode === 'line-range' && b.mode === 'line-range') {
-                      overlap = a.rangeStart <= b.rangeEnd && b.rangeStart <= a.rangeEnd;
-                    } else if (a.mode === 'insert-after' && b.mode === 'insert-after') {
-                      overlap = a.afterLine === b.afterLine;
-                    } else {
-                      const ins = a.mode === 'insert-after' ? a : b;
-                      const rng = a.mode === 'line-range' ? a : b;
-                      overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
-                    }
-                    if (overlap) {
-                      throw new Error(`Overlapping line edits detected between Edit #${parsed[i].globalIdx + 1} and Edit #${parsed[j].globalIdx + 1} in ${rel}.`);
-                    }
-                  }
-                }
-                const ordered = [...parsed].sort((a, b) => b.spec.sortKey - a.spec.sortKey);
-                let curLines = origLines;
-                const infoByPos = new Map();
-                for (const entry of ordered) {
-                  const res = applyParsedLineEdit(curLines, entry.spec);
-                  curLines = res.lines;
-                  infoByPos.set(entry.globalIdx, res.info);
-                }
-                for (const entry of items) applied.push(infoByPos.get(entry.globalIdx));
-                text = curLines.join('\n');
-                if (hadCrlf) text = text.replace(/\n/g, '\r\n');
-              } else {
-                for (const entry of items) {
-                  const it = entry.item;
-                  const prefix = `Edit #${entry.globalIdx + 1} (${rel}): `;
-                  if (it && it.old_text !== undefined) {
-                    const o = it.old_text;
-                    const n = it.new_text;
-                    const repAll = !!it.replace_all;
-                    if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
-                    if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
-                    const res = applySingleEdit(text, o, n, repAll, prefix, rel);
-                    text = res.text;
-                    applied.push(res.info);
-                  } else {
-                    const res = applyLineRangeEdit(text, it || {}, prefix, rel);
-                    text = res.text;
-                    applied.push(res.info);
-                  }
-                }
-              }
+              const batchRes = applyFileEditBatch(origText, items.map(e => e.item), rel, {
+                defaultReplaceAll: false,
+                prefixOf: (idx) => `Edit #${items[idx].globalIdx + 1} (${rel}): `,
+                labelOf: (idx) => `Edit #${items[idx].globalIdx + 1}`,
+                lineCoordsMode
+              });
+              let text = batchRes.text;
+              const applied = batchRes.applied;
 
               if (!/\n/.test(origText) && /\n/.test(text)) {
                 const attrEol = await getRepoGitattributesEolAsync(projectRoot);
@@ -3586,7 +4059,15 @@ function createToolRegistry({
           const removedLines = prepared.reduce((s, f) => s + f.removedLines, 0);
           const linesOut = prepared.map(f => {
             const delta = [f.addedLines ? `+${f.addedLines}` : '', f.removedLines ? `-${f.removedLines}` : ''].filter(Boolean).join(' ');
-            return `Edited ${f.rel} (${f.edits.length} edit${f.edits.length === 1 ? '' : 's'}${delta ? ', ' + delta : ''})`;
+            const headerLine = `Edited ${f.rel} (${f.edits.length} edit${f.edits.length === 1 ? '' : 's'}${delta ? ', ' + delta : ''})`;
+            const hasShift = f.edits.length > 1 && f.edits.some(e =>
+              e.lineShift !== 0 ||
+              (e.mode === 'insert-after'
+                ? e.finalStartLine !== ((e.origAfterLine ?? e.afterLine) + 1)
+                : e.finalStartLine !== e.origStartLine)
+            );
+            if (!hasShift) return headerLine;
+            return `${headerLine}\n${formatEditShiftBullets(f.edits, '  ').join('\n')}`;
           });
           const resObj = {
             text: linesOut.join('\n'),
@@ -4542,8 +5023,520 @@ function createToolRegistry({
         const nextRoot = await setProjectAsync(p);
         return { text: `Project folder: ${nextRoot}`, meta: { project: nextRoot } };
       }
+    },
+    {
+      name: 'batch',
+      category: 'Workflow',
+      description: 'Execute 1 to 15 Easy MCP tool calls in a single turn. All sub-calls are pre-validated before step 1 runs. By default (mode: "parallel_reads"), consecutive read-only steps execute concurrently (up to 5 at once) while write/shell steps run sequentially as barriers. All file mutations in the batch merge into a single 1-click Undo snapshot. Nested batch calls are not allowed.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          calls: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 15,
+            description: 'Ordered list of 1 to 15 sub-tool calls to execute.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
+                tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch").' },
+                arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
+              },
+              required: ['tool']
+            }
+          },
+          mode: {
+            type: 'string',
+            enum: ['parallel_reads', 'sequential'],
+            description: 'Execution mode: "parallel_reads" (default; runs consecutive read-only steps concurrently up to 5 workers) or "sequential" (runs every step strictly in order).'
+          },
+          stop_on_error: {
+            type: 'boolean',
+            description: 'Stop executing remaining steps after the first error (defaults to false if every sub-call is read-only, true if any sub-call can mutate state or run commands).'
+          },
+          max_output_chars: {
+            type: 'integer',
+            minimum: 8000,
+            maximum: 100000,
+            description: 'Total character budget distributed fairly across step outputs (8000–100000, default 60000).'
+          }
+        },
+        required: ['calls']
+      },
+      run: async ({ calls, mode, stop_on_error, max_output_chars }, ctx) => {
+        const BATCH_MAX_PARALLEL_READS = 5;
+        const BATCH_STEP_CONTENT_CAP = 16000;
+        const effMode = mode || 'parallel_reads';
+        const effMaxOut = max_output_chars !== undefined ? max_output_chars : 60000;
+        const projectRoot = getProjectRoot();
+        const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
+        const batchT0 = Date.now();
+
+        // Pass 1: Fail-fast check on unknown/nested tools & OAuth scopes before schema validation
+        for (let i = 0; i < calls.length; i++) {
+          const rawStep = calls[i] || {};
+          const stepToolName = String(rawStep.tool || '').trim();
+          if (!stepToolName) throw new Error(`Invalid calls[${i}].tool: must be a non-empty string`);
+          if (stepToolName === 'batch') throw new Error(`Nested batch calls are not allowed (calls[${i}])`);
+          const target = TOOLS.find(t => t.name === stepToolName);
+          if (!target) throw new Error(`Unknown tool in calls[${i}]: ${stepToolName}`);
+          if (ctx?.authCtx && ctx.authCtx.scopes && !isToolAllowedByScope(target, ctx.authCtx.scopes)) {
+            const reqScope = requiredScopeForTool(target);
+            throw new ScopeError(
+              reqScope,
+              `Insufficient OAuth scope for tool "${stepToolName}" in batch calls[${i}] (requires "${reqScope}", token has "${ctx.authCtx.scope || 'none'}")`
+            );
+          }
+        }
+
+        // Pass 2: Full pre-validation (policies, disabledTools, schema, background_job actions)
+        const validatedSteps = [];
+        for (let i = 0; i < calls.length; i++) {
+          const rawStep = calls[i];
+          const stepToolName = String(rawStep.tool).trim();
+          const stepId = rawStep.id != null ? String(rawStep.id).slice(0, 80) : '';
+          const { tool: targetTool, normalizedArgs } = validateToolInvocation(
+            stepToolName,
+            rawStep.arguments,
+            ctx?.authCtx || null,
+            { argFieldPrefix: `calls[${i}].arguments`, disallowBatch: true }
+          );
+          validatedSteps.push({
+            index: i,
+            id: stepId,
+            toolName: stepToolName,
+            toolObj: targetTool,
+            args: normalizedArgs,
+            readOnly: isStepReadOnly(stepToolName, normalizedArgs)
+          });
+        }
+
+        const totalCount = validatedSteps.length;
+        const allReadOnly = validatedSteps.every(s => s.readOnly);
+        const stopOnError = stop_on_error !== undefined ? !!stop_on_error : !allReadOnly;
+
+        // Partition into waves
+        const waves = [];
+        if (effMode === 'sequential') {
+          for (const st of validatedSteps) waves.push({ parallel: false, steps: [st] });
+        } else {
+          let curReadWave = null;
+          for (const st of validatedSteps) {
+            if (st.readOnly) {
+              if (!curReadWave) {
+                curReadWave = { parallel: true, steps: [] };
+                waves.push(curReadWave);
+              }
+              curReadWave.steps.push(st);
+            } else {
+              curReadWave = null;
+              waves.push({ parallel: false, steps: [st] });
+            }
+          }
+        }
+
+        const snapCollector = createBatchSnapshotCollector();
+        const stepResults = new Array(totalCount);
+        let stoppedByError = false;
+        let hasWrites = false;
+        let totalAddedLines = 0;
+        let totalRemovedLines = 0;
+
+        const compactStepArgs = (toolName, argsObj) => {
+          const src = (argsObj && typeof argsObj === 'object') ? argsObj : {};
+          if (toolName === 'write_file') {
+            const c = typeof src.content === 'string' ? src.content : '';
+            const trunc = c.length > BATCH_STEP_CONTENT_CAP;
+            return {
+              path: src.path,
+              content: trunc ? c.slice(0, BATCH_STEP_CONTENT_CAP) : c,
+              ...(trunc ? { contentTruncated: true } : {})
+            };
+          }
+          if (toolName === 'write_files' && Array.isArray(src.files)) {
+            return {
+              files: src.files.slice(0, 20).map(f => {
+                const c = typeof f?.content === 'string' ? f.content : '';
+                const trunc = c.length > BATCH_STEP_CONTENT_CAP;
+                return {
+                  path: f?.path,
+                  content: trunc ? c.slice(0, BATCH_STEP_CONTENT_CAP) : c,
+                  ...(trunc ? { contentTruncated: true } : {})
+                };
+              })
+            };
+          }
+          if (toolName === 'edit_file') return { path: src.path };
+          if (toolName === 'edit_files') return {};
+          const out = {};
+          for (const [k, v] of Object.entries(src)) {
+            if (typeof v === 'string' && v.length > 4000) out[k] = v.slice(0, 4000) + '…';
+            else out[k] = v;
+          }
+          return out;
+        };
+
+        const markSkipped = (st, reason) => {
+          stepResults[st.index] = {
+            index: st.index + 1,
+            id: st.id,
+            tool: st.toolName,
+            ok: false,
+            skipped: true,
+            skipReason: reason,
+            ms: 0,
+            text: `Skipped (${reason})`,
+            error: '',
+            summary: `Skipped (${reason})`,
+            compactArgs: compactStepArgs(st.toolName, st.args),
+            stepMeta: null
+          };
+        };
+
+        const runStep = async (st) => {
+          const stepNum = st.index + 1;
+          const label = st.id ? `${st.toolName} (${st.id})` : st.toolName;
+          if (ctx?.appendLiveOutput) {
+            ctx.appendLiveOutput(`[${stepNum}/${totalCount}] Starting ${label}...\n`);
+          }
+          const stT0 = Date.now();
+          let detachedJobId = null;
+          const subCtx = {
+            callId: ctx?.callId || 0,
+            sessionId: ctx?.sessionId || '',
+            authCtx: ctx?.authCtx || null,
+            signal: ctx?.signal || null,
+            allowShellScope: !!(ctx?.allowShellScope),
+            appendLiveOutput: (chunk) => {
+              if (!chunk || !ctx?.appendLiveOutput) return;
+              // Keep batch live stream compact; individual sub-tool lines remain visible while running
+              ctx.appendLiveOutput(chunk);
+            },
+            onDetachedJob: (jobId) => {
+              if (jobId) {
+                detachedJobId = jobId;
+                if (ctx?.appendLiveOutput) {
+                  ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} detached to ${jobId}\n`);
+                }
+              }
+            },
+            recordSnapshot: (entries, reason) => snapCollector.record(entries, reason)
+          };
+          try {
+            const curRoot = getProjectRoot();
+            const curCanonRoot = pathGuard.realpathOrAncestor(curRoot);
+            const res = await runSingleToolCore(st.toolObj, st.args, subCtx, curRoot, curCanonRoot);
+            const ms = Date.now() - stT0;
+            const ok = !res.isError;
+            const stepMeta = res.meta || null;
+            if (st.toolObj.write || snapCollector.hasData()) hasWrites = true;
+            if (ok && stepMeta) {
+              if (st.toolName === 'edit_file' || st.toolName === 'edit_files') {
+                totalAddedLines += Number(stepMeta.addedLines || 0);
+                totalRemovedLines += Number(stepMeta.removedLines || 0);
+              } else if (st.toolName === 'write_file') {
+                totalAddedLines += Number(stepMeta.lines || 0);
+              } else if (st.toolName === 'write_files' && Array.isArray(stepMeta.files)) {
+                for (const f of stepMeta.files) totalAddedLines += Number(f?.lines || 0);
+              }
+            }
+            const summary = formatCallSummary(st.toolName, st.args, stepMeta);
+            stepResults[st.index] = {
+              index: stepNum,
+              id: st.id,
+              tool: st.toolName,
+              ok,
+              skipped: false,
+              ms,
+              text: res.text,
+              error: ok ? '' : (res.error || res.text),
+              summary: detachedJobId ? `${summary} (detached: ${detachedJobId})` : summary,
+              compactArgs: compactStepArgs(st.toolName, st.args),
+              stepMeta
+            };
+            if (ctx?.appendLiveOutput) {
+              ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} ${ok ? 'done' : 'ERROR'} (${ms}ms)\n`);
+            }
+            if (!ok && stopOnError) stoppedByError = true;
+          } catch (err) {
+            if (err instanceof ScopeError) throw err;
+            const ms = Date.now() - stT0;
+            const curRoot = getProjectRoot();
+            const curCanonRoot = pathGuard.realpathOrAncestor(curRoot);
+            const safeMsg = redactSecrets(redactProjectRoot(err && err.message ? err.message : String(err), curRoot, curCanonRoot));
+            stepResults[st.index] = {
+              index: stepNum,
+              id: st.id,
+              tool: st.toolName,
+              ok: false,
+              skipped: false,
+              ms,
+              text: `Error: ${safeMsg}`,
+              error: safeMsg,
+              summary: `Error: ${safeMsg.slice(0, 120)}`,
+              compactArgs: compactStepArgs(st.toolName, st.args),
+              stepMeta: null
+            };
+            if (ctx?.appendLiveOutput) {
+              ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} ERROR (${ms}ms): ${safeMsg.split(/\r?\n/)[0].slice(0, 160)}\n`);
+            }
+            if (stopOnError) stoppedByError = true;
+          }
+        };
+
+        try {
+          for (const wave of waves) {
+            if (ctx?.signal?.aborted) {
+              for (const st of wave.steps) markSkipped(st, 'aborted');
+              continue;
+            }
+            if (stoppedByError) {
+              for (const st of wave.steps) markSkipped(st, 'stopped on prior error');
+              continue;
+            }
+            if (!wave.parallel || wave.steps.length <= 1) {
+              for (const st of wave.steps) {
+                if (ctx?.signal?.aborted) {
+                  markSkipped(st, 'aborted');
+                  continue;
+                }
+                if (stoppedByError) {
+                  markSkipped(st, 'stopped on prior error');
+                  continue;
+                }
+                await runStep(st);
+              }
+            } else {
+              let cursor = 0;
+              const workerCount = Math.min(BATCH_MAX_PARALLEL_READS, wave.steps.length);
+              const workers = Array.from({ length: workerCount }, async () => {
+                while (true) {
+                  const pos = cursor++;
+                  if (pos >= wave.steps.length) break;
+                  const st = wave.steps[pos];
+                  if (ctx?.signal?.aborted) {
+                    markSkipped(st, 'aborted');
+                    continue;
+                  }
+                  if (stoppedByError) {
+                    markSkipped(st, 'stopped on prior error');
+                    continue;
+                  }
+                  await runStep(st);
+                }
+              });
+              await Promise.all(workers);
+            }
+          }
+        } finally {
+          // Always persist unified Undo snapshot for any completed writes, even if a later step failed/aborted
+          if (snapCollector.hasData() && ctx?.recordSnapshot) {
+            ctx.recordSnapshot(snapCollector.getEntries(), snapCollector.getUnavailableReason());
+          }
+        }
+
+        let okCount = 0;
+        let failedCount = 0;
+        let skippedCount = 0;
+        for (const r of stepResults) {
+          if (!r) continue;
+          if (r.skipped) skippedCount++;
+          else if (r.ok) okCount++;
+          else failedCount++;
+        }
+
+        const totalMs = Date.now() - batchT0;
+        const headerLine = `batch: ${okCount}/${totalCount} succeeded (${failedCount} failed, ${skippedCount} skipped) in ${totalMs}ms`;
+
+        // Fair output budgeting across steps
+        let remBudget = effMaxOut;
+        const minShare = Math.min(2000, Math.floor(effMaxOut / totalCount));
+        const sections = [];
+        let firstErrorMsg = '';
+
+        for (let i = 0; i < totalCount; i++) {
+          const r = stepResults[i];
+          const remainingSteps = totalCount - i;
+          const stepCap = Math.max(minShare, Math.floor(remBudget / remainingSteps));
+          const statusTag = r.skipped ? ' · SKIPPED' : (r.ok ? ' · ok' : ' · ERROR');
+          const idTag = r.id ? ` (${r.id})` : '';
+          const stepHeader = `=== [${i + 1}/${totalCount}] ${r.tool}${idTag}${statusTag} (${r.ms}ms) ===`;
+          let body = r.skipped
+            ? `Skipped (${r.skipReason || 'stopped on prior error'})`
+            : redactSecrets(redactProjectRoot(r.text || '', projectRoot, canonicalRoot));
+          if (!r.skipped && body.length > stepCap) {
+            body = body.slice(0, stepCap).trimEnd() + '\n[... truncated for batch budget]';
+          }
+          remBudget = Math.max(0, remBudget - body.length);
+          if (!r.ok && !r.skipped && !firstErrorMsg) {
+            firstErrorMsg = `[${i + 1}/${totalCount}] ${r.tool}: ${String(r.error || body).split(/\r?\n/)[0].slice(0, 300)}`;
+          }
+          sections.push(`${stepHeader}\n${body}`);
+        }
+
+        const outText = `${headerLine}\n\n${sections.join('\n\n')}`;
+        const batchIsError = okCount === 0 || (stopOnError && failedCount > 0);
+        const meta = {
+          mode: effMode,
+          stopOnError,
+          totalCount,
+          okCount,
+          failedCount,
+          skippedCount,
+          tools: validatedSteps.map(s => s.toolName),
+          hasWrites,
+          addedLines: totalAddedLines,
+          removedLines: totalRemovedLines,
+          steps: stepResults.map(r => ({
+            index: r.index,
+            id: r.id,
+            tool: r.tool,
+            ok: r.ok,
+            skipped: r.skipped,
+            ms: r.ms,
+            summary: r.summary,
+            error: r.error ? String(r.error).slice(0, 600) : '',
+            args: r.compactArgs,
+            meta: r.stepMeta
+          }))
+        };
+        return {
+          text: outText,
+          meta,
+          isError: batchIsError,
+          error: batchIsError ? (firstErrorMsg || headerLine) : ''
+        };
+      }
     }
   ];
+
+  function isStepReadOnly(toolName, stepArgs) {
+    if (READ_ONLY_TOOLS.has(toolName)) return true;
+    if (toolName === 'background_job') {
+      const act = stepArgs && stepArgs.action;
+      return act === 'list' || act === 'status';
+    }
+    return false;
+  }
+
+  function createBatchSnapshotCollector() {
+    const mergedEntries = [];
+    const activeFileEntryByCanon = new Map(); // canonAbs -> entry in mergedEntries
+    let unavailableReason = '';
+    let hadMutation = false;
+
+    const canonOf = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+
+    function markPriorEntriesTouched(targetCanon, { touchMoveSrc = false, touchMoveDst = false, touchFile = false, includeSubtree = false }) {
+      const prefix = targetCanon.endsWith(path.sep) ? targetCanon : (targetCanon + path.sep);
+      for (const prev of mergedEntries) {
+        if (prev.kind === 'file' && touchFile) {
+          const prevCanon = canonOf(prev.abs);
+          if (prevCanon === targetCanon || (includeSubtree && prevCanon.startsWith(prefix))) {
+            prev.supersededInBatch = true;
+            if (activeFileEntryByCanon.get(prevCanon) === prev) {
+              activeFileEntryByCanon.delete(prevCanon);
+            }
+          }
+        } else if (prev.kind === 'move') {
+          const srcCanon = canonOf(prev.srcAbs);
+          const dstCanon = canonOf(prev.dstAbs);
+          if (touchMoveSrc && (srcCanon === targetCanon || (includeSubtree && srcCanon.startsWith(prefix)))) {
+            prev.supersededSrcInBatch = true;
+          }
+          if (touchMoveDst && (dstCanon === targetCanon || (includeSubtree && dstCanon.startsWith(prefix)))) {
+            prev.supersededDstInBatch = true;
+          }
+        }
+      }
+    }
+
+    function record(entries, reason = '') {
+      hadMutation = true;
+      if (reason && !unavailableReason) {
+        unavailableReason = String(reason);
+      }
+      if (unavailableReason || !Array.isArray(entries) || !entries.length) return;
+      for (const rawEntry of entries) {
+        if (!rawEntry || typeof rawEntry !== 'object') continue;
+        const e = { ...rawEntry };
+        if (e.kind === 'file') {
+          const key = canonOf(e.abs);
+          markPriorEntriesTouched(key, { touchMoveSrc: true, touchMoveDst: true, touchFile: false });
+          const existing = activeFileEntryByCanon.get(key);
+          if (existing && !existing.supersededInBatch) {
+            existing.postHash = e.postHash;
+            existing.rel = e.rel || existing.rel;
+          } else {
+            mergedEntries.push(e);
+            activeFileEntryByCanon.set(key, e);
+          }
+        } else if (e.kind === 'move') {
+          const srcKey = canonOf(e.srcAbs);
+          const dstKey = canonOf(e.dstAbs);
+          markPriorEntriesTouched(srcKey, { touchMoveSrc: false, touchMoveDst: true, touchFile: true, includeSubtree: true });
+          markPriorEntriesTouched(dstKey, { touchMoveSrc: true, touchMoveDst: true, touchFile: true, includeSubtree: true });
+          activeFileEntryByCanon.delete(srcKey);
+          activeFileEntryByCanon.delete(dstKey);
+          mergedEntries.push(e);
+        } else {
+          mergedEntries.push(e);
+        }
+      }
+    }
+
+    return {
+      record,
+      hasData: () => hadMutation && (mergedEntries.length > 0 || !!unavailableReason),
+      getEntries: () => (unavailableReason ? [] : mergedEntries),
+      getUnavailableReason: () => unavailableReason
+    };
+  }
+
+  function validateToolInvocation(name, toolArgs, authCtx = null, opts = {}) {
+    const argFieldPrefix = opts.argFieldPrefix || 'arguments';
+    if (opts.disallowBatch && name === 'batch') {
+      throw new Error('Nested batch calls are not allowed');
+    }
+    const tool = TOOLS.find(t => t.name === name);
+    if (!tool) throw new Error(`Unknown tool: ${name}`);
+    if (authCtx && authCtx.scopes && !isToolAllowedByScope(tool, authCtx.scopes)) {
+      const reqScope = requiredScopeForTool(tool);
+      throw new ScopeError(
+        reqScope,
+        `Insufficient OAuth scope for tool "${name}" (requires "${reqScope}", token has "${authCtx.scope || 'none'}")`
+      );
+    }
+    if (getDisabledTools().has(name)) throw new Error(`Tool "${name}" is currently disabled in the Easy MCP dashboard`);
+    if (name === 'set_project' && !isSkipJail()) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+    if (isReadOnly() && (tool.write || tool.shell || tool.preset)) throw new Error('Server is read-only (file writes and command execution are blocked)');
+    if (isDisableShell() && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+    const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
+    validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
+    if (name === 'background_job') {
+      const act = normalizedArgs.action;
+      if ((act === 'start' || act === 'stop') && authCtx && authCtx.scopes && !scopeAllowsShell(authCtx.scopes)) {
+        throw new ScopeError(
+          'mcp:shell',
+          `Insufficient OAuth scope for tool "background_job" action "${act}" (requires "mcp:shell", token has "${authCtx.scope || 'none'}")`
+        );
+      }
+      if ((act === 'start' || act === 'stop') && isReadOnly()) throw new Error('Server is read-only (file writes and command execution are blocked)');
+      if (act === 'start' && isDisableShell()) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+    }
+    return { tool, normalizedArgs };
+  }
+
+  async function runSingleToolCore(tool, normalizedArgs, subCtx, projectRoot, canonicalRoot) {
+    const raw = await tool.run(normalizedArgs, subCtx);
+    const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';
+    const text = isRich ? raw.text : String(raw);
+    const meta = isRich ? (raw.meta || null) : null;
+    const isError = !!(isRich && raw.isError);
+    const error = isError ? redactProjectRoot(raw.error || text, projectRoot, canonicalRoot) : '';
+    return { text, meta, isError, error };
+  }
 
   function toolSummaryOf(t) {
     if (TOOL_SUMMARIES[t.name]) return TOOL_SUMMARIES[t.name];
@@ -4617,32 +5610,7 @@ function createToolRegistry({
     const projectRoot = getProjectRoot();
     const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
     try {
-      const tool = TOOLS.find(t => t.name === name);
-      if (!tool) throw new Error(`Unknown tool: ${name}`);
-      if (authCtx && authCtx.scopes && !isToolAllowedByScope(tool, authCtx.scopes)) {
-        const reqScope = requiredScopeForTool(tool);
-        throw new ScopeError(
-          reqScope,
-          `Insufficient OAuth scope for tool "${name}" (requires "${reqScope}", token has "${authCtx.scope || 'none'}")`
-        );
-      }
-      if (getDisabledTools().has(name)) throw new Error(`Tool "${name}" is currently disabled in the Easy MCP dashboard`);
-      if (name === 'set_project' && !isSkipJail()) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
-      if (isReadOnly() && (tool.write || tool.shell || tool.preset)) throw new Error('Server is read-only (file writes and command execution are blocked)');
-      if (isDisableShell() && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
-      const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
-      validateSchemaValue(normalizedArgs, tool.inputSchema, 'arguments');
-      if (name === 'background_job') {
-        const act = normalizedArgs.action;
-        if ((act === 'start' || act === 'stop') && authCtx && authCtx.scopes && !scopeAllowsShell(authCtx.scopes)) {
-          throw new ScopeError(
-            'mcp:shell',
-            `Insufficient OAuth scope for tool "background_job" action "${act}" (requires "mcp:shell", token has "${authCtx.scope || 'none'}")`
-          );
-        }
-        if ((act === 'start' || act === 'stop') && isReadOnly()) throw new Error('Server is read-only (file writes and command execution are blocked)');
-        if (act === 'start' && isDisableShell()) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
-      }
+      const { tool, normalizedArgs } = validateToolInvocation(name, toolArgs, authCtx, { argFieldPrefix: 'arguments' });
       const allowShellScope = !authCtx || !authCtx.scopes || scopeAllowsShell(authCtx.scopes);
       const MAX_LIVE_LOG_CHARS = 100000;
       const appendLiveOutput = (chunk) => {
@@ -4660,18 +5628,14 @@ function createToolRegistry({
       const ctx = {
         callId: id,
         sessionId: sessionId || '',
+        authCtx,
         signal: opts?.signal || null,
         allowShellScope,
         appendLiveOutput,
         onDetachedJob,
         recordSnapshot: (entries, unavailableReason) => snapshots.recordCallSnapshot(id, name, entries, unavailableReason)
       };
-      const raw = await tool.run(normalizedArgs, ctx);
-      const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';
-      const text = isRich ? raw.text : String(raw);
-      const meta = isRich ? (raw.meta || null) : null;
-      const isError = !!(isRich && raw.isError);
-      const error = isError ? redactProjectRoot(raw.error || text, projectRoot, canonicalRoot) : '';
+      const { text, meta, isError, error } = await runSingleToolCore(tool, normalizedArgs, ctx, projectRoot, canonicalRoot);
       onCallCompleted(name, !isError, Date.now() - t0, { id, ts, args: normalizedArgs, meta, result: text, error, sessionId, source, userAgent });
       return { text, meta, isError, error };
     } catch (err) {

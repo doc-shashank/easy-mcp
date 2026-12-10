@@ -36,7 +36,7 @@ async function waitForServer(baseUrl) {
   throw new Error('Timed out waiting for Easy MCP server');
 }
 
-test('dashboard UI helpers cover all 21 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
+test('dashboard UI helpers cover all 22 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
   const dummyGuard = createPathGuard({
     getProjectRoot: () => process.cwd(),
     isSkipJail: () => false,
@@ -60,13 +60,47 @@ test('dashboard UI helpers cover all 21 tools, hide empty/dot args, show filenam
     onCallCompleted: () => {}
   });
 
-  // All 21 consolidated tools must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 21);
+  // All 22 consolidated tools (including batch) must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 22);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
     assert.match(ui.toolIconSvg(t.name), /<svg /);
   }
+
+  // batch summary, structured step accordion with inline diffs, and writes filter
+  const sBatch = ui.formatCallTableSummaryHtml({
+    tool: 'batch',
+    ok: true,
+    meta: { totalCount: 3, tools: ['read_file', 'edit_file', 'write_file'], addedLines: 5, removedLines: 2, hasWrites: true }
+  });
+  assert.match(sBatch, /sum-verb ico-workflow">Batch<\/span>.*3 calls: read_file, edit_file, write_file.*sum-add">\+5<\/span>.*sum-del">-2<\/span>/);
+  const batchDetail = ui.renderStructuredArgs('batch', { mode: 'parallel_reads', calls: [] }, {
+    mode: 'parallel_reads',
+    stopOnError: true,
+    totalCount: 2,
+    okCount: 2,
+    failedCount: 0,
+    skippedCount: 0,
+    steps: [
+      {
+        index: 1, id: 'e1', tool: 'edit_file', ok: true, skipped: false, ms: 4,
+        summary: 'Edited a.js +1 -1',
+        args: { path: 'src/a.js' },
+        meta: { path: 'src/a.js', edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] }
+      },
+      {
+        index: 2, id: 'w1', tool: 'write_file', ok: true, skipped: false, ms: 3,
+        summary: 'Created b.js +2',
+        args: { path: 'src/b.js', content: 'line1\nline2' },
+        meta: { path: 'src/b.js', lines: 2 }
+      }
+    ]
+  });
+  assert.match(batchDetail, /batch-step-card/);
+  assert.match(batchDetail, /src\/a\.js/);
+  assert.match(batchDetail, /src\/b\.js/);
+  assert.match(batchDetail, /diff-block/);
 
   // edit_files summary & diff rendering
   const sEditFiles = ui.formatCallTableSummaryHtml({
@@ -127,10 +161,12 @@ test('dashboard UI helpers cover all 21 tools, hide empty/dot args, show filenam
   const sampleCalls = [
     { id: 1, tool: 'read_file', ok: true, summary: 'Read app.js' },
     { id: 2, tool: 'edit_file', ok: true, summary: 'Edited tools.js +3' },
-    { id: 3, tool: 'execute_command', ok: false, error: 'Exit code: 1' }
+    { id: 3, tool: 'execute_command', ok: false, error: 'Exit code: 1' },
+    { id: 4, tool: 'batch', ok: true, summary: 'Batch (2 calls: read_file, edit_file)', meta: { hasWrites: true } },
+    { id: 5, tool: 'batch', ok: true, summary: 'Batch (2 calls: read_file, list_directory)', meta: { hasWrites: false } }
   ];
-  assert.equal(ui.filterRecentCalls(sampleCalls, 'all', '').length, 3);
-  assert.equal(ui.filterRecentCalls(sampleCalls, 'writes', '').length, 1);
+  assert.equal(ui.filterRecentCalls(sampleCalls, 'all', '').length, 5);
+  assert.equal(ui.filterRecentCalls(sampleCalls, 'writes', '').length, 2);
   assert.equal(ui.filterRecentCalls(sampleCalls, 'errors', '').length, 1);
   assert.equal(ui.filterRecentCalls(sampleCalls, 'all', 'tools.js').length, 1);
 
@@ -311,6 +347,12 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   await callToolHttp('get_file_info', { path: 'sample.txt' });
   await callToolHttp('background_job', { action: 'stop', id: 'missing-job' });
   await callToolHttp('edit_file', { path: 'big.js', old_text: bigInitial, new_text: bigUpdated });
+  await callToolHttp('batch', {
+    calls: [
+      { id: 'read1', tool: 'read_file', arguments: { path: 'sample.txt' } },
+      { id: 'edit1', tool: 'edit_file', arguments: { path: 'sample.txt', old_text: 'hello ui', new_text: 'hello batch ui' } }
+    ]
+  });
   await callToolHttp('background_job', { action: 'start', command: `"${process.execPath}" -e "setTimeout(()=>{}, 1500)"` });
   await callToolHttp('background_job', { action: 'stop', id: 'job#1' });
 
@@ -331,15 +373,24 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.ok('finishedAt' in dash.jobs[0]);
 
   const byTool = new Map(dash.recentCalls.map(c => [`${c.tool}:${c.ok}`, c]));
-  for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'get_file_info']) {
+  for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'get_file_info', 'batch']) {
     const rec = byTool.get(`${toolName}:true`);
     assert.ok(rec, `Missing recentCall for ${toolName}`);
+    if (toolName === 'batch') {
+      assert.equal(rec.meta.steps, undefined, '/api/dashboard must omit heavy batch meta.steps');
+      assert.equal(rec.canRevert, true, 'batch with write sub-call must expose canRevert');
+    }
     const detRes = await fetch(`${baseUrl}/api/call-details?id=${rec.id}`, {
       headers: { 'X-Easy-Mcp-Admin': adminSecret }
     });
     assert.equal(detRes.status, 200);
     const det = await detRes.json();
     assert.ok(det.result && det.result.length > 0, `Expected result stored for ${toolName}`);
+    if (toolName === 'batch') {
+      assert.equal(Array.isArray(det.meta.steps), true, '/api/call-details must include batch meta.steps');
+      assert.equal(det.meta.steps.length, 2);
+      assert.equal(det.canRevert, true);
+    }
   }
 
   const errRec = byTool.get('background_job:false');

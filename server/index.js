@@ -678,7 +678,8 @@ function recordTransportError(req, status, message, extra = {}) {
 
 const RESULT_PREVIEW_TOOLS = new Set([
   'execute_command', 'run_preset', 'background_job',
-  'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git'
+  'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
+  'batch'
 ]);
 
 function recordCall(tool, ok, ms, extra = {}) {
@@ -1115,7 +1116,10 @@ function dashboardData() {
     serverLogs: serverLogs.slice(-250),
     recentCalls: recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {
       const snap = snapshots.getSnapshotMeta(summary.id);
-      return { ...summary, canRevert: snap.canRevert, reverted: snap.reverted };
+      const compactMeta = (summary.tool === 'batch' && summary.meta && typeof summary.meta === 'object')
+        ? { ...summary.meta, steps: undefined }
+        : summary.meta;
+      return { ...summary, meta: compactMeta, canRevert: snap.canRevert, reverted: snap.reverted };
     })
   };
 }

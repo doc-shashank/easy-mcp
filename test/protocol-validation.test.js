@@ -47,19 +47,22 @@ test('countLineDiff computes net additions and removals accurately', () => {
   assert.deepEqual(pureDel, { addedLines: 0, removedLines: 2 });
 });
 
-test('validateSchemaValue rejects type coercion, missing required args, and unknown keys', () => {
+test('validateSchemaValue rejects type coercion, missing required args, unknown keys, and invalid enum values', () => {
   const schema = {
     type: 'object',
     properties: {
       path: { type: 'string', minLength: 1 },
-      count: { type: 'number' }
+      count: { type: 'number' },
+      mode: { type: 'string', enum: ['original', 'sequential'] }
     },
     required: ['path']
   };
-  assert.doesNotThrow(() => validateSchemaValue({ path: 'ok.txt', count: 2 }, schema, 'arguments'));
+  assert.doesNotThrow(() => validateSchemaValue({ path: 'ok.txt', count: 2, mode: 'original' }, schema, 'arguments'));
   assert.throws(() => validateSchemaValue({ path: ['package.json'] }, schema, 'arguments'), /expected string/);
   assert.throws(() => validateSchemaValue({}, schema, 'arguments'), /Missing required argument: path/);
   assert.throws(() => validateSchemaValue({ path: 'ok.txt', extra: 1 }, schema, 'arguments'), /Unexpected argument "extra"/);
+  assert.throws(() => validateSchemaValue({ path: 'ok.txt', mode: 'bogus' }, schema, 'arguments'), /Invalid mode: expected one of original, sequential/);
+  assert.throws(() => validateSchemaValue({ path: 'ok.txt', mode: 123 }, schema, 'arguments'), /Invalid mode: expected string/);
 });
 
 test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation hardening', async (t) => {
