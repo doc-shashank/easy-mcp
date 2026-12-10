@@ -176,10 +176,16 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   assert.match(extraGitArg.content[0].text, /Unexpected argument/);
 
   // 4. isError consistency
-  const rfMissing = await callToolRpc('read_files', { paths: ['package.json', 'missing_xyz.txt'] });
-  assert.equal(rfMissing.isError, true);
-  assert.match(rfMissing.content[0].text, /Not found: missing_xyz\.txt/);
-  assert.equal(rfMissing.content[0].text.includes(workDir), false);
+  // Partial read_files failure returns valid content with isError: false
+  const rfPartial = await callToolRpc('read_files', { paths: ['package.json', 'missing_xyz.txt'] });
+  assert.equal(rfPartial.isError, false);
+  assert.match(rfPartial.content[0].text, /read_files: 1 succeeded, 1 failed/);
+  assert.match(rfPartial.content[0].text, /Not found: missing_xyz\.txt/);
+  assert.equal(rfPartial.content[0].text.includes(workDir), false);
+
+  // Total read_files failure returns isError: true
+  const rfAllMissing = await callToolRpc('read_files', { paths: ['missing_abc.txt', 'missing_xyz.txt'] });
+  assert.equal(rfAllMissing.isError, true);
 
   const cmdFail = await callToolRpc('execute_command', { command: 'node -e "process.exit(7)"' });
   assert.equal(cmdFail.isError, true);
@@ -289,4 +295,67 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   const detachedId = slowCmd.content[0].text.match(/job#\d+/)?.[0];
   assert.ok(detachedId);
   await callToolRpc('background_job', { action: 'stop', id: detachedId });
+
+  // 8. Duplicate JSON-RPC id coalescing + new-id idempotent edit_file retry
+  await callToolRpc('write_file', { path: 'dedup.txt', content: 'alpha\nbeta\ngamma\n' });
+  const r1 = await postMcp({
+    jsonrpc: '2.0',
+    id: 301,
+    method: 'tools/call',
+    params: { name: 'edit_file', arguments: { path: 'dedup.txt', old_text: 'beta', new_text: 'BETA_1' } }
+  }, sid2);
+  assert.equal(r1.json.result.isError, false);
+  // Same session + same JSON-RPC id replays cached result without failing
+  const r1Replay = await postMcp({
+    jsonrpc: '2.0',
+    id: 301,
+    method: 'tools/call',
+    params: { name: 'edit_file', arguments: { path: 'dedup.txt', old_text: 'beta', new_text: 'BETA_1' } }
+  }, sid2);
+  assert.equal(r1Replay.json.result.isError, false);
+  assert.match(r1Replay.json.result.content[0].text, /BETA_1/);
+
+  // Brand-new JSON-RPC id with identical edit_file args also returns idempotent success
+  const r1NewIdRetry = await postMcp({
+    jsonrpc: '2.0',
+    id: 302,
+    method: 'tools/call',
+    params: { name: 'edit_file', arguments: { path: 'dedup.txt', old_text: 'beta', new_text: 'BETA_1' } }
+  }, sid2);
+  assert.equal(r1NewIdRetry.json.result.isError, false);
+  assert.match(r1NewIdRetry.json.result.content[0].text, /idempotent retry/);
+
+  // 9. Client disconnect mid-command promotes process to background_job instead of orphaning it
+  const abortCtrl = new AbortController();
+  setTimeout(() => abortCtrl.abort(), 250);
+  await assert.rejects(
+    fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${masterToken}`,
+        'Mcp-Session-Id': sid2
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 303,
+        method: 'tools/call',
+        params: {
+          name: 'execute_command',
+          arguments: {
+            command: `"${process.execPath}" -e "setTimeout(()=>{}, 8000)"`,
+            detach_after_ms: 120000,
+            timeout_ms: 15000
+          }
+        }
+      }),
+      signal: abortCtrl.signal
+    })
+  );
+  await new Promise(r => setTimeout(r, 150));
+  const jobsAfterAbort = await callToolRpc('background_job', { action: 'list', active_only: true });
+  assert.match(jobsAfterAbort.content[0].text, /job#\d+ \[running/);
+  const orphanId = jobsAfterAbort.content[0].text.match(/job#\d+/)?.[0];
+  assert.ok(orphanId);
+  await callToolRpc('background_job', { action: 'stop', id: orphanId });
 });

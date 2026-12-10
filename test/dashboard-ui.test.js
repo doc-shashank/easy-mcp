@@ -36,7 +36,7 @@ async function waitForServer(baseUrl) {
   throw new Error('Timed out waiting for Easy MCP server');
 }
 
-test('dashboard UI helpers cover all 20 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
+test('dashboard UI helpers cover all 21 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
   const dummyGuard = createPathGuard({
     getProjectRoot: () => process.cwd(),
     isSkipJail: () => false,
@@ -60,13 +60,30 @@ test('dashboard UI helpers cover all 20 tools, hide empty/dot args, show filenam
     onCallCompleted: () => {}
   });
 
-  // All 20 consolidated tools must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 20);
+  // All 21 consolidated tools must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 21);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
     assert.match(ui.toolIconSvg(t.name), /<svg /);
   }
+
+  // edit_files summary & diff rendering
+  const sEditFiles = ui.formatCallTableSummaryHtml({
+    tool: 'edit_files',
+    ok: true,
+    meta: { files: [{ path: 'src/a.js' }, { path: 'src/b.js' }], addedLines: 4, removedLines: 2 }
+  });
+  assert.match(sEditFiles, /sum-verb ico-write">Edited<\/span>.*2 files: a\.js, b\.js.*sum-add">\+4<\/span>.*sum-del">-2<\/span>/);
+  const editFilesDetail = ui.renderStructuredArgs('edit_files', { edits: [] }, {
+    files: [
+      { path: 'src/a.js', edits: [{ startLine: 1, endLine: 2, removedText: 'oldA', insertedText: 'newA' }] },
+      { path: 'src/b.js', edits: [{ startLine: 3, endLine: 4, removedText: 'oldB', insertedText: 'newB' }] }
+    ]
+  });
+  assert.match(editFilesDetail, /src\/a\.js/);
+  assert.match(editFilesDetail, /src\/b\.js/);
+  assert.match(editFilesDetail, /diff-block/);
 
   // Empty & trivial "." argument variations hide Raw JSON arguments
   assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'status' }, '{"action":"status"}'), false);
@@ -291,6 +308,7 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.equal(dash.jobs[0].id, 'job#1');
   assert.ok('pid' in dash.jobs[0]);
   assert.ok('exitCode' in dash.jobs[0]);
+  assert.ok('finishedAt' in dash.jobs[0]);
 
   const byTool = new Map(dash.recentCalls.map(c => [`${c.tool}:${c.ok}`, c]));
   for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'get_file_info']) {

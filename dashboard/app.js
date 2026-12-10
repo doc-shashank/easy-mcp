@@ -6,7 +6,7 @@ const TOOL_ICON_CAT = {
   read_file: 'read', read_files: 'read', file_outline: 'read', list_directory: 'read',
   search_files: 'read', find_files: 'read', get_file_info: 'read',
   project_summary: 'read',
-  write_file: 'write', write_files: 'write', edit_file: 'write', delete_file: 'write',
+  write_file: 'write', write_files: 'write', edit_file: 'write', edit_files: 'write', delete_file: 'write',
   move_file: 'write', create_directory: 'write', set_project: 'write',
   execute_command: 'shell', background_job: 'shell', run_preset: 'shell',
   git: 'git',
@@ -25,6 +25,7 @@ const TOOL_ICONS = {
   write_file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/>',
   write_files: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
   edit_file: '<path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>',
+  edit_files: '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/><path d="M15 5l3 3"/>',
   delete_file: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>',
   move_file: '<polyline points="17 2 21 6 17 10"/><path d="M3 6h18"/><polyline points="7 22 3 18 7 14"/><path d="M21 18H3"/>',
   create_directory: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/>',
@@ -238,6 +239,23 @@ function formatCallTableSummaryHtml(c){
       const parts = [
         verb('Edited'),
         rest(' ' + p),
+        adds > 0 ? ' ' + addSpan('+' + adds) : '',
+        dels > 0 ? ' ' + delSpan('-' + dels) : ''
+      ];
+      return parts.join('');
+    }
+    case 'edit_files': {
+      const list = (Array.isArray(m.files)
+        ? m.files.map(x => x.path)
+        : (Array.isArray(a.edits) ? [...new Set(a.edits.map(x => x?.path).filter(Boolean))] : [])).map(baseOf);
+      const adds = Number(m.addedLines || 0);
+      const dels = Number(m.removedLines || 0);
+      const label = list.length === 1
+        ? list[0]
+        : (list.length + ' files' + (list.length ? ': ' + list.slice(0, 3).join(', ') + (list.length > 3 ? ' +' + (list.length - 3) + ' more' : '') : ''));
+      const parts = [
+        verb('Edited'),
+        rest(' ' + label),
         adds > 0 ? ' ' + addSpan('+' + adds) : '',
         dels > 0 ? ' ' + delSpan('-' + dels) : ''
       ];
@@ -524,6 +542,38 @@ function renderStructuredArgs(tool, parsedArgs, meta){
       }));
     }
     if (blocks.length) html += detailHtmlRow('Diff', blocks.join(''));
+  } else if (tool === 'edit_files') {
+    const metaFiles = Array.isArray(m.files) ? m.files : [];
+    const argEdits = Array.isArray(a.edits) ? a.edits : [];
+    const filesForView = metaFiles.length
+      ? metaFiles
+      : (() => {
+          const byPath = new Map();
+          for (const it of argEdits) {
+            const fp = it?.path || '(unknown)';
+            if (!byPath.has(fp)) byPath.set(fp, { path: fp, edits: [] });
+            byPath.get(fp).edits.push({ removedText: it?.old_text ?? '', insertedText: it?.new_text ?? '' });
+          }
+          return [...byPath.values()];
+        })();
+    if (filesForView.length) {
+      html += detailRow('Target Files', filesForView.map(f => f.path).join(', '));
+      const allBlocks = [];
+      for (const f of filesForView) {
+        const editsArr = Array.isArray(f.edits) ? f.edits : [];
+        editsArr.forEach((mInfo, idx) => {
+          let lineTag = '';
+          if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
+          else if (mInfo && mInfo.startLine) lineTag = ' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')';
+          const title = (f.path || '(file)') + (editsArr.length > 1 ? ' #' + (idx + 1) : '') + lineTag;
+          allBlocks.push(renderDiffBlock(title, mInfo?.removedText ?? '', mInfo?.insertedText ?? '', {
+            removedTruncated: !!(mInfo && mInfo.removedTruncated),
+            insertedTruncated: !!(mInfo && mInfo.insertedTruncated)
+          }));
+        });
+      }
+      if (allBlocks.length) html += detailHtmlRow('Diff', allBlocks.join(''));
+    }
   } else if (tool === 'write_file') {
     const p = m.path || a.path || '';
     if (p) html += detailRow('Target File', p + (m.lines != null ? ' (' + m.lines + ' lines)' : ''), false, p, p);
@@ -534,12 +584,15 @@ function renderStructuredArgs(tool, parsedArgs, meta){
     ).join('');
   } else if (tool === 'execute_command' || (tool === 'background_job' && a.action === 'start')) {
     if (a.command) html += detailTextareaRow('Shell Command', '$ ' + a.command, { wrap: true, rows: 2, copyable: true });
+    if (a.shell && a.shell !== 'auto') html += detailRow('Shell', a.shell);
     if (a.timeout_ms) html += detailRow('Timeout', a.timeout_ms + ' ms');
   } else if (tool === 'background_job') {
     if (a.action) html += detailRow('Action', a.action);
     if (a.id) html += detailRow('Job ID', a.id);
+    if (a.active_only) html += detailRow('Filter', 'active_only');
   } else if (tool === 'git') {
     if (a.action) html += detailRow('Action', a.action);
+    if (a.repo_path && a.repo_path !== '.' && a.repo_path !== './') html += detailRow('Repo Path', a.repo_path);
     if (a.path && a.path !== '.' && a.path !== './') html += detailRow('Path', a.path);
     if (a.ref) html += detailRow('Ref', a.ref);
     if (a.limit != null) html += detailRow('Limit', String(a.limit));
@@ -2247,7 +2300,7 @@ let prevTransportKey = '';
 
 let callsFilterMode = 'all';
 let callsSearchQuery = '';
-const WRITE_TOOL_NAMES = new Set(['write_file', 'write_files', 'edit_file', 'delete_file', 'move_file', 'create_directory', 'set_project']);
+const WRITE_TOOL_NAMES = new Set(['write_file', 'write_files', 'edit_file', 'edit_files', 'delete_file', 'move_file', 'create_directory', 'set_project']);
 
 function filterRecentCalls(calls, mode, query){
   const list = Array.isArray(calls) ? calls : [];
@@ -2334,6 +2387,7 @@ async function openJobLogs(jobId){
         '<span class="pill ' + pillCls + '">' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>' +
         (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
         (d.startedAt ? '<span>·</span><span>Started ' + esc(timeAgo(d.startedAt)) + '</span>' : '') +
+        (d.finishedAt ? '<span>·</span><span>Finished ' + esc(timeAgo(d.finishedAt)) + '</span>' : '') +
         '</div>';
     }
     body.innerHTML =

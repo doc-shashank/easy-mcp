@@ -742,6 +742,7 @@ const toolRegistry = createToolRegistry({
   getDisabledTools: () => disabledTools,
   loadPresets,
   redactSecrets: redactLogSecrets,
+  onLog: (level, text) => pushServerLog(level || 'info', 'server', text),
   nextCallId: () => ++callSeq,
   onJobsChanged: () => broadcastToolsListChanged(),
   onCallStarted: (entry) => inFlightCalls.set(entry.id, entry),
@@ -1080,7 +1081,8 @@ function dashboardData() {
       pid: j.pid ?? null,
       status: j.status,
       exitCode: j.exitCode ?? null,
-      startedAt: j.startedAt
+      startedAt: j.startedAt,
+      finishedAt: j.finishedAt ?? null
     })),
     tunnelMode: tunnel.getTunnelMode(),
     tunnelError: tunnelError || null,
@@ -1118,7 +1120,25 @@ function dashboardData() {
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 
-async function handleRpc(msg, sessionId, source, userAgent, authCtx) {
+const RPC_DEDUP_TTL_MS = 60000;
+const RPC_DEDUP_MAX = 200;
+const recentRpcCalls = new Map();
+
+function pruneRecentRpcCalls() {
+  const now = Date.now();
+  for (const [k, entry] of recentRpcCalls.entries()) {
+    if (!entry.inFlight && now - entry.ts > RPC_DEDUP_TTL_MS) {
+      recentRpcCalls.delete(k);
+    }
+  }
+  while (recentRpcCalls.size > RPC_DEDUP_MAX) {
+    const oldestKey = recentRpcCalls.keys().next().value;
+    if (oldestKey === undefined) break;
+    recentRpcCalls.delete(oldestKey);
+  }
+}
+
+async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = null) {
   const { id, method, params } = msg || {};
   const reply = (result) => ({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -1183,12 +1203,50 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx) {
       if (params.arguments !== undefined && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
         return fail(-32602, 'Invalid params: arguments must be an object');
       }
+      pruneRecentRpcCalls();
+      let callSig = '';
       try {
-        const res = await toolRegistry.callToolDetailed(params.name, params.arguments, sessionId, source, userAgent, authCtx);
-        return reply({ content: [{ type: 'text', text: res.text }], isError: !!res.isError });
-      } catch (err) {
-        return reply({ content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true });
+        callSig = crypto.createHash('sha256')
+          .update(JSON.stringify({ name: params.name, arguments: params.arguments ?? {} }))
+          .digest('hex')
+          .slice(0, 16);
+      } catch {}
+      const authKey = sessionId || (authCtx?.clientId ? `client:${authCtx.clientId}` : 'master');
+      const rpcKey = (id !== undefined && id !== null && callSig)
+        ? `${authKey}:${typeof id}:${String(id)}:${callSig}`
+        : '';
+      if (rpcKey) {
+        const existing = recentRpcCalls.get(rpcKey);
+        if (existing) {
+          if (existing.inFlight) {
+            pushServerLog('warn', 'server', `Coalesced in-flight duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`);
+            const coalescedResult = await existing.promise;
+            return reply(coalescedResult);
+          }
+          if (sessionId && (Date.now() - existing.ts <= RPC_DEDUP_TTL_MS)) {
+            pushServerLog('warn', 'server', `Coalesced duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`);
+            return reply(existing.result);
+          }
+        }
       }
+      const execPromise = (async () => {
+        try {
+          const res = await toolRegistry.callToolDetailed(params.name, params.arguments, sessionId, source, userAgent, authCtx, { signal });
+          return { content: [{ type: 'text', text: res.text }], isError: !!res.isError };
+        } catch (err) {
+          return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
+        }
+      })();
+      if (rpcKey) {
+        recentRpcCalls.set(rpcKey, { inFlight: true, promise: execPromise, ts: Date.now() });
+        pruneRecentRpcCalls();
+      }
+      const rpcResult = await execPromise;
+      if (rpcKey) {
+        recentRpcCalls.set(rpcKey, { inFlight: false, result: rpcResult, ts: Date.now() });
+        pruneRecentRpcCalls();
+      }
+      return reply(rpcResult);
     }
     case 'prompts/list': {
       if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
@@ -1774,8 +1832,11 @@ const server = http.createServer(async (req, res) => {
     // MCP & direct call routes
     if (req.method === 'POST' && url.pathname === '/call') {
       const { name, arguments: toolArgs } = await readJsonBody(req);
+      const reqAbort = new AbortController();
+      const onResClose = () => { if (!res.writableEnded) reqAbort.abort(); };
+      res.once('close', onResClose);
       try {
-        const resObj = await toolRegistry.callToolDetailed(name, toolArgs, undefined, 'Direct', req.headers['user-agent'] || '', req._auth);
+        const resObj = await toolRegistry.callToolDetailed(name, toolArgs, undefined, 'Direct', req.headers['user-agent'] || '', req._auth, { signal: reqAbort.signal });
         if (resObj.isError) {
           return sendJson(res, 400, { success: false, result: resObj.text, error: resObj.error || resObj.text });
         }
@@ -1786,6 +1847,8 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 403, { success: false, error: err.message });
         }
         return sendJson(res, 400, { success: false, error: err.message });
+      } finally {
+        res.removeListener('close', onResClose);
       }
     }
     if (url.pathname === '/mcp' && req.method === 'POST') {
@@ -1867,18 +1930,23 @@ const server = http.createServer(async (req, res) => {
         return false;
       };
 
+      const reqAbort = new AbortController();
+      const onResClose = () => { if (!res.writableEnded) reqAbort.abort(); };
+      res.once('close', onResClose);
+
       let outs = [];
       try {
         if (messages.length > 1 && messages.every(isReadOnlyRpcMsg)) {
-          const results = await Promise.all(messages.map(m => handleRpc(m, sseId, source, ua, req._auth)));
+          const results = await Promise.all(messages.map(m => handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal)));
           outs = results.filter(Boolean);
         } else {
           for (const m of messages) {
-            const out = await handleRpc(m, sseId, source, ua, req._auth);
+            const out = await handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal);
             if (out) outs.push(out);
           }
         }
       } finally {
+        res.removeListener('close', onResClose);
         cleanupSseTimers();
         res.removeListener('close', cleanupSseTimers);
       }
@@ -1970,7 +2038,15 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { error: 'Session not found' });
       }
       const msg = await readJsonBody(req);
-      const out = await handleRpc(msg, sessionId, 'Legacy SSE', req.headers['user-agent'] || '', req._auth);
+      const reqAbort = new AbortController();
+      const onResClose = () => { if (!res.writableEnded) reqAbort.abort(); };
+      res.once('close', onResClose);
+      let out;
+      try {
+        out = await handleRpc(msg, sessionId, 'Legacy SSE', req.headers['user-agent'] || '', req._auth, reqAbort.signal);
+      } finally {
+        res.removeListener('close', onResClose);
+      }
       if (out && !sse.writableEnded && !sse.destroyed) {
         try { sse.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`); } catch {}
       }
@@ -2008,6 +2084,7 @@ const server = http.createServer(async (req, res) => {
 
 const cleanupTimer = setInterval(() => {
   pruneIdleSessions();
+  pruneRecentRpcCalls();
   oauth.pruneOAuthTokens();
   oauth.prunePendingOAuthRequests();
   oauth.pruneRateLimiters();
