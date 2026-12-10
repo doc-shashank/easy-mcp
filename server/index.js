@@ -73,6 +73,7 @@ const {
   READ_ONLY_TOOLS,
   TOOL_CATEGORIES,
   FRIENDLY_TOOL_NAMES,
+  stripAnsi,
   formatCallSummary,
   createToolRegistry
 } = require('./tools');
@@ -1501,10 +1502,28 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/call-details') {
       const id = Number(url.searchParams.get('id'));
+      const live = inFlightCalls.get(id);
+      if (live) {
+        return sendJson(res, 200, {
+          running: true,
+          id: live.id,
+          ts: live.ts,
+          tool: live.tool,
+          summary: live.summary,
+          elapsedMs: Date.now() - live.startedAt,
+          sessionId: live.sessionId,
+          source: live.source,
+          ua: live.ua,
+          args: live.argsFull || live.args || '{}',
+          output: redactLogSecrets(stripAnsi(live.liveLog || '')),
+          detachedJobId: live.detachedJobId || null
+        });
+      }
       const c = recentCalls.find(x => x.id === id);
       if (!c) return sendJson(res, 404, { error: 'Call not found' });
       const snap = snapshots.getSnapshotMeta(c.id);
       return sendJson(res, 200, {
+        running: false,
         id: c.id, ts: c.ts, tool: c.tool, ok: c.ok, ms: c.ms,
         summary: c.summary, meta: c.meta,
         sessionId: c.sessionId, source: c.source, ua: c.ua,
