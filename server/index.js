@@ -69,6 +69,7 @@ const { createSnapshotStore } = require('./snapshots');
 const { createTunnelManager } = require('./tunnel');
 const { pickFolderNative } = require('./folder-picker');
 const { createOAuthManager, scopeAllowsRead } = require('./oauth');
+const { createProfileManager } = require('./profiles');
 const {
   READ_ONLY_TOOLS,
   TOOL_CATEGORIES,
@@ -535,6 +536,16 @@ function saveRecents() {
 }
 const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 12);
 
+const profileManager = createProfileManager({
+  easyMcpHome,
+  projectKeyOf: presetProjectKey,
+  onLog: (level, text) => pushServerLog(level || 'info', 'server', text)
+});
+
+function stopActiveReplSessions(_reason = '') {
+  // Wired to cliRunner in Phase 4
+}
+
 async function setProjectAsync(p) {
   const abs = path.resolve(String(p));
   let st;
@@ -548,6 +559,11 @@ async function setProjectAsync(p) {
   if (recentProjects.length > 12) recentProjects.length = 12;
   saveRecents();
   if (changed) {
+    stopActiveReplSessions('project-changed');
+    const switched = profileManager.handleProjectChanged(projectRoot);
+    if (switched.switched) {
+      pushServerLog('info', 'server', `Auto-switched profile to "${switched.profile.name}" for active folder ${projectRoot}`);
+    }
     broadcastToolsListChanged();
     broadcastResourcesListChanged();
   }
@@ -679,6 +695,7 @@ function recordTransportError(req, status, message, extra = {}) {
 const RESULT_PREVIEW_TOOLS = new Set([
   'execute_command', 'run_preset', 'background_job',
   'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
+  'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
   'batch'
 ]);
 
@@ -742,6 +759,7 @@ const toolRegistry = createToolRegistry({
   isSkipJail: () => SKIP_JAIL,
   isProtectSecrets: () => PROTECT_SECRETS,
   getDisabledTools: () => disabledTools,
+  getActiveProfile: () => profileManager.getActiveProfile(),
   loadPresets,
   redactSecrets: redactLogSecrets,
   onLog: (level, text) => pushServerLog(level || 'info', 'server', text),
@@ -1033,6 +1051,8 @@ function dashboardData() {
   const tunnelError = tunnel.getTunnelError();
   const tunnelErrorSeverity = tunnel.getTunnelErrorSeverity();
   const presetsInfo = loadPresetsDetailed();
+  const profilesSummary = profileManager.getSummary(projectRoot);
+  const profilesState = profileManager.getState();
 
   return {
     status: 'online',
@@ -1043,6 +1063,8 @@ function dashboardData() {
     disableShell: DISABLE_SHELL,
     skipJail: SKIP_JAIL,
     protectSecrets: PROTECT_SECRETS,
+    profilesSummary,
+    profilesState,
     globalPresets: presetsInfo.globalPresets,
     projectPresets: presetsInfo.projectPresets,
     effectivePresets: presetsInfo.effectivePresets,
@@ -1050,17 +1072,24 @@ function dashboardData() {
     toolsCount: exposedTools.length,
     toolLabels: FRIENDLY_TOOL_NAMES,
     toolCategories: TOOL_CATEGORIES,
-    allTools: toolRegistry.TOOLS.map(t => ({
-      name: t.name,
-      category: t.category || 'Other',
-      summary: toolRegistry.toolSummaryOf(t),
-      description: t.description,
-      write: !!t.write,
-      shell: !!(t.shell || t.name === 'background_job'),
-      params: toolRegistry.toolParamsOf(t),
-      disabled: disabledTools.has(t.name),
-      hidden: !exposedNames.has(t.name)
-    })),
+    allTools: toolRegistry.TOOLS.map(t => {
+      const vis = toolRegistry.getToolVisibility(t);
+      return {
+        name: t.name,
+        category: t.category || 'Other',
+        summary: toolRegistry.toolSummaryOf(t),
+        description: t.description,
+        write: !!t.write,
+        shell: !!(t.shell || t.name === 'background_job'),
+        profileExec: !!t.profileExec,
+        profileKinds: t.profileKinds || null,
+        profileBlocked: !!vis.profileBlocked,
+        profileBlockReason: vis.profileBlockReason || null,
+        params: toolRegistry.toolParamsOf(t),
+        disabled: disabledTools.has(t.name),
+        hidden: !exposedNames.has(t.name)
+      };
+    }),
     activeSessions: sessions.length,
     sessions,
     sessionEvents: sessionEvents.slice(0, 30),
@@ -1158,12 +1187,26 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         return fail(-32602, `Unsupported protocolVersion ${JSON.stringify(pv)}. Supported: ${[...SUPPORTED_PROTOCOL_VERSIONS].join(', ')}`);
       }
       const presetNames = Object.keys(loadPresets());
-      const policyNotes = [];
-      if (READ_ONLY) policyNotes.push('Read-Only mode is ON (file writes and command execution are disabled)');
-      if (DISABLE_SHELL) {
-        policyNotes.push(presetNames.length
-          ? `Arbitrary shell is OFF; use run_preset (${presetNames.join(', ')}) for allowlisted commands`
-          : 'Arbitrary shell is OFF (ask the user to enable Shell in the Easy MCP dashboard if command execution is needed)');
+      const { profile: activeProfile, effReadOnly, effDisableShell } = toolRegistry.getEffectivePolicy();
+      const policyNotes = [`Active profile: ${activeProfile.name}`];
+      if (activeProfile.kind === 'csharp') {
+        policyNotes.push('Use structured dotnet_build, dotnet_test, dotnet_format, and dotnet_project tools for .NET workflows');
+      } else if (activeProfile.kind === 'cli_restricted') {
+        policyNotes.push('Restricted CLI Sandbox profile is active; use dedicated CLI tools instead of arbitrary shell');
+      }
+      if (effReadOnly) {
+        policyNotes.push(activeProfile.readOnlyOverride === 'force_read_only' && !READ_ONLY
+          ? `Read-Only mode is enforced by profile "${activeProfile.name}" (file writes and command execution are disabled)`
+          : 'Read-Only mode is ON (file writes and command execution are disabled)');
+      }
+      if (effDisableShell) {
+        if (activeProfile.kind === 'csharp') {
+          policyNotes.push('Arbitrary shell is OFF by profile; prefer dotnet_build, dotnet_test, dotnet_format, and dotnet_project');
+        } else if (presetNames.length) {
+          policyNotes.push(`Arbitrary shell is OFF; use run_preset (${presetNames.join(', ')}) for allowlisted commands`);
+        } else {
+          policyNotes.push('Arbitrary shell is OFF (ask the user to enable Shell in the Easy MCP dashboard if command execution is needed)');
+        }
       }
       const instructions = [
         `Active project workspace: ${projectRoot}`,
@@ -1748,6 +1791,120 @@ const server = http.createServer(async (req, res) => {
           exitCode: r.exitCode,
           output: cleanOut.slice(0, 15000),
           ms
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/profiles') {
+      return sendJson(res, 200, {
+        success: true,
+        ...profileManager.getState(),
+        summary: profileManager.getSummary(projectRoot),
+        replSessions: []
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/profiles/activate') {
+      const body = await readJsonBody(req);
+      try {
+        const result = profileManager.activateProfile(body.id, {
+          pinToProject: !!body.pinToProject,
+          projectRoot
+        });
+        if (result.changed) {
+          stopActiveReplSessions('profile-switch');
+          broadcastToolsListChanged();
+          pushServerLog('info', 'server', `Switched active profile to "${result.profile.name}" (${result.profile.id})`);
+        }
+        return sendJson(res, 200, {
+          success: true,
+          ...result,
+          state: profileManager.getState(),
+          summary: profileManager.getSummary(projectRoot),
+          toolsCount: toolRegistry.toolList().length
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/profiles/save') {
+      const body = await readJsonBody(req);
+      try {
+        const result = profileManager.saveProfile(body.profile);
+        if (result.isActive) {
+          stopActiveReplSessions('profile-updated');
+          broadcastToolsListChanged();
+        }
+        pushServerLog('info', 'server', `${result.created ? 'Created' : 'Updated'} profile "${result.profile.name}" (${result.profile.id})`);
+        return sendJson(res, 200, {
+          success: true,
+          ...result,
+          state: profileManager.getState(),
+          summary: profileManager.getSummary(projectRoot),
+          toolsCount: toolRegistry.toolList().length
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/profiles/delete') {
+      const body = await readJsonBody(req);
+      try {
+        const result = profileManager.deleteProfile(body.id);
+        stopActiveReplSessions('profile-deleted');
+        broadcastToolsListChanged();
+        pushServerLog('info', 'server', `Deleted profile "${result.deletedId}"${result.fellBackToDefault ? ' (reverted active profile to Default)' : ''}`);
+        return sendJson(res, 200, {
+          success: true,
+          ...result,
+          state: profileManager.getState(),
+          summary: profileManager.getSummary(projectRoot),
+          toolsCount: toolRegistry.toolList().length
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/profiles/reset') {
+      const body = await readJsonBody(req);
+      try {
+        const result = profileManager.resetBuiltInProfile(body.id);
+        if (result.isActive) {
+          stopActiveReplSessions('profile-reset');
+          broadcastToolsListChanged();
+        }
+        pushServerLog('info', 'server', `Reset built-in profile "${result.profile.name}" to factory defaults`);
+        return sendJson(res, 200, {
+          success: true,
+          ...result,
+          state: profileManager.getState(),
+          summary: profileManager.getSummary(projectRoot),
+          toolsCount: toolRegistry.toolList().length
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/profiles/project-binding') {
+      const body = await readJsonBody(req);
+      try {
+        const result = profileManager.setProjectBinding({
+          autoSwitchByProject: typeof body.autoSwitchByProject === 'boolean' ? body.autoSwitchByProject : undefined,
+          pinCurrentProject: !!body.pinCurrentProject,
+          unpinCurrentProject: !!body.unpinCurrentProject,
+          profileId: body.profileId,
+          projectRoot
+        });
+        return sendJson(res, 200, {
+          success: true,
+          ...result,
+          state: profileManager.getState(),
+          summary: profileManager.getSummary(projectRoot)
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
