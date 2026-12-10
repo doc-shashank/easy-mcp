@@ -67,7 +67,7 @@ const {
 } = require('./security');
 const { createSnapshotStore } = require('./snapshots');
 const { createTunnelManager } = require('./tunnel');
-const { pickFolderNative } = require('./folder-picker');
+const { pickFolderNative, pickFileNative } = require('./folder-picker');
 const { createOAuthManager, scopeAllowsRead } = require('./oauth');
 const { createProfileManager } = require('./profiles');
 const {
@@ -542,8 +542,10 @@ const profileManager = createProfileManager({
   onLog: (level, text) => pushServerLog(level || 'info', 'server', text)
 });
 
-function stopActiveReplSessions(_reason = '') {
-  // Wired to cliRunner in Phase 4
+function stopActiveReplSessions(reason = '') {
+  if (typeof toolRegistry !== 'undefined' && toolRegistry && toolRegistry.cliRunner) {
+    toolRegistry.cliRunner.stopAllReplSessions(reason || 'reset');
+  }
 }
 
 async function setProjectAsync(p) {
@@ -696,6 +698,7 @@ const RESULT_PREVIEW_TOOLS = new Set([
   'execute_command', 'run_preset', 'background_job',
   'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
   'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
+  'available_paths', 'execute',
   'batch'
 ]);
 
@@ -952,6 +955,7 @@ function authorized(req, url) {
 // Dashboard restart helpers
 // ---------------------------------------------------------------------------
 function softRestart() {
+  stopActiveReplSessions('soft-restart');
   toolRegistry.resetJobs();
   clearTrackedSessions();
   recentCalls.length = 0;
@@ -1009,6 +1013,7 @@ function scheduleFullRestart() {
     console.error('Could not schedule restart:', err.message);
   }
   console.log('Dashboard: full restart requested — process will exit');
+  stopActiveReplSessions('full-restart');
   setTimeout(() => {
     try { tunnel.stopTunnel(); } catch {}
     tunnel.clearPidFile();
@@ -1051,7 +1056,8 @@ function dashboardData() {
   const tunnelError = tunnel.getTunnelError();
   const tunnelErrorSeverity = tunnel.getTunnelErrorSeverity();
   const presetsInfo = loadPresetsDetailed();
-  const profilesSummary = profileManager.getSummary(projectRoot);
+  const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+  const profilesSummary = profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length });
   const profilesState = profileManager.getState();
 
   return {
@@ -1065,6 +1071,7 @@ function dashboardData() {
     protectSecrets: PROTECT_SECRETS,
     profilesSummary,
     profilesState,
+    replSessions,
     globalPresets: presetsInfo.globalPresets,
     projectPresets: presetsInfo.projectPresets,
     effectivePresets: presetsInfo.effectivePresets,
@@ -1192,7 +1199,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (activeProfile.kind === 'csharp') {
         policyNotes.push('Use structured dotnet_build, dotnet_test, dotnet_format, and dotnet_project tools for .NET workflows');
       } else if (activeProfile.kind === 'cli_restricted') {
-        policyNotes.push('Restricted CLI Sandbox profile is active; use dedicated CLI tools instead of arbitrary shell');
+        policyNotes.push('Restricted CLI Sandbox profile is active; call available_paths to inspect configured CLI executables and use execute to run them instead of arbitrary shell');
       }
       if (effReadOnly) {
         policyNotes.push(activeProfile.readOnlyOverride === 'force_read_only' && !READ_ONLY
@@ -1202,6 +1209,8 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (effDisableShell) {
         if (activeProfile.kind === 'csharp') {
           policyNotes.push('Arbitrary shell is OFF by profile; prefer dotnet_build, dotnet_test, dotnet_format, and dotnet_project');
+        } else if (activeProfile.kind === 'cli_restricted') {
+          policyNotes.push('Arbitrary shell is OFF by profile; use available_paths and execute for allowlisted CLI executables');
         } else if (presetNames.length) {
           policyNotes.push(`Arbitrary shell is OFF; use run_preset (${presetNames.join(', ')}) for allowlisted commands`);
         } else {
@@ -1636,6 +1645,20 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, { success: false, status: result.status, error: result.error || null });
     }
+    if (req.method === 'POST' && url.pathname === '/api/pick-file') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch {}
+      const initDir = (body && typeof body.initialDir === 'string' && body.initialDir.trim())
+        ? body.initialDir.trim()
+        : projectRoot;
+      const ac = new AbortController();
+      req.on('close', () => { if (!res.writableEnded) ac.abort(); });
+      const result = await pickFileNative(initDir, { signal: ac.signal });
+      if (result.status === 'ok') {
+        return sendJson(res, 200, { success: true, status: 'ok', path: result.path });
+      }
+      return sendJson(res, 200, { success: false, status: result.status, path: null, error: result.error || null });
+    }
     if (req.method === 'POST' && url.pathname === '/api/set-tunnel') {
       const { mode } = await readJsonBody(req);
       try {
@@ -1798,11 +1821,22 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && url.pathname === '/api/profiles') {
+      const pState = profileManager.getState();
+      const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+      const cliPathStatuses = {};
+      for (const prof of Object.values(pState.profiles || {})) {
+        if (prof.kind !== 'cli_restricted' || !Array.isArray(prof.cliTools)) continue;
+        for (const entry of prof.cliTools) {
+          const k = `${prof.id}::${String(entry.identifier || '').toLowerCase()}`;
+          cliPathStatuses[k] = await toolRegistry.cliRunner.checkEntryStatus(entry);
+        }
+      }
       return sendJson(res, 200, {
         success: true,
-        ...profileManager.getState(),
-        summary: profileManager.getSummary(projectRoot),
-        replSessions: []
+        ...pState,
+        summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+        replSessions,
+        cliPathStatuses
       });
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/activate') {
@@ -1817,11 +1851,13 @@ const server = http.createServer(async (req, res) => {
           broadcastToolsListChanged();
           pushServerLog('info', 'server', `Switched active profile to "${result.profile.name}" (${result.profile.id})`);
         }
+        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
           state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot),
+          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          replSessions,
           toolsCount: toolRegistry.toolList().length
         });
       } catch (err) {
@@ -1837,12 +1873,27 @@ const server = http.createServer(async (req, res) => {
           stopActiveReplSessions('profile-updated');
           broadcastToolsListChanged();
         }
+        const warnings = [];
+        const cliPathStatuses = {};
+        if (result.profile.kind === 'cli_restricted' && Array.isArray(result.profile.cliTools)) {
+          for (const entry of result.profile.cliTools) {
+            const st = await toolRegistry.cliRunner.checkEntryStatus(entry);
+            cliPathStatuses[`${result.profile.id}::${entry.identifier.toLowerCase()}`] = st;
+            if (st !== 'ready') {
+              warnings.push(`Executable for "${entry.identifier}" not found on disk: ${entry.executablePath}`);
+            }
+          }
+        }
         pushServerLog('info', 'server', `${result.created ? 'Created' : 'Updated'} profile "${result.profile.name}" (${result.profile.id})`);
+        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
+          warnings,
+          cliPathStatuses,
           state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot),
+          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          replSessions,
           toolsCount: toolRegistry.toolList().length
         });
       } catch (err) {
@@ -1857,11 +1908,13 @@ const server = http.createServer(async (req, res) => {
         stopActiveReplSessions('profile-deleted');
         broadcastToolsListChanged();
         pushServerLog('info', 'server', `Deleted profile "${result.deletedId}"${result.fellBackToDefault ? ' (reverted active profile to Default)' : ''}`);
+        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
           state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot),
+          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          replSessions,
           toolsCount: toolRegistry.toolList().length
         });
       } catch (err) {
@@ -1878,11 +1931,13 @@ const server = http.createServer(async (req, res) => {
           broadcastToolsListChanged();
         }
         pushServerLog('info', 'server', `Reset built-in profile "${result.profile.name}" to factory defaults`);
+        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
           state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot),
+          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          replSessions,
           toolsCount: toolRegistry.toolList().length
         });
       } catch (err) {
@@ -1900,11 +1955,39 @@ const server = http.createServer(async (req, res) => {
           profileId: body.profileId,
           projectRoot
         });
+        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
           state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot)
+          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length })
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cli/repl-stop') {
+      const body = await readJsonBody(req);
+      try {
+        let stopped = 0;
+        if (body && body.all) {
+          stopped = toolRegistry.cliRunner.stopAllReplSessions('dashboard-stop-all');
+        } else if (body && typeof body.key === 'string' && body.key.trim()) {
+          const r = await toolRegistry.cliRunner.closeReplSession(body.key.trim(), { reason: 'dashboard-stop', graceful: true });
+          stopped = r.closed ? 1 : 0;
+        } else if (body && typeof body.identifier === 'string' && body.identifier.trim()) {
+          const pid = String(body.profileId || profileManager.getActiveProfile().id || 'default').toLowerCase();
+          const k = `${pid}::${body.identifier.trim().toLowerCase()}`;
+          const r = await toolRegistry.cliRunner.closeReplSession(k, { reason: 'dashboard-stop', graceful: true });
+          stopped = r.closed ? 1 : 0;
+        } else {
+          throw new Error('Provide key, identifier, or all: true');
+        }
+        return sendJson(res, 200, {
+          success: true,
+          stopped,
+          replSessions: toolRegistry.cliRunner.listReplSessions()
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2307,6 +2390,7 @@ function shutdown(signal) {
   clearInterval(cleanupTimer);
   try { tunnel.stopTunnel(); } catch {}
   tunnel.clearPidFile();
+  stopActiveReplSessions('shutdown');
   toolRegistry.stopAllJobs();
   clearTrackedSessions();
   oauth.saveOAuthSync();

@@ -917,7 +917,7 @@ test('all JS files pass syntax check and tools/snapshots avoid fs.*Sync', () => 
   }
 
   const syncRe = /\bfs\.\w*Sync\b|\.(?:exists|stat|lstat|readFile|writeFile|readdir|mkdir|unlink|rename|rm|chmod|realpath|readlink)Sync\b/;
-  for (const rel of [path.join('server', 'tools.js'), path.join('server', 'snapshots.js')]) {
+  for (const rel of [path.join('server', 'tools.js'), path.join('server', 'snapshots.js'), path.join('server', 'cli-runner.js')]) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.equal(syncRe.test(content), false, `${rel} must not contain synchronous fs.*Sync calls`);
   }
