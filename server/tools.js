@@ -35,6 +35,7 @@ const MAX_READ_FILES_TOTAL_BYTES = 20 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 500;
 const MAX_FINISHED_JOBS = 20;
 const MAX_RUNNING_JOBS = 10;
+const DEFAULT_DETACH_AFTER_MS = 10000;
 
 const NOISY_SEARCH_BASENAMES = new Set([
   'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'cargo.lock',
@@ -1693,8 +1694,6 @@ function createToolRegistry({
     jobSeq = 0;
     if (hadJobs) notifyJobsChanged();
   }
-
-  const DEFAULT_DETACH_AFTER_MS = 45000;
 
   function promoteChildToJob(child, label, initialOut, startedAtMs = Date.now()) {
     let running = 0;
@@ -4097,13 +4096,13 @@ function createToolRegistry({
     {
       name: 'execute_command',
       category: 'Shell',
-      description: 'Run a shell command inside the project folder (cmd by default on Windows, or pass shell:"powershell" to avoid cmd.exe quoting traps; sh elsewhere). Returns exit code and ANSI-stripped output (preserving middle compiler/test error diagnostics when sliced). Commands still running past detach_after_ms (default 45s) automatically detach into a tracked background_job. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
+      description: 'Run a shell command inside the project folder (cmd by default on Windows, or pass shell:"powershell" to avoid cmd.exe quoting traps; sh elsewhere). Returns exit code and ANSI-stripped output (preserving middle compiler/test error diagnostics when sliced). Commands still running past detach_after_ms (default 10s) automatically detach into a tracked background_job. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
       inputSchema: {
         type: 'object',
         properties: {
           command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow command to background_job (0 to disable, default 45000).' },
+          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow command to background_job (0 to disable, default 10000).' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes.' },
           max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' }
         },
@@ -4480,13 +4479,13 @@ function createToolRegistry({
     {
       name: 'run_preset',
       category: 'Shell',
-      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and sliced while preserving middle compiler/test error diagnostics). Slow presets still running past detach_after_ms (default 45s) automatically detach into a tracked background_job.',
+      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and sliced while preserving middle compiler/test error diagnostics). Slow presets still running past detach_after_ms (default 10s) automatically detach into a tracked background_job.',
       inputSchema: {
         type: 'object',
         properties: {
           name: { type: 'string', minLength: 1, description: 'Name of the allowlisted preset to run.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow preset to background_job (0 to disable, default 45000).' },
+          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow preset to background_job (0 to disable, default 10000).' },
           max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' }
         },
         required: ['name']
@@ -4947,6 +4946,7 @@ function createToolRegistry({
 }
 
 module.exports = {
+  DEFAULT_DETACH_AFTER_MS,
   SHELL_EXEC_TOOLS,
   SHELL_READ_TOOLS,
   READ_ONLY_TOOLS,

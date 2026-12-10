@@ -20,13 +20,20 @@ function execFileAsync(file, fargs, opts = {}) {
   });
 }
 
+const CF_QUIC_UDP_ERR_RE = /Serve tunnel error|Failed to dial a quic connection|failed to dial to edge with quic|datagram manager error|unreachable network/i;
+
+function isCloudflareQuicUdpError(raw) {
+  return CF_QUIC_UDP_ERR_RE.test(String(raw || ''));
+}
+
 function friendlyCloudflareMessage(raw, { exitedAfterReady = false, launchError = false } = {}) {
   const s = String(raw || '');
   if (launchError) return "Couldn't start cloudflared — check Console.";
   if (/cloudflared (download|SHA-256|extract|binary)/i.test(s)) return 'Failed to download cloudflared — check Console.';
   if (/\b429\b|too many requests|rate.?limit/i.test(s)) return 'Cloudflare rate-limited — wait a minute or switch to Tailscale.';
   if (/connection refused/i.test(s) && /127\.0\.0\.1|localhost|origin/i.test(s)) return 'Local server not responding — try Quick Restart.';
-  if (/quic|failed to dial.*udp|\budp\b/i.test(s)) return 'Cloudflare blocked by network/VPN — try Tailscale.';
+  if (/quic|failed to dial.*udp|\budp\b|datagram manager error|unreachable network/i.test(s)) return 'Cloudflare QUIC/UDP blocked by network/VPN — try HTTP/2 protocol or Tailscale.';
+  if (/serve tunnel error/i.test(s)) return 'Cloudflare tunnel error (QUIC/network) — try HTTP/2 protocol or Reconnect.';
   if (/no such host|network is unreachable|i\/o timeout|dial tcp|no route to host/i.test(s)) return "Can't reach Cloudflare — check internet or firewall.";
   if (exitedAfterReady) return 'Cloudflare tunnel dropped — reconnect for a new link.';
   return 'Cloudflare tunnel error — check Console.';
@@ -129,6 +136,8 @@ function createTunnelManager({
   let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
   let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
   if (!['cloudflare', 'funnel', 'none'].includes(tunnelMode)) tunnelMode = 'cloudflare';
+  let cloudflareProtocol = process.env.EASY_MCP_CF_PROTOCOL || loadConfig().cloudflareProtocol || 'auto';
+  if (cloudflareProtocol !== 'auto' && cloudflareProtocol !== 'http2') cloudflareProtocol = 'auto';
   if (!publicUrl && tunnelMode === 'funnel') {
     const cachedHost = String(process.env.EASY_MCP_FUNNEL_HOST || loadConfig().lastFunnelHost || '').trim().replace(/\.$/, '');
     if (cachedHost) publicUrl = 'https://' + cachedHost;
@@ -345,7 +354,7 @@ function createTunnelManager({
     publicUrl = '';
   }
 
-  async function startTunnel(mode) {
+  async function startTunnel(mode, { protocolOverride = null, fallbackAttempted = false } = {}) {
     const gen = ++tunnelGen;
     setTunnelStatus('', '');
     const explicitOverride = getTokenExplicitOverride();
@@ -397,20 +406,26 @@ function createTunnelManager({
     }
     // cloudflare
     tunnelMode = 'cloudflare';
-    if (getCloudflareRotateToken() && !explicitOverride) {
+    if (getCloudflareRotateToken() && !explicitOverride && !fallbackAttempted) {
       rotateMasterToken({ revokeOAuthAndSessions: false, saveToActiveKey: false, ephemeral: true });
       pushServerLog('info', 'tunnel', 'Generated fresh ephemeral master token for Cloudflare tunnel');
     } else if (getTokenSource() === 'ephemeral' && !explicitOverride) {
       restorePersistentToken();
     }
-    pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel to 127.0.0.1:${port}...`);
+    const effectiveProtocol = (protocolOverride === 'auto' || protocolOverride === 'http2') ? protocolOverride : cloudflareProtocol;
+    const cfArgs = ['tunnel'];
+    if (effectiveProtocol === 'http2') cfArgs.push('--protocol', 'http2');
+    cfArgs.push('--url', `http://127.0.0.1:${port}`);
+    pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel (${effectiveProtocol.toUpperCase()}) to 127.0.0.1:${port}...`);
     const bin = await ensureCloudflared();
     if (gen !== tunnelGen) return;
-    const proc = spawn(bin, ['tunnel', '--url', `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const proc = spawn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     tunnelProc = proc;
     writePidFile();
     let outputBuf = '';
     let lastErrLine = '';
+    let quicUdpErrors = 0;
+    let fallbackRestarting = false;
     const onData = (d) => {
       if (gen !== tunnelGen || tunnelProc !== proc) return;
       const chunk = String(d);
@@ -419,14 +434,31 @@ function createTunnelManager({
         const line = rawLine.trim();
         if (!line) continue;
         if (/Registered tunnel connection/i.test(line)) {
+          quicUdpErrors = 0;
           if (tunnelErrorSeverity === 'warn') setTunnelStatus('', '');
         }
-        if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line)) {
+        if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line) || isCloudflareQuicUdpError(line)) {
           lastErrLine = line.slice(0, 260);
           pushServerLog(/\b(ERR|error|failed)\b/i.test(line) ? 'error' : 'warn', 'tunnel', `[cloudflared] ${lastErrLine}`);
-          if (publicUrl) {
+          if (!publicUrl) {
+            if (effectiveProtocol === 'auto' && !fallbackAttempted && isCloudflareQuicUdpError(line)) {
+              quicUdpErrors++;
+              if (quicUdpErrors >= 2 && !fallbackRestarting) {
+                fallbackRestarting = true;
+                pushServerLog('warn', 'tunnel', 'QUIC/UDP 7844 unreachable — retrying Cloudflare tunnel over HTTP/2 (TCP)');
+                stopTunnel();
+                startTunnel('cloudflare', { protocolOverride: 'http2', fallbackAttempted: true }).catch(err => {
+                  setTunnelStatus(friendlyCloudflareMessage(err?.message || ''), 'error');
+                  pushServerLog('error', 'tunnel', `Cloudflare HTTP/2 fallback failed: ${err?.message || err}`);
+                });
+                return;
+              }
+            }
+          } else {
             if (/connection refused/i.test(line) && /127\.0\.0\.1|localhost|origin/i.test(line)) {
               setTunnelStatus('Local server not responding — try Quick Restart.', 'error');
+            } else if (isCloudflareQuicUdpError(line)) {
+              setTunnelStatus('Cloudflare QUIC/UDP unreachable — reconnecting (try HTTP/2 protocol or Reconnect if persistent).', 'warn');
             } else if (/unregistered|connection reset|context canceled|EOF|broken pipe|retrying|failed to serve quic/i.test(line)) {
               setTunnelStatus('Cloudflare reconnecting — active sessions may briefly drop.', 'warn');
             }
@@ -504,13 +536,27 @@ function createTunnelManager({
     if (funnelOffWarning && !tunnelError) setTunnelStatus(funnelOffWarning, 'warn');
   }
 
+  async function setCloudflareProtocol(proto) {
+    if (proto !== 'auto' && proto !== 'http2') throw new Error('cloudflareProtocol must be "auto" or "http2"');
+    cloudflareProtocol = proto;
+    try { saveConfig({ cloudflareProtocol: proto }); }
+    catch (err) { pushServerLog('warn', 'tunnel', `Could not persist cloudflareProtocol: ${err?.message || err}`); }
+    if (tunnelMode === 'cloudflare') {
+      stopTunnel();
+      await startTunnel('cloudflare');
+    }
+  }
+
   return {
     getPublicUrl: () => publicUrl,
     getTunnelMode: () => tunnelMode,
+    getCloudflareProtocol: () => cloudflareProtocol,
+    setCloudflareProtocol,
     getTunnelError: () => tunnelError,
     getTunnelErrorSeverity: () => tunnelErrorSeverity,
     setTunnelStatus,
     friendlyCloudflareMessage,
+    isCloudflareQuicUdpError,
     writePidFile,
     clearPidFile,
     startTunnel,
@@ -520,6 +566,7 @@ function createTunnelManager({
 }
 
 module.exports = {
+  isCloudflareQuicUdpError,
   friendlyCloudflareMessage,
   createTunnelManager
 };

@@ -274,9 +274,10 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.match(css, /--ico-read:\s*#7dd3fc/);
   assert.match(css, /--ico-git:\s*#c4b5fd/);
   assert.match(css, /--ico-web:\s*#f5f0eb/);
-  assert.match(css, /tr\.call-live\s*\{[\s\S]*?clip-path:\s*inset\(0\)/);
-  assert.match(css, /tr\.call-live::after\s*\{[\s\S]*?animation:\s*liveSweep/);
-  assert.match(css, /@keyframes liveSweep\s*\{\s*0%\s*\{\s*transform:\s*translateX\(-100%\)/);
+  assert.match(css, /tr\.row-live\s*\{[\s\S]*?animation:\s*liveSweep/);
+  assert.match(css, /@keyframes liveSweep\s*\{\s*0%\s*\{\s*background-position:\s*-100% 0;?\s*\}\s*100%\s*\{\s*background-position:\s*200% 0;?\s*\}/);
+  assert.doesNotMatch(css, /tr\.call-live::after/);
+  assert.doesNotMatch(css, /clip-path:\s*inset\(0\)/);
   assert.doesNotMatch(css, /tr\.call-live td\s*\{/);
 
   const appJsRes = await fetch(`${baseUrl}/dashboard/app.js`);
@@ -284,6 +285,12 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   const appJs = await appJsRes.text();
   assert.match(appJs, /data-live-call-id/);
   assert.match(appJs, /data-live-elapsed/);
+  assert.match(appJs, /data-live-start-ms/);
+  assert.match(appJs, /data-job-row-id/);
+  assert.match(appJs, /row-live/);
+  assert.match(appJs, /function tickLiveTimes\(/);
+  assert.match(appJs, /data-time-ago/);
+  assert.match(appJs, /oauthPopTimer/);
   assert.match(appJs, /function openLiveCall\(/);
   assert.match(appJs, /let activeDrawerPoll = null/);
   assert.doesNotMatch(appJs, /live:' \+ activeCalls\.map\(c => c\.id \+ ':' \+ c\.elapsedMs\)/);

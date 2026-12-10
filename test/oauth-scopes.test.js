@@ -415,13 +415,42 @@ test('live server enforces 4-tier OAuth scopes, SSE scope binding, dashboard gat
   assert.ok(token429, 'expected /oauth/token to return 429 after repeated invalid attempts');
   assert.ok(Number(token429.headers.get('retry-after')) >= 1);
 
-  // 6) Rate limiting on Bearer auth failures while discovery probes succeed first
-  const probe1 = await fetch(`${baseUrl}/mcp`, {
-    method: 'POST',
-    headers: { 'X-Forwarded-For': '198.51.100.20' }
+  // 6) OAuth discovery probes, authenticated HEAD /mcp, invalid bearer errors, and rate limiting
+  for (const method of ['POST', 'GET', 'HEAD']) {
+    const probe = await fetch(`${baseUrl}/mcp`, {
+      method,
+      headers: { 'X-Forwarded-For': '198.51.100.20' }
+    });
+    assert.equal(probe.status, 401);
+    assert.ok(probe.headers.get('www-authenticate'));
+  }
+
+  // Authenticated HEAD /mcp returns 200 cleanly
+  const authedHead = await fetch(`${baseUrl}/mcp`, {
+    method: 'HEAD',
+    headers: { Authorization: `Bearer ${fullGrant.token.access_token}` }
   });
-  assert.equal(probe1.status, 401);
-  assert.ok(probe1.headers.get('www-authenticate'));
+  assert.equal(authedHead.status, 200);
+
+  // Discovery probes must NOT pollute transportErrors
+  const dashAfterProbes = await (await fetch(`${baseUrl}/api/dashboard`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.equal(dashAfterProbes.transportErrors.length, 0);
+
+  // Invalid Bearer token on /mcp MUST record a transportError
+  const badBearerRes = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer forged_invalid_token_xyz',
+      'X-Forwarded-For': '198.51.100.21'
+    }
+  });
+  assert.equal(badBearerRes.status, 401);
+  const dashAfterBadBearer = await (await fetch(`${baseUrl}/api/dashboard`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.ok(dashAfterBadBearer.transportErrors.some(e => e.status === 401 && e.path === '/mcp'));
 
   let mcp429 = null;
   for (let i = 0; i < 25; i++) {

@@ -18,6 +18,7 @@ const {
 } = require('../server/security');
 const { createSnapshotStore } = require('../server/snapshots');
 const { createToolRegistry } = require('../server/tools');
+const { friendlyCloudflareMessage, isCloudflareQuicUdpError } = require('../server/tunnel');
 
 function makeTempProject() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-sec-'));
@@ -451,4 +452,16 @@ test('live server scrubs EASY_MCP_* from child processes, redacts tokens in outp
     body: JSON.stringify({ scope: 'global', name: 'echo_secret' })
   });
   assert.equal(delProj.status, 200);
+});
+
+test('isCloudflareQuicUdpError and friendlyCloudflareMessage classify QUIC/UDP network failures', () => {
+  assert.equal(isCloudflareQuicUdpError('ERR Serve tunnel error error="timeout: no recent network activity"'), true);
+  assert.equal(isCloudflareQuicUdpError('ERR Failed to dial a quic connection error="failed to dial to edge with quic"'), true);
+  assert.equal(isCloudflareQuicUdpError('failed to dial to edge with quic: datagram manager error: wsasendto: A socket operation was attempted to an unreachable network.'), true);
+  assert.equal(isCloudflareQuicUdpError('Registered tunnel connection connIndex=0'), false);
+
+  assert.match(friendlyCloudflareMessage('Failed to dial a quic connection'), /HTTP\/2 protocol/);
+  assert.match(friendlyCloudflareMessage('wsasendto: unreachable network'), /HTTP\/2 protocol/);
+  assert.match(friendlyCloudflareMessage('Serve tunnel error'), /HTTP\/2 protocol/);
+  assert.match(friendlyCloudflareMessage('dial tcp 198.41.192.1:7844: i/o timeout'), /internet or firewall/);
 });

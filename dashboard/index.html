@@ -454,6 +454,26 @@
           <span class="slider"></span>
         </label>
       </div>
+      <div class="toggle-item" style="padding:6px 0;" data-tip="Auto uses QUIC (UDP 7844) and falls back to HTTP/2 on startup failure. Lock HTTP/2 (TCP) on restricted corporate/campus networks or VPNs that block UDP.">
+        <div class="toggle-meta">
+          <div class="t-title">Cloudflare Protocol</div>
+          <div class="t-desc">Auto (QUIC) or HTTP/2 (TCP 443) for UDP-blocked networks</div>
+        </div>
+        <div class="tun-group" style="flex-shrink:0;margin-left:14px;">
+          <button type="button" id="cfProtoAuto" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'auto')">Auto (QUIC)</button>
+          <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')">HTTP/2 (TCP)</button>
+        </div>
+      </div>
+      <div class="toggle-item" style="padding:6px 0;" data-tip="Auto uses QUIC (UDP 7844) and automatically retries over HTTP/2 (TCP) if QUIC is blocked on startup. Lock HTTP/2 (TCP) on restricted VPNs or firewalls.">
+        <div class="toggle-meta">
+          <div class="t-title">Cloudflare Protocol</div>
+          <div class="t-desc">Lock HTTP/2 (TCP) if QUIC/UDP 7844 is blocked</div>
+        </div>
+        <div class="tun-group" style="flex-shrink:0;margin-left:14px;">
+          <button type="button" id="cfProtoAuto" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'auto')">Auto (QUIC)</button>
+          <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')">HTTP/2 (TCP)</button>
+        </div>
+      </div>
     </div>
   </div>
 

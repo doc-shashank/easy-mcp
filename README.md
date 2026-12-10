@@ -4,7 +4,7 @@
 
 Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). Zero external dependencies, modular Node.js server (`server/` + `dashboard/`), and a local-only web dashboard.
 
-> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.5.1) with 20 consolidated flat-schema tools, hybrid line-range editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
+> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp`, v2.5.2) with 20 consolidated flat-schema tools, hybrid line-range editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
 
 ▶️ **Original v2.3.1 Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
 
@@ -19,8 +19,8 @@ Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model 
 Requires **Node.js 18+**. Run directly on the current folder (or pass a target folder):
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.1.tar.gz
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.1.tar.gz /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.2.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.2.tar.gz /path/to/your/project
 ```
 
 Or run from a clone (on Windows, you can also double-click `easy-mcp.bat`):
@@ -62,7 +62,7 @@ Switchable live from the dashboard (saved in `~/.easy-mcp/config.json`):
 - **Atomic batch writes (`write_files`)** — pre-validates and pre-stats every target, snapshots existing files up front, and rolls back earlier writes if a later write fails.
 - **Fast search (`search_files`, `find_files`)** — `search_files` automatically uses `rg` (ripgrep) → `git grep` → JS fallback (with ReDoS pattern rejection and a 10s deadline), respects `.gitignore` (including `**` globs), skips build/vendor/lock/minified files and protected secrets, and supports `regex`, `case_insensitive`, `file_pattern`, `context_lines` (`0`–`5`), and `files_only`.
 - **Multi-language orientation (`file_outline`, `project_summary`, `list_directory`)** — `file_outline` extracts symbols with line numbers for JS/TS, C# (`.cs`, `.csproj`/`.sln`), Python, Go, Rust, Java, C/C++, SQL, Markdown, JSON, and YAML. `project_summary` returns the workspace path, file counts, detected manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, `.sln`/`.csproj`, `pom.xml`, `build.gradle`, `CMakeLists.txt`), 2-level tree, and git status.
-- **Allowlisted presets & auto-detaching slow commands (`run_preset`, `execute_command`, `background_job`)** — `run_preset` executes human-allowlisted commands from `~/.easy-mcp/config.json` with `shell: false` (safe Windows `.cmd` shim handling) even while arbitrary Shell stays off. Commands or presets running past `detach_after_ms` (default 45s) automatically detach into a tracked `background_job` (`job#N`) and return partial output + job ID instead of hitting HTTP timeouts.
+- **Allowlisted presets & auto-detaching slow commands (`run_preset`, `execute_command`, `background_job`)** — `run_preset` executes human-allowlisted commands from `~/.easy-mcp/config.json` with `shell: false` (safe Windows `.cmd` shim handling) even while arbitrary Shell stays off. Commands or presets running past `detach_after_ms` (default 10s) automatically detach into a tracked `background_job` (`job#N`) and return partial output + job ID instead of hitting HTTP timeouts.
 - **MCP Prompts & Resources** — exposes built-in workflow prompts (`review-diff`, `project-tour`, `run-and-fix`, `find-bugs`) via `prompts/list` & `prompts/get`, plus read-only workspace resources (`easymcp://workspace/summary` and `easymcp://workspace/file/{path}`) protected by Path Guard and Secret Guard.
 - **Session resilience & streaming keep-alives** — refreshes session activity across all valid JSON-RPC calls (15m probe window, 45m active window), binds `GET /mcp` SSE streams to existing `Mcp-Session-Id` headers, runs read-only JSON-RPC batches concurrently, and streams `: ping` SSE heartbeats during slow `POST /mcp` tool calls when clients accept `text/event-stream`.
 - **Output hygiene** — `fetch_url` strips HTML boilerplate (configurable `max_chars` up to 100 KB, or `raw: true`), `git` (`diff`/`show`) excludes lockfiles and caps at 25 KB, and shell/preset/job outputs strip ANSI codes and apply head+tail slicing.

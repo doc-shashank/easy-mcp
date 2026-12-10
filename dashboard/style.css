@@ -776,8 +776,8 @@
   .tool-ico.ico-err { color: var(--err-text); }
   @keyframes emcpSpin { to { transform: rotate(360deg); } }
   @keyframes liveSweep {
-    0%   { transform: translateX(-100%); }
-    100% { transform: translateX(100%); }
+    0%   { background-position: -100% 0; }
+    100% { background-position: 200% 0; }
   }
   .call-spinner {
     display: inline-flex;
@@ -787,24 +787,24 @@
     color: #60a5fa;
   }
   .call-spinner svg { animation: emcpSpin 0.85s linear infinite; }
-  tr.call-live {
-    position: relative;
-    transform: translateZ(0);
-    clip-path: inset(0);
-  }
-  tr.call-live::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background: linear-gradient(
+  tr.row-live {
+    background-color: rgba(59, 130, 246, 0.04);
+    background-image: linear-gradient(
       90deg,
       transparent 0%,
-      rgba(59, 130, 246, 0.14) 50%,
+      rgba(59, 130, 246, 0.16) 50%,
       transparent 100%
     );
+    background-size: 50% 100%;
+    background-repeat: no-repeat;
     animation: liveSweep 1.8s linear infinite;
-    will-change: transform;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    tr.row-live {
+      animation: none;
+      background-image: none;
+      background-color: rgba(59, 130, 246, 0.08);
+    }
   }
   .pill {
     display: inline-block; padding: 2px 8px; border-radius: 999px;

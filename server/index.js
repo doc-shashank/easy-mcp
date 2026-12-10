@@ -1086,6 +1086,7 @@ function dashboardData() {
       finishedAt: j.finishedAt ?? null
     })),
     tunnelMode: tunnel.getTunnelMode(),
+    cloudflareProtocol: tunnel.getCloudflareProtocol(),
     tunnelError: tunnelError || null,
     tunnelErrorSeverity: tunnelError ? (tunnelErrorSeverity || 'error') : null,
     mcpBaseUrl: publicUrl ? `${publicUrl}/mcp` : null,
@@ -1450,13 +1451,27 @@ const server = http.createServer(async (req, res) => {
           res.setHeader('Retry-After', String(failRes.retryAfterSec));
           return sendJson(res, 429, { error: 'rate_limited', error_description: 'Too many authentication failures, try again in a minute' });
         }
+        const given = bearerOf(req, url);
+        const hasToken = !!given;
         if (isProtectedTransport) {
-          const hasToken = !!bearerOf(req, url);
-          recordTransportError(req, 401, hasToken ? 'Unauthorized (invalid or expired token)' : 'Unauthorized (missing bearer token)');
+          if (url.pathname === '/mcp' && !hasToken && ['GET', 'HEAD', 'POST'].includes(req.method)) {
+            pushServerLog('info', 'http', `${req.method} /mcp -> HTTP 401 (OAuth discovery / client probe)`);
+            logSessionEvent('mcp', 'oauth-probe', rateKey);
+          } else if (hasToken && oauth.isExpiredOAuthToken(given)) {
+            const cleanPath = String(url.pathname || '/').replace(/^(\/mcp)\/[^/]+$/, '$1/<token>');
+            pushServerLog('warn', 'http', `${req.method} ${cleanPath} -> HTTP 401 (Expired OAuth access token — awaiting refresh)`);
+            logSessionEvent('oauth', 'token-expired', rateKey);
+          } else {
+            recordTransportError(req, 401, hasToken ? 'Unauthorized (invalid or expired token)' : 'Unauthorized (missing bearer token)');
+          }
         }
         if (url.pathname === '/mcp') {
           const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + listenPort}`;
           res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`);
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(401);
+          return res.end();
         }
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
@@ -1603,6 +1618,13 @@ const server = http.createServer(async (req, res) => {
         CLOUDFLARE_ROTATE_TOKEN = body.cloudflareRotateToken;
         saveConfig({ cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN });
       }
+      if (body.cloudflareProtocol === 'auto' || body.cloudflareProtocol === 'http2') {
+        try {
+          await tunnel.setCloudflareProtocol(body.cloudflareProtocol);
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err.message });
+        }
+      }
       if (Array.isArray(body.disabledTools)) {
         const validNames = new Set(toolRegistry.TOOLS.map(t => t.name));
         disabledTools.clear();
@@ -1621,6 +1643,7 @@ const server = http.createServer(async (req, res) => {
         protectSecrets: PROTECT_SECRETS,
         includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
         cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
+        cloudflareProtocol: tunnel.getCloudflareProtocol(),
         disabledTools: [...disabledTools]
       });
     }
@@ -1996,6 +2019,10 @@ const server = http.createServer(async (req, res) => {
       if (sessionId) headers['Mcp-Session-Id'] = sessionId;
       res.writeHead(200, headers);
       return res.end(body);
+    }
+    if (url.pathname === '/mcp' && req.method === 'HEAD') {
+      res.writeHead(200);
+      return res.end();
     }
     if (url.pathname === '/mcp' && req.method === 'GET') {
       const accept = req.headers.accept || '';
