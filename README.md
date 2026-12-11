@@ -4,7 +4,7 @@
 
 Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model Context Protocol (MCP). Zero external dependencies, modular Node.js server (`server/` + `dashboard/`), and a local-only web dashboard.
 
-> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp` — stable `v2.5.2`, with `v2.6.0-beta.2` available as an alternative pre-release) featuring 38 consolidated flat-schema tools across 11 categories, a first-class `batch` meta-tool, hot-switchable Tool Call Profiles (including structured **C# / .NET**, **Rust / Cargo**, **Node.js / TS**, and **Python** profiles), a CLI Sandbox with a 3-mode REPL/non-REPL execution engine, SSE real-time dashboard push, granular per-file batch revert, live REPL log viewer, automatic line-offset batch editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
+> Maintained fork of `mrkaylabs/easy-mcp` (`doc-shashank/easy-mcp` — `v2.6.0`) featuring 38 consolidated flat-schema tools across 11 categories, a first-class `batch` meta-tool, hot-switchable Tool Call Profiles (including structured **C# / .NET**, **Rust / Cargo**, **Node.js / TS**, and **Python** profiles), a CLI Sandbox with a 3-mode REPL/non-REPL execution engine, SSE real-time dashboard push, granular per-file batch revert, live REPL log viewer, automatic line-offset batch editing, `.env`/secret guard, ripgrep/`git grep` search, auto-detaching background jobs, MCP Prompts & Resources, session keep-alives, 1-click undo/revert, allowlisted presets, scoped OAuth 2.1, and a live console drawer.
 
 ▶️ **Original v2.3.1 Demo:** [Free Claude & ChatGPT vs Gemini Pro — who controls my PC?](https://www.youtube.com/watch?v=P-xTnxFNU80)
 
@@ -12,22 +12,17 @@ Connect a local project folder to Claude Web, ChatGPT, or Gemini over the Model 
 - **Runs locally on `127.0.0.1`** — the tunnel carries MCP calls only; the dashboard stays loopback-only.
 - **Safe by default** — Folder Jail is ON, Secret Guard (`.env`, private keys, credentials) is ON, and Shell is OFF by default.
 
+> **Warning:** Easy MCP does not ship with a dedicated Linux Sandbox so all command executions occur directly inside the general shell unless you have turned it off or have a dedicated profile turned on.
+
 ---
 
 ## Quickstart
 
-Requires **Node.js 18+**. Run the stable release (`v2.5.2`) directly on the current folder (or pass a target folder):
+Requires **Node.js 18+**. Run the stable release (`v2.6.0`) directly on the current folder (or pass a target folder):
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.2.tar.gz
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.5.2.tar.gz /path/to/your/project
-```
-
-Alternatively, you can download and run the **`v2.6.0-beta.2` pre-release** (which adds the `batch` meta-tool, 6 built-in Tool Call Profiles across C#/.NET, Rust, Node.js/TS, Python, and CLI Sandbox, real-time SSE dashboard push, granular batch revert, REPL log viewer, and automatic line-offset batch editing):
-
-```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.6.0-beta.2.tar.gz
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.6.0-beta.2.tar.gz /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.6.0.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.6.0.tar.gz /path/to/your/project
 ```
 
 Or run from a clone (on Windows, you can also double-click `easy-mcp.bat`):

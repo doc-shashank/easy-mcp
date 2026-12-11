@@ -177,7 +177,7 @@ const TOOL_SUMMARIES = {
   python_typecheck: 'Run static type-checking via pyright or mypy (Python profile).',
   available_paths: 'List configured local CLI executables, modes, paths, and live REPL session status.',
   execute: 'Run an allowlisted local CLI tool in one-shot, persistent REPL, or auto mode.',
-  batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo.'
+  batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo. Prefer batch meta tool for read only tasks.'
 };
 
 function isToolAllowedByScope(tool, scopeSet) {
@@ -5841,7 +5841,7 @@ function createToolRegistry({
     {
       name: 'batch',
       category: 'Workflow',
-      description: 'Execute 1 to 15 Easy MCP tool calls in a single turn. All sub-calls are pre-validated before step 1 runs. By default (mode: "parallel_reads"), consecutive read-only steps execute concurrently (up to 5 at once) while write/shell steps run sequentially as barriers. All file mutations in the batch merge into a single 1-click Undo snapshot. Nested batch calls are not allowed.',
+      description: 'Execute 1 to 15 Easy MCP tool calls in a single turn. Prefer batch meta tool for read only tasks. All sub-calls are pre-validated before step 1 runs. By default (mode: "parallel_reads"), consecutive read-only steps execute concurrently (up to 5 at once) while write/shell steps run sequentially as barriers. All file mutations in the batch merge into a single 1-click Undo snapshot. Nested batch calls are not allowed.',
       inputSchema: {
         type: 'object',
         properties: {
