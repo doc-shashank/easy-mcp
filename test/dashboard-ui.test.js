@@ -115,11 +115,66 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
   assert.match(html, /id="profilesBadge"/);
   assert.match(html, /id="profilesDrawerOverlay"/);
   assert.match(html, /id="profilesDrawer"/);
+  assert.match(html, /id="profileDetailDrawer"/);
+  assert.match(html, /onclick="openNewProfilePanel\(\)"/);
+  assert.match(html, /id="newProfileNameInput"[^>]*maxlength="30"/);
   assert.doesNotMatch(html, /id="stTools">20</, '#stTools must not hardcode stale 20');
   assert.match(html, /id="stTools">—</, '#stTools should use dynamic placeholder before first tick');
 
-  // Phase B frontend regression guards in dashboard/app.js
+  // v2.6.0-beta.2 UI regression guards: profile pills, right-side detail panel, tool drawer/hover card pills & locked switches
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
+  assert.doesNotMatch(appJs, /Hidden from AI/i, 'Hidden from AI label must be replaced with Hidden');
+  assert.doesNotMatch(appJs, /Blocked by Profile/i, 'Blocked by Profile label must be replaced with Profile Blocked');
+  assert.match(appJs, />Profile Blocked<\/span>/);
+  assert.match(appJs, />Hidden<\/span>/);
+  const renderToolListSrc = appJs.slice(appJs.indexOf('function renderToolList('), appJs.indexOf('function showToolHoverCard('));
+  assert.doesNotMatch(renderToolListSrc, /<span class="pill info">' \+ esc\(t\.name\)/, 'Tool panel rows must not display canonical tool name pills');
+  const hoverCardSrc = appJs.slice(appJs.indexOf('function showToolHoverCard('), appJs.indexOf('function hideToolHoverCard('));
+  assert.match(hoverCardSrc, /<span class="pill info">' \+ esc\(t\.name\)/, 'Hover description card must retain canonical tool name pill');
+  assert.doesNotMatch(hoverCardSrc, />Write<\/span>/, 'Hover description card must not display redundant Write pill');
+  assert.doesNotMatch(hoverCardSrc, />Shell<\/span>/, 'Hover description card must not display redundant Shell pill');
+  assert.doesNotMatch(hoverCardSrc, /esc\(t\.category/, 'Hover description card must not display redundant category pill');
+  assert.equal(ui.isToolLockedOff({ name: 'dotnet_build', profileBlocked: true, policyHidden: false, hidden: true, disabled: false }), true);
+  assert.equal(ui.isToolLockedOff({ name: 'set_project', profileBlocked: false, policyHidden: true, hidden: true, disabled: false }), true);
+  assert.equal(ui.isToolLockedOff({ name: 'read_file', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }), false);
+  assert.equal(ui.isToolLockedOff({ name: 'read_file', profileBlocked: false, policyHidden: false, hidden: false, disabled: false }), false);
+  const renderProfilesSrc = appJs.slice(appJs.indexOf('function renderProfilesDrawer('), appJs.indexOf('function loadProfileIntoEditor('));
+  assert.doesNotMatch(renderProfilesSrc, /profileKindLabel\(/, 'Profile cards and active banner must not render kind pills');
+  assert.doesNotMatch(renderProfilesSrc, /Inherits Dashboard|Writes Allowed|Shell OFF/, 'Profile cards and active banner must not render policy pills');
+  assert.ok(renderProfilesSrc.indexOf('>Built-in<') < renderProfilesSrc.indexOf('>Active<'), 'BUILT-IN pill must appear before ACTIVE pill');
+
+  // Batch multi-line cell rendering: each sub-tool on its own line, shimmer restricted strictly to the "Batch" header line
+  const liveBatchCell = ui.renderBatchCallCellHtml({
+    tool: 'batch',
+    totalSteps: 3,
+    liveSteps: [
+      { index: 1, tool: 'read_file', ok: true, meta: { path: 'src/a.js', startLine: 1, endLine: 10, ranged: true } }
+    ]
+  }, true, 'batch tip');
+  assert.match(liveBatchCell, /class="call-batch-head is-live-shimmer"/);
+  assert.match(liveBatchCell, /1\/3 done/);
+  assert.match(liveBatchCell, /class="call-batch-subline"/);
+  assert.match(liveBatchCell, /sum-verb ico-read">Read<\/span>.*a\.js/);
+  assert.doesNotMatch(liveBatchCell, /call-batch-subline[^"]*is-live-shimmer/);
+  const doneBatchCell = ui.renderBatchCallCellHtml({
+    tool: 'batch',
+    ok: true,
+    meta: {
+      totalCount: 2,
+      addedLines: 4,
+      removedLines: 1,
+      stepSummaries: [
+        { index: 1, tool: 'read_file', ok: true, meta: { path: 'src/a.js' } },
+        { index: 2, tool: 'edit_file', ok: true, meta: { path: 'src/b.js', addedLines: 4, removedLines: 1 } }
+      ]
+    }
+  }, false, 'batch done');
+  assert.doesNotMatch(doneBatchCell, /is-live-shimmer/);
+  assert.equal((doneBatchCell.match(/class="call-batch-subline"/g) || []).length, 2);
+  assert.match(doneBatchCell, /sum-verb ico-workflow">Batch<\/span>.*2 calls/);
+  assert.match(doneBatchCell, /sum-verb ico-write">Edited<\/span>.*b\.js/);
+
+  // Phase B frontend regression guards in dashboard/app.js
   const refreshFn = appJs.slice(appJs.indexOf('async function refreshProfilesMetaFromApi'), appJs.indexOf('function profileKindLabel'));
   assert.match(refreshFn, /if \(sub && !cliToolFormOpen\)/, 'refreshProfilesMetaFromApi must not wipe open CLI form');
   const syncFn = appJs.slice(appJs.indexOf('function syncDraftFromEditorInputs'), appJs.indexOf('async function browseProfileDotnetPath'));
@@ -363,7 +418,8 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.match(html, /class="telemetry-col telemetry-clickable"[^>]*id="callsCell"/);
   assert.match(html, /class="telemetry-col telemetry-clickable"[^>]*id="sessionsCell"/);
   assert.ok(html.indexOf('id="sessionsCard"') < html.indexOf('id="jobsCard"'), 'jobsCard must be below sessionsCard');
-  assert.match(html, /<thead><tr><th>#<\/th><th>Time<\/th><th>Source<\/th><th>Duration<\/th><th>Details<\/th><\/tr><\/thead>/);
+  assert.match(html, /<thead><tr><th>#<\/th><th>Tools Called<\/th><\/tr><\/thead>/);
+  assert.doesNotMatch(html, /<thead><tr><th>#<\/th><th>Time<\/th><th>Source<\/th><th>Duration<\/th><th>Details<\/th><\/tr><\/thead>/);
   assert.match(html, /<thead><tr><th>Job<\/th><th>Command<\/th><th>Status<\/th><th>Started<\/th><th>Action<\/th><\/tr><\/thead>/);
 
   const cssRes = await fetch(`${baseUrl}/dashboard/style.css`);
@@ -375,6 +431,9 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.match(css, /--ico-git:\s*#c4b5fd/);
   assert.match(css, /--ico-web:\s*#f5f0eb/);
   assert.match(css, /tr\.row-live\s*\{[\s\S]*?animation:\s*liveSweep/);
+  assert.match(css, /\.call-batch-head\.is-live-shimmer\s*\{[\s\S]*?animation:\s*liveSweep/);
+  assert.match(css, /@keyframes callRowFadeIn/);
+  assert.match(css, /tr\.call-row-enter\s*\{[\s\S]*?animation:\s*callRowFadeIn/);
   assert.match(css, /@keyframes liveSweep\s*\{\s*0%\s*\{\s*background-position:\s*-100% 0;?\s*\}\s*100%\s*\{\s*background-position:\s*200% 0;?\s*\}/);
   assert.doesNotMatch(css, /tr\.call-live::after/);
   assert.doesNotMatch(css, /clip-path:\s*inset\(0\)/);
@@ -442,6 +501,10 @@ test('live server records tool results in /api/call-details, omits bloat in /api
     assert.ok(rec, `Missing recentCall for ${toolName}`);
     if (toolName === 'batch') {
       assert.equal(rec.meta.steps, undefined, '/api/dashboard must omit heavy batch meta.steps');
+      assert.equal(Array.isArray(rec.meta.stepSummaries), true, '/api/dashboard must expose lightweight batch stepSummaries');
+      assert.equal(rec.meta.stepSummaries.length, 2);
+      assert.equal(rec.meta.stepSummaries[0].tool, 'read_file');
+      assert.equal(rec.meta.stepSummaries[1].tool, 'edit_file');
       assert.equal(rec.canRevert, true, 'batch with write sub-call must expose canRevert');
     }
     const detRes = await fetch(`${baseUrl}/api/call-details?id=${rec.id}`, {
@@ -513,4 +576,71 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.equal(doneDet.running, false);
   assert.equal(doneDet.ok, true);
   assert.match(doneDet.result, /LIVE_CHUNK_2/);
+
+  // Live in-flight batch reports completed sub-steps incrementally in /api/dashboard
+  const slowBatchPromise = callToolHttp('batch', {
+    mode: 'sequential',
+    calls: [
+      { id: 'r1', tool: 'read_file', arguments: { path: 'sample.txt' } },
+      { id: 's1', tool: 'execute_command', arguments: { command: `"${process.execPath}" -e "setTimeout(() => console.log('BATCH_STEP_2'), 450)"` } }
+    ]
+  });
+  let seenPartialLiveSteps = false;
+  const batchLiveDeadline = Date.now() + 5000;
+  while (Date.now() < batchLiveDeadline) {
+    const dBatchLive = await (await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { 'X-Easy-Mcp-Admin': adminSecret }
+    })).json();
+    const bLive = (dBatchLive.inFlightCalls || []).find(c => c.tool === 'batch');
+    if (bLive && bLive.totalSteps === 2 && Array.isArray(bLive.liveSteps) && bLive.liveSteps.length >= 1) {
+      assert.equal(bLive.liveSteps[0].tool, 'read_file');
+      seenPartialLiveSteps = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const slowBatchRes = await slowBatchPromise;
+  assert.equal(slowBatchRes.success, true);
+  assert.equal(seenPartialLiveSteps, true, 'Expected live batch call to report incremental liveSteps while running');
+
+  // Hidden / profile-blocked tools report policyHidden/profileBlocked, reject manual toggling, and auto-enable when lifted
+  const dashTools1 = await (await fetch(`${baseUrl}/api/dashboard`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  const setProj1 = dashTools1.allTools.find(t => t.name === 'set_project');
+  const dotnetBuild1 = dashTools1.allTools.find(t => t.name === 'dotnet_build');
+  assert.equal(setProj1.policyHidden, true);
+  assert.equal(setProj1.disabled, false);
+  assert.equal(dotnetBuild1.profileBlocked, true);
+  assert.equal(dotnetBuild1.disabled, false);
+
+  const rejHiddenToggle = await fetch(`${baseUrl}/api/tools`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ name: 'set_project', enabled: true })
+  });
+  assert.equal(rejHiddenToggle.status, 400);
+
+  const rejBlockedToggle = await fetch(`${baseUrl}/api/tools`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ name: 'dotnet_build', enabled: true })
+  });
+  assert.equal(rejBlockedToggle.status, 400);
+
+  // Lifting profile block automatically exposes dotnet_build as ON (not disabled)
+  const actCs = await fetch(`${baseUrl}/api/profiles/activate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ id: 'csharp' })
+  });
+  assert.equal(actCs.status, 200);
+  const dashTools2 = await (await fetch(`${baseUrl}/api/dashboard`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  const dotnetBuild2 = dashTools2.allTools.find(t => t.name === 'dotnet_build');
+  assert.equal(dotnetBuild2.profileBlocked, false);
+  assert.equal(dotnetBuild2.policyHidden, false);
+  assert.equal(dotnetBuild2.disabled, false);
+  assert.equal(dotnetBuild2.hidden, false);
 });

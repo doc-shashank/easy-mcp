@@ -893,7 +893,7 @@ async function revertCall(id, btn){
   }
 }
 function syncBodyScrollLock(){
-  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open, #profilesDrawer.open');
+  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open, #profilesDrawer.open, #profileDetailDrawer.open');
   const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'introOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
@@ -1119,6 +1119,14 @@ const CATEGORY_ICON_CLASS = {
   'Workflow': 'workflow'
 };
 
+let prevToolListKey = '';
+function isToolLockedOff(t){
+  if (!t) return false;
+  if (t.profileBlocked) return true;
+  if (typeof t.policyHidden === 'boolean') return t.policyHidden;
+  return !!t.hidden && !t.disabled;
+}
+
 function renderToolList(d){
   if (!d) return;
   const labels = d.toolLabels || {};
@@ -1126,30 +1134,49 @@ function renderToolList(d){
   const list = d.allTools || [];
   const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'CLI', 'Workflow'];
   const activeProfName = d.profilesSummary?.activeProfileName || 'Default';
+  prevToolListKey = JSON.stringify([activeProfName, d.toolsCount, list.map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
   const chipsHtml = '<div class="cat-chips">' + cats.map(cat => {
     const inCat = list.filter(t => t.category === cat);
     if (!inCat.length) return '';
-    const onCount = inCat.filter(t => !t.disabled).length;
+    const onCount = inCat.filter(t => !t.disabled && !isToolLockedOff(t)).length;
+    const unlocked = inCat.filter(t => !isToolLockedOff(t));
+    const allUnlockedOn = unlocked.length > 0 && unlocked.every(t => !t.disabled);
     const allOn = onCount === inCat.length;
     const cls = allOn ? 'on' : (onCount > 0 ? 'partial' : 'off');
     const catCls = CATEGORY_ICON_CLASS[cat] ? ' cat-' + CATEGORY_ICON_CLASS[cat] : '';
-    return '<button type="button" class="cat-chip' + catCls + ' ' + cls + '" data-tool-cat="' + esc(cat) + '" data-cat-next="' + (allOn ? '0' : '1') + '" title="Toggle all ' + esc(cat) + ' tools">' +
+    const chipDisabled = unlocked.length === 0 ? ' disabled' : '';
+    const chipTitle = unlocked.length === 0
+      ? ('All ' + cat + ' tools are currently Hidden or Profile Blocked')
+      : ('Toggle all ' + cat + ' tools');
+    return '<button type="button" class="cat-chip' + catCls + ' ' + cls + '" data-tool-cat="' + esc(cat) + '" data-cat-next="' + (allUnlockedOn ? '0' : '1') + '"' + chipDisabled + ' title="' + esc(chipTitle) + '">' +
       esc(cat) + ' (' + onCount + '/' + inCat.length + ')</button>';
   }).join('') + '</div>';
 
-  const renderToolRow = (t) =>
-    '<div class="detail-row" data-tool-hover="' + esc(t.name) + '"><div class="tool-row-head">' +
-    '<div class="tool-info-area">' +
-    '<div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-    toolIconSvg(t.name) +
-    '<strong>' + esc(labels[t.name] || t.name) + '</strong> ' +
-    '<span class="pill info">' + esc(t.name) + '</span>' +
-    (t.name === 'run_preset' ? ' <button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-open-presets="1">Manage</button>' : '') +
-    (t.disabled ? ' <span class="pill err">disabled</span>' : (t.profileBlocked ? ' <span class="pill err" title="Excluded by active profile: ' + esc(activeProfName) + '">blocked by profile</span>' : (t.hidden ? ' <span class="pill err">hidden from AI</span>' : ''))) +
-    '</div><div class="tool-desc">' + esc(t.summary || t.description || '') + '</div></div>' +
-    '<label class="switch" style="transform:scale(0.84);transform-origin:right center;" title="Enable or disable ' + esc(t.name) + '">' +
-    '<input type="checkbox"' + (!t.disabled ? ' checked' : '') + ' data-toggle-tool="' + esc(t.name) + '">' +
-    '<span class="slider"></span></label></div></div>';
+  const renderToolRow = (t) => {
+    const lockedOff = isToolLockedOff(t);
+    const isOn = !t.disabled && !lockedOff;
+    const statusPill = t.profileBlocked
+      ? ' <span class="pill err" title="Excluded by active profile: ' + esc(activeProfName) + '">Profile Blocked</span>'
+      : (lockedOff
+        ? ' <span class="pill err">Hidden</span>'
+        : (t.disabled ? ' <span class="pill err">Disabled</span>' : ''));
+    const switchTitle = t.profileBlocked
+      ? ('Profile Blocked by ' + activeProfName + ' (turns on automatically when unblocked)')
+      : (lockedOff
+        ? ('Hidden by current dashboard settings (turns on automatically when unhidden)')
+        : ('Enable or disable ' + t.name));
+    return '<div class="detail-row" data-tool-hover="' + esc(t.name) + '"><div class="tool-row-head">' +
+      '<div class="tool-info-area">' +
+      '<div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+      toolIconSvg(t.name) +
+      '<strong>' + esc(labels[t.name] || t.name) + '</strong>' +
+      (t.name === 'run_preset' ? ' <button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-open-presets="1">Manage</button>' : '') +
+      statusPill +
+      '</div><div class="tool-desc">' + esc(t.summary || t.description || '') + '</div></div>' +
+      '<label class="switch' + (lockedOff ? ' is-locked' : '') + '" style="transform:scale(0.84);transform-origin:right center;" title="' + esc(switchTitle) + '">' +
+      '<input type="checkbox"' + (isOn ? ' checked' : '') + (lockedOff ? ' disabled' : '') + ' data-toggle-tool="' + esc(t.name) + '">' +
+      '<span class="slider"></span></label></div></div>';
+  };
 
   const usedCats = [];
   for (const cat of cats) {
@@ -1163,7 +1190,7 @@ function renderToolList(d){
   const groupsHtml = usedCats.map(cat => {
     const inCat = list.filter(t => (t.category || 'Other') === cat);
     if (!inCat.length) return '';
-    const onCount = inCat.filter(t => !t.disabled).length;
+    const onCount = inCat.filter(t => !t.disabled && !isToolLockedOff(t)).length;
     const catCls = CATEGORY_ICON_CLASS[cat] ? ' cat-' + CATEGORY_ICON_CLASS[cat] : '';
     return '<div class="tool-group">' +
       '<div class="tool-group-hdr' + catCls + '"><span>' + esc(cat) + '</span><span class="tool-group-cnt">' + onCount + '/' + inCat.length + '</span></div>' +
@@ -1187,11 +1214,9 @@ function showToolHoverCard(name, anchorEl){
   const wasOpen = !!shownToolName && card.style.display === 'block';
   const labels = (lastDashboard && lastDashboard.toolLabels) || {};
   const params = Array.isArray(t.params) ? t.params : [];
+  const lockedOff = isToolLockedOff(t);
   const pills = '<span class="pill info">' + esc(t.name) + '</span>' +
-    '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">' + esc(t.category || 'Other') + '</span>' +
-    (t.write ? '<span class="pill info">Write</span>' : '') +
-    (t.shell ? '<span class="pill err">Shell</span>' : '') +
-    (t.disabled ? '<span class="pill err">Disabled</span>' : (t.profileBlocked ? '<span class="pill err">Blocked by Profile</span>' : (t.hidden ? '<span class="pill err">Hidden from AI</span>' : '')));
+    (t.profileBlocked ? '<span class="pill err">Profile Blocked</span>' : (lockedOff ? '<span class="pill err">Hidden</span>' : (t.disabled ? '<span class="pill err">Disabled</span>' : '')));
   const paramsHtml = params.length
     ? '<div class="thc-sec">Parameters</div><div class="thc-params">' + params.map(p =>
         '<div class="thc-param"><div class="thc-param-top">' +
@@ -1385,7 +1410,14 @@ function syncScrollFades(targetEl){
 
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { hideToolHoverCard(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal(); }
+    if (e.key === 'Escape') {
+      const detailDrawer = document.getElementById('profileDetailDrawer');
+      if (detailDrawer && detailDrawer.classList.contains('open')) {
+        closeProfileDetailDrawer();
+        return;
+      }
+      hideToolHoverCard(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal();
+    }
   });
   document.addEventListener('mouseover', (e) => {
     const card = e.target.closest('#toolHoverCard');
@@ -1777,7 +1809,9 @@ function closePresetsDrawer(){
 // ---------------------------------------------------------------------------
 // Tool Call Profiles Left-Side Drawer
 // ---------------------------------------------------------------------------
+const PROFILE_NAME_MAX_LEN = 30;
 let selectedProfileEditId = '';
+let profileDetailMode = '';
 let prevProfilesDrawerKey = '';
 let profileEditorDraft = null;
 let cliPathStatusesCache = {};
@@ -1936,6 +1970,7 @@ function openProfilesDrawer(){
 }
 
 function closeProfilesDrawer(){
+  closeProfileDetailDrawer({ skipRender: true });
   const drawer = document.getElementById('profilesDrawer');
   if (!drawer) return;
   drawer.classList.remove('open');
@@ -1945,17 +1980,75 @@ function closeProfilesDrawer(){
   syncBodyScrollLock();
 }
 
-function toggleNewProfileCreator(forceOpen){
+function openProfileDetailDrawer(mode){
+  const drawer = document.getElementById('profileDetailDrawer');
+  if (!drawer) return;
+  profileDetailMode = mode || '';
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  syncBodyScrollLock();
+}
+
+function closeProfileDetailDrawer(opts){
+  profileDetailMode = '';
+  selectedProfileEditId = '';
+  profileEditorDraft = null;
+  cliToolFormOpen = false;
+  cliToolEditIndex = -1;
+  cliToolDraft = null;
+  const drawer = document.getElementById('profileDetailDrawer');
+  if (drawer) {
+    drawer.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+  const creator = document.getElementById('newProfileCreator');
+  if (creator) creator.style.display = 'none';
+  const sec = document.getElementById('profileEditorSection');
+  if (sec) sec.style.display = 'none';
+  const body = document.getElementById('profileEditorBody');
+  if (body) body.innerHTML = '';
+  if (!(opts && opts.skipRender) && lastDashboard) {
+    prevProfilesDrawerKey = '';
+    renderProfilesDrawer(lastDashboard, { force: true });
+  }
+  syncBodyScrollLock();
+}
+
+function openNewProfilePanel(){
+  selectedProfileEditId = '';
+  profileEditorDraft = null;
+  cliToolFormOpen = false;
+  cliToolEditIndex = -1;
+  cliToolDraft = null;
+  const sec = document.getElementById('profileEditorSection');
+  if (sec) sec.style.display = 'none';
+  const body = document.getElementById('profileEditorBody');
+  if (body) body.innerHTML = '';
+  const heading = document.getElementById('profileDetailHeading');
+  if (heading) heading.textContent = 'Create Profile';
+  const idTag = document.getElementById('profileEditorIdTag');
+  if (idTag) idTag.textContent = '';
   const el = document.getElementById('newProfileCreator');
-  if (!el) return;
-  const open = typeof forceOpen === 'boolean' ? forceOpen : (el.style.display === 'none' || !el.style.display);
-  el.style.display = open ? 'flex' : 'none';
+  if (el) el.style.display = 'flex';
   const msg = document.getElementById('newProfileMsg');
   if (msg) msg.textContent = '';
-  if (open) {
-    const inp = document.getElementById('newProfileNameInput');
-    if (inp) { inp.value = ''; inp.focus(); }
+  const inp = document.getElementById('newProfileNameInput');
+  if (inp) inp.value = '';
+  const cnt = document.getElementById('newProfileNameCount');
+  if (cnt) cnt.textContent = '0/' + PROFILE_NAME_MAX_LEN;
+  openProfileDetailDrawer('create');
+  if (lastDashboard) {
+    prevProfilesDrawerKey = '';
+    renderProfilesDrawer(lastDashboard, { force: true });
   }
+  if (inp) inp.focus();
+}
+
+function toggleNewProfileCreator(forceOpen){
+  const isOpen = profileDetailMode === 'create' && !!document.getElementById('profileDetailDrawer')?.classList.contains('open');
+  const open = typeof forceOpen === 'boolean' ? forceOpen : !isOpen;
+  if (open) openNewProfilePanel();
+  else closeProfileDetailDrawer();
 }
 
 function setProfileEditorMsg(text, isOk){
@@ -1994,27 +2087,18 @@ function renderProfilesDrawer(d, opts){
 
   const banner = document.getElementById('profilesActiveBanner');
   if (banner && activeProf) {
-    const shellText = activeProf.shellPolicy === 'disabled'
-      ? 'General Shell Forced OFF'
-      : (d.disableShell ? 'Inherits Dashboard (Shell OFF)' : 'Inherits Dashboard (Shell ON)');
-    const roText = activeProf.readOnlyOverride === 'force_read_only'
-      ? 'Profile Read-Only ON'
-      : (d.readOnly ? 'Dashboard Read-Only ON' : 'Writes Allowed');
-    const pinBadge = pinnedId === activeProf.id
-      ? '<span class="pill ok">Pinned to ' + esc(folder) + '</span>'
-      : '';
+    const bannerPills =
+      (activeProf.builtIn ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' : '') +
+      '<span class="pill ok">Active</span>';
     banner.innerHTML =
       '<div class="profile-banner-top">' +
         '<div class="profile-banner-name">' +
           '<span>' + esc(activeProf.name) + '</span>' +
-          '<span class="pill info">' + esc(profileKindLabel(activeProf.kind)) + '</span>' +
-          pinBadge +
         '</div>' +
         '<span class="mono muted">' + esc(d.toolsCount ?? 0) + ' tools exposed</span>' +
       '</div>' +
       '<div class="profile-banner-meta">' +
-        '<span class="pill ' + (activeProf.shellPolicy === 'disabled' ? 'info' : (d.disableShell ? 'ok' : 'err')) + '">' + esc(shellText) + '</span>' +
-        '<span class="pill ' + ((activeProf.readOnlyOverride === 'force_read_only' || d.readOnly) ? 'info' : 'ok') + '">' + esc(roText) + '</span>' +
+        bannerPills +
       '</div>';
   }
 
@@ -2033,13 +2117,9 @@ function renderProfilesDrawer(d, opts){
     listEl.innerHTML = list.map(p => {
       const isActive = p.id === activeId;
       const isSelected = p.id === selectedProfileEditId;
-      const isPinned = p.id === pinnedId;
       const pills =
-        (isActive ? '<span class="pill ok">Active</span>' : '') +
-        '<span class="pill info">' + esc(profileKindLabel(p.kind)) + '</span>' +
         (p.builtIn ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' : '') +
-        (p.shellPolicy === 'disabled' ? '<span class="pill info">Shell OFF</span>' : '') +
-        (isPinned ? '<span class="pill ok">Pinned</span>' : '');
+        (isActive ? '<span class="pill ok">Active</span>' : '');
       const actions =
         (isActive
           ? '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;opacity:.65;" disabled>Active</button>'
@@ -2051,9 +2131,10 @@ function renderProfilesDrawer(d, opts){
           : '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-profile-delete="' + esc(p.id) + '">Delete</button>');
       return '<div class="profile-card' + (isActive ? ' active' : '') + (isSelected ? ' selected' : '') + '">' +
         '<div class="profile-card-head">' +
-          '<div class="profile-card-title"><span>' + esc(p.name) + '</span>' + pills + '</div>' +
+          '<div class="profile-card-title" title="' + esc(p.name) + '"><span>' + esc(p.name) + '</span></div>' +
           '<div class="profile-card-actions">' + actions + '</div>' +
         '</div>' +
+        (pills ? '<div class="profile-card-pills">' + pills + '</div>' : '') +
         (p.description ? '<div class="profile-card-desc">' + esc(p.description) + '</div>' : '') +
         '</div>';
     }).join('');
@@ -2062,10 +2143,7 @@ function renderProfilesDrawer(d, opts){
   if (selectedProfileEditId) {
     const liveMatch = (st.profiles && st.profiles[selectedProfileEditId]) || null;
     if (!liveMatch) {
-      selectedProfileEditId = '';
-      profileEditorDraft = null;
-      const sec = document.getElementById('profileEditorSection');
-      if (sec) sec.style.display = 'none';
+      closeProfileDetailDrawer({ skipRender: true });
     } else if (!profileEditorDraft || profileEditorDraft.id !== selectedProfileEditId) {
       loadProfileIntoEditor(liveMatch);
     } else if (profileEditorDraft.kind === 'cli_restricted') {
@@ -2462,8 +2540,9 @@ function renderProfileToolMatrixHtml(draft, d){
 function renderProfileEditor(){
   const sec = document.getElementById('profileEditorSection');
   const body = document.getElementById('profileEditorBody');
-  const heading = document.getElementById('profileEditorHeading');
+  const heading = document.getElementById('profileDetailHeading');
   const idTag = document.getElementById('profileEditorIdTag');
+  const creator = document.getElementById('newProfileCreator');
   if (!sec || !body) return;
   if (!profileEditorDraft) {
     sec.style.display = 'none';
@@ -2471,9 +2550,11 @@ function renderProfileEditor(){
     return;
   }
   const p = profileEditorDraft;
+  if (creator) creator.style.display = 'none';
   sec.style.display = 'block';
   if (heading) heading.textContent = 'Configure: ' + p.name;
-  if (idTag) idTag.textContent = p.id + ' · ' + profileKindLabel(p.kind);
+  if (idTag) idTag.textContent = p.id;
+  openProfileDetailDrawer('edit');
 
   const csharpHtml = p.kind === 'csharp'
     ? '<div class="profile-subpanel">' +
@@ -2512,8 +2593,11 @@ function renderProfileEditor(){
   body.innerHTML =
     '<div class="key-form profile-editor-grid">' +
       '<div>' +
-        '<label class="profile-field-label" for="profEditName">Profile Name</label>' +
-        '<input type="text" class="input-text" id="profEditName" maxlength="60" value="' + esc(p.name) + '">' +
+        '<div class="profile-field-head">' +
+          '<label class="profile-field-label" for="profEditName" style="margin-bottom:0;">Profile Name</label>' +
+          '<span class="mono muted" id="profEditNameCount" style="font-size:10.5px;">' + String(p.name || '').length + '/' + PROFILE_NAME_MAX_LEN + '</span>' +
+        '</div>' +
+        '<input type="text" class="input-text" id="profEditName" maxlength="' + PROFILE_NAME_MAX_LEN + '" value="' + esc(p.name) + '">' +
       '</div>' +
       '<div>' +
         '<label class="profile-field-label" for="profEditDesc">Description</label>' +
@@ -2550,12 +2634,7 @@ function renderProfileEditor(){
 }
 
 function closeProfileEditor(){
-  selectedProfileEditId = '';
-  profileEditorDraft = null;
-  const sec = document.getElementById('profileEditorSection');
-  if (sec) sec.style.display = 'none';
-  prevProfilesDrawerKey = '';
-  renderProfilesDrawer(lastDashboard, { force: true });
+  closeProfileDetailDrawer();
 }
 
 function syncDraftFromEditorInputs(){
@@ -2644,6 +2723,7 @@ async function saveProfileEditor(btn){
   if (!profileEditorDraft) return;
   syncDraftFromEditorInputs();
   if (!profileEditorDraft.name) return setProfileEditorMsg('Profile name is required.');
+  if (profileEditorDraft.name.length > PROFILE_NAME_MAX_LEN) return setProfileEditorMsg('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.');
   if (btn) btn.disabled = true;
   setProfileEditorMsg('');
   try {
@@ -2679,6 +2759,7 @@ async function createNewProfileFromTemplate(btn){
   const name = (nameEl?.value || '').trim();
   const kind = kindEl ? kindEl.value : 'standard';
   if (!name) return setNewProfileMsg('Enter a profile name first.');
+  if (name.length > PROFILE_NAME_MAX_LEN) return setNewProfileMsg('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.');
 
   const st = getProfilesState(lastDashboard);
   const existing = st.profiles || {};
@@ -2710,13 +2791,10 @@ async function createNewProfileFromTemplate(btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) return setNewProfileMsg(d.error || 'Failed to create profile');
-    toggleNewProfileCreator(false);
-    selectedProfileEditId = d.profile.id;
-    profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
+    loadProfileIntoEditor(d.profile);
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
-    renderProfileEditor();
   } catch (e) {
     setNewProfileMsg('Error: ' + e.message);
   } finally {
@@ -2730,7 +2808,9 @@ async function duplicateProfileById(id, btn){
   if (!src) return;
   const copy = JSON.parse(JSON.stringify(src));
   copy.builtIn = false;
-  copy.name = (src.name + ' Copy').slice(0, 60);
+  const copySuffix = ' Copy';
+  const copyBase = String(src.name || '').trim().slice(0, Math.max(1, PROFILE_NAME_MAX_LEN - copySuffix.length)).trimEnd();
+  copy.name = (copyBase + copySuffix).slice(0, PROFILE_NAME_MAX_LEN);
   let newId = slugifyProfileId(src.id + '-copy');
   let n = 2;
   while (Object.prototype.hasOwnProperty.call(st.profiles, newId)) {
@@ -2746,12 +2826,10 @@ async function duplicateProfileById(id, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Duplicate failed');
-    selectedProfileEditId = d.profile.id;
-    profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
+    loadProfileIntoEditor(d.profile);
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
-    renderProfileEditor();
   } catch (e) {
     alert('Duplicate failed: ' + e.message);
   } finally {
@@ -2771,13 +2849,11 @@ async function deleteProfileById(id, btn){
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Delete failed');
     if (selectedProfileEditId === id) {
-      selectedProfileEditId = '';
-      profileEditorDraft = null;
+      closeProfileDetailDrawer({ skipRender: true });
     }
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
-    renderProfileEditor();
   } catch (e) {
     alert('Delete failed: ' + e.message);
   } finally {
@@ -3782,7 +3858,7 @@ if (typeof document !== 'undefined') {
   });
   document.addEventListener('change', (e) => {
     const cb = e.target.closest('#toolDrawerBody input[data-toggle-tool]');
-    if (cb) toggleSingleTool(cb.dataset.toggleTool, cb.checked);
+    if (cb && !cb.disabled) toggleSingleTool(cb.dataset.toggleTool, cb.checked);
     const pmCb = e.target.closest('#profileEditorBody input[data-prof-matrix-tool]');
     if (pmCb && profileEditorDraft) {
       syncDraftFromEditorInputs();
@@ -3794,6 +3870,14 @@ if (typeof document !== 'undefined') {
     }
   });
   document.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'newProfileNameInput') {
+      const cnt = document.getElementById('newProfileNameCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
+    }
+    if (e.target && e.target.id === 'profEditName') {
+      const cnt = document.getElementById('profEditNameCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
+    }
     if (e.target && e.target.id === 'cliFormDefaultArgs') {
       const prev = document.getElementById('cliFormArgsPreview');
       if (prev) prev.innerHTML = renderCliArgsPreviewHtml(e.target.value);
@@ -3910,7 +3994,9 @@ function filterRecentCalls(calls, mode, query){
     if (mode === 'errors' && c.ok !== false) return false;
     if (mode === 'writes' && !WRITE_TOOL_NAMES.has(c.tool) && !(c.tool === 'batch' && c.meta && c.meta.hasWrites)) return false;
     if (!q) return true;
-    const hay = [c.tool, c.summary, c.error, c.args, c.source].filter(Boolean).join(' ').toLowerCase();
+    const subSteps = Array.isArray(c.meta?.stepSummaries) ? c.meta.stepSummaries : (Array.isArray(c.liveSteps) ? c.liveSteps : []);
+    const subText = subSteps.map(s => [s.tool, s.summary, s.error].filter(Boolean).join(' ')).join(' ');
+    const hay = [c.tool, c.summary, c.error, c.args, c.source, subText].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
   });
 }
@@ -4055,12 +4141,98 @@ async function openJobLogs(jobId){
   }
 }
 
-function reconcileTableRows(tbody, items, getKey, emptyRowHtml){
+function formatBatchStepSublineHtml(step, animate){
+  const isSkipped = !!step.skipped;
+  const isOk = !isSkipped && step.ok !== false;
+  const ico = toolIconSvg(step.tool, isOk ? '' : (isSkipped ? '' : 'ico-err'));
+  const textCls = 'call-detail-text mono' + (!isOk && !isSkipped ? ' call-detail-err' : '');
+  const summaryHtml = isSkipped
+    ? '<span class="muted">Skipped ' + esc(step.tool || 'tool') + '</span>'
+    : formatCallTableSummaryHtml(step);
+  const stepKey = String(step.index ?? step.tool ?? '') + ':' + (isSkipped ? 's' : (isOk ? '1' : '0'));
+  return '<div class="call-batch-subline' + (isSkipped ? ' is-skipped' : '') + (animate ? ' call-batch-subline-enter' : '') + '" data-step-key="' + esc(stepKey) + '">' +
+    ico +
+    '<span class="' + textCls + '">' + summaryHtml + '</span>' +
+    '</div>';
+}
+
+function formatBatchRowHeadHtml(c, isLive){
+  const m = (c && c.meta && typeof c.meta === 'object') ? c.meta : {};
+  const steps = isLive
+    ? (Array.isArray(c.liveSteps) ? c.liveSteps : [])
+    : (Array.isArray(m.stepSummaries) ? m.stepSummaries : []);
+  if (isLive) {
+    const total = c.totalSteps != null ? Number(c.totalSteps) : (m.totalCount != null ? Number(m.totalCount) : null);
+    if (total != null && total > 0) {
+      const done = steps.length;
+      const suffix = done > 0
+        ? (' (' + done + '/' + total + ' done)')
+        : (' (' + total + ' call' + (total === 1 ? '' : 's') + ')');
+      return '<span class="sum-verb ico-workflow">Batch</span><span class="sum-rest">' + esc(suffix) + '</span>';
+    }
+    return formatCallTableSummaryHtml({ ...c, ok: true });
+  }
+  if (!steps.length) {
+    return formatCallTableSummaryHtml(c);
+  }
+  const n = m.totalCount != null ? Number(m.totalCount) : steps.length;
+  const adds = Number(m.addedLines || 0);
+  const dels = Number(m.removedLines || 0);
+  const statsHtml = (adds > 0 ? ' <span class="sum-add">+' + adds + '</span>' : '') +
+    (dels > 0 ? ' <span class="sum-del">-' + dels + '</span>' : '');
+  if (c.ok === false) {
+    const okCnt = m.okCount != null ? Number(m.okCount) : steps.filter(s => s && s.ok && !s.skipped).length;
+    return '<span class="sum-verb ico-err">Batch</span><span class="sum-rest"> (' + okCnt + '/' + n + ' succeeded)</span>' + statsHtml;
+  }
+  return '<span class="sum-verb ico-workflow">Batch</span><span class="sum-rest"> (' + n + ' call' + (n === 1 ? '' : 's') + ')</span>' + statsHtml;
+}
+
+function renderBatchCallCellHtml(c, isLive, tip){
+  const m = (c && c.meta && typeof c.meta === 'object') ? c.meta : {};
+  const steps = isLive
+    ? (Array.isArray(c.liveSteps) ? c.liveSteps : [])
+    : (Array.isArray(m.stepSummaries) ? m.stepSummaries : []);
+  const headIcon = isLive ? spinnerIconSvg() : toolIconSvg('batch', c.ok === false ? 'ico-err' : '');
+  const headTextCls = 'call-detail-text mono call-batch-head-text' + (!isLive && c.ok === false && !steps.length ? ' call-detail-err' : '');
+  const revPill = !isLive && c.reverted ? '<span class="pill info" style="flex-shrink:0;">reverted</span>' : '';
+  const sublinesHtml = steps.length
+    ? '<div class="call-batch-sublines">' + steps.map(st => formatBatchStepSublineHtml(st, false)).join('') + '</div>'
+    : (isLive ? '<div class="call-batch-sublines" style="display:none;"></div>' : '');
+  return '<button type="button" class="call-detail-trigger call-batch-trigger" title="' + esc(tip || '') + '">' +
+    '<div class="call-batch-lines">' +
+    '<div class="call-batch-head' + (isLive ? ' is-live-shimmer' : '') + '">' +
+    headIcon +
+    '<span class="' + headTextCls + '">' + formatBatchRowHeadHtml(c, isLive) + '</span>' +
+    revPill +
+    '</div>' +
+    sublinesHtml +
+    '</div>' +
+    '</button>';
+}
+
+function reconcileTableRows(tbody, items, getKey, emptyRowHtml, opts){
   if (!tbody) return;
   if (!items.length) {
     tbody.innerHTML = emptyRowHtml || '';
     return;
   }
+  const animateShift = !!(opts && opts.animateShift);
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const doAnim = animateShift && !reducedMotion;
+
+  const prevTops = new Map();
+  let hadDataRows = false;
+  if (doAnim) {
+    for (const child of [...tbody.children]) {
+      const k = getKey(child);
+      if (k) {
+        hadDataRows = true;
+        prevTops.set(k, child.getBoundingClientRect().top);
+      }
+    }
+  }
+
   const desiredKeys = new Set(items.map(it => it.key));
   const existing = new Map();
   for (const child of [...tbody.children]) {
@@ -4071,33 +4243,108 @@ function reconcileTableRows(tbody, items, getKey, emptyRowHtml){
       existing.set(k, child);
     }
   }
+
   let tmp = null;
+  const insertedRows = [];
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     let tr = existing.get(it.key);
     if (tr) {
       if (tr.dataset.rowState !== it.stateKey) {
-        if (!tmp) tmp = document.createElement('tbody');
-        tmp.innerHTML = it.html;
-        const parsed = tmp.firstElementChild;
-        if (parsed) {
-          tr.className = parsed.className;
-          tr.innerHTML = parsed.innerHTML;
+        // Patch live batch rows in place so the shimmer on the "Batch" line never resets and new sublines fade in smoothly
+        if (it.liveBatch && tr.classList.contains('call-batch-live')) {
+          const headTextEl = tr.querySelector('.call-batch-head-text');
+          if (headTextEl) headTextEl.innerHTML = it.batchHeadHtml || '';
+          const subBox = tr.querySelector('.call-batch-sublines');
+          if (subBox && Array.isArray(it.liveSteps)) {
+            const existingStepKeys = new Set([...subBox.children].map(el => el.dataset.stepKey));
+            for (const st of it.liveSteps) {
+              const sk = String(st.index ?? st.tool ?? '') + ':' + (st.skipped ? 's' : (st.ok !== false ? '1' : '0'));
+              if (!existingStepKeys.has(sk)) {
+                const holder = document.createElement('div');
+                holder.innerHTML = formatBatchStepSublineHtml(st, doAnim);
+                const node = holder.firstElementChild;
+                if (node) {
+                  subBox.appendChild(node);
+                  existingStepKeys.add(sk);
+                }
+              }
+            }
+            subBox.style.display = subBox.children.length ? '' : 'none';
+          }
           tr.dataset.rowState = it.stateKey;
+        } else {
+          if (!tmp) tmp = document.createElement('tbody');
+          tmp.innerHTML = it.html;
+          const parsed = tmp.firstElementChild;
+          if (parsed) {
+            tr.className = parsed.className;
+            if (parsed.dataset.liveCallId) tr.dataset.liveCallId = parsed.dataset.liveCallId;
+            else delete tr.dataset.liveCallId;
+            if (parsed.dataset.callId) tr.dataset.callId = parsed.dataset.callId;
+            else delete tr.dataset.callId;
+            if (parsed.dataset.jobRowId) tr.dataset.jobRowId = parsed.dataset.jobRowId;
+            else delete tr.dataset.jobRowId;
+            tr.innerHTML = parsed.innerHTML;
+            tr.dataset.rowState = it.stateKey;
+          }
         }
       }
     } else {
       if (!tmp) tmp = document.createElement('tbody');
       tmp.innerHTML = it.html;
       tr = tmp.firstElementChild;
-      if (tr) tr.dataset.rowState = it.stateKey;
+      if (tr) {
+        tr.dataset.rowState = it.stateKey;
+        insertedRows.push(tr);
+      }
     }
     if (tr && tbody.children[i] !== tr) {
       tbody.insertBefore(tr, tbody.children[i] || null);
     }
   }
+
+  if (doAnim && hadDataRows) {
+    for (const tr of insertedRows) {
+      tr.classList.add('call-row-enter');
+      if (tr._enterTimer) clearTimeout(tr._enterTimer);
+      tr._enterTimer = setTimeout(() => {
+        tr.classList.remove('call-row-enter');
+        tr._enterTimer = null;
+      }, 300);
+    }
+    const shifted = [];
+    for (const child of [...tbody.children]) {
+      const k = getKey(child);
+      if (!k || !prevTops.has(k)) continue;
+      const oldTop = prevTops.get(k);
+      const newTop = child.getBoundingClientRect().top;
+      const deltaY = oldTop - newTop;
+      if (Math.abs(deltaY) >= 1) {
+        shifted.push({ el: child, deltaY });
+      }
+    }
+    if (shifted.length) {
+      for (const s of shifted) {
+        if (s.el._shiftTimer) { clearTimeout(s.el._shiftTimer); s.el._shiftTimer = null; }
+        s.el.style.transition = 'none';
+        s.el.style.transform = 'translateY(' + s.deltaY + 'px)';
+      }
+      void tbody.offsetHeight;
+      for (const s of shifted) {
+        s.el.style.transition = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+        s.el.style.transform = '';
+        s.el._shiftTimer = setTimeout(() => {
+          s.el.style.transition = '';
+          s.el.style.transform = '';
+          s.el._shiftTimer = null;
+        }, 290);
+      }
+    }
+  }
 }
 
+let prevCallsFilterState = '';
 function renderCallsTable(d){
   if (!d) return;
   const activeCalls = d.inFlightCalls || [];
@@ -4117,36 +4364,39 @@ function renderCallsTable(d){
     ? '(' + filteredCalls.length + '/' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')'
     : '(' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')';
   document.getElementById('callsCount').textContent = countLabel;
-  const liveIdsKey = filteredActive.map(c => c.id).join(',');
+  const liveIdsKey = filteredActive.map(c => c.id + ':' + (Array.isArray(c.liveSteps) ? c.liveSteps.length : 0) + ':' + (c.totalSteps ?? '')).join(',');
   const doneKey = filteredCalls.length ? (filteredCalls[0].id + ':' + filteredCalls.length) : '0';
   const revIds = filteredCalls.filter(c => c.reverted).map(c => c.id).join(',');
-  const callsKey = callsFilterMode + '|' + callsSearchQuery + '|live:' + liveIdsKey + '|done:' + doneKey + '|rev:' + revIds;
-  if (callsKey === prevCallsKey) {
-    for (const c of filteredActive) {
-      const el = document.querySelector('td[data-live-elapsed="' + c.id + '"]');
-      if (el) {
-        const startMs = liveCallStartMs.get(c.id);
-        const next = formatLiveElapsed(startMs != null ? (Date.now() - startMs) : c.elapsedMs);
-        if (el.textContent !== next) el.textContent = next;
-      }
-    }
-    return;
-  }
+  const filterState = callsFilterMode + '|' + callsSearchQuery;
+  const callsKey = filterState + '|live:' + liveIdsKey + '|done:' + doneKey + '|rev:' + revIds;
+  if (callsKey === prevCallsKey) return;
+  const filterChanged = prevCallsFilterState !== '' && prevCallsFilterState !== filterState;
+  prevCallsFilterState = filterState;
   prevCallsKey = callsKey;
   const cb = document.getElementById('callsBody');
   const liveItems = filteredActive.map(c => {
     const detail = c.summary || c.tool;
     const tip = c.tool + (c.sessionId ? ' (session /' + c.sessionId + ')' : '') + ' — ' + detail;
-    const startMs = liveCallStartMs.get(c.id) ?? (Date.now() - Math.max(0, Number(c.elapsedMs) || 0));
-    const elapsedText = formatLiveElapsed(Date.now() - startMs);
+    const isBatch = c.tool === 'batch';
+    const liveSteps = Array.isArray(c.liveSteps) ? c.liveSteps : [];
+    if (isBatch) {
+      const batchHeadHtml = formatBatchRowHeadHtml(c, true);
+      return {
+        key: 'call:' + c.id,
+        liveBatch: true,
+        batchHeadHtml,
+        liveSteps,
+        stateKey: 'live-batch|' + String(c.totalSteps ?? '') + '|' + liveSteps.length + '|' + liveSteps.map(s => s.index + ':' + (s.ok ? '1' : '0')).join(','),
+        html: '<tr class="call-row call-live call-batch-row call-batch-live" data-live-call-id="' + c.id + '">' +
+          '<td class="mono muted">#' + c.id + '</td>' +
+          '<td>' + renderBatchCallCellHtml(c, true, tip) + '</td></tr>'
+      };
+    }
     return {
-      key: 'live:' + c.id,
-      stateKey: String(c.summary || c.tool) + '|' + String(c.source || 'MCP'),
+      key: 'call:' + c.id,
+      stateKey: 'live|' + String(c.summary || c.tool),
       html: '<tr class="call-row call-live row-live" data-live-call-id="' + c.id + '">' +
         '<td class="mono muted">#' + c.id + '</td>' +
-        '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
-        '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
-        '<td class="mono" data-live-elapsed="' + c.id + '" data-live-start-ms="' + startMs + '">' + esc(elapsedText) + '</td>' +
         '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
         spinnerIconSvg() +
         '<span class="call-detail-text mono">' + formatCallTableSummaryHtml({ ...c, ok: true }) + '</span>' +
@@ -4156,16 +4406,23 @@ function renderCallsTable(d){
   const doneItems = filteredCalls.map(c => {
     const detail = c.ok ? (c.summary || c.args || '—') : c.error;
     const tip = c.tool + (c.sessionId ? ' (/' + c.sessionId + ')' : '') + ' — ' + detail;
+    if (c.tool === 'batch') {
+      const stepCnt = Array.isArray(c.meta?.stepSummaries) ? c.meta.stepSummaries.length : 0;
+      return {
+        key: 'call:' + c.id,
+        stateKey: 'done-batch|' + (c.reverted ? '1' : '0') + '|' + (c.ok ? '1' : '0') + '|' + stepCnt,
+        html: '<tr class="call-row call-batch-row" data-call-id="' + c.id + '">' +
+          '<td class="mono muted">#' + c.id + '</td>' +
+          '<td>' + renderBatchCallCellHtml(c, false, tip) + '</td></tr>'
+      };
+    }
     const textCls = 'call-detail-text mono' + (c.ok ? '' : ' call-detail-err');
     const revPill = c.reverted ? '<span class="pill info" style="flex-shrink:0;">reverted</span>' : '';
     return {
-      key: 'done:' + c.id,
-      stateKey: (c.reverted ? '1' : '0') + '|' + (c.ok ? '1' : '0'),
+      key: 'call:' + c.id,
+      stateKey: 'done|' + (c.reverted ? '1' : '0') + '|' + (c.ok ? '1' : '0'),
       html: '<tr class="call-row" data-call-id="' + c.id + '">' +
         '<td class="mono muted">#' + c.id + '</td>' +
-        '<td class="mono" title="' + esc(c.ts) + '">' + esc(clock(c.ts)) + '</td>' +
-        '<td><span class="pill info">' + esc(c.source || 'MCP') + '</span></td>' +
-        '<td class="mono">' + c.ms + ' ms</td>' +
         '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
         toolIconSvg(c.tool, c.ok ? '' : 'ico-err') +
         '<span class="' + textCls + '">' + formatCallTableSummaryHtml(c) + '</span>' +
@@ -4179,8 +4436,9 @@ function renderCallsTable(d){
   reconcileTableRows(
     cb,
     allItems,
-    tr => tr.dataset.liveCallId ? 'live:' + tr.dataset.liveCallId : (tr.dataset.callId ? 'done:' + tr.dataset.callId : ''),
-    '<tr><td colspan="5" class="empty">' + (totalCount ? 'No tool calls match the current filter.' : 'No tool calls yet.') + '</td></tr>'
+    tr => tr.dataset.liveCallId ? 'call:' + tr.dataset.liveCallId : (tr.dataset.callId ? 'call:' + tr.dataset.callId : ''),
+    '<tr><td colspan="2" class="empty">' + (totalCount ? 'No tool calls match the current filter.' : 'No tool calls yet.') + '</td></tr>',
+    { animateShift: !filterChanged }
   );
 }
 
@@ -4241,6 +4499,11 @@ async function tick(){
     renderProfilesBadge(d);
     const profDrawer = document.getElementById('profilesDrawer');
     if (profDrawer && profDrawer.classList.contains('open')) renderProfilesDrawer(d);
+    const toolDrawer = document.getElementById('toolDrawer');
+    if (toolDrawer && toolDrawer.classList.contains('open')) {
+      const nextToolKey = JSON.stringify([d.profilesSummary?.activeProfileName || 'Default', d.toolsCount, (d.allTools || []).map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
+      if (nextToolKey !== prevToolListKey) renderToolList(d);
+    }
     const osEl = document.getElementById('oauthSummary');
     if (osEl) {
       const oc = Number(d.oauthApprovedClients) || 0;
@@ -4451,7 +4714,11 @@ if (typeof module !== 'undefined' && module.exports) {
     formatCallTime,
     formatCallTimeHtml,
     formatCallTableSummaryHtml,
+    formatBatchRowHeadHtml,
+    renderBatchCallCellHtml,
+    isToolLockedOff,
     renderToolList,
+    showToolHoverCard,
     shouldShowRawJsonArgs,
     computeLineDiff,
     renderDiffBlock,

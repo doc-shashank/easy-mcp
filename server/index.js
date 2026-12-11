@@ -1092,6 +1092,7 @@ function dashboardData() {
         profileKinds: t.profileKinds || null,
         profileBlocked: !!vis.profileBlocked,
         profileBlockReason: vis.profileBlockReason || null,
+        policyHidden: !!vis.policyHidden,
         params: toolRegistry.toolParamsOf(t),
         disabled: disabledTools.has(t.name),
         hidden: !exposedNames.has(t.name)
@@ -1110,7 +1111,9 @@ function dashboardData() {
       summary: c.summary,
       elapsedMs: Date.now() - c.startedAt,
       sessionId: c.sessionId,
-      source: c.source
+      source: c.source,
+      ...(c.totalSteps != null ? { totalSteps: c.totalSteps } : {}),
+      ...(Array.isArray(c.liveSteps) ? { liveSteps: c.liveSteps } : {})
     })),
     transportErrors: transportErrors.slice(0, 40),
     jobs: [...toolRegistry.jobs.values()].map(j => ({
@@ -1723,18 +1726,33 @@ const server = http.createServer(async (req, res) => {
       const validMap = new Map(toolRegistry.TOOLS.map(t => [t.name, t]));
       let changed = false;
       if (typeof body.name === 'string') {
-        if (!validMap.has(body.name)) return sendJson(res, 400, { success: false, error: `Unknown tool: ${body.name}` });
+        const toolObj = validMap.get(body.name);
+        if (!toolObj) return sendJson(res, 400, { success: false, error: `Unknown tool: ${body.name}` });
+        const vis = toolRegistry.getToolVisibility(toolObj);
+        if (vis.profileBlocked || vis.policyHidden) {
+          return sendJson(res, 400, {
+            success: false,
+            error: vis.profileBlocked
+              ? `Tool "${body.name}" is blocked by the active profile and cannot be toggled.`
+              : `Tool "${body.name}" is hidden by current dashboard settings and cannot be toggled.`
+          });
+        }
         if (enabled) changed = disabledTools.delete(body.name);
         else if (!disabledTools.has(body.name)) { disabledTools.add(body.name); changed = true; }
       } else if (typeof body.category === 'string') {
         for (const t of toolRegistry.TOOLS) {
           if ((t.category || 'Other') !== body.category) continue;
+          const vis = toolRegistry.getToolVisibility(t);
+          if (vis.profileBlocked || vis.policyHidden) continue;
           if (enabled) { if (disabledTools.delete(t.name)) changed = true; }
           else { if (!disabledTools.has(t.name)) { disabledTools.add(t.name); changed = true; } }
         }
       } else if (Array.isArray(body.names)) {
         for (const n of body.names) {
-          if (!validMap.has(n)) continue;
+          const toolObj = validMap.get(n);
+          if (!toolObj) continue;
+          const vis = toolRegistry.getToolVisibility(toolObj);
+          if (vis.profileBlocked || vis.policyHidden) continue;
           if (enabled) { if (disabledTools.delete(n)) changed = true; }
           else { if (!disabledTools.has(n)) { disabledTools.add(n); changed = true; } }
         }
