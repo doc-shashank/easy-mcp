@@ -6,6 +6,7 @@ const path = require('path');
 const PROFILES_SCHEMA_VERSION = 1;
 const DEFAULT_PROFILE_ID = 'default';
 const MAX_PROFILES = 50;
+const MAX_PROFILE_NAME_LEN = 30;
 const MAX_PROJECT_DEFAULTS = 200;
 const MAX_CLI_TOOLS = 40;
 const VALID_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -289,10 +290,10 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
   const builtIn = !!builtInTemplate;
 
   const rawName = raw.name !== undefined ? String(raw.name).trim() : (builtInTemplate ? builtInTemplate.name : '');
-  if (!rawName || rawName.length > 60 || /[\r\n\0]/.test(rawName)) {
-    if (strict) throw new Error('Profile name must be 1–60 single-line characters');
+  if (!rawName || rawName.length > MAX_PROFILE_NAME_LEN || /[\r\n\0]/.test(rawName)) {
+    if (strict) throw new Error(`Profile name must be 1–${MAX_PROFILE_NAME_LEN} single-line characters`);
   }
-  const name = (rawName && !/[\r\n\0]/.test(rawName) ? rawName.slice(0, 60) : (builtInTemplate ? builtInTemplate.name : id));
+  const name = (rawName && !/[\r\n\0]/.test(rawName) ? rawName.slice(0, MAX_PROFILE_NAME_LEN) : (builtInTemplate ? builtInTemplate.name : id));
 
   const rawDesc = raw.description !== undefined
     ? String(raw.description).trim()
@@ -719,6 +720,7 @@ module.exports = {
   PROFILES_SCHEMA_VERSION,
   DEFAULT_PROFILE_ID,
   MAX_PROFILES,
+  MAX_PROFILE_NAME_LEN,
   MAX_PROJECT_DEFAULTS,
   MAX_CLI_TOOLS,
   VALID_PROFILE_ID_RE,

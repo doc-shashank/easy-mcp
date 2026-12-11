@@ -5447,12 +5447,64 @@ function createToolRegistry({
 
         const snapCollector = createBatchSnapshotCollector();
         const stepResults = new Array(totalCount);
+        const liveCompletedSteps = [];
         let stoppedByError = false;
         let hasWrites = false;
         let totalAddedLines = 0;
         let totalRemovedLines = 0;
         let pacerChain = Promise.resolve();
         let lastSubcallMarkAt = 0;
+
+        const buildCompactBatchStepPreview = (r) => {
+          if (!r) return null;
+          const m = r.stepMeta && typeof r.stepMeta === 'object' ? r.stepMeta : null;
+          const a = r.compactArgs && typeof r.compactArgs === 'object' ? r.compactArgs : null;
+          let lightMeta = null;
+          if (m) {
+            lightMeta = {};
+            for (const k of ['path', 'startLine', 'endLine', 'totalLines', 'ranged', 'query', 'pattern', 'matchCount', 'action', 'staged', 'stat_only', 'limit', 'commitCount', 'id', 'command', 'count', 'url', 'lines', 'addedLines', 'removedLines', 'from', 'to', 'renamed', 'name', 'project', 'target', 'configuration', 'filter', 'verifyNoChanges', 'identifier', 'mode']) {
+              if (m[k] !== undefined) lightMeta[k] = m[k];
+            }
+            if (Array.isArray(m.files)) {
+              lightMeta.files = m.files.slice(0, 6).map(f => ({ path: f?.path, startLine: f?.startLine, endLine: f?.endLine, ranged: f?.ranged, lines: f?.lines }));
+            }
+            if (Array.isArray(m.paths)) lightMeta.paths = m.paths.slice(0, 6);
+          }
+          let lightArgs = null;
+          if (a) {
+            lightArgs = {};
+            for (const k of ['path', 'start_line', 'end_line', 'query', 'pattern', 'action', 'staged', 'stat_only', 'limit', 'id', 'command', 'url', 'from', 'to', 'name', 'target', 'configuration', 'filter', 'verify_no_changes', 'identifier']) {
+              if (a[k] !== undefined) lightArgs[k] = typeof a[k] === 'string' ? a[k].slice(0, 120) : a[k];
+            }
+            if (Array.isArray(a.paths)) lightArgs.paths = a.paths.slice(0, 6);
+            if (Array.isArray(a.ranges)) lightArgs.ranges = a.ranges.slice(0, 6).map(x => ({ path: x?.path, start_line: x?.start_line, end_line: x?.end_line }));
+            if (Array.isArray(a.files)) lightArgs.files = a.files.slice(0, 6).map(x => ({ path: x?.path }));
+            if (Array.isArray(a.args)) lightArgs.args = a.args.slice(0, 6);
+          }
+          return {
+            index: r.index,
+            id: r.id || '',
+            tool: r.tool,
+            ok: !!r.ok,
+            skipped: !!r.skipped,
+            summary: r.summary || '',
+            error: r.error ? String(r.error).split(/\r?\n/)[0].slice(0, 160) : '',
+            argsObj: lightArgs,
+            meta: lightMeta
+          };
+        };
+
+        const recordLiveBatchStep = (stepResult) => {
+          if (!stepResult) return;
+          liveCompletedSteps.push(buildCompactBatchStepPreview(stepResult));
+          if (ctx?.onBatchProgress) {
+            ctx.onBatchProgress({ totalSteps: totalCount, liveSteps: liveCompletedSteps.slice() });
+          }
+        };
+
+        if (ctx?.onBatchProgress) {
+          ctx.onBatchProgress({ totalSteps: totalCount, liveSteps: [] });
+        }
 
         async function waitForBatchSubcallSlot() {
           const slotPromise = pacerChain.then(async () => {
@@ -5522,6 +5574,7 @@ function createToolRegistry({
             compactArgs: compactStepArgs(st.toolName, st.args),
             stepMeta: null
           };
+          recordLiveBatchStep(stepResults[st.index]);
         };
 
         const runStep = async (st) => {
@@ -5591,6 +5644,7 @@ function createToolRegistry({
             if (ctx?.appendLiveOutput) {
               ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} ${ok ? 'done' : 'ERROR'} (${ms}ms)\n`);
             }
+            recordLiveBatchStep(stepResults[st.index]);
             if (!ok && stopOnError) stoppedByError = true;
           } catch (err) {
             if (err instanceof ScopeError) throw err;
@@ -5615,6 +5669,7 @@ function createToolRegistry({
             if (ctx?.appendLiveOutput) {
               ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} ERROR (${ms}ms): ${safeMsg.split(/\r?\n/)[0].slice(0, 160)}\n`);
             }
+            recordLiveBatchStep(stepResults[st.index]);
             if (stopOnError) stoppedByError = true;
           }
         };
@@ -5746,6 +5801,7 @@ function createToolRegistry({
           hasWrites,
           addedLines: totalAddedLines,
           removedLines: totalRemovedLines,
+          stepSummaries: stepResults.filter(Boolean).map(buildCompactBatchStepPreview),
           steps: stepResults.map(r => ({
             index: r.index,
             id: r.id,
@@ -6258,9 +6314,20 @@ function createToolRegistry({
     const profileReason = isToolBlockedByProfile(t, profile);
     const profileShellBlocked = !profileReason && profile.shellPolicy === 'disabled' && !!t.shell;
     const profileReadOnlyBlocked = !profileReason && profile.readOnlyOverride === 'force_read_only' && !!(t.write || t.shell || t.preset || t.profileExec);
+    const profileBlocked = !!(profileReason || profileShellBlocked || profileReadOnlyBlocked);
+    const skipJail = isSkipJail();
+    const presetNames = Object.keys(loadPresets());
+    const policyHidden = !profileBlocked && (
+      (!skipJail && t.name === 'set_project') ||
+      (effReadOnly && !!(t.write || t.shell || t.preset || t.profileExec)) ||
+      (effDisableShell && !!t.shell) ||
+      (t.name === 'background_job' && (effDisableShell || effReadOnly) && jobs.size === 0) ||
+      (t.name === 'run_preset' && presetNames.length === 0)
+    );
     return {
-      profileBlocked: !!(profileReason || profileShellBlocked || profileReadOnlyBlocked),
+      profileBlocked,
       profileBlockReason: profileReason || (profileShellBlocked ? 'profile_shell_disabled' : (profileReadOnlyBlocked ? 'profile_read_only' : null)),
+      policyHidden,
       effReadOnly,
       effDisableShell
     };
@@ -6310,6 +6377,8 @@ function createToolRegistry({
       argsFull,
       liveLog: '',
       detachedJobId: null,
+      totalSteps: null,
+      liveSteps: null,
       sessionId: sessionId ? String(sessionId).slice(0, 8) : '',
       source: source || 'MCP',
       ua: String(userAgent || '').slice(0, 200)
@@ -6333,6 +6402,11 @@ function createToolRegistry({
       const onDetachedJob = (jobId) => {
         if (jobId) liveEntry.detachedJobId = jobId;
       };
+      const onBatchProgress = (info) => {
+        if (!info || typeof info !== 'object') return;
+        if (info.totalSteps != null) liveEntry.totalSteps = info.totalSteps;
+        if (Array.isArray(info.liveSteps)) liveEntry.liveSteps = info.liveSteps;
+      };
       const ctx = {
         callId: id,
         sessionId: sessionId || '',
@@ -6341,6 +6415,7 @@ function createToolRegistry({
         allowShellScope,
         appendLiveOutput,
         onDetachedJob,
+        onBatchProgress,
         recordSnapshot: (entries, unavailableReason) => snapshots.recordCallSnapshot(id, name, entries, unavailableReason)
       };
       const { text, meta, isError, error } = await runSingleToolCore(tool, normalizedArgs, ctx, projectRoot, canonicalRoot);

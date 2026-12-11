@@ -68,6 +68,15 @@ test('Phase 3: profile manager persists profiles.json, recovers from corruption,
   assert.equal(created.created, true);
   assert.equal(created.profile.id, 'review-only');
 
+  // Enforce 30-character profile name limit
+  assert.throws(
+    () => mgr.saveProfile({ id: 'too-long-name', name: '1234567890123456789012345678901', kind: 'custom' }),
+    /1–30 single-line characters/
+  );
+  const maxLenSaved = mgr.saveProfile({ id: 'max-len-name', name: '123456789012345678901234567890', kind: 'custom' });
+  assert.equal(maxLenSaved.profile.name.length, 30);
+  mgr.deleteProfile('max-len-name');
+
   const act = mgr.activateProfile('review-only', { pinToProject: true, projectRoot: projA });
   assert.equal(act.changed, true);
   assert.equal(mgr.getActiveProfile().id, 'review-only');
@@ -396,9 +405,9 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
   assert.equal(actRes.json.summary.activeProfileId, 'csharp');
   assert.equal(actRes.json.summary.activeProfileShellDisabled, true);
 
-  // MCP initialize instructions announce C# / .NET profile and dotnet_* tools, and report v2.6.0-beta.1
+  // MCP initialize instructions announce C# / .NET profile and dotnet_* tools, and report v2.6.0-beta.2
   const initRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'test', version: '1.0' } } });
-  assert.equal(initRes.result.serverInfo.version, '2.6.0-beta.1');
+  assert.equal(initRes.result.serverInfo.version, '2.6.0-beta.2');
   assert.match(initRes.result.instructions, /Active profile: C# \/ \.NET/);
   assert.match(initRes.result.instructions, /dotnet_build/);
 
@@ -436,7 +445,7 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
   const swBack = await api('POST', '/api/set-project', { path: dirA });
   assert.equal(swBack.status, 200);
   const dashAfter = await api('GET', '/api/dashboard');
-  assert.equal(dashAfter.json.version, '2.6.0-beta.1');
+  assert.equal(dashAfter.json.version, '2.6.0-beta.2');
   assert.equal(dashAfter.json.profilesSummary.activeProfileId, 'csharp');
 
   // Reset built-in & delete custom profile

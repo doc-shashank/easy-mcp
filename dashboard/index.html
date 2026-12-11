@@ -271,12 +271,9 @@
         <table class="calls-table">
           <colgroup>
             <col style="width:52px">
-            <col style="width:94px">
-            <col style="width:68px">
-            <col style="width:76px">
             <col>
           </colgroup>
-          <thead><tr><th>#</th><th>Time</th><th>Source</th><th>Duration</th><th>Details</th></tr></thead>
+          <thead><tr><th>#</th><th>Tools Called</th></tr></thead>
           <tbody id="callsBody"></tbody>
         </table>
       </div>
@@ -597,36 +594,49 @@
   <div class="sec-section">
     <div class="sec-title">
       <span>Available Profiles</span>
-      <button type="button" class="btn btn-primary" style="padding:4px 10px;font-size:11px;" onclick="toggleNewProfileCreator()">+ New Profile</button>
-    </div>
-    <div id="newProfileCreator" class="key-form" style="display:none;margin-bottom:12px;">
-      <div style="font-size:12px;font-weight:600;color:var(--text);">Create Profile</div>
-      <div class="preset-form-row">
-        <input type="text" class="input-text" id="newProfileNameInput" maxlength="60" placeholder="Profile name (e.g. Review Only, Unity C#)">
-        <select class="input-text profile-select" id="newProfileKindSelect" style="flex:0 0 155px;">
-          <option value="standard">Standard</option>
-          <option value="csharp">C# / .NET</option>
-          <option value="cli_restricted">CLI Sandbox</option>
-          <option value="custom">Blank Custom</option>
-        </select>
-      </div>
-      <div class="key-form-foot">
-        <span class="muted" style="font-size:11px;">Stored in <code>~/.easy-mcp/profiles.json</code></span>
-        <div style="display:flex;gap:6px;">
-          <button type="button" class="btn" style="padding:5px 10px;font-size:11px;" onclick="toggleNewProfileCreator(false)">Cancel</button>
-          <button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:11px;" onclick="createNewProfileFromTemplate(this)">Create</button>
-        </div>
-      </div>
-      <div id="newProfileMsg" class="profile-form-msg"></div>
+      <button type="button" class="btn btn-primary" style="padding:4px 10px;font-size:11px;" onclick="openNewProfilePanel()">+ New Profile</button>
     </div>
     <div id="profilesList" class="profile-list"></div>
   </div>
+</aside>
 
-  <div class="sec-section" id="profileEditorSection" style="display:none;">
-    <div class="sec-title">
-      <span id="profileEditorHeading">Configure Profile</span>
-      <span class="mono muted" id="profileEditorIdTag"></span>
+<aside id="profileDetailDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div style="min-width:0;">
+      <h2 id="profileDetailHeading">Create Profile</h2>
+      <div class="mono muted" id="profileEditorIdTag" style="font-size:11px;margin-top:2px;"></div>
     </div>
+    <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeProfileDetailDrawer()">Close</button>
+  </div>
+
+  <div id="newProfileCreator" class="key-form" style="display:none;">
+    <div>
+      <div class="profile-field-head">
+        <label class="profile-field-label" for="newProfileNameInput" style="margin-bottom:0;">Profile Name</label>
+        <span class="mono muted" id="newProfileNameCount" style="font-size:10.5px;">0/30</span>
+      </div>
+      <input type="text" class="input-text" id="newProfileNameInput" maxlength="30" placeholder="Profile name (e.g. Review Only, Unity C#)">
+    </div>
+    <div>
+      <label class="profile-field-label" for="newProfileKindSelect">Profile Type</label>
+      <select class="input-text profile-select" id="newProfileKindSelect" style="width:100%;">
+        <option value="standard">Standard</option>
+        <option value="csharp">C# / .NET</option>
+        <option value="cli_restricted">CLI Sandbox</option>
+        <option value="custom">Blank Custom</option>
+      </select>
+    </div>
+    <div class="key-form-foot">
+      <span class="muted" style="font-size:11px;">Stored in <code>~/.easy-mcp/profiles.json</code></span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn" style="padding:5px 10px;font-size:11px;" onclick="closeProfileDetailDrawer()">Cancel</button>
+        <button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:11px;" onclick="createNewProfileFromTemplate(this)">Create</button>
+      </div>
+    </div>
+    <div id="newProfileMsg" class="profile-form-msg"></div>
+  </div>
+
+  <div id="profileEditorSection" style="display:none;">
     <div id="profileEditorBody"></div>
   </div>
 </aside>
