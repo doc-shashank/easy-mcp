@@ -131,7 +131,8 @@ function createTunnelManager({
   getIncludeTokenInLink,
   pushServerLog,
   origConsoleWarn,
-  origConsoleError
+  origConsoleError,
+  onStateChanged = () => {}
 }) {
   let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
   let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
@@ -152,6 +153,7 @@ function createTunnelManager({
   function setTunnelStatus(msg, severity = 'error') {
     tunnelError = msg ? String(msg) : '';
     tunnelErrorSeverity = tunnelError ? (severity === 'warn' ? 'warn' : 'error') : '';
+    try { onStateChanged('tunnel'); } catch {}
   }
 
   function writePidFile() {
@@ -394,6 +396,7 @@ function createTunnelManager({
         return;
       }
       publicUrl = 'https://' + dnsName;
+      try { onStateChanged('tunnel'); } catch {}
       try { saveConfig({ lastFunnelHost: dnsName }); }
       catch (err) { pushServerLog('warn', 'tunnel', `Could not persist lastFunnelHost: ${err?.message || err}`); }
       if (funnelStartErr) {
@@ -469,6 +472,7 @@ function createTunnelManager({
         const m = outputBuf.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
         if (m) {
           publicUrl = m[0];
+          try { onStateChanged('tunnel'); } catch {}
           if (tunnelErrorSeverity === 'warn') setTunnelStatus('', '');
           pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${publicUrl}`);
           const tok = getToken();

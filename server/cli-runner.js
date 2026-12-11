@@ -8,6 +8,7 @@ const { buildSafeChildEnv, parsePresetCommand } = require('./security');
 const MAX_REPL_SESSIONS = 6;
 const MAX_TURN_BUFFER_CHARS = 300000;
 const MAX_BG_BUFFER_CHARS = 100000;
+const MAX_TRANSCRIPT_CHARS = 100000;
 const DUPLICATE_LAUNCH_WINDOW_MS = 2000;
 const DEFAULT_DETACH_AFTER_MS = 10000;
 const AUTO_PROMPT_RE = /(?:>>>|\.\.\.|>>|>|\$|#|sqlite>|irb[^>]*>|λ|In \[\d+\]:)[ \t]*$/;
@@ -145,6 +146,38 @@ function createCliRunner({
 
   function getSessionFor(profileId, identifier) {
     return replSessions.get(sessionKeyOf(profileId, identifier)) || null;
+  }
+
+  function appendTranscript(session, text) {
+    if (!session || !text) return;
+    session.transcript = (session.transcript || '') + String(text);
+    if (session.transcript.length > MAX_TRANSCRIPT_CHARS) {
+      session.transcript = session.transcript.slice(-MAX_TRANSCRIPT_CHARS);
+    }
+  }
+
+  function getReplLogs(key) {
+    const k = String(key || '').trim();
+    if (!k) return null;
+    const s = replSessions.get(k) || replSessions.get(k.toLowerCase()) || null;
+    if (!s) return null;
+    const now = Date.now();
+    return {
+      key: s.key,
+      profileId: s.profileId,
+      identifier: s.identifier,
+      pid: s.pid ?? null,
+      startedAt: new Date(s.startedAt).toISOString(),
+      lastActivityAt: new Date(s.lastActivityAt).toISOString(),
+      idleSec: Math.max(0, Math.floor((now - s.lastActivityAt) / 1000)),
+      mode: s.mode,
+      inTurn: !!s.activeTurn,
+      unresponsive: !!s.unresponsive,
+      exited: !!s.exited,
+      exitCode: s.exitCode ?? null,
+      cwd: s.cwd,
+      log: redactSecrets(stripAnsi(s.transcript || '')).slice(-30000)
+    };
   }
 
   function removeSessionRecord(session) {
@@ -340,6 +373,7 @@ function createCliRunner({
     const onData = (chunk) => {
       const s = chunk.toString('utf8');
       session.lastActivityAt = Date.now();
+      appendTranscript(session, s);
       if (session.activeTurn) {
         session.activeTurn.onChunk(s);
       } else {
@@ -352,6 +386,7 @@ function createCliRunner({
     const onClose = (code) => {
       session.exited = true;
       session.exitCode = code;
+      appendTranscript(session, `\n[repl exited with code ${code ?? -1}]\n`);
       removeSessionRecord(session);
       if (session.activeTurn) {
         session.activeTurn.onClose(code, null);
@@ -361,6 +396,7 @@ function createCliRunner({
       session.exited = true;
       session.exitCode = -1;
       session.lastError = err?.message || String(err);
+      appendTranscript(session, `\n[repl error: ${session.lastError}]\n`);
       removeSessionRecord(session);
       if (session.activeTurn) {
         session.activeTurn.onClose(-1, err);
@@ -479,6 +515,7 @@ function createCliRunner({
       lastActivityAt: now,
       busyChain: Promise.resolve(),
       bgBuffer: '',
+      transcript: '',
       activeTurn: null,
       exited: false,
       exitCode: null,
@@ -552,11 +589,14 @@ function createCliRunner({
           if (signal && onAbort) {
             try { signal.removeEventListener('abort', onAbort); } catch {}
           }
+          try { onReplStateChanged(); } catch {}
           resolve(res);
         };
 
         const hardTimer = setTimeout(() => {
           session.unresponsive = true;
+          appendTranscript(session, `\n[repl: timed out after ${effTimeout}ms — marked unresponsive]\n`);
+          try { onReplStateChanged(); } catch {}
           const msg = `REPL turn timed out after ${effTimeout}ms; process (pid ${session.pid}) is still running — call execute(identifier: "${session.identifier}", action: "session_status") to inspect or action: "reset_session" to restart.`;
           finish({
             output: turnOut,
@@ -670,6 +710,11 @@ function createCliRunner({
         };
 
         const payload = command.endsWith('\n') ? command : (command + '\n');
+        const cmdPreview = String(command || '').replace(/\r\n/g, '\n').trimEnd();
+        if (cmdPreview) {
+          appendTranscript(session, (session.transcript && !session.transcript.endsWith('\n') ? '\n' : '') + `> ${cmdPreview}\n`);
+        }
+        try { onReplStateChanged(); } catch {}
         try {
           if (!session.child || !session.child.stdin || session.child.stdin.destroyed || !session.child.stdin.writable) {
             throw new Error('REPL stdin is closed');
@@ -976,6 +1021,7 @@ function createCliRunner({
           lastActivityAt: now,
           busyChain: Promise.resolve(),
           bgBuffer: '',
+          transcript: out ? String(out).slice(-MAX_TRANSCRIPT_CHARS) : '',
           activeTurn: null,
           exited: false,
           exitCode: null,
@@ -1481,6 +1527,7 @@ function createCliRunner({
     listReplSessions,
     getRunningCount,
     getSessionFor,
+    getReplLogs,
     closeReplSession,
     stopAllReplSessions,
     stopAffectedReplSessions,

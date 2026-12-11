@@ -752,7 +752,7 @@ function renderStructuredArgs(tool, parsedArgs, meta){
           bodyHtml = '<div class="muted mono" style="font-size:11px;">No additional step details.</div>';
         }
         const openAttr = (st.ok === false || stTool === 'edit_file' || stTool === 'edit_files' || stTool === 'write_file') ? ' open' : '';
-        return '<details class="batch-step-card"' + openAttr + '>' +
+        return '<details class="batch-step-card" data-step-index="' + esc(stepNum) + '"' + openAttr + '>' +
           '<summary class="batch-step-head">' +
           '<span class="batch-step-idx">#' + esc(stepNum) + '</span>' +
           toolIconSvg(stTool, st.ok === false ? 'ico-err' : '') +
@@ -857,44 +857,210 @@ function renderToolResult(d){
   }
   return '';
 }
-async function revertCall(id, btn){
-  if (!confirm('Revert the file change(s) made by call #' + id + '?')) return;
-  if (btn) { btn.disabled = true; btn.textContent = 'Reverting…'; }
-  try {
-    let res = await fetch('/api/revert-call', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ id, force: false })
-    });
-    let d = await res.json();
-    if (res.status === 409 && d.conflict) {
-      const yes = confirm((d.error || ('This file was edited again after call #' + id + '.')) + '\n\nForce revert anyway?');
-      if (!yes) {
-        if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
-        return;
-      }
-      res = await fetch('/api/revert-call', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-        body: JSON.stringify({ id, force: true })
-      });
-      d = await res.json();
+function showToast(message, type, opts){
+  if (typeof document === 'undefined') return;
+  const stack = document.getElementById('toastStack');
+  if (!stack) return;
+  const kind = (type === 'ok' || type === 'err' || type === 'warn' || type === 'info') ? type : 'info';
+  const durationMs = Math.max(1500, Number(opts && opts.durationMs) || (kind === 'err' ? 5200 : 3400));
+  while (stack.children.length >= 4) {
+    stack.firstElementChild.remove();
+  }
+  const el = document.createElement('div');
+  el.className = 'toast-item toast-' + kind;
+  el.setAttribute('role', kind === 'err' ? 'alert' : 'status');
+  el.innerHTML = '<span class="toast-dot" aria-hidden="true"></span><span class="toast-msg">' + esc(message || '') + '</span>';
+  const dismiss = () => {
+    if (el._dismissed) return;
+    el._dismissed = true;
+    if (el._timer) { clearTimeout(el._timer); el._timer = null; }
+    el.classList.remove('visible');
+    setTimeout(() => { try { el.remove(); } catch {} }, 200);
+  };
+  el.addEventListener('click', dismiss);
+  stack.appendChild(el);
+  void el.offsetHeight;
+  el.classList.add('visible');
+  el._timer = setTimeout(dismiss, durationMs);
+}
+
+let currentCallDetailData = null;
+let activeRevertModalCall = null;
+
+function updateRevertModalSelectionState(){
+  const listEl = document.getElementById('revertModalList');
+  const selCountEl = document.getElementById('revertModalSelCount');
+  const confirmBtn = document.getElementById('revertModalConfirmBtn');
+  if (!listEl) return;
+  const cbs = [...listEl.querySelectorAll('input[data-revert-idx]')];
+  if (!cbs.length) return;
+  const checked = cbs.filter(cb => cb.checked).length;
+  if (selCountEl) selCountEl.textContent = checked + ' of ' + cbs.length + ' file' + (cbs.length === 1 ? '' : 's') + ' selected';
+  if (confirmBtn) {
+    confirmBtn.disabled = checked === 0;
+    confirmBtn.textContent = checked === cbs.length ? ('Revert All (' + checked + ')') : ('Revert Selected (' + checked + ')');
+  }
+}
+
+function setAllRevertCheckboxes(checked){
+  const listEl = document.getElementById('revertModalList');
+  if (!listEl) return;
+  listEl.querySelectorAll('input[data-revert-idx]').forEach(cb => { cb.checked = !!checked; });
+  updateRevertModalSelectionState();
+}
+
+function openRevertModal(id){
+  const d = (currentCallDetailData && Number(currentCallDetailData.id) === Number(id)) ? currentCallDetailData : null;
+  if (!d || !d.canRevert) {
+    showToast('No revertible snapshot available for call #' + id, 'warn');
+    return;
+  }
+  activeRevertModalCall = d;
+  const overlay = document.getElementById('revertModalOverlay');
+  const titleEl = document.getElementById('revertModalTitle');
+  const descEl = document.getElementById('revertModalDesc');
+  const atomicNoteEl = document.getElementById('revertModalAtomicNote');
+  const selectRowEl = document.getElementById('revertModalSelectRow');
+  const listEl = document.getElementById('revertModalList');
+  const conflictEl = document.getElementById('revertModalConflict');
+  const errEl = document.getElementById('revertModalError');
+  const confirmBtn = document.getElementById('revertModalConfirmBtn');
+  const forceBtn = document.getElementById('revertModalForceBtn');
+
+  const entries = Array.isArray(d.entries) ? d.entries : [];
+  const remaining = entries.filter(e => !e.reverted);
+  const canPartial = !!d.canPartialRevert && remaining.length > 1;
+  const hasMove = entries.some(e => e.kind === 'move');
+
+  if (titleEl) titleEl.textContent = 'Revert Call #' + d.id + ' (' + (d.tool || 'call') + ')';
+  if (descEl) {
+    descEl.textContent = canPartial
+      ? 'Choose which file changes from this call to roll back. Unchecked files will stay untouched and remain revertible.'
+      : 'Confirm rolling back the file change' + (remaining.length === 1 ? '' : 's') + ' recorded by this tool call.';
+  }
+  if (atomicNoteEl) {
+    if (hasMove && entries.length > 1) {
+      atomicNoteEl.textContent = 'This call includes file move/rename operations, so all entries must be reverted together atomically.';
+      atomicNoteEl.style.display = 'block';
+    } else {
+      atomicNoteEl.style.display = 'none';
     }
-    if (!res.ok || !d.success) {
-      alert('Revert failed: ' + (d.error || 'Unknown error'));
-      if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
+  }
+  if (selectRowEl) selectRowEl.style.display = canPartial ? 'flex' : 'none';
+  if (conflictEl) { conflictEl.style.display = 'none'; conflictEl.textContent = ''; }
+  if (errEl) errEl.textContent = '';
+  if (forceBtn) { forceBtn.style.display = 'none'; forceBtn.disabled = false; }
+  if (confirmBtn) {
+    confirmBtn.style.display = '';
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = canPartial ? ('Revert All (' + remaining.length + ')') : 'Revert Changes';
+  }
+
+  if (listEl) {
+    if (!entries.length) {
+      listEl.innerHTML = '<div class="muted mono" style="font-size:11px;">1 change recorded for call #' + esc(d.id) + '.</div>';
+    } else {
+      listEl.innerHTML = entries.map(e => {
+        const displayPath = e.kind === 'move' ? ((e.dstRel || '?') + ' → ' + (e.srcRel || '?')) : (e.rel || '(file)');
+        const badgeText = e.reverted
+          ? '<span class="pill info">Reverted</span>'
+          : '<span class="revert-entry-action">' + esc(e.actionLabel || 'Restore') + '</span>';
+        if (canPartial && !e.reverted) {
+          return '<label class="revert-entry-item">' +
+            '<span class="revert-entry-left">' +
+            '<input type="checkbox" data-revert-idx="' + esc(e.index) + '" checked onchange="updateRevertModalSelectionState()">' +
+            '<span class="revert-entry-path" title="' + esc(displayPath) + '">' + esc(displayPath) + '</span>' +
+            '</span>' + badgeText + '</label>';
+        }
+        return '<div class="revert-entry-item' + (e.reverted ? ' is-disabled' : '') + '">' +
+          '<span class="revert-entry-left">' +
+          '<span class="revert-entry-path" title="' + esc(displayPath) + '">' + esc(displayPath) + '</span>' +
+          '</span>' + badgeText + '</div>';
+      }).join('');
+    }
+  }
+  if (canPartial) updateRevertModalSelectionState();
+
+  if (overlay) overlay.style.display = 'flex';
+  syncBodyScrollLock();
+}
+
+function closeRevertModal(){
+  activeRevertModalCall = null;
+  const overlay = document.getElementById('revertModalOverlay');
+  if (overlay) overlay.style.display = 'none';
+  syncBodyScrollLock();
+}
+
+async function submitRevertModal(force, btn){
+  const d = activeRevertModalCall;
+  if (!d) return;
+  const listEl = document.getElementById('revertModalList');
+  const conflictEl = document.getElementById('revertModalConflict');
+  const errEl = document.getElementById('revertModalError');
+  const confirmBtn = document.getElementById('revertModalConfirmBtn');
+  const forceBtn = document.getElementById('revertModalForceBtn');
+
+  let entryIndices = undefined;
+  const cbs = listEl ? [...listEl.querySelectorAll('input[data-revert-idx]')] : [];
+  if (cbs.length) {
+    entryIndices = cbs.filter(cb => cb.checked).map(cb => Number(cb.dataset.revertIdx));
+    if (!entryIndices.length) {
+      if (errEl) errEl.textContent = 'Select at least one file to revert.';
       return;
     }
-    await tick();
-    await openCallDetail(id);
-  } catch (e) {
-    alert('Revert failed: ' + e.message);
-    if (btn) { btn.disabled = false; btn.textContent = 'Revert this change'; }
   }
+
+  if (errEl) errEl.textContent = '';
+  if (btn) btn.disabled = true;
+  const origLabel = btn ? btn.textContent : '';
+  if (btn) btn.textContent = force ? 'Force Reverting…' : 'Reverting…';
+  try {
+    const payload = { id: d.id, force: !!force };
+    if (entryIndices) payload.entryIndices = entryIndices;
+    const res = await fetch('/api/revert-call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify(payload)
+    });
+    const out = await res.json();
+    if (res.status === 409 && out.conflict && !force) {
+      if (conflictEl) {
+        conflictEl.textContent = (out.error || ('One or more files changed after call #' + d.id + '.')) + ' Click "Force Revert" to overwrite current disk contents anyway.';
+        conflictEl.style.display = 'block';
+      }
+      if (confirmBtn) confirmBtn.style.display = 'none';
+      if (forceBtn) { forceBtn.style.display = ''; forceBtn.disabled = false; }
+      return;
+    }
+    if (!res.ok || !out.success) {
+      const msg = out.error || 'Unknown error';
+      if (errEl) errEl.textContent = 'Revert failed: ' + msg;
+      showToast('Revert failed: ' + msg, 'err');
+      return;
+    }
+    const callId = d.id;
+    closeRevertModal();
+    const summaryNote = out.partial
+      ? ('Reverted ' + out.revertedCount + '/' + out.totalCount + ' files from call #' + callId)
+      : ('Reverted call #' + callId + (Array.isArray(out.details) && out.details.length ? (' (' + out.details.length + ' file' + (out.details.length === 1 ? '' : 's') + ')') : ''));
+    showToast(summaryNote, 'ok');
+    await tick();
+    await openCallDetail(callId);
+  } catch (e) {
+    if (errEl) errEl.textContent = 'Revert failed: ' + e.message;
+    showToast('Revert failed: ' + e.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origLabel; }
+  }
+}
+
+async function revertCall(id){
+  openRevertModal(id);
 }
 function syncBodyScrollLock(){
   const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open, #profilesDrawer.open, #profileDetailDrawer.open');
-  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'introOverlay'].some(id => {
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
   });
@@ -999,8 +1165,9 @@ async function openLiveCall(id){
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }
-async function openCallDetail(id){
+async function openCallDetail(id, opts){
   stopDrawerPoll();
+  currentCallDetailData = null;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
@@ -1016,12 +1183,15 @@ async function openCallDetail(id){
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Not found');
     if (d.running) return openLiveCall(id);
+    currentCallDetailData = d;
 
     const labels = (lastDashboard && lastDashboard.toolLabels) || {};
     const canonicalName = labels[d.tool] || d.tool;
     if (headMeta) {
       const statusPill = '<span class="pill ' + (d.ok ? 'ok' : 'err') + '">' + (d.ok ? 'OK' : 'ERROR') + '</span>';
-      const revPill = d.reverted ? '<span>·</span><span class="pill info">reverted</span>' : '';
+      const revPill = d.reverted
+        ? '<span>·</span><span class="pill info">reverted</span>'
+        : (d.partialReverted ? '<span>·</span><span class="pill info">reverted ' + esc(d.revertedCount) + '/' + esc(d.totalEntryCount) + '</span>' : '');
       const sessMeta = d.sessionId ? '<span>·</span><span>Session ' + esc(d.sessionId) + '</span>' : '';
       headMeta.innerHTML =
         '<div class="call-head-title">' +
@@ -1048,7 +1218,14 @@ async function openCallDetail(id){
     if (d.reverted) {
       undoHtml = detailHtmlRow('Undo / Snapshot', '<span class="pill info">Reverted</span> <span class="mono muted">' + (d.revertedAt ? formatCallTimeHtml(d.revertedAt) : '') + '</span>');
     } else if (d.canRevert) {
-      undoHtml = detailHtmlRow('Undo / Snapshot', '<button type="button" class="btn btn-danger-ghost" style="padding:6px 12px;font-size:11.5px;" onclick="revertCall(' + d.id + ', this)">Revert this change</button>');
+      const remainingCnt = Math.max(0, (d.totalEntryCount || 0) - (d.revertedCount || 0));
+      const partialTag = d.partialReverted
+        ? '<span class="pill info" style="margin-right:8px;">Partially reverted (' + esc(d.revertedCount) + '/' + esc(d.totalEntryCount) + ')</span>'
+        : '';
+      const btnLabel = d.partialReverted
+        ? ('Revert remaining (' + remainingCnt + ')…')
+        : (d.canPartialRevert ? ('Revert files (' + d.totalEntryCount + ')…') : 'Revert this change');
+      undoHtml = detailHtmlRow('Undo / Snapshot', partialTag + '<button type="button" class="btn btn-danger-ghost" style="padding:6px 12px;font-size:11.5px;" onclick="revertCall(' + d.id + ', this)">' + esc(btnLabel) + '</button>');
     } else if (d.revertNote) {
       undoHtml = detailRow('Undo / Snapshot', d.revertNote);
     }
@@ -1068,6 +1245,18 @@ async function openCallDetail(id){
       resultHtml +
       (d.ok ? '' : detailTextareaRow('Error', d.error || '(no error message)', { variant: 'err', wrap: true, copyable: true })) +
       rawJsonHtml;
+
+    if (opts && opts.focusStepIndex != null) {
+      const targetStep = body.querySelector('.batch-step-card[data-step-index="' + String(opts.focusStepIndex) + '"]');
+      if (targetStep) {
+        targetStep.open = true;
+        targetStep.classList.add('is-focused');
+        requestAnimationFrame(() => {
+          try { targetStep.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+        });
+        setTimeout(() => targetStep.classList.remove('is-focused'), 1800);
+      }
+    }
   } catch (e) {
     if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
@@ -1120,11 +1309,34 @@ const CATEGORY_ICON_CLASS = {
 };
 
 let prevToolListKey = '';
+let toolDrawerSearch = '';
+let toolDrawerHideLocked = false;
 function isToolLockedOff(t){
   if (!t) return false;
   if (t.profileBlocked) return true;
   if (typeof t.policyHidden === 'boolean') return t.policyHidden;
   return !!t.hidden && !t.disabled;
+}
+function filterToolsList(tools, labels, query, hideLocked){
+  const list = Array.isArray(tools) ? tools : [];
+  const q = String(query || '').trim().toLowerCase();
+  const lbls = (labels && typeof labels === 'object') ? labels : {};
+  return list.filter(t => {
+    if (hideLocked && isToolLockedOff(t)) return false;
+    if (!q) return true;
+    const hay = [t.name, lbls[t.name], t.category, t.summary, t.description].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+}
+function setToolDrawerSearch(val){
+  toolDrawerSearch = String(val || '');
+  hideToolHoverCard();
+  if (lastDashboard) renderToolList(lastDashboard);
+}
+function setToolDrawerHideLocked(checked){
+  toolDrawerHideLocked = !!checked;
+  hideToolHoverCard();
+  if (lastDashboard) renderToolList(lastDashboard);
 }
 
 function renderToolList(d){
@@ -1132,9 +1344,10 @@ function renderToolList(d){
   const labels = d.toolLabels || {};
   const body = document.getElementById('toolDrawerBody');
   const list = d.allTools || [];
+  const filtered = filterToolsList(list, labels, toolDrawerSearch, toolDrawerHideLocked);
   const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'CLI', 'Workflow'];
   const activeProfName = d.profilesSummary?.activeProfileName || 'Default';
-  prevToolListKey = JSON.stringify([activeProfName, d.toolsCount, list.map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
+  prevToolListKey = JSON.stringify([activeProfName, d.toolsCount, toolDrawerSearch, toolDrawerHideLocked, list.map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
   const chipsHtml = '<div class="cat-chips">' + cats.map(cat => {
     const inCat = list.filter(t => t.category === cat);
     if (!inCat.length) return '';
@@ -1180,15 +1393,15 @@ function renderToolList(d){
 
   const usedCats = [];
   for (const cat of cats) {
-    if (list.some(t => t.category === cat)) usedCats.push(cat);
+    if (filtered.some(t => t.category === cat)) usedCats.push(cat);
   }
-  for (const t of list) {
+  for (const t of filtered) {
     const c = t.category || 'Other';
     if (!usedCats.includes(c)) usedCats.push(c);
   }
 
   const groupsHtml = usedCats.map(cat => {
-    const inCat = list.filter(t => (t.category || 'Other') === cat);
+    const inCat = filtered.filter(t => (t.category || 'Other') === cat);
     if (!inCat.length) return '';
     const onCount = inCat.filter(t => !t.disabled && !isToolLockedOff(t)).length;
     const catCls = CATEGORY_ICON_CLASS[cat] ? ' cat-' + CATEGORY_ICON_CLASS[cat] : '';
@@ -1198,9 +1411,12 @@ function renderToolList(d){
       '</div>';
   }).join('');
 
-  body.innerHTML = '<div class="muted mono" style="margin-bottom:10px">' + list.length + ' registered · ' + d.toolsCount + ' exposed to AI</div>' +
+  const isFiltered = !!(toolDrawerSearch.trim() || toolDrawerHideLocked);
+  const metaLine = list.length + ' registered · ' + d.toolsCount + ' exposed to AI' + (isFiltered ? (' · ' + filtered.length + ' shown') : '');
+  const emptyMsg = list.length ? 'No tools match the current filter.' : 'No tools registered.';
+  body.innerHTML = '<div class="muted mono" style="margin-bottom:10px">' + esc(metaLine) + '</div>' +
     chipsHtml +
-    (list.length ? groupsHtml : '<div class="muted">No tools registered.</div>');
+    (filtered.length ? groupsHtml : '<div class="muted" style="padding:12px 0;">' + esc(emptyMsg) + '</div>');
 }
 let toolHoverTimer = null;
 let toolHideTimer = null;
@@ -1416,10 +1632,29 @@ if (typeof document !== 'undefined') {
         closeProfileDetailDrawer();
         return;
       }
-      hideToolHoverCard(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal();
+      hideToolHoverCard(); hideProfileHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal();
     }
   });
   document.addEventListener('mouseover', (e) => {
+    const profCard = e.target.closest('#profileHoverCard');
+    if (profCard) {
+      if (profileHideTimer) { clearTimeout(profileHideTimer); profileHideTimer = null; }
+      return;
+    }
+    const profFab = e.target.closest('#profilesFab');
+    if (profFab) {
+      if (profileHideTimer) { clearTimeout(profileHideTimer); profileHideTimer = null; }
+      const drawer = document.getElementById('profilesDrawer');
+      if (!drawer || !drawer.classList.contains('open')) {
+        if (!profileHoverTimer && !profileHoverShown) {
+          profileHoverTimer = setTimeout(() => {
+            profileHoverTimer = null;
+            showProfileHoverCard();
+          }, 220);
+        }
+      }
+      return;
+    }
     const card = e.target.closest('#toolHoverCard');
     if (card) {
       if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
@@ -1449,6 +1684,27 @@ if (typeof document !== 'undefined') {
     }, 1000);
   });
   document.addEventListener('mouseout', (e) => {
+    const profFab = e.target.closest('#profilesFab');
+    if (profFab && (!e.relatedTarget || !profFab.contains(e.relatedTarget))) {
+      if (profileHoverTimer) { clearTimeout(profileHoverTimer); profileHoverTimer = null; }
+      if (profileHoverShown) {
+        if (profileHideTimer) clearTimeout(profileHideTimer);
+        profileHideTimer = setTimeout(() => {
+          profileHideTimer = null;
+          hideProfileHoverCard();
+        }, 200);
+      }
+      return;
+    }
+    const profCard = e.target.closest('#profileHoverCard');
+    if (profCard && (!e.relatedTarget || !profCard.contains(e.relatedTarget))) {
+      if (profileHideTimer) clearTimeout(profileHideTimer);
+      profileHideTimer = setTimeout(() => {
+        profileHideTimer = null;
+        hideProfileHoverCard();
+      }, 180);
+      return;
+    }
     const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
     if (area && (!e.relatedTarget || !area.contains(e.relatedTarget))) {
       if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
@@ -1956,7 +2212,87 @@ function renderProfilesBadge(d){
   }
 }
 
+let profileHoverTimer = null;
+let profileHideTimer = null;
+let profileHoverShown = false;
+
+function buildProfileFabSummaryHtml(d){
+  if (!d) return '';
+  const sum = d.profilesSummary || {};
+  const st = getProfilesState(d);
+  const activeId = sum.activeProfileId || st.activeProfileId || 'default';
+  const activeProf = (st.profiles && st.profiles[activeId]) || null;
+  const activeName = sum.activeProfileName || activeProf?.name || 'Default';
+  const kindLabel = profileKindLabel(sum.activeProfileKind || activeProf?.kind || 'standard');
+  const totalTools = Array.isArray(d.allTools) ? d.allTools.length : 0;
+  const exposedTools = d.toolsCount ?? 0;
+  const effReadOnly = !!d.readOnly || !!sum.activeProfileReadOnly;
+  const effShellOn = !d.disableShell && !sum.activeProfileShellDisabled && !effReadOnly;
+  const shellNote = sum.activeProfileShellDisabled
+    ? 'OFF (profile)'
+    : (effReadOnly ? 'OFF (read-only)' : (d.disableShell ? 'OFF (dashboard)' : 'ON'));
+  const roNote = sum.activeProfileReadOnly
+    ? 'ON (profile)'
+    : (d.readOnly ? 'ON (dashboard)' : 'OFF');
+  const pinnedHere = sum.currentProjectPinnedProfileId === activeId;
+  const repls = Array.isArray(d.replSessions) ? d.replSessions : [];
+  const cliTools = (activeProf && activeProf.kind === 'cli_restricted' && Array.isArray(activeProf.cliTools))
+    ? activeProf.cliTools.filter(x => x && x.enabled !== false)
+    : [];
+
+  let cliHtml = '';
+  if (activeProf && activeProf.kind === 'cli_restricted') {
+    const cliNames = cliTools.length
+      ? cliTools.slice(0, 6).map(x => '<span class="pill info" style="text-transform:none;">' + esc(x.identifier) + '</span>').join('') + (cliTools.length > 6 ? '<span class="mono muted">+' + (cliTools.length - 6) + '</span>' : '')
+      : '<span class="muted">None enabled</span>';
+    cliHtml = '<div class="phc-cli-list"><span>CLIs:</span>' + cliNames + '</div>';
+  }
+
+  return '<div class="phc-head">' +
+      '<span class="phc-title">' + esc(activeName) + '</span>' +
+      '<span class="pill info">' + esc(kindLabel) + '</span>' +
+    '</div>' +
+    '<div class="phc-grid">' +
+      '<div class="phc-row"><span class="phc-row-k">Exposed Tools</span><span class="phc-row-v">' + esc(exposedTools) + (totalTools ? (' / ' + esc(totalTools)) : '') + '</span></div>' +
+      '<div class="phc-row"><span class="phc-row-k">Shell Execution</span><span class="phc-row-v" style="color:' + (effShellOn ? 'var(--gold)' : 'var(--muted)') + ';">' + esc(shellNote) + '</span></div>' +
+      '<div class="phc-row"><span class="phc-row-k">Read-Only Mode</span><span class="phc-row-v" style="color:' + (effReadOnly ? '#fcd34d' : 'var(--muted)') + ';">' + esc(roNote) + '</span></div>' +
+      (repls.length ? '<div class="phc-row"><span class="phc-row-k">Active REPLs</span><span class="phc-row-v" style="color:#5eead4;">' + esc(repls.length) + ' running</span></div>' : '') +
+      (pinnedHere ? '<div class="phc-row"><span class="phc-row-k">Folder Pin</span><span class="phc-row-v">' + esc(folderNameOf(d.project)) + '</span></div>' : '') +
+    '</div>' +
+    cliHtml +
+    '<div class="phc-hint">Click Profiles to switch or configure</div>';
+}
+
+function showProfileHoverCard(){
+  if (!lastDashboard) return;
+  const card = document.getElementById('profileHoverCard');
+  const fab = document.getElementById('profilesFab');
+  if (!card || !fab) return;
+  card.innerHTML = buildProfileFabSummaryHtml(lastDashboard);
+  const rect = fab.getBoundingClientRect();
+  card.style.top = Math.round(rect.bottom + 8) + 'px';
+  card.style.left = Math.round(Math.max(10, rect.left)) + 'px';
+  card.style.display = 'block';
+  void card.offsetHeight;
+  card.classList.add('visible');
+  card.setAttribute('aria-hidden', 'false');
+  profileHoverShown = true;
+}
+
+function hideProfileHoverCard(){
+  if (profileHoverTimer) { clearTimeout(profileHoverTimer); profileHoverTimer = null; }
+  if (profileHideTimer) { clearTimeout(profileHideTimer); profileHideTimer = null; }
+  profileHoverShown = false;
+  const card = document.getElementById('profileHoverCard');
+  if (card) {
+    card.classList.remove('visible');
+    card.style.display = 'none';
+    card.setAttribute('aria-hidden', 'true');
+  }
+}
+
 function openProfilesDrawer(){
+  hideProfileHoverCard();
   prevProfilesDrawerKey = '';
   const drawer = document.getElementById('profilesDrawer');
   if (!drawer) return;
@@ -2296,7 +2632,8 @@ function renderCliToolsSubpanelInnerHtml(p, d){
             : '');
         const replPill = repl
           ? '<span class="cli-repl-pill">REPL Running · PID ' + esc(repl.pid) +
-              '<button type="button" class="btn btn-danger-ghost" style="padding:1px 6px;font-size:9.5px;margin-left:3px;" data-cli-repl-stop="' + esc(repl.key) + '">Stop</button>' +
+              '<button type="button" class="btn" style="padding:1px 6px;font-size:9.5px;margin-left:3px;" data-cli-repl-logs="' + esc(repl.key) + '">Logs</button>' +
+              '<button type="button" class="btn btn-danger-ghost" style="padding:1px 6px;font-size:9.5px;margin-left:2px;" data-cli-repl-stop="' + esc(repl.key) + '">Stop</button>' +
             '</span>'
           : '';
         const enabled = entry.enabled !== false;
@@ -2472,6 +2809,7 @@ async function stopCliReplSession(key, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Failed to stop REPL');
+    showToast('Stopped REPL session.', 'ok');
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
@@ -2480,7 +2818,7 @@ async function stopCliReplSession(key, btn){
       if (sub && !cliToolFormOpen) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
     }
   } catch (e) {
-    alert('Failed to stop REPL session: ' + e.message);
+    showToast('Failed to stop REPL session: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2707,13 +3045,14 @@ async function activateProfileById(id, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Failed to activate profile');
+    showToast('Activated profile "' + (d.profile?.name || id) + '".', 'ok');
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
     const toolDrawer = document.getElementById('toolDrawer');
     if (toolDrawer && toolDrawer.classList.contains('open')) renderToolList(lastDashboard);
   } catch (e) {
-    alert('Profile activation failed: ' + e.message);
+    showToast('Profile activation failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2826,12 +3165,13 @@ async function duplicateProfileById(id, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Duplicate failed');
+    showToast('Duplicated profile as "' + (d.profile?.name || copy.name) + '".', 'ok');
     loadProfileIntoEditor(d.profile);
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
   } catch (e) {
-    alert('Duplicate failed: ' + e.message);
+    showToast('Duplicate failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2848,6 +3188,7 @@ async function deleteProfileById(id, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Delete failed');
+    showToast('Deleted profile "' + id + '".', 'ok');
     if (selectedProfileEditId === id) {
       closeProfileDetailDrawer({ skipRender: true });
     }
@@ -2855,7 +3196,7 @@ async function deleteProfileById(id, btn){
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
   } catch (e) {
-    alert('Delete failed: ' + e.message);
+    showToast('Delete failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2872,6 +3213,7 @@ async function resetProfileById(id, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Reset failed');
+    showToast('Reset "' + (d.profile?.name || id) + '" to factory defaults.', 'ok');
     if (selectedProfileEditId === id) {
       profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
     }
@@ -2883,7 +3225,7 @@ async function resetProfileById(id, btn){
       setProfileEditorMsg('Restored factory defaults.', true);
     }
   } catch (e) {
-    alert('Reset failed: ' + e.message);
+    showToast('Reset failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2916,8 +3258,9 @@ async function togglePinCurrentProjectProfile(btn){
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
+    showToast(isPinned ? 'Removed folder profile pin.' : 'Pinned active profile to this folder.', 'ok');
   } catch (e) {
-    alert('Failed to update folder pin: ' + e.message);
+    showToast('Failed to update folder pin: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -3622,11 +3965,24 @@ if (typeof document !== 'undefined') {
     const btn = e.target.closest('button[data-job-id]');
     if (btn) stopJob(btn.dataset.jobId);
   });
+  const replBodyEl = document.getElementById('replBody');
+  if (replBodyEl) {
+    replBodyEl.addEventListener('click', (e) => {
+      const logBtn = e.target.closest('button[data-cli-repl-logs]');
+      if (logBtn) return openReplLogs(logBtn.dataset.cliReplLogs);
+      const stopBtn = e.target.closest('button[data-cli-repl-stop]');
+      if (stopBtn) return stopCliReplSession(stopBtn.dataset.cliReplStop, stopBtn);
+    });
+  }
   document.getElementById('callsBody').addEventListener('click', (e) => {
     const liveRow = e.target.closest('tr.call-row[data-live-call-id]');
     if (liveRow) return openLiveCall(Number(liveRow.dataset.liveCallId));
     const row = e.target.closest('tr.call-row[data-call-id]');
-    if (row) openCallDetail(Number(row.dataset.callId));
+    if (row) {
+      const subStep = e.target.closest('.call-batch-subline[data-step-index]');
+      const focusIdx = subStep && subStep.dataset.stepIndex ? Number(subStep.dataset.stepIndex) : null;
+      openCallDetail(Number(row.dataset.callId), Number.isInteger(focusIdx) && focusIdx > 0 ? { focusStepIndex: focusIdx } : undefined);
+    }
   });
   document.addEventListener('click', (e) => {
     const openClientBtn = e.target.closest('#oauthClientsList [data-open-oauth-client]');
@@ -3714,6 +4070,8 @@ if (typeof document !== 'undefined') {
       renderProfileEditor();
       return;
     }
+    const cliReplLogsBtn = e.target.closest('#profileEditorBody button[data-cli-repl-logs]');
+    if (cliReplLogsBtn) return openReplLogs(cliReplLogsBtn.dataset.cliReplLogs);
     const cliReplStopBtn = e.target.closest('#profileEditorBody button[data-cli-repl-stop]');
     if (cliReplStopBtn) return stopCliReplSession(cliReplStopBtn.dataset.cliReplStop, cliReplStopBtn);
     const cliAddBtn = e.target.closest('#profileEditorBody button[data-cli-add]');
@@ -3980,6 +4338,7 @@ let prevRecentsKey = '';
 let prevCallsKey = '';
 let prevEventsKey = '';
 let prevJobsKey = '';
+let prevReplKey = '';
 let prevOAuthKey = '';
 let prevTransportKey = '';
 
@@ -4141,16 +4500,166 @@ async function openJobLogs(jobId){
   }
 }
 
+async function openReplLogs(key){
+  stopDrawerPoll();
+  const drawer = document.getElementById('callDrawer');
+  const overlay = document.getElementById('callDrawerOverlay');
+  const headMeta = document.getElementById('callDrawerHeaderMeta');
+  const body = document.getElementById('callDrawerBody');
+  if (headMeta) headMeta.innerHTML = '<div class="muted mono" style="font-size:11px;">Loading REPL transcript…</div>';
+  body.innerHTML = '';
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  overlay.style.display = 'block';
+  syncBodyScrollLock();
+  const replStateBadge = (d) => {
+    if (d.exited) return { cls: 'info', html: '<span>exited' + (d.exitCode != null ? ' (' + esc(d.exitCode) + ')' : '') + '</span>' };
+    if (d.unresponsive) return { cls: 'err', html: '<span>unresponsive</span>' };
+    if (d.inTurn) return { cls: 'run', html: spinnerIconSvg() + '<span>in turn</span>' };
+    return { cls: 'ok', html: '<span>idle · live</span>' };
+  };
+  const replTimingMarkup = (d) =>
+    (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
+    (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
+    (d.lastActivityAt ? '<span>·</span><span>Active <span data-time-ago="' + esc(d.lastActivityAt) + '">' + esc(timeAgo(d.lastActivityAt)) + '</span></span>' : '');
+  try {
+    const r = await fetch('/api/cli/repl-logs?key=' + encodeURIComponent(key), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const d = await r.json();
+    if (!r.ok || !d.success) throw new Error(d.error || 'REPL session not found');
+    const st = replStateBadge(d);
+    if (headMeta) {
+      headMeta.innerHTML =
+        '<div class="call-head-title">' +
+        toolIconSvg('execute') +
+        '<strong>CLI REPL Console</strong> <span class="pill info">' + esc(d.identifier) + '</span>' +
+        (!d.exited ? '<button type="button" class="btn btn-danger-ghost" id="replDrawerStopBtn" style="padding:3px 9px;font-size:10.5px;margin-left:auto;">Stop REPL</button>' : '') +
+        '</div>' +
+        '<div class="call-head-meta">' +
+        '<span class="pill ' + st.cls + '" id="replDrawerStatus">' + st.html + '</span>' +
+        '<span id="replDrawerTiming" style="display:inline-flex;align-items:center;gap:6px;">' + replTimingMarkup(d) + '</span>' +
+        '</div>';
+    }
+    const stopBtn = document.getElementById('replDrawerStopBtn');
+    if (stopBtn) {
+      stopBtn.addEventListener('click', async () => {
+        await stopCliReplSession(d.key, stopBtn);
+        stopDrawerPoll();
+        const stEl = document.getElementById('replDrawerStatus');
+        if (stEl) { stEl.className = 'pill info'; stEl.innerHTML = '<span>stopped</span>'; }
+        stopBtn.remove();
+      });
+    }
+    let lastLog = d.log || '';
+    body.innerHTML =
+      detailRow('Profile / Mode', (d.profileId || 'default') + ' · ' + (d.mode || 'repl')) +
+      (d.cwd ? detailRow('Working Directory', d.cwd, false, d.cwd, d.cwd) : '') +
+      '<div class="detail-row">' +
+      '<div class="detail-head-row"><div class="k">Live Transcript (read-only)</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
+      '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="16" spellcheck="false">' +
+      esc(lastLog || '(no output yet)') + '</textarea></div></div>';
+
+    const initTa = document.getElementById('liveLogOutput');
+    if (initTa) initTa.scrollTop = initTa.scrollHeight;
+
+    if (!d.exited) {
+      let inFlight = false;
+      const poll = async () => {
+        if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
+        inFlight = true;
+        try {
+          const pr = await fetch('/api/cli/repl-logs?key=' + encodeURIComponent(key), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+          if (!activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
+          if (pr.status === 404) {
+            const stEl = document.getElementById('replDrawerStatus');
+            if (stEl) { stEl.className = 'pill info'; stEl.innerHTML = '<span>closed</span>'; }
+            const sb = document.getElementById('replDrawerStopBtn');
+            if (sb) sb.remove();
+            stopDrawerPoll();
+            return;
+          }
+          const pd = await pr.json();
+          if (!pr.ok || !pd.success) { stopDrawerPoll(); return; }
+          const nextSt = replStateBadge(pd);
+          const stEl = document.getElementById('replDrawerStatus');
+          if (stEl) { stEl.className = 'pill ' + nextSt.cls; stEl.innerHTML = nextSt.html; }
+          const tmEl = document.getElementById('replDrawerTiming');
+          if (tmEl) tmEl.innerHTML = replTimingMarkup(pd);
+          const nextLog = pd.log || '';
+          if (nextLog !== lastLog) {
+            lastLog = nextLog;
+            const ta = document.getElementById('liveLogOutput');
+            if (ta) {
+              const nearBottom = (ta.scrollHeight - ta.scrollTop - ta.clientHeight) < 24;
+              ta.value = nextLog || '(no output yet)';
+              if (nearBottom) ta.scrollTop = ta.scrollHeight;
+            }
+          }
+          if (pd.exited) {
+            const sb = document.getElementById('replDrawerStopBtn');
+            if (sb) sb.remove();
+            stopDrawerPoll();
+          }
+        } catch {} finally {
+          inFlight = false;
+        }
+      };
+      activeDrawerPoll = {
+        kind: 'repl',
+        targetId: key,
+        poll,
+        timer: setInterval(poll, 600)
+      };
+    }
+  } catch (e) {
+    if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
+    body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
+  }
+}
+
+function formatDurationShort(ms){
+  const n = Math.max(0, Number(ms) || 0);
+  if (n < 1000) return Math.round(n) + ' ms';
+  if (n < 60000) return (n / 1000).toFixed(1) + 's';
+  const m = Math.floor(n / 60000);
+  const s = Math.floor((n % 60000) / 1000);
+  return m + 'm ' + s + 's';
+}
+
+function formatCallMetaChipHtml(c, isLive){
+  if (!c) return '';
+  if (isLive) {
+    const elapsed = formatDurationShort(c.elapsedMs || 0);
+    return '<span class="call-meta-chip mono" data-live-elapsed="' + esc(c.id ?? '') + '">' + esc(elapsed) + '</span>';
+  }
+  const parts = [];
+  if (c.ms != null && isFinite(Number(c.ms))) parts.push(esc(formatDurationShort(c.ms)));
+  if (c.ts) parts.push('<span data-time-ago="' + esc(c.ts) + '">' + esc(timeAgo(c.ts)) + '</span>');
+  if (!parts.length) return '';
+  return '<span class="call-meta-chip mono">' + parts.join(' · ') + '</span>';
+}
+
+function batchStepStateCode(step){
+  if (!step) return '0';
+  if (step.running || step.status === 'running') return 'r';
+  if (step.skipped || step.status === 'skipped') return 's';
+  return step.ok !== false ? '1' : '0';
+}
+
 function formatBatchStepSublineHtml(step, animate){
-  const isSkipped = !!step.skipped;
-  const isOk = !isSkipped && step.ok !== false;
-  const ico = toolIconSvg(step.tool, isOk ? '' : (isSkipped ? '' : 'ico-err'));
-  const textCls = 'call-detail-text mono' + (!isOk && !isSkipped ? ' call-detail-err' : '');
+  const isRunning = !!(step && (step.running || step.status === 'running'));
+  const isSkipped = !isRunning && !!(step && (step.skipped || step.status === 'skipped'));
+  const isOk = !isRunning && !isSkipped && step.ok !== false;
+  const ico = isRunning
+    ? spinnerIconSvg()
+    : toolIconSvg(step.tool, isOk ? '' : (isSkipped ? '' : 'ico-err'));
+  const textCls = 'call-detail-text mono' + (!isOk && !isSkipped && !isRunning ? ' call-detail-err' : '');
   const summaryHtml = isSkipped
     ? '<span class="muted">Skipped ' + esc(step.tool || 'tool') + '</span>'
-    : formatCallTableSummaryHtml(step);
-  const stepKey = String(step.index ?? step.tool ?? '') + ':' + (isSkipped ? 's' : (isOk ? '1' : '0'));
-  return '<div class="call-batch-subline' + (isSkipped ? ' is-skipped' : '') + (animate ? ' call-batch-subline-enter' : '') + '" data-step-key="' + esc(stepKey) + '">' +
+    : formatCallTableSummaryHtml(isRunning ? { ...step, ok: true } : step);
+  const stepIdx = step.index != null ? String(step.index) : '';
+  const stepKey = (stepIdx || String(step.tool ?? '')) + ':' + batchStepStateCode(step);
+  const extraCls = (isRunning ? ' is-running' : '') + (isSkipped ? ' is-skipped' : '') + (animate ? ' call-batch-subline-enter' : '');
+  return '<div class="call-batch-subline' + extraCls + '" data-step-index="' + esc(stepIdx) + '" data-step-key="' + esc(stepKey) + '">' +
     ico +
     '<span class="' + textCls + '">' + summaryHtml + '</span>' +
     '</div>';
@@ -4164,7 +4673,7 @@ function formatBatchRowHeadHtml(c, isLive){
   if (isLive) {
     const total = c.totalSteps != null ? Number(c.totalSteps) : (m.totalCount != null ? Number(m.totalCount) : null);
     if (total != null && total > 0) {
-      const done = steps.length;
+      const done = steps.filter(s => s && !s.running && s.status !== 'running').length;
       const suffix = done > 0
         ? (' (' + done + '/' + total + ' done)')
         : (' (' + total + ' call' + (total === 1 ? '' : 's') + ')');
@@ -4194,7 +4703,10 @@ function renderBatchCallCellHtml(c, isLive, tip){
     : (Array.isArray(m.stepSummaries) ? m.stepSummaries : []);
   const headIcon = isLive ? spinnerIconSvg() : toolIconSvg('batch', c.ok === false ? 'ico-err' : '');
   const headTextCls = 'call-detail-text mono call-batch-head-text' + (!isLive && c.ok === false && !steps.length ? ' call-detail-err' : '');
-  const revPill = !isLive && c.reverted ? '<span class="pill info" style="flex-shrink:0;">reverted</span>' : '';
+  const revPill = !isLive && c.reverted
+    ? '<span class="pill info" style="flex-shrink:0;">reverted</span>'
+    : (!isLive && c.partialReverted ? '<span class="pill info" style="flex-shrink:0;">reverted ' + esc(c.revertedCount) + '/' + esc(c.totalEntryCount) + '</span>' : '');
+  const metaChip = formatCallMetaChipHtml(c, isLive);
   const sublinesHtml = steps.length
     ? '<div class="call-batch-sublines">' + steps.map(st => formatBatchStepSublineHtml(st, false)).join('') + '</div>'
     : (isLive ? '<div class="call-batch-sublines" style="display:none;"></div>' : '');
@@ -4204,6 +4716,7 @@ function renderBatchCallCellHtml(c, isLive, tip){
     headIcon +
     '<span class="' + headTextCls + '">' + formatBatchRowHeadHtml(c, isLive) + '</span>' +
     revPill +
+    metaChip +
     '</div>' +
     sublinesHtml +
     '</div>' +
@@ -4251,23 +4764,41 @@ function reconcileTableRows(tbody, items, getKey, emptyRowHtml, opts){
     let tr = existing.get(it.key);
     if (tr) {
       if (tr.dataset.rowState !== it.stateKey) {
-        // Patch live batch rows in place so the shimmer on the "Batch" line never resets and new sublines fade in smoothly
+        // Patch live batch rows in place so the shimmer on the "Batch" line never resets and sublines update smoothly
         if (it.liveBatch && tr.classList.contains('call-batch-live')) {
           const headTextEl = tr.querySelector('.call-batch-head-text');
           if (headTextEl) headTextEl.innerHTML = it.batchHeadHtml || '';
           const subBox = tr.querySelector('.call-batch-sublines');
           if (subBox && Array.isArray(it.liveSteps)) {
-            const existingStepKeys = new Set([...subBox.children].map(el => el.dataset.stepKey));
-            for (const st of it.liveSteps) {
-              const sk = String(st.index ?? st.tool ?? '') + ':' + (st.skipped ? 's' : (st.ok !== false ? '1' : '0'));
-              if (!existingStepKeys.has(sk)) {
+            const existingByIdx = new Map();
+            for (const el of [...subBox.children]) {
+              const idxKey = el.dataset.stepIndex || el.dataset.stepKey || '';
+              if (idxKey) existingByIdx.set(idxKey, el);
+            }
+            for (let pos = 0; pos < it.liveSteps.length; pos++) {
+              const st = it.liveSteps[pos];
+              const idxKey = st.index != null ? String(st.index) : String(st.tool ?? pos);
+              const sk = idxKey + ':' + batchStepStateCode(st);
+              let node = existingByIdx.get(idxKey);
+              if (node) {
+                if (node.dataset.stepKey !== sk) {
+                  const holder = document.createElement('div');
+                  holder.innerHTML = formatBatchStepSublineHtml(st, false);
+                  const nextNode = holder.firstElementChild;
+                  if (nextNode) {
+                    node.className = nextNode.className;
+                    node.dataset.stepKey = sk;
+                    node.innerHTML = nextNode.innerHTML;
+                  }
+                }
+              } else {
                 const holder = document.createElement('div');
                 holder.innerHTML = formatBatchStepSublineHtml(st, doAnim);
-                const node = holder.firstElementChild;
-                if (node) {
-                  subBox.appendChild(node);
-                  existingStepKeys.add(sk);
-                }
+                node = holder.firstElementChild;
+                if (node) existingByIdx.set(idxKey, node);
+              }
+              if (node && subBox.children[pos] !== node) {
+                subBox.insertBefore(node, subBox.children[pos] || null);
               }
             }
             subBox.style.display = subBox.children.length ? '' : 'none';
@@ -4364,9 +4895,9 @@ function renderCallsTable(d){
     ? '(' + filteredCalls.length + '/' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')'
     : '(' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')';
   document.getElementById('callsCount').textContent = countLabel;
-  const liveIdsKey = filteredActive.map(c => c.id + ':' + (Array.isArray(c.liveSteps) ? c.liveSteps.length : 0) + ':' + (c.totalSteps ?? '')).join(',');
+  const liveIdsKey = filteredActive.map(c => c.id + ':' + (Array.isArray(c.liveSteps) ? c.liveSteps.map(s => (s.index ?? '') + batchStepStateCode(s)).join('.') : '0') + ':' + (c.totalSteps ?? '')).join(',');
   const doneKey = filteredCalls.length ? (filteredCalls[0].id + ':' + filteredCalls.length) : '0';
-  const revIds = filteredCalls.filter(c => c.reverted).map(c => c.id).join(',');
+  const revIds = filteredCalls.filter(c => c.reverted || c.partialReverted).map(c => c.id + ':' + (c.reverted ? 'all' : String(c.revertedCount || 0))).join(',');
   const filterState = callsFilterMode + '|' + callsSearchQuery;
   const callsKey = filterState + '|live:' + liveIdsKey + '|done:' + doneKey + '|rev:' + revIds;
   if (callsKey === prevCallsKey) return;
@@ -4386,7 +4917,7 @@ function renderCallsTable(d){
         liveBatch: true,
         batchHeadHtml,
         liveSteps,
-        stateKey: 'live-batch|' + String(c.totalSteps ?? '') + '|' + liveSteps.length + '|' + liveSteps.map(s => s.index + ':' + (s.ok ? '1' : '0')).join(','),
+        stateKey: 'live-batch|' + String(c.totalSteps ?? '') + '|' + liveSteps.map(s => (s.index ?? '') + ':' + batchStepStateCode(s)).join(','),
         html: '<tr class="call-row call-live call-batch-row call-batch-live" data-live-call-id="' + c.id + '">' +
           '<td class="mono muted">#' + c.id + '</td>' +
           '<td>' + renderBatchCallCellHtml(c, true, tip) + '</td></tr>'
@@ -4400,33 +4931,40 @@ function renderCallsTable(d){
         '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
         spinnerIconSvg() +
         '<span class="call-detail-text mono">' + formatCallTableSummaryHtml({ ...c, ok: true }) + '</span>' +
+        formatCallMetaChipHtml(c, true) +
         '</button></td></tr>'
     };
   });
   const doneItems = filteredCalls.map(c => {
     const detail = c.ok ? (c.summary || c.args || '—') : c.error;
-    const tip = c.tool + (c.sessionId ? ' (/' + c.sessionId + ')' : '') + ' — ' + detail;
+    const timingTip = (c.ms != null ? ' · ' + formatDurationShort(c.ms) : '') + (c.ts ? ' · ' + timeAgo(c.ts) : '');
+    const tip = c.tool + (c.sessionId ? ' (/' + c.sessionId + ')' : '') + timingTip + ' — ' + detail;
     if (c.tool === 'batch') {
       const stepCnt = Array.isArray(c.meta?.stepSummaries) ? c.meta.stepSummaries.length : 0;
+      const revState = c.reverted ? 'all' : (c.partialReverted ? ('p' + (c.revertedCount || 0)) : '0');
       return {
         key: 'call:' + c.id,
-        stateKey: 'done-batch|' + (c.reverted ? '1' : '0') + '|' + (c.ok ? '1' : '0') + '|' + stepCnt,
+        stateKey: 'done-batch|' + revState + '|' + (c.ok ? '1' : '0') + '|' + stepCnt,
         html: '<tr class="call-row call-batch-row" data-call-id="' + c.id + '">' +
           '<td class="mono muted">#' + c.id + '</td>' +
           '<td>' + renderBatchCallCellHtml(c, false, tip) + '</td></tr>'
       };
     }
     const textCls = 'call-detail-text mono' + (c.ok ? '' : ' call-detail-err');
-    const revPill = c.reverted ? '<span class="pill info" style="flex-shrink:0;">reverted</span>' : '';
+    const revPill = c.reverted
+      ? '<span class="pill info" style="flex-shrink:0;">reverted</span>'
+      : (c.partialReverted ? '<span class="pill info" style="flex-shrink:0;">reverted ' + esc(c.revertedCount) + '/' + esc(c.totalEntryCount) + '</span>' : '');
+    const revState = c.reverted ? 'all' : (c.partialReverted ? ('p' + (c.revertedCount || 0)) : '0');
     return {
       key: 'call:' + c.id,
-      stateKey: 'done|' + (c.reverted ? '1' : '0') + '|' + (c.ok ? '1' : '0'),
+      stateKey: 'done|' + revState + '|' + (c.ok ? '1' : '0'),
       html: '<tr class="call-row" data-call-id="' + c.id + '">' +
         '<td class="mono muted">#' + c.id + '</td>' +
         '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
         toolIconSvg(c.tool, c.ok ? '' : 'ico-err') +
         '<span class="' + textCls + '">' + formatCallTableSummaryHtml(c) + '</span>' +
         revPill +
+        formatCallMetaChipHtml(c, false) +
         '</button></td></tr>'
     };
   });
@@ -4450,10 +4988,33 @@ function fmtBytesShort(n){
   return (b / 1048576).toFixed(1) + ' MB';
 }
 
+let tickInFlight = false;
+let tickQueued = false;
+
+async function handleAuthSecretRotated(){
+  try {
+    const lastReload = Number(sessionStorage.getItem('emcp-auth-reload-ts') || '0');
+    if (Date.now() - lastReload < 8000) return false;
+    const probe = await fetch('/', { cache: 'no-store' });
+    if (probe.ok) {
+      sessionStorage.setItem('emcp-auth-reload-ts', String(Date.now()));
+      location.reload();
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 async function tick(){
   if (document.hidden) return;
+  if (tickInFlight) { tickQueued = true; return; }
+  tickInFlight = true;
   try {
     const res = await fetch('/api/dashboard', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    if (res.status === 401) {
+      if (await handleAuthSecretRotated()) return;
+      throw new Error('Unauthorized');
+    }
     const d = await res.json();
     lastDashboard = d;
 
@@ -4497,11 +5058,15 @@ async function tick(){
     const pDrawer = document.getElementById('presetsDrawer');
     if (pDrawer && pDrawer.classList.contains('open')) renderPresetsDrawer(d);
     renderProfilesBadge(d);
+    if (profileHoverShown) {
+      const phc = document.getElementById('profileHoverCard');
+      if (phc) phc.innerHTML = buildProfileFabSummaryHtml(d);
+    }
     const profDrawer = document.getElementById('profilesDrawer');
     if (profDrawer && profDrawer.classList.contains('open')) renderProfilesDrawer(d);
     const toolDrawer = document.getElementById('toolDrawer');
     if (toolDrawer && toolDrawer.classList.contains('open')) {
-      const nextToolKey = JSON.stringify([d.profilesSummary?.activeProfileName || 'Default', d.toolsCount, (d.allTools || []).map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
+      const nextToolKey = JSON.stringify([d.profilesSummary?.activeProfileName || 'Default', d.toolsCount, toolDrawerSearch, toolDrawerHideLocked, (d.allTools || []).map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
       if (nextToolKey !== prevToolListKey) renderToolList(d);
     }
     const osEl = document.getElementById('oauthSummary');
@@ -4668,21 +5233,155 @@ async function tick(){
         ''
       );
     }
+
+    // Active CLI REPL Sessions card
+    const replCard = document.getElementById('replCard');
+    const replList = Array.isArray(d.replSessions) ? d.replSessions : [];
+    if (replCard) {
+      replCard.style.display = replList.length ? 'block' : 'none';
+      const rcEl = document.getElementById('replCount');
+      if (rcEl) rcEl.textContent = '(' + replList.length + ')';
+      const replKey = JSON.stringify(replList.map(r => [r.key, r.pid, r.inTurn, r.unresponsive, r.lastActivityAt]));
+      if (replKey !== prevReplKey) {
+        prevReplKey = replKey;
+        const rb = document.getElementById('replBody');
+        if (rb) {
+          const rTbl = rb.closest('table');
+          if (rTbl) rTbl.classList.toggle('is-empty', replList.length === 0);
+          rb.innerHTML = replList.map(r => {
+            const stCls = r.unresponsive ? 'err' : (r.inTurn ? 'run' : 'ok');
+            const stHtml = r.unresponsive
+              ? '<span>unresponsive</span>'
+              : (r.inTurn ? (spinnerIconSvg() + '<span>in turn</span>') : '<span>idle · live</span>');
+            return '<tr class="job-row' + (r.inTurn ? ' job-live row-live' : '') + '">' +
+              '<td class="mono"><strong>' + esc(r.identifier) + '</strong></td>' +
+              '<td class="mono muted">' + esc(r.pid ?? '—') + '</td>' +
+              '<td><span class="pill ' + stCls + '">' + stHtml + '</span></td>' +
+              '<td class="mono muted" title="' + esc(r.lastActivityAt || '') + '"' + (r.lastActivityAt ? ' data-time-ago="' + esc(r.lastActivityAt) + '">' + esc(timeAgo(r.lastActivityAt)) : '>—') + '</td>' +
+              '<td><div style="display:flex;gap:5px;justify-content:flex-end;">' +
+                '<button type="button" class="btn" style="padding:4px 8px;font-size:11px;" data-cli-repl-logs="' + esc(r.key) + '">Logs</button>' +
+                '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:11px;" data-cli-repl-stop="' + esc(r.key) + '">Stop</button>' +
+              '</div></td></tr>';
+          }).join('');
+        }
+      }
+    }
     syncScrollFades();
 
   } catch (e) {
     document.getElementById('statusLine').textContent = 'SERVER DISCONNECTED';
+  } finally {
+    tickInFlight = false;
+    if (tickQueued) {
+      tickQueued = false;
+      tick();
+    }
   }
+}
+
+let dashboardSseAbort = null;
+let dashboardSseRetryTimer = null;
+let dashboardSseBackoffMs = 500;
+let dashboardSseActive = false;
+
+function stopDashboardEvents(){
+  dashboardSseActive = false;
+  if (dashboardSseRetryTimer) {
+    clearTimeout(dashboardSseRetryTimer);
+    dashboardSseRetryTimer = null;
+  }
+  if (dashboardSseAbort) {
+    try { dashboardSseAbort.abort(); } catch {}
+    dashboardSseAbort = null;
+  }
+}
+
+function scheduleDashboardEventsReconnect(){
+  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden)) return;
+  if (dashboardSseRetryTimer) return;
+  const wait = dashboardSseBackoffMs;
+  dashboardSseBackoffMs = Math.min(5000, Math.round(dashboardSseBackoffMs * 1.8));
+  dashboardSseRetryTimer = setTimeout(() => {
+    dashboardSseRetryTimer = null;
+    if (dashboardSseActive && !document.hidden) connectDashboardEvents();
+  }, wait);
+}
+
+async function connectDashboardEvents(){
+  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden)) return;
+  if (typeof fetch !== 'function' || typeof ReadableStream === 'undefined') return;
+  if (dashboardSseAbort) {
+    try { dashboardSseAbort.abort(); } catch {}
+  }
+  const ac = new AbortController();
+  dashboardSseAbort = ac;
+  try {
+    const res = await fetch('/api/events', {
+      method: 'GET',
+      headers: { 'X-Easy-Mcp-Admin': ADMIN, 'Accept': 'text/event-stream' },
+      cache: 'no-store',
+      signal: ac.signal
+    });
+    if (res.status === 401) {
+      if (await handleAuthSecretRotated()) return;
+      throw new Error('Unauthorized');
+    }
+    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+    dashboardSseBackoffMs = 500;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (dashboardSseActive && !ac.signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let sep;
+      while ((sep = buf.indexOf('\n\n')) !== -1) {
+        const rawBlock = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        if (!rawBlock.trim()) continue;
+        let evName = 'message';
+        for (const line of rawBlock.split('\n')) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim();
+        }
+        if (evName === 'dirty') {
+          tick();
+          if (activeDrawerPoll && typeof activeDrawerPoll.poll === 'function') activeDrawerPoll.poll();
+        } else if (evName === 'ready') {
+          tick();
+        }
+      }
+    }
+  } catch (e) {
+    if (ac.signal.aborted || !dashboardSseActive) return;
+    const statusEl = document.getElementById('statusLine');
+    if (statusEl) statusEl.textContent = 'SERVER DISCONNECTED';
+  } finally {
+    if (dashboardSseAbort === ac) dashboardSseAbort = null;
+    if (dashboardSseActive && !document.hidden) scheduleDashboardEventsReconnect();
+  }
+}
+
+function startDashboardEvents(){
+  if (dashboardSseActive) return;
+  dashboardSseActive = true;
+  dashboardSseBackoffMs = 500;
+  connectDashboardEvents();
 }
 
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
+    if (document.hidden) {
+      stopDashboardEvents();
+    } else {
       tickClock();
       tick();
+      startDashboardEvents();
       if (activeDrawerPoll && typeof activeDrawerPoll.poll === 'function') activeDrawerPoll.poll();
     }
   });
+  window.addEventListener('pagehide', () => stopDashboardEvents());
+  window.addEventListener('beforeunload', () => stopDashboardEvents());
 }
 
 function closeIntro(){
@@ -4701,7 +5400,9 @@ if (typeof document !== 'undefined') {
 
   tick();
   tickClock();
-  setInterval(tick, 2000);
+  startDashboardEvents();
+  // Low-frequency safety poll (25s) catches passive time-based transitions (e.g. idle session expiry)
+  setInterval(tick, 25000);
   setInterval(tickClock, 1000);
 }
 
@@ -4713,9 +5414,14 @@ if (typeof module !== 'undefined' && module.exports) {
     spinnerIconSvg,
     formatCallTime,
     formatCallTimeHtml,
+    formatDurationShort,
+    formatCallMetaChipHtml,
     formatCallTableSummaryHtml,
     formatBatchRowHeadHtml,
+    formatBatchStepSublineHtml,
     renderBatchCallCellHtml,
+    buildProfileFabSummaryHtml,
+    filterToolsList,
     isToolLockedOff,
     renderToolList,
     showToolHoverCard,
