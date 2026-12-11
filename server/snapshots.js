@@ -47,7 +47,8 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
 
   function recordCallSnapshot(callId, tool, entries, unavailableReason = '') {
     if (!callId) return;
-    const list = Array.isArray(entries) ? entries : [];
+    const rawList = Array.isArray(entries) ? entries : [];
+    const list = rawList.map(e => (e && typeof e === 'object' ? { ...e, reverted: false, revertedAt: null } : e));
     let bytes = 0;
     for (const e of list) {
       if (e && Buffer.isBuffer(e.prevBuf)) bytes += e.prevBuf.length;
@@ -70,18 +71,73 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
     pruneCallSnapshots();
   }
 
-  function getSnapshotMeta(callId) {
-    const s = callSnapshots.get(callId);
-    if (!s) return { canRevert: false, reverted: false, revertedAt: null, revertNote: '' };
+  function canPartialRevertSnapshot(s) {
+    return !!s && !s.unavailableReason && Array.isArray(s.entries) && s.entries.length > 1 && s.entries.every(e => e && e.kind === 'file');
+  }
+
+  function describeSnapshotEntry(e, idx) {
+    if (!e || typeof e !== 'object') {
+      return { index: idx, kind: 'unknown', rel: '', srcRel: '', dstRel: '', existed: false, actionLabel: 'Restore', reverted: false, revertedAt: null };
+    }
+    if (e.kind === 'move') {
+      return {
+        index: idx,
+        kind: 'move',
+        rel: e.dstRel || e.srcRel || '',
+        srcRel: e.srcRel || '',
+        dstRel: e.dstRel || '',
+        existed: true,
+        actionLabel: `Move back ${e.dstRel || '?'} → ${e.srcRel || '?'}`,
+        reverted: !!e.reverted,
+        revertedAt: e.revertedAt || null
+      };
+    }
     return {
-      canRevert: !s.reverted && Array.isArray(s.entries) && s.entries.length > 0 && !s.unavailableReason,
-      reverted: !!s.reverted,
-      revertedAt: s.revertedAt || null,
-      revertNote: s.unavailableReason || ''
+      index: idx,
+      kind: 'file',
+      rel: e.rel || '',
+      srcRel: '',
+      dstRel: '',
+      existed: !!e.existed,
+      actionLabel: e.existed ? 'Restore previous content' : 'Remove created file',
+      reverted: !!e.reverted,
+      revertedAt: e.revertedAt || null
     };
   }
 
-  async function revertCallSnapshotAsync(callId, force = false) {
+  function getSnapshotMeta(callId) {
+    const s = callSnapshots.get(callId);
+    if (!s) {
+      return {
+        canRevert: false,
+        reverted: false,
+        revertedAt: null,
+        partialReverted: false,
+        revertedCount: 0,
+        totalEntryCount: 0,
+        canPartialRevert: false,
+        revertNote: '',
+        entries: []
+      };
+    }
+    const entries = (!s.unavailableReason && Array.isArray(s.entries)) ? s.entries : [];
+    const totalEntryCount = entries.length;
+    const revertedCount = entries.filter(e => e && e.reverted).length;
+    const remainingCount = totalEntryCount - revertedCount;
+    return {
+      canRevert: !s.reverted && remainingCount > 0 && !s.unavailableReason,
+      reverted: !!s.reverted,
+      revertedAt: s.revertedAt || null,
+      partialReverted: !s.reverted && revertedCount > 0,
+      revertedCount,
+      totalEntryCount,
+      canPartialRevert: canPartialRevertSnapshot(s) && remainingCount > 0,
+      revertNote: s.unavailableReason || '',
+      entries: entries.map(describeSnapshotEntry)
+    };
+  }
+
+  async function revertCallSnapshotAsync(callId, force = false, opts = {}) {
     const snap = callSnapshots.get(callId);
     if (!snap) throw new HttpError(404, 'No snapshot available for this call (it may have been evicted or is read-only)');
     if (snap.reverted) throw new HttpError(400, `Call #${callId} was already reverted at ${snap.revertedAt}`);
@@ -93,8 +149,45 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
       throw new HttpError(400, `Cannot revert call #${callId}: active project folder changed (was "${snap.projectRoot}")`);
     }
 
+    const unrevIndices = [];
+    for (let i = 0; i < snap.entries.length; i++) {
+      if (!snap.entries[i].reverted) unrevIndices.push(i);
+    }
+    if (!unrevIndices.length) {
+      throw new HttpError(400, `Call #${callId} has no remaining entries to revert`);
+    }
+
+    let selectedIndices = unrevIndices;
+    if (opts && Array.isArray(opts.entryIndices)) {
+      const seen = new Set();
+      const cleaned = [];
+      for (const rawIdx of opts.entryIndices) {
+        const idx = Number(rawIdx);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= snap.entries.length) {
+          throw new HttpError(400, `Invalid snapshot entry index: ${rawIdx}`);
+        }
+        if (seen.has(idx)) continue;
+        seen.add(idx);
+        if (snap.entries[idx].reverted) {
+          throw new HttpError(400, `Snapshot entry #${idx} (${snap.entries[idx].rel || snap.entries[idx].dstRel || 'file'}) was already reverted`);
+        }
+        cleaned.push(idx);
+      }
+      if (!cleaned.length) {
+        throw new HttpError(400, 'Select at least one file to revert');
+      }
+      cleaned.sort((a, b) => a - b);
+      const isPartialSelection = cleaned.length < snap.entries.length;
+      if (isPartialSelection && !canPartialRevertSnapshot(snap)) {
+        throw new HttpError(400, 'Snapshots containing file moves must be reverted atomically');
+      }
+      selectedIndices = cleaned;
+    }
+
+    const selectedEntries = selectedIndices.map(i => snap.entries[i]);
+
     // Re-validate every target path against jail, Secret Guard & git-internal guards
-    for (const e of snap.entries) {
+    for (const e of selectedEntries) {
       if (e.kind === 'file') {
         pathGuard.resolveInProject(e.abs);
         pathGuard.assertNotSensitive(e.abs);
@@ -112,7 +205,7 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
     // Conflict detection: verify file(s) on disk match post-call state unless force === true
     if (!force) {
       const conflicts = [];
-      for (const e of snap.entries) {
+      for (const e of selectedEntries) {
         if (e.supersededInBatch) continue;
         if (e.kind === 'file') {
           const existsNow = await pathExists(e.abs);
@@ -151,14 +244,16 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
       if (conflicts.length) {
         const err = new HttpError(409, `File(s) modified after call #${callId}: ${conflicts.join(', ')}. Force revert?`);
         err.conflict = true;
+        err.conflicts = conflicts;
         throw err;
       }
     }
 
     // Apply revert in reverse order
+    const nowIso = new Date().toISOString();
     const revertedPaths = [];
-    for (let i = snap.entries.length - 1; i >= 0; i--) {
-      const e = snap.entries[i];
+    for (let i = selectedIndices.length - 1; i >= 0; i--) {
+      const e = snap.entries[selectedIndices[i]];
       if (e.kind === 'file') {
         if (e.existed) {
           await fs.promises.mkdir(path.dirname(e.abs), { recursive: true });
@@ -183,14 +278,29 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
         }
         revertedPaths.push(`moved back ${e.dstRel} → ${e.srcRel}`);
       }
+      e.reverted = true;
+      e.revertedAt = nowIso;
     }
 
-    snap.reverted = true;
-    snap.revertedAt = new Date().toISOString();
-    if (pushServerLog) {
-      pushServerLog('warn', 'server', `Reverted call #${callId} (${snap.tool}${force ? ', forced' : ''}): ${revertedPaths.join(', ')}`, { callId });
+    const totalCount = snap.entries.length;
+    const revertedCount = snap.entries.filter(e => e.reverted).length;
+    const allReverted = revertedCount >= totalCount;
+    if (allReverted) {
+      snap.reverted = true;
+      snap.revertedAt = nowIso;
     }
-    return { callId, revertedAt: snap.revertedAt, details: revertedPaths };
+    if (pushServerLog) {
+      const partialNote = !allReverted ? `, partial ${revertedCount}/${totalCount}` : '';
+      pushServerLog('warn', 'server', `Reverted call #${callId} (${snap.tool}${force ? ', forced' : ''}${partialNote}): ${revertedPaths.join(', ')}`, { callId });
+    }
+    return {
+      callId,
+      revertedAt: nowIso,
+      partial: !allReverted,
+      revertedCount,
+      totalCount,
+      details: revertedPaths
+    };
   }
 
   function clearSnapshots() {

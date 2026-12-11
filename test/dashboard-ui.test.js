@@ -644,3 +644,379 @@ test('live server records tool results in /api/call-details, omits bloat in /api
   assert.equal(dotnetBuild2.disabled, false);
   assert.equal(dotnetBuild2.hidden, false);
 });
+
+test('dashboard v2.6 UX & engine upgrades: toasts, tools filter, FAB popover, hover chip, live batch running step, and SSE client guards', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
+
+  // 1. Toasts replace blocking alert() calls
+  assert.doesNotMatch(appJs, /\balert\s*\(/, 'Blocking alert() calls must be replaced by showToast()');
+  assert.match(html, /id="toastStack"/);
+
+  // 2. Tools drawer search & hide-locked controls live outside #toolDrawerBody (never wiped on tick)
+  const toolDrawerHtml = html.slice(html.indexOf('<aside id="toolDrawer"'), html.indexOf('<div id="toolDrawerBody">'));
+  assert.match(toolDrawerHtml, /id="toolSearchInput"/);
+  assert.match(toolDrawerHtml, /id="toolHideLockedCb"/);
+
+  const sampleTools = [
+    { name: 'read_file', category: 'File Read', summary: 'Read a text file', profileBlocked: false, policyHidden: false, hidden: false, disabled: false },
+    { name: 'dotnet_build', category: 'C# / .NET', summary: 'Build .NET project', profileBlocked: true, policyHidden: false, hidden: true, disabled: false },
+    { name: 'set_project', category: 'Workflow', summary: 'Change workspace folder', profileBlocked: false, policyHidden: true, hidden: true, disabled: false },
+    { name: 'edit_file', category: 'File Write', summary: 'Edit file contents', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }
+  ];
+  const labels = { read_file: 'Read Single File', dotnet_build: '.NET Build', set_project: 'Set Project', edit_file: 'Edit File' };
+  assert.deepEqual(ui.filterToolsList(sampleTools, labels, '', true).map(t => t.name), ['read_file', 'edit_file']);
+  assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', false).map(t => t.name), ['dotnet_build']);
+  assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', true).map(t => t.name), []);
+
+  // 3. Left FAB profile quick-summary popover computes fail-closed effective state
+  assert.match(html, /id="profileHoverCard"/);
+  const fabPopHtml = ui.buildProfileFabSummaryHtml({
+    project: 'C:\\work\\demo-app',
+    readOnly: false,
+    disableShell: false,
+    toolsCount: 15,
+    allTools: new Array(28).fill({}),
+    replSessions: [{ key: 'cli::py', identifier: 'py', pid: 1234 }],
+    profilesSummary: {
+      activeProfileId: 'cli',
+      activeProfileName: 'CLI Sandbox',
+      activeProfileKind: 'cli_restricted',
+      activeProfileShellDisabled: true,
+      activeProfileReadOnly: false,
+      currentProjectPinnedProfileId: 'cli'
+    },
+    profilesState: {
+      activeProfileId: 'cli',
+      profiles: {
+        cli: {
+          id: 'cli',
+          name: 'CLI Sandbox',
+          kind: 'cli_restricted',
+          cliTools: [
+            { identifier: 'py', enabled: true },
+            { identifier: 'disabled-cli', enabled: false }
+          ]
+        }
+      }
+    }
+  });
+  assert.match(fabPopHtml, /CLI Sandbox/);
+  assert.match(fabPopHtml, /15 \/ 28/);
+  assert.match(fabPopHtml, /OFF \(profile\)/);
+  assert.match(fabPopHtml, /1 running/);
+  assert.match(fabPopHtml, />py</);
+  assert.doesNotMatch(fabPopHtml, /disabled-cli/);
+  assert.match(fabPopHtml, /demo-app/);
+
+  // 4. Hover duration/timestamp chip & running batch step sublines + click-through attributes
+  assert.equal(ui.formatDurationShort(142), '142 ms');
+  assert.equal(ui.formatDurationShort(2340), '2.3s');
+  assert.equal(ui.formatDurationShort(65000), '1m 5s');
+  const metaChip = ui.formatCallMetaChipHtml({ ms: 142, ts: '2026-11-26T20:00:00.000Z' }, false);
+  assert.match(metaChip, /class="call-meta-chip mono"/);
+  assert.match(metaChip, /142 ms/);
+  assert.match(metaChip, /data-time-ago="2026-11-26T20:00:00\.000Z"/);
+
+  const liveRunningBatch = ui.renderBatchCallCellHtml({
+    id: 77,
+    tool: 'batch',
+    elapsedMs: 420,
+    totalSteps: 3,
+    liveSteps: [
+      { index: 1, tool: 'read_file', status: 'ok', running: false, ok: true, meta: { path: 'src/a.js' } },
+      { index: 2, tool: 'execute_command', status: 'running', running: true, ok: true, argsObj: { command: 'npm test' } }
+    ]
+  }, true, 'running batch');
+  assert.match(liveRunningBatch, /1\/3 done/, 'Running steps must not be counted as done');
+  assert.match(liveRunningBatch, /class="call-batch-subline is-running" data-step-index="2"/);
+  assert.match(liveRunningBatch, /data-step-index="2"[^>]*><span class="call-spinner"/);
+  assert.match(liveRunningBatch, /data-live-elapsed="77"/);
+
+  const batchAccordionHtml = ui.renderStructuredArgs('batch', { calls: [] }, {
+    totalCount: 1, okCount: 1, failedCount: 0, skippedCount: 0,
+    steps: [{ index: 1, tool: 'read_file', ok: true, skipped: false, ms: 5, summary: 'Read a.js', args: { path: 'a.js' }, meta: { path: 'a.js' } }]
+  });
+  assert.match(batchAccordionHtml, /<details class="batch-step-card" data-step-index="1"/);
+
+  // 5. Granular revert modal & Active REPL dashboard card exist in HTML; SSE replaces 2s poll safely
+  assert.match(html, /id="revertModalOverlay"/);
+  assert.match(html, /id="replCard"/);
+  assert.doesNotMatch(appJs, /setInterval\(tick,\s*2000\)/, '2s polling interval must be replaced by SSE + slow fallback');
+  assert.doesNotMatch(appJs, /new EventSource\(/, 'Must use header-authenticated fetch() SSE instead of EventSource');
+  assert.match(appJs, /fetch\('\/api\/events'/);
+  assert.match(appJs, /handleAuthSecretRotated/);
+});
+
+test('live server supports /api/events SSE push, running batch step status, granular batch revert, and /api/cli/repl-logs', async (t) => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-v26-home-'));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-v26-work-'));
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-v26-bin-'));
+
+  fs.writeFileSync(path.join(workDir, 'g1.txt'), 'orig-1\n');
+  fs.writeFileSync(path.join(workDir, 'g2.txt'), 'orig-2\n');
+  fs.writeFileSync(path.join(workDir, 'move-src.txt'), 'move-orig\n');
+  const replScript = path.join(binDir, 'mini-repl.js');
+  fs.writeFileSync(replScript, [
+    "'use strict';",
+    "const rl = require('readline').createInterface({ input: process.stdin, output: process.stdout, terminal: false });",
+    "process.stdout.write('MINI_REPL_READY\\n> ');",
+    "rl.on('line', (line) => {",
+    "  const trimmed = line.trim();",
+    "  if (trimmed === 'exit') { process.stdout.write('BYE\\n'); process.exit(0); }",
+    "  if (trimmed === 'secret') { process.stdout.write('TOKEN=' + process.argv[2] + '\\n> '); return; }",
+    "  process.stdout.write('ECHO:' + trimmed + '\\n> ');",
+    "});"
+  ].join('\n'), 'utf8');
+
+  const port = await getFreePort();
+  const masterToken = 'test_v26_master_token_987654';
+  const serverEntry = path.resolve(__dirname, '..', 'server', 'index.js');
+  const child = spawn(process.execPath, [serverEntry, workDir, '--port', String(port), '--no-tunnel', '--enable-shell'], {
+    env: {
+      ...process.env,
+      EASY_MCP_HOME: homeDir,
+      EASY_MCP_PORT: String(port),
+      EASY_MCP_TOKEN: masterToken,
+      EASY_MCP_TOKEN_EXPLICIT: '1',
+      EASY_MCP_TUNNEL: 'none'
+    },
+    stdio: 'ignore'
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      await new Promise(r => setTimeout(r, 300));
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const html = await waitForServer(baseUrl);
+  const adminMatch = html.match(/<meta name="easy-mcp-admin" content="([^"]+)">/);
+  assert.ok(adminMatch);
+  const adminSecret = adminMatch[1];
+
+  const callToolHttp = async (name, args) => {
+    const res = await fetch(`${baseUrl}/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${masterToken}` },
+      body: JSON.stringify({ name, arguments: args })
+    });
+    return res.json();
+  };
+
+  // 1. /api/events rejects unauthenticated requests and pushes ready + dirty events with header auth
+  const unauthEvents = await fetch(`${baseUrl}/api/events`);
+  assert.equal(unauthEvents.status, 401);
+
+  const sseAc = new AbortController();
+  const sseRes = await fetch(`${baseUrl}/api/events`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret, 'Accept': 'text/event-stream' },
+    signal: sseAc.signal
+  });
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  let sseBuf = '';
+  const readUntilEvent = async (targetEvent, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const idx = sseBuf.indexOf('\n\n');
+      if (idx !== -1) {
+        const block = sseBuf.slice(0, idx);
+        sseBuf = sseBuf.slice(idx + 2);
+        if (block.includes(`event: ${targetEvent}`)) return block;
+        continue;
+      }
+      const next = await Promise.race([
+        reader.read(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`Timed out waiting for SSE ${targetEvent}`)), Math.max(50, deadline - Date.now())))
+      ]);
+      if (next.done) throw new Error('SSE stream ended prematurely');
+      sseBuf += dec.decode(next.value, { stream: true }).replace(/\r\n/g, '\n');
+    }
+    throw new Error(`Timed out waiting for SSE ${targetEvent}`);
+  };
+
+  const readyFrame = await readUntilEvent('ready');
+  assert.match(readyFrame, /"seq":\d+/);
+
+  // Trigger a call and verify coalesced dirty push arrives
+  const readRes = await callToolHttp('read_file', { path: 'g1.txt' });
+  assert.equal(readRes.success, true);
+  const dirtyFrame = await readUntilEvent('dirty');
+  assert.match(dirtyFrame, /"reasons":\[/);
+  try { await reader.cancel(); } catch {}
+  try { sseAc.abort(); } catch {}
+
+  // 2. Live batch exposes running sub-step status while step 2 executes
+  const slowBatchPromise = callToolHttp('batch', {
+    mode: 'sequential',
+    calls: [
+      { id: 'r1', tool: 'read_file', arguments: { path: 'g1.txt' } },
+      { id: 's2', tool: 'execute_command', arguments: { command: `"${process.execPath}" -e "setTimeout(() => console.log('SLOW_STEP_OK'), 500)"` } }
+    ]
+  });
+  let seenRunningStep2 = false;
+  const runDeadline = Date.now() + 5000;
+  while (Date.now() < runDeadline) {
+    const dLive = await (await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { 'X-Easy-Mcp-Admin': adminSecret }
+    })).json();
+    const bLive = (dLive.inFlightCalls || []).find(c => c.tool === 'batch');
+    const step2 = bLive && Array.isArray(bLive.liveSteps) ? bLive.liveSteps.find(s => s.index === 2) : null;
+    if (step2 && step2.running === true && step2.status === 'running' && step2.tool === 'execute_command') {
+      seenRunningStep2 = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 40));
+  }
+  const slowBatchOut = await slowBatchPromise;
+  assert.equal(slowBatchOut.success, true);
+  assert.equal(seenRunningStep2, true, 'Expected live batch to report running status for step 2 while executing');
+
+  // 3. Granular batch revert (partial 1-of-2, then remaining 2-of-2) + atomic move guard
+  const multiWriteRes = await callToolHttp('batch', {
+    mode: 'sequential',
+    calls: [
+      { tool: 'write_file', arguments: { path: 'g1.txt', content: 'changed-1\n' } },
+      { tool: 'write_file', arguments: { path: 'g2.txt', content: 'changed-2\n' } }
+    ]
+  });
+  assert.equal(multiWriteRes.success, true);
+  const dashAfterWrite = await (await fetch(`${baseUrl}/api/dashboard`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  const batchCall = dashAfterWrite.recentCalls.find(c => c.tool === 'batch' && c.canRevert);
+  assert.ok(batchCall, 'Expected revertible multi-file batch call');
+
+  const detBefore = await (await fetch(`${baseUrl}/api/call-details?id=${batchCall.id}`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.equal(detBefore.canPartialRevert, true);
+  assert.equal(detBefore.entries.length, 2);
+
+  // Revert only entry 0 (g1.txt)
+  const partRevRes = await (await fetch(`${baseUrl}/api/revert-call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ id: batchCall.id, entryIndices: [0] })
+  })).json();
+  assert.equal(partRevRes.success, true);
+  assert.equal(partRevRes.partial, true);
+  assert.equal(partRevRes.revertedCount, 1);
+  assert.equal(fs.readFileSync(path.join(workDir, 'g1.txt'), 'utf8'), 'orig-1\n');
+  assert.equal(fs.readFileSync(path.join(workDir, 'g2.txt'), 'utf8'), 'changed-2\n');
+
+  const detPartial = await (await fetch(`${baseUrl}/api/call-details?id=${batchCall.id}`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.equal(detPartial.partialReverted, true);
+  assert.equal(detPartial.reverted, false);
+  assert.equal(detPartial.canRevert, true);
+  assert.equal(detPartial.entries[0].reverted, true);
+  assert.equal(detPartial.entries[1].reverted, false);
+
+  // Revert remaining entry 1 (g2.txt)
+  const remRevRes = await (await fetch(`${baseUrl}/api/revert-call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ id: batchCall.id, entryIndices: [1] })
+  })).json();
+  assert.equal(remRevRes.success, true);
+  assert.equal(remRevRes.partial, false);
+  assert.equal(fs.readFileSync(path.join(workDir, 'g2.txt'), 'utf8'), 'orig-2\n');
+
+  // Move + write batch must reject partial revert (atomic only)
+  const moveBatchRes = await callToolHttp('batch', {
+    mode: 'sequential',
+    calls: [
+      { tool: 'move_file', arguments: { from: 'move-src.txt', to: 'move-dst.txt' } },
+      { tool: 'write_file', arguments: { path: 'g1.txt', content: 'after-move\n' } }
+    ]
+  });
+  assert.equal(moveBatchRes.success, true);
+  const dashAfterMove = await (await fetch(`${baseUrl}/api/dashboard`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  const moveBatchCall = dashAfterMove.recentCalls[0];
+  const moveDet = await (await fetch(`${baseUrl}/api/call-details?id=${moveBatchCall.id}`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.equal(moveDet.canPartialRevert, false);
+  const badPartial = await fetch(`${baseUrl}/api/revert-call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ id: moveBatchCall.id, entryIndices: [1] })
+  });
+  assert.equal(badPartial.status, 400);
+
+  // 4. Active REPL live transcript via GET /api/cli/repl-logs with secret redaction
+  const saveCliProf = await fetch(`${baseUrl}/api/profiles/save`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({
+      profile: {
+        id: 'repl-test',
+        name: 'REPL Test',
+        kind: 'cli_restricted',
+        shellPolicy: 'disabled',
+        readOnlyOverride: 'inherit',
+        toolPolicy: { mode: 'all_except_disabled', tools: [] },
+        cliTools: [{
+          identifier: 'minirepl',
+          executablePath: process.execPath,
+          mode: 'repl',
+          defaultArgs: [replScript, masterToken],
+          promptPattern: '>\\s*$',
+          idleTimeoutMs: 250,
+          noOutputSettleMs: 500,
+          exitCommand: 'exit',
+          enabled: true
+        }]
+      }
+    })
+  });
+  assert.equal(saveCliProf.status, 200);
+  const actCliProf = await fetch(`${baseUrl}/api/profiles/activate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ id: 'repl-test' })
+  });
+  assert.equal(actCliProf.status, 200);
+
+  const execHello = await callToolHttp('execute', { identifier: 'minirepl', command: 'hello-world' });
+  assert.equal(execHello.success, true);
+  assert.match(execHello.result, /ECHO:hello-world/);
+
+  const execSecret = await callToolHttp('execute', { identifier: 'minirepl', command: 'secret' });
+  assert.equal(execSecret.success, true);
+
+  const replKey = 'repl-test::minirepl';
+  const replLogsRes = await (await fetch(`${baseUrl}/api/cli/repl-logs?key=${encodeURIComponent(replKey)}`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  })).json();
+  assert.equal(replLogsRes.success, true);
+  assert.equal(replLogsRes.identifier, 'minirepl');
+  assert.match(replLogsRes.log, /MINI_REPL_READY/);
+  assert.match(replLogsRes.log, /> hello-world/);
+  assert.match(replLogsRes.log, /ECHO:hello-world/);
+  assert.doesNotMatch(replLogsRes.log, new RegExp(masterToken), 'REPL transcript must redact master token secrets');
+
+  const stopReplRes = await fetch(`${baseUrl}/api/cli/repl-stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+    body: JSON.stringify({ key: replKey })
+  });
+  assert.equal(stopReplRes.status, 200);
+  const replLogsAfterStop = await fetch(`${baseUrl}/api/cli/repl-logs?key=${encodeURIComponent(replKey)}`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  });
+  assert.equal(replLogsAfterStop.status, 404);
+});
+

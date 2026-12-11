@@ -13,7 +13,9 @@ const { DEFAULT_DETACH_AFTER_MS, createToolRegistry, sliceCommandOutput, findClo
 
 function setupWorkspace(t, { disableShell = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-async-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
+  });
 
   let seq = 0;
   const pathGuard = createPathGuard({
@@ -690,7 +692,9 @@ test('Phase 1: edit_file and edit_files automatic line-offset resolution, teleme
 test('Phase 2: batch meta-tool wave execution, pre-validation, snapshot merging, and shell sequencing', async (t) => {
   const completedCalls = [];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-batch-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
+  });
 
   let seq = 0;
   const pathGuard = createPathGuard({

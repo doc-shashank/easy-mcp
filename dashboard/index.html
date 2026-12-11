@@ -18,6 +18,7 @@
     <span class="shell-badge" id="profilesBadge">Default</span>
   </button>
 </div>
+<div id="profileHoverCard" aria-hidden="true"></div>
 <div class="fab-stack">
   <button type="button" class="shell-fab" id="consoleFab" onclick="openConsoleDrawer()" title="Open live server & tool execution shell console">
     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -321,6 +322,26 @@
       </div>
     </div>
 
+    <!-- Card: Active CLI REPL Sessions (conditionally shown when a CLI Sandbox REPL is running) -->
+    <div class="card span-full jobs-panel" id="replCard">
+      <div class="card-header">
+        <div class="card-title">Active CLI REPL Sessions <span class="muted mono" id="replCount">(0)</span></div>
+      </div>
+      <div class="scroll-box scroll-no-x edge-scroll">
+        <table class="jobs-table">
+          <colgroup>
+            <col style="width:140px">
+            <col style="width:84px">
+            <col style="width:140px">
+            <col>
+            <col style="width:120px">
+          </colgroup>
+          <thead><tr><th>CLI</th><th>PID</th><th>State</th><th>Last Activity</th><th>Action</th></tr></thead>
+          <tbody id="replBody"></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Card: Transport & HTTP errors -->
     <div class="card span-full" id="transportCard" style="display:none;">
       <div class="card-header">
@@ -374,6 +395,13 @@
   <div class="drawer-head">
     <h2>Registered Tools</h2>
     <button class="btn" type="button" onclick="closeToolList()">Close</button>
+  </div>
+  <div class="tool-drawer-controls">
+    <input type="search" id="toolSearchInput" class="calls-search tool-drawer-search" placeholder="Filter tools by name, category, or description…" oninput="setToolDrawerSearch(this.value)">
+    <label class="check-pill" style="font-size:11px;flex-shrink:0;" title="Hide tools blocked by the active profile or hidden by current dashboard policies">
+      <input type="checkbox" id="toolHideLockedCb" onchange="setToolDrawerHideLocked(this.checked)">
+      <span>Hide Blocked / Hidden</span>
+    </label>
   </div>
   <div id="toolDrawerBody"></div>
 </aside>
@@ -683,5 +711,30 @@
     </div>
   </div>
 </div>
+
+<div id="revertModalOverlay" onclick="if(event.target===this) closeRevertModal()">
+  <div class="modal-card revert-modal-card">
+    <h2 id="revertModalTitle">Revert File Changes</h2>
+    <p id="revertModalDesc">Select which file changes from this tool call to roll back.</p>
+    <div id="revertModalAtomicNote" class="revert-atomic-note" style="display:none;"></div>
+    <div id="revertModalSelectRow" class="revert-select-bar" style="display:none;">
+      <span class="muted mono" id="revertModalSelCount" style="font-size:11px;"></span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn" style="padding:3px 8px;font-size:10.5px;" onclick="setAllRevertCheckboxes(true)">Select All</button>
+        <button type="button" class="btn" style="padding:3px 8px;font-size:10.5px;" onclick="setAllRevertCheckboxes(false)">Clear</button>
+      </div>
+    </div>
+    <div id="revertModalList" class="revert-entry-list"></div>
+    <div id="revertModalConflict" class="modal-warn" style="display:none;margin-top:10px;"></div>
+    <div id="revertModalError" style="font-size:12px;color:var(--err);margin-top:8px;"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button type="button" class="btn" style="flex:1;" onclick="closeRevertModal()">Cancel</button>
+      <button type="button" class="btn btn-danger-ghost" id="revertModalConfirmBtn" style="flex:1;background:rgba(239,68,68,.16);" onclick="submitRevertModal(false, this)">Revert Selected</button>
+      <button type="button" class="btn btn-danger-ghost" id="revertModalForceBtn" style="flex:1;display:none;background:rgba(239,68,68,.24);" onclick="submitRevertModal(true, this)">Force Revert</button>
+    </div>
+  </div>
+</div>
+
+<div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

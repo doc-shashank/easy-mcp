@@ -138,7 +138,8 @@ function createOAuthManager({
   getPublicUrl,
   sendJson,
   readBody,
-  pushServerLog
+  pushServerLog,
+  onStateChanged = () => {}
 }) {
   const resolvePort = () => (typeof getPort === 'function' ? getPort() : port);
   const oauthClientsFile = path.join(easyMcpHome, 'oauth-clients.json');
@@ -678,6 +679,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           exp: now + 300000
         });
         pushServerLog('info', 'server', `OAuth approval requested by ${client.name || parsedRedirect.host} (scope: ${scopeParsed.scope}, code ${verifyCode})`);
+        try { onStateChanged('oauth'); } catch {}
         renderAuthorizePage(res, 200, {
           reqId,
           verifyCode,

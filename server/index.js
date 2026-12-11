@@ -96,6 +96,76 @@ const MAX_SERVER_LOGS = 300;
 let logSeq = 0;
 const serverLogs = [];
 const REDACT_SECRETS = [];
+let shuttingDown = false;
+
+// ---------------------------------------------------------------------------
+// Dashboard SSE push broadcaster (coalesced "dirty" notifications)
+// ---------------------------------------------------------------------------
+const MAX_DASHBOARD_SSE = 8;
+const dashboardSseClients = new Set(); // Set<{ res, keepAlive }>
+let dashboardPushSeq = 0;
+let dashboardPushTimer = null;
+const pendingDashboardPushReasons = new Set();
+let isBroadcastingDashboard = false;
+
+function closeDashboardSseClient(client) {
+  if (!client) return;
+  dashboardSseClients.delete(client);
+  if (client.keepAlive) {
+    clearInterval(client.keepAlive);
+    client.keepAlive = null;
+  }
+  try {
+    if (client.res && !client.res.writableEnded && !client.res.destroyed) client.res.end();
+  } catch {}
+}
+
+function closeAllDashboardSse() {
+  if (dashboardPushTimer) {
+    clearTimeout(dashboardPushTimer);
+    dashboardPushTimer = null;
+  }
+  pendingDashboardPushReasons.clear();
+  for (const client of [...dashboardSseClients]) {
+    closeDashboardSseClient(client);
+  }
+}
+
+function flushDashboardPush() {
+  dashboardPushTimer = null;
+  if (isBroadcastingDashboard || dashboardSseClients.size === 0) {
+    pendingDashboardPushReasons.clear();
+    return;
+  }
+  isBroadcastingDashboard = true;
+  const reasons = [...pendingDashboardPushReasons];
+  pendingDashboardPushReasons.clear();
+  const payload = `event: dirty\ndata: ${JSON.stringify({ seq: ++dashboardPushSeq, reasons })}\n\n`;
+  try {
+    for (const client of [...dashboardSseClients]) {
+      const r = client.res;
+      if (!r || r.writableEnded || r.destroyed) {
+        closeDashboardSseClient(client);
+        continue;
+      }
+      try {
+        r.write(payload);
+      } catch {
+        closeDashboardSseClient(client);
+      }
+    }
+  } finally {
+    isBroadcastingDashboard = false;
+  }
+}
+
+function scheduleDashboardPush(reason = 'state') {
+  if (shuttingDown || dashboardSseClients.size === 0 || isBroadcastingDashboard) return;
+  if (reason) pendingDashboardPushReasons.add(String(reason));
+  if (dashboardPushTimer) return;
+  dashboardPushTimer = setTimeout(flushDashboardPush, 100);
+  if (typeof dashboardPushTimer.unref === 'function') dashboardPushTimer.unref();
+}
 
 function redactLogSecrets(text) {
   let out = String(text ?? '');
@@ -117,6 +187,7 @@ function pushServerLog(level, source, text, extra = {}) {
     ...(extra.callId ? { callId: extra.callId } : {})
   });
   if (serverLogs.length > MAX_SERVER_LOGS) serverLogs.splice(0, serverLogs.length - MAX_SERVER_LOGS);
+  scheduleDashboardPush('logs');
 }
 
 const origConsoleLog = console.log.bind(console);
@@ -569,6 +640,7 @@ async function setProjectAsync(p) {
     broadcastToolsListChanged();
     broadcastResourcesListChanged();
   }
+  scheduleDashboardPush('project');
   return projectRoot;
 }
 
@@ -618,6 +690,7 @@ const sessionEvents = [];
 function logSessionEvent(kind, action, id) {
   sessionEvents.unshift({ ts: new Date().toISOString(), kind, action, id: String(id).slice(0, 8) });
   if (sessionEvents.length > 60) sessionEvents.length = 60;
+  scheduleDashboardPush('sessions');
 }
 function noteSessionActivity(sessionId) {
   if (!sessionId) return;
@@ -666,6 +739,7 @@ function broadcastToolsListChanged() {
   for (const res of sseSessions.values()) {
     try { res.write(payload); } catch {}
   }
+  scheduleDashboardPush('tools');
 }
 function broadcastResourcesListChanged() {
   const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })}\n\n`;
@@ -767,11 +841,18 @@ const toolRegistry = createToolRegistry({
   redactSecrets: redactLogSecrets,
   onLog: (level, text) => pushServerLog(level || 'info', 'server', text),
   nextCallId: () => ++callSeq,
-  onJobsChanged: () => broadcastToolsListChanged(),
-  onCallStarted: (entry) => inFlightCalls.set(entry.id, entry),
+  onJobsChanged: () => { broadcastToolsListChanged(); scheduleDashboardPush('jobs'); },
+  onJobActivity: () => scheduleDashboardPush('jobs'),
+  onReplStateChanged: () => scheduleDashboardPush('repl'),
+  onCallStarted: (entry) => {
+    inFlightCalls.set(entry.id, entry);
+    scheduleDashboardPush('calls');
+  },
+  onBatchProgress: () => scheduleDashboardPush('batch'),
   onCallCompleted: (name, ok, ms, extra) => {
     inFlightCalls.delete(extra.id);
     recordCall(name, ok, ms, extra);
+    scheduleDashboardPush('calls');
   }
 });
 
@@ -827,7 +908,8 @@ const tunnel = createTunnelManager({
   getIncludeTokenInLink: () => INCLUDE_TOKEN_IN_LINK,
   pushServerLog,
   origConsoleWarn,
-  origConsoleError
+  origConsoleError,
+  onStateChanged: () => scheduleDashboardPush('tunnel')
 });
 
 // ---------------------------------------------------------------------------
@@ -904,7 +986,8 @@ oauth = createOAuthManager({
   getPublicUrl: () => tunnel.getPublicUrl(),
   sendJson,
   readBody,
-  pushServerLog
+  pushServerLog,
+  onStateChanged: () => scheduleDashboardPush('oauth')
 });
 
 const bearerFailLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 20, maxGlobal: 60 });
@@ -967,6 +1050,7 @@ function softRestart() {
   totalErrors = 0;
   startedAt = Date.now();
   console.log('Dashboard: quick restart (sessions, history and jobs cleared)');
+  scheduleDashboardPush('restart');
 }
 
 function scheduleFullRestart() {
@@ -1014,6 +1098,7 @@ function scheduleFullRestart() {
   }
   console.log('Dashboard: full restart requested — process will exit');
   stopActiveReplSessions('full-restart');
+  closeAllDashboardSse();
   setTimeout(() => {
     try { tunnel.stopTunnel(); } catch {}
     tunnel.clearPidFile();
@@ -1158,7 +1243,15 @@ function dashboardData() {
       const compactMeta = (summary.tool === 'batch' && summary.meta && typeof summary.meta === 'object')
         ? { ...summary.meta, steps: undefined }
         : summary.meta;
-      return { ...summary, meta: compactMeta, canRevert: snap.canRevert, reverted: snap.reverted };
+      return {
+        ...summary,
+        meta: compactMeta,
+        canRevert: snap.canRevert,
+        reverted: snap.reverted,
+        partialReverted: snap.partialReverted,
+        revertedCount: snap.revertedCount,
+        totalEntryCount: snap.totalEntryCount
+      };
     })
   };
 }
@@ -1571,6 +1664,42 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Admin API routes
+    if (req.method === 'GET' && url.pathname === '/api/events') {
+      if (req.socket) {
+        req.socket.setTimeout(0);
+        req.socket.setKeepAlive(true, 10000);
+        req.socket.setNoDelay(true);
+      }
+      if (typeof res.setTimeout === 'function') res.setTimeout(0);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      if (dashboardSseClients.size >= MAX_DASHBOARD_SSE) {
+        const oldest = dashboardSseClients.values().next().value;
+        if (oldest) closeDashboardSseClient(oldest);
+      }
+      const client = { res, keepAlive: null };
+      dashboardSseClients.add(client);
+      const cleanup = () => closeDashboardSseClient(client);
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      try {
+        res.write(`event: ready\ndata: ${JSON.stringify({ seq: dashboardPushSeq })}\n\n`);
+      } catch {
+        cleanup();
+        return;
+      }
+      client.keepAlive = setInterval(() => {
+        if (res.writableEnded || res.destroyed) return cleanup();
+        try { res.write(': keepalive\n\n'); } catch { cleanup(); }
+      }, 20000);
+      if (typeof client.keepAlive.unref === 'function') client.keepAlive.unref();
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/dashboard') {
       return sendJson(res, 200, dashboardData());
     }
@@ -1610,11 +1739,13 @@ const server = http.createServer(async (req, res) => {
       const id = Number(body.id);
       if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { success: false, error: 'Valid numeric call id is required' });
       try {
-        const result = await snapshots.revertCallSnapshotAsync(id, !!body.force);
+        const opts = Array.isArray(body.entryIndices) ? { entryIndices: body.entryIndices } : {};
+        const result = await snapshots.revertCallSnapshotAsync(id, !!body.force, opts);
+        scheduleDashboardPush('revert');
         return sendJson(res, 200, { success: true, ...result });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, conflict: !!err.conflict, error: err.message });
+        return sendJson(res, code, { success: false, conflict: !!err.conflict, conflicts: err.conflicts || undefined, error: err.message });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/restart') {
@@ -1635,8 +1766,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/remove-recent-project') {
       const { path: p } = await readJsonBody(req);
-      try { return sendJson(res, 200, { success: true, ...removeRecentProject(p) }); }
-      catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
+      try {
+        const out = removeRecentProject(p);
+        scheduleDashboardPush('project');
+        return sendJson(res, 200, { success: true, ...out });
+      } catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
     if (req.method === 'POST' && url.pathname === '/api/pick-folder') {
       const ac = new AbortController();
@@ -1708,6 +1842,7 @@ const server = http.createServer(async (req, res) => {
         toolsChanged = true;
       }
       if (toolsChanged) broadcastToolsListChanged();
+      scheduleDashboardPush('settings');
       return sendJson(res, 200, {
         success: true,
         readOnly: READ_ONLY,
@@ -1762,6 +1897,7 @@ const server = http.createServer(async (req, res) => {
       if (changed) {
         saveDisabledTools();
         broadcastToolsListChanged();
+        scheduleDashboardPush('tools');
       }
       return sendJson(res, 200, { success: true, disabledTools: [...disabledTools], toolsCount: toolRegistry.toolList().length });
     }
@@ -1979,6 +2115,7 @@ const server = http.createServer(async (req, res) => {
           projectRoot
         });
         const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+        scheduleDashboardPush('profiles');
         return sendJson(res, 200, {
           success: true,
           ...result,
@@ -1989,6 +2126,14 @@ const server = http.createServer(async (req, res) => {
         const code = err instanceof HttpError ? err.statusCode : 400;
         return sendJson(res, code, { success: false, error: err.message });
       }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cli/repl-logs') {
+      const key = url.searchParams.get('key') || '';
+      const info = toolRegistry.cliRunner && typeof toolRegistry.cliRunner.getReplLogs === 'function'
+        ? toolRegistry.cliRunner.getReplLogs(key)
+        : null;
+      if (!info) return sendJson(res, 404, { success: false, error: 'REPL session not found or already closed' });
+      return sendJson(res, 200, { success: true, ...info });
     }
     if (req.method === 'POST' && url.pathname === '/api/cli/repl-stop') {
       const body = await readJsonBody(req);
@@ -2007,6 +2152,7 @@ const server = http.createServer(async (req, res) => {
         } else {
           throw new Error('Provide key, identifier, or all: true');
         }
+        scheduleDashboardPush('repl');
         return sendJson(res, 200, {
           success: true,
           stopped,
@@ -2024,20 +2170,24 @@ const server = http.createServer(async (req, res) => {
       job.status = 'stopped';
       toolRegistry.killJob(job);
       toolRegistry.pruneFinishedJobs();
+      scheduleDashboardPush('jobs');
       return sendJson(res, 200, { success: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/clear-sessions') {
       const cleared = clearTrackedSessions();
+      scheduleDashboardPush('sessions');
       return sendJson(res, 200, { success: true, cleared });
     }
     if (req.method === 'POST' && url.pathname === '/api/clear-transport-errors') {
       const cleared = transportErrors.length;
       transportErrors.length = 0;
+      scheduleDashboardPush('transport');
       return sendJson(res, 200, { success: true, cleared });
     }
     if (req.method === 'POST' && url.pathname === '/api/clear-console') {
       const cleared = serverLogs.length;
       serverLogs.length = 0;
+      scheduleDashboardPush('logs');
       return sendJson(res, 200, { success: true, cleared });
     }
     if (req.method === 'POST' && url.pathname === '/api/revoke-oauth') {
@@ -2405,7 +2555,6 @@ const cleanupTimer = setInterval(() => {
 }, 60000);
 cleanupTimer.unref();
 
-let shuttingDown = false;
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -2414,6 +2563,7 @@ function shutdown(signal) {
   try { tunnel.stopTunnel(); } catch {}
   tunnel.clearPidFile();
   stopActiveReplSessions('shutdown');
+  closeAllDashboardSse();
   toolRegistry.stopAllJobs();
   clearTrackedSessions();
   oauth.saveOAuthSync();
