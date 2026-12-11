@@ -36,7 +36,7 @@ async function waitForServer(baseUrl) {
   throw new Error('Timed out waiting for Easy MCP server');
 }
 
-test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
+test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenames in call list, and handle large diffs cleanly', () => {
   const dummyGuard = createPathGuard({
     getProjectRoot: () => process.cwd(),
     isSkipJail: () => false,
@@ -60,13 +60,22 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
     onCallCompleted: () => {}
   });
 
-  // All 28 consolidated tools (including batch + 4 dotnet_* tools + 2 CLI sandbox tools) must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 28);
+  // All 38 consolidated tools (including batch + dotnet + rust + node + python + CLI sandbox tools) must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 38);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
     assert.match(ui.toolIconSvg(t.name), /<svg /);
   }
+
+  // Rust, Node.js, and Python UI summaries, structured args, and result rendering
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'cargo_check', ok: true, meta: { package: 'core', release: true } }), /sum-verb ico-rust">cargo check<\/span>.*core · release/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'node_script', ok: true, meta: { packageManager: 'pnpm', script: 'build' } }), /sum-verb ico-node">pnpm run<\/span>.*build/);
+  assert.match(ui.formatCallTableSummaryHtml({ tool: 'python_test', ok: true, meta: { kExpr: 'test_api' } }), /sum-verb ico-python">pytest<\/span>.*-k test_api/);
+  assert.match(ui.renderStructuredArgs('cargo_lint', { action: 'clippy', deny_warnings: true }, { package: 'cli' }), /denied \(-D warnings\)/);
+  assert.match(ui.renderStructuredArgs('node_typecheck', { project: 'tsconfig.json' }, { packageManager: 'npm' }), /tsconfig\.json/);
+  assert.match(ui.renderStructuredArgs('python_typecheck', { tool: 'mypy' }, { paths: ['src'] }), /mypy/);
+  assert.match(ui.renderToolResult({ tool: 'cargo_test', ok: true, meta: { exitCode: 0 }, result: 'Exit code: 0\n\ntest result: ok' }), /Exit 0/);
 
   // CLI Sandbox UI summaries, structured args, and result rendering
   const sAvailPaths = ui.formatCallTableSummaryHtml({
@@ -112,10 +121,17 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
   assert.equal((html.match(/id="cfProtoHttp2"/g) || []).length, 1, 'cfProtoHttp2 ID must be unique in dashboard/index.html');
   assert.match(html, /class="fab-stack-left"/);
   assert.match(html, /id="profilesFab"/);
+  assert.doesNotMatch(html, /id="profilesFab"[^>]*title=/, '#profilesFab must not set a native title tooltip that blocks #profileHoverCard');
+  assert.match(html, /id="profilesFab"[^>]*aria-label=/);
   assert.match(html, /id="profilesBadge"/);
   assert.match(html, /id="profilesDrawerOverlay"/);
   assert.match(html, /id="profilesDrawer"/);
   assert.match(html, /id="profileDetailDrawer"/);
+  assert.match(html, /class="profile-detail-sticky-head"/, 'Right panel title and Save/Close buttons must live in a sticky transparent header card');
+  assert.match(html, /id="profSaveBtn"[^>]*>Save<\/button>\s*<button[^>]*onclick="closeProfileDetailDrawer\(\)"[^>]*>Close<\/button>/, 'Save button must sit adjacent left of Close in the top header');
+  assert.match(html, /value="rust">Rust \/ Cargo<\/option>/);
+  assert.match(html, /value="node">Node\.js \/ TS<\/option>/);
+  assert.match(html, /value="python">Python<\/option>/);
   assert.match(html, /onclick="openNewProfilePanel\(\)"/);
   assert.match(html, /id="newProfileNameInput"[^>]*maxlength="30"/);
   assert.doesNotMatch(html, /id="stTools">20</, '#stTools must not hardcode stale 20');
@@ -123,6 +139,7 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
 
   // v2.6.0-beta.2 UI regression guards: profile pills, right-side detail panel, tool drawer/hover card pills & locked switches
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
+  const styleCss = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'style.css'), 'utf8');
   assert.doesNotMatch(appJs, /Hidden from AI/i, 'Hidden from AI label must be replaced with Hidden');
   assert.doesNotMatch(appJs, /Blocked by Profile/i, 'Blocked by Profile label must be replaced with Profile Blocked');
   assert.match(appJs, />Profile Blocked<\/span>/);
@@ -131,9 +148,16 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
   assert.doesNotMatch(renderToolListSrc, /<span class="pill info">' \+ esc\(t\.name\)/, 'Tool panel rows must not display canonical tool name pills');
   const hoverCardSrc = appJs.slice(appJs.indexOf('function showToolHoverCard('), appJs.indexOf('function hideToolHoverCard('));
   assert.match(hoverCardSrc, /<span class="pill info">' \+ esc\(t\.name\)/, 'Hover description card must retain canonical tool name pill');
+  assert.match(hoverCardSrc, /<div class="thc-pills">/, 'Canonical tool pill must sit in stacked row below friendly title in hover card');
+  assert.match(styleCss, /\.thc-head\s*\{[^}]*flex-direction:\s*column/, '.thc-head must stack canonical tool pill below friendly name');
+  assert.match(styleCss, /\.call-head-title\s*\{[^}]*flex-direction:\s*column/, '.call-head-title must stack canonical tool pill below friendly name');
+  assert.match(styleCss, /\.profile-detail-sticky-head\s*\{[^}]*position:\s*sticky/, 'Profile detail header card must stay sticky during scroll');
   assert.doesNotMatch(hoverCardSrc, />Write<\/span>/, 'Hover description card must not display redundant Write pill');
   assert.doesNotMatch(hoverCardSrc, />Shell<\/span>/, 'Hover description card must not display redundant Shell pill');
   assert.doesNotMatch(hoverCardSrc, /esc\(t\.category/, 'Hover description card must not display redundant category pill');
+  const badgeFnSrc = appJs.slice(appJs.indexOf('function renderProfilesBadge('), appJs.indexOf('function buildProfileFabSummaryHtml('));
+  assert.doesNotMatch(badgeFnSrc, /fab\.title\s*=/, 'renderProfilesBadge must not set native fab.title tooltip');
+  assert.match(badgeFnSrc, /fab\.removeAttribute\('title'\)/);
   assert.equal(ui.isToolLockedOff({ name: 'dotnet_build', profileBlocked: true, policyHidden: false, hidden: true, disabled: false }), true);
   assert.equal(ui.isToolLockedOff({ name: 'set_project', profileBlocked: false, policyHidden: true, hidden: true, disabled: false }), true);
   assert.equal(ui.isToolLockedOff({ name: 'read_file', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }), false);
@@ -141,7 +165,32 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
   const renderProfilesSrc = appJs.slice(appJs.indexOf('function renderProfilesDrawer('), appJs.indexOf('function loadProfileIntoEditor('));
   assert.doesNotMatch(renderProfilesSrc, /profileKindLabel\(/, 'Profile cards and active banner must not render kind pills');
   assert.doesNotMatch(renderProfilesSrc, /Inherits Dashboard|Writes Allowed|Shell OFF/, 'Profile cards and active banner must not render policy pills');
-  assert.ok(renderProfilesSrc.indexOf('>Built-in<') < renderProfilesSrc.indexOf('>Active<'), 'BUILT-IN pill must appear before ACTIVE pill');
+  assert.ok(renderProfilesSrc.indexOf('>Built-in<') < renderProfilesSrc.indexOf('>Modified<'), 'MODIFIED pill must appear next to BUILT-IN pill');
+  assert.ok(renderProfilesSrc.indexOf('>Modified<') < renderProfilesSrc.indexOf('>Active<'), 'MODIFIED pill must appear before ACTIVE pill');
+  assert.match(renderProfilesSrc, />Custom<\/span>/, 'Custom user-defined profiles must display a CUSTOM pill');
+  const renderEditorSrc = appJs.slice(appJs.indexOf('function renderProfileEditor('), appJs.indexOf('function closeProfileEditor('));
+  assert.match(renderEditorSrc, /'Configure Profile: ' \+ p\.name/, 'Right panel title must say Configure Profile: <Name>');
+  assert.doesNotMatch(renderEditorSrc, /key-form profile-editor-grid/, 'Redundant outer key-form card must be removed in profile editor');
+  assert.match(renderEditorSrc, />Profile Details<\/span>/);
+  assert.match(renderEditorSrc, />General Settings<\/span>/);
+  assert.match(renderEditorSrc, />Tool Access<\/span>/);
+  assert.doesNotMatch(renderEditorSrc, /Tool Access Matrix|Close Editor|Save Profile/);
+
+  // Batch subline spacing, no native tooltips on call labels or job rows, clickable job rows, and accurate Claude/Gemini logos
+  assert.match(styleCss, /\.call-batch-sublines\s*\{[^}]*gap:\s*6px/);
+  assert.match(styleCss, /\.job-row\[data-job-row-id\]\s*\{[^}]*cursor:\s*pointer/);
+  const renderCallsStart = appJs.indexOf('function renderCallsTable(');
+  const renderCallsEnd = appJs.indexOf('function fmtBytesShort(', renderCallsStart);
+  const renderCallsSrc = appJs.slice(renderCallsStart, renderCallsEnd);
+  assert.ok(renderCallsSrc.length > 100, 'renderCallsTable slice must be non-empty');
+  assert.doesNotMatch(renderCallsSrc, /class="call-detail-trigger"[^>]*title=/, 'Tool call buttons must not render native hover tooltips');
+  const jobsClickSrc = appJs.slice(appJs.indexOf("document.getElementById('jobsBody').addEventListener('click'"), appJs.indexOf("const replBodyEl = document.getElementById('replBody')"));
+  assert.match(jobsClickSrc, /tr\.job-row\[data-job-row-id\]/, 'Clicking anywhere on a background job row must open its logs');
+  const jobsRenderSrc = appJs.slice(appJs.indexOf('const jobItems = jobsList.map'), appJs.indexOf('reconcileTableRows(', appJs.indexOf('const jobItems = jobsList.map')));
+  assert.doesNotMatch(jobsRenderSrc, /\btitle="/, 'Background job rows must not render native hover tooltips');
+  assert.match(html, /id="geminiStarClip"/, 'Gemini connector card must use the 4-color clipped Gemini star logo');
+  assert.match(html, /id="geminiYellow"/, 'Gemini connector card must include multi-color userSpaceOnUse gradients');
+  assert.match(html, /m4\.7144 15\.9555/, 'Claude connector card must use the Claude sunburst logo');
 
   // Batch multi-line cell rendering: each sub-tool on its own line, shimmer restricted strictly to the "Batch" header line
   const liveBatchCell = ui.renderBatchCallCellHtml({
@@ -150,7 +199,8 @@ test('dashboard UI helpers cover all 28 tools, hide empty/dot args, show filenam
     liveSteps: [
       { index: 1, tool: 'read_file', ok: true, meta: { path: 'src/a.js', startLine: 1, endLine: 10, ranged: true } }
     ]
-  }, true, 'batch tip');
+  }, true);
+  assert.doesNotMatch(liveBatchCell, /\btitle="/, 'Batch call cells must not set a native title tooltip');
   assert.match(liveBatchCell, /class="call-batch-head is-live-shimmer"/);
   assert.match(liveBatchCell, /1\/3 done/);
   assert.match(liveBatchCell, /class="call-batch-subline"/);

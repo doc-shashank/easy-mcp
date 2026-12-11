@@ -980,6 +980,7 @@ async function readJsonBody(req, maxBytes = 10_000_000) {
 
 oauth = createOAuthManager({
   easyMcpHome,
+  version: VERSION,
   port: PORT,
   getPort: () => boundPort,
   getMasterToken: () => TOKEN,
@@ -1294,6 +1295,12 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       const policyNotes = [`Active profile: ${activeProfile.name}`];
       if (activeProfile.kind === 'csharp') {
         policyNotes.push('Use structured dotnet_build, dotnet_test, dotnet_format, and dotnet_project tools for .NET workflows');
+      } else if (activeProfile.kind === 'rust') {
+        policyNotes.push('Use structured cargo_check, cargo_build, cargo_test, and cargo_lint tools for Rust / Cargo workflows');
+      } else if (activeProfile.kind === 'node') {
+        policyNotes.push('Use structured node_script, node_test, and node_typecheck tools for Node.js / TypeScript workflows');
+      } else if (activeProfile.kind === 'python') {
+        policyNotes.push('Use structured python_test, python_lint, and python_typecheck tools for Python workflows');
       } else if (activeProfile.kind === 'cli_restricted') {
         policyNotes.push('Restricted CLI Sandbox profile is active; call available_paths to inspect configured CLI executables and use execute to run them instead of arbitrary shell');
       }
@@ -1305,6 +1312,12 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (effDisableShell) {
         if (activeProfile.kind === 'csharp') {
           policyNotes.push('Arbitrary shell is OFF by profile; prefer dotnet_build, dotnet_test, dotnet_format, and dotnet_project');
+        } else if (activeProfile.kind === 'rust') {
+          policyNotes.push('Arbitrary shell is OFF by profile; prefer cargo_check, cargo_build, cargo_test, and cargo_lint');
+        } else if (activeProfile.kind === 'node') {
+          policyNotes.push('Arbitrary shell is OFF by profile; prefer node_script, node_test, and node_typecheck');
+        } else if (activeProfile.kind === 'python') {
+          policyNotes.push('Arbitrary shell is OFF by profile; prefer python_test, python_lint, and python_typecheck');
         } else if (activeProfile.kind === 'cli_restricted') {
           policyNotes.push('Arbitrary shell is OFF by profile; use available_paths and execute for allowlisted CLI executables');
         } else if (presetNames.length) {

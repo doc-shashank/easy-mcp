@@ -217,6 +217,9 @@ test('live server enforces 4-tier OAuth scopes, SSE scope binding, dashboard gat
     assert.equal(r.status, 200);
     const meta = await r.json();
     assert.deepEqual(meta.scopes_supported, expectedScopes, `${wk} scopes mismatch`);
+    if (wk.includes('oauth-protected-resource')) {
+      assert.match(String(meta.resource_name || ''), /^Easy MCP v\d+\.\d+\.\d+/, `${wk} should emit RFC 9728 resource_name with version`);
+    }
   }
 
   // Invalid scope rejected at /oauth/authorize

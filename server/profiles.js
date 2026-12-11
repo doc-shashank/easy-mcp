@@ -10,11 +10,14 @@ const MAX_PROFILE_NAME_LEN = 30;
 const MAX_PROJECT_DEFAULTS = 200;
 const MAX_CLI_TOOLS = 40;
 const VALID_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const PROFILE_KINDS = ['standard', 'csharp', 'cli_restricted', 'custom'];
+const PROFILE_KINDS = ['standard', 'csharp', 'rust', 'node', 'python', 'cli_restricted', 'custom'];
+const STRUCTURED_SHELL_OFF_KINDS = new Set(['csharp', 'rust', 'node', 'python', 'cli_restricted']);
 const SHELL_POLICIES = ['inherit', 'disabled'];
 const READ_ONLY_OVERRIDES = ['inherit', 'force_read_only'];
 const TOOL_POLICY_MODES = ['all_except_disabled', 'allowlist'];
 const DOTNET_CONFIGURATIONS = ['Debug', 'Release'];
+const NODE_PACKAGE_MANAGERS = ['npm', 'pnpm', 'yarn', 'bun'];
+const PYTHON_TYPECHECKERS = ['pyright', 'mypy'];
 const CLI_MODES = ['oneshot', 'repl', 'auto'];
 const VALID_CLI_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const UNSAFE_REGEX_RE = /\((?:[^()\\]|\\.)*[*+?]\s*\)[*+{]|\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[*+{]/;
@@ -187,8 +190,54 @@ const BUILT_IN_PROFILES = Object.freeze({
     csharpConfig: Object.freeze({
       dotnetPath: 'dotnet',
       defaultConfiguration: 'Debug',
-      defaultTarget: '',
-      allowRun: false
+      defaultTarget: ''
+    })
+  }),
+  rust: Object.freeze({
+    id: 'rust',
+    name: 'Rust / Cargo',
+    description: 'Structured cargo check, build, test, clippy, and fmt tools alongside file & git tools with general shell forced OFF.',
+    kind: 'rust',
+    builtIn: true,
+    shellPolicy: 'disabled',
+    readOnlyOverride: 'inherit',
+    toolPolicy: Object.freeze({ mode: 'all_except_disabled', tools: Object.freeze([]) }),
+    rustConfig: Object.freeze({
+      cargoPath: 'cargo',
+      defaultRelease: false,
+      defaultManifestPath: '',
+      allTargets: false
+    })
+  }),
+  node: Object.freeze({
+    id: 'node',
+    name: 'Node.js / TS',
+    description: 'Structured package.json script runner, Node test runner, and TypeScript typecheck alongside file & git tools with general shell forced OFF.',
+    kind: 'node',
+    builtIn: true,
+    shellPolicy: 'disabled',
+    readOnlyOverride: 'inherit',
+    toolPolicy: Object.freeze({ mode: 'all_except_disabled', tools: Object.freeze([]) }),
+    nodeConfig: Object.freeze({
+      packageManager: 'npm',
+      pmPath: '',
+      nodePath: 'node',
+      defaultWorkspaceDir: ''
+    })
+  }),
+  python: Object.freeze({
+    id: 'python',
+    name: 'Python',
+    description: 'Structured pytest, ruff lint/format, and pyright/mypy typecheck tools alongside file & git tools with general shell forced OFF.',
+    kind: 'python',
+    builtIn: true,
+    shellPolicy: 'disabled',
+    readOnlyOverride: 'inherit',
+    toolPolicy: Object.freeze({ mode: 'all_except_disabled', tools: Object.freeze([]) }),
+    pythonConfig: Object.freeze({
+      pythonPath: 'python',
+      defaultTestPath: '',
+      typechecker: 'pyright'
     })
   }),
   'cli-sandbox': Object.freeze({
@@ -214,8 +263,7 @@ function defaultCsharpConfig() {
   return {
     dotnetPath: 'dotnet',
     defaultConfiguration: 'Debug',
-    defaultTarget: '',
-    allowRun: false
+    defaultTarget: ''
   };
 }
 
@@ -249,7 +297,124 @@ function normalizeCsharpConfig(raw, { strict = false } = {}) {
     }
   }
 
-  base.allowRun = !!raw.allowRun;
+  return base;
+}
+
+function defaultRustConfig() {
+  return {
+    cargoPath: 'cargo',
+    defaultRelease: false,
+    defaultManifestPath: '',
+    allTargets: false
+  };
+}
+
+function normalizeRustConfig(raw, { strict = false } = {}) {
+  const base = defaultRustConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return base;
+  }
+  const cargoPath = raw.cargoPath !== undefined ? String(raw.cargoPath).trim() : base.cargoPath;
+  if (!cargoPath || /[\r\n\0]/.test(cargoPath) || cargoPath.length > 500) {
+    if (strict) throw new Error('rustConfig.cargoPath must be a single-line non-empty path (<= 500 chars)');
+  } else {
+    base.cargoPath = cargoPath;
+  }
+  base.defaultRelease = !!raw.defaultRelease;
+  base.allTargets = !!raw.allTargets;
+  if (raw.defaultManifestPath !== undefined) {
+    const mp = String(raw.defaultManifestPath).trim();
+    if (/[\r\n\0]/.test(mp) || mp.length > 300) {
+      if (strict) throw new Error('rustConfig.defaultManifestPath must be a single-line relative path (<= 300 chars)');
+    } else {
+      base.defaultManifestPath = mp;
+    }
+  }
+  return base;
+}
+
+function defaultNodeConfig() {
+  return {
+    packageManager: 'npm',
+    pmPath: '',
+    nodePath: 'node',
+    defaultWorkspaceDir: ''
+  };
+}
+
+function normalizeNodeConfig(raw, { strict = false } = {}) {
+  const base = defaultNodeConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return base;
+  }
+  if (raw.packageManager !== undefined) {
+    const pm = String(raw.packageManager).trim().toLowerCase();
+    if (!NODE_PACKAGE_MANAGERS.includes(pm)) {
+      if (strict) throw new Error(`nodeConfig.packageManager must be one of: ${NODE_PACKAGE_MANAGERS.join(', ')}`);
+    } else {
+      base.packageManager = pm;
+    }
+  }
+  if (raw.pmPath !== undefined) {
+    const pmp = String(raw.pmPath).trim();
+    if (/[\r\n\0]/.test(pmp) || pmp.length > 500) {
+      if (strict) throw new Error('nodeConfig.pmPath must be a single-line path (<= 500 chars)');
+    } else {
+      base.pmPath = pmp;
+    }
+  }
+  const nodePath = raw.nodePath !== undefined ? String(raw.nodePath).trim() : base.nodePath;
+  if (!nodePath || /[\r\n\0]/.test(nodePath) || nodePath.length > 500) {
+    if (strict) throw new Error('nodeConfig.nodePath must be a single-line non-empty path (<= 500 chars)');
+  } else {
+    base.nodePath = nodePath;
+  }
+  if (raw.defaultWorkspaceDir !== undefined) {
+    const wd = String(raw.defaultWorkspaceDir).trim();
+    if (/[\r\n\0]/.test(wd) || wd.length > 300) {
+      if (strict) throw new Error('nodeConfig.defaultWorkspaceDir must be a single-line relative path (<= 300 chars)');
+    } else {
+      base.defaultWorkspaceDir = wd;
+    }
+  }
+  return base;
+}
+
+function defaultPythonConfig() {
+  return {
+    pythonPath: 'python',
+    defaultTestPath: '',
+    typechecker: 'pyright'
+  };
+}
+
+function normalizePythonConfig(raw, { strict = false } = {}) {
+  const base = defaultPythonConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return base;
+  }
+  const pyPath = raw.pythonPath !== undefined ? String(raw.pythonPath).trim() : base.pythonPath;
+  if (!pyPath || /[\r\n\0]/.test(pyPath) || pyPath.length > 500) {
+    if (strict) throw new Error('pythonConfig.pythonPath must be a single-line non-empty path (<= 500 chars)');
+  } else {
+    base.pythonPath = pyPath;
+  }
+  if (raw.defaultTestPath !== undefined) {
+    const tp = String(raw.defaultTestPath).trim();
+    if (/[\r\n\0]/.test(tp) || tp.length > 300) {
+      if (strict) throw new Error('pythonConfig.defaultTestPath must be a single-line relative path (<= 300 chars)');
+    } else {
+      base.defaultTestPath = tp;
+    }
+  }
+  if (raw.typechecker !== undefined) {
+    const tc = String(raw.typechecker).trim().toLowerCase();
+    if (!PYTHON_TYPECHECKERS.includes(tc)) {
+      if (strict) throw new Error(`pythonConfig.typechecker must be one of: ${PYTHON_TYPECHECKERS.join(', ')}`);
+    } else {
+      base.typechecker = tc;
+    }
+  }
   return base;
 }
 
@@ -311,7 +476,7 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
 
   const defaultShellPolicy = builtInTemplate
     ? builtInTemplate.shellPolicy
-    : ((kind === 'csharp' || kind === 'cli_restricted') ? 'disabled' : 'inherit');
+    : (STRUCTURED_SHELL_OFF_KINDS.has(kind) ? 'disabled' : 'inherit');
   let shellPolicy = raw.shellPolicy !== undefined ? String(raw.shellPolicy).trim() : defaultShellPolicy;
   if (!SHELL_POLICIES.includes(shellPolicy)) {
     if (strict) throw new Error(`Invalid shellPolicy: expected one of ${SHELL_POLICIES.join(', ')}`);
@@ -324,7 +489,10 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
     readOnlyOverride = 'inherit';
   }
 
-  const toolPolicy = normalizeToolPolicy(raw.toolPolicy, { strict });
+  const rawToolPolicy = (raw.toolPolicy === undefined && !builtInTemplate && kind === 'custom')
+    ? { mode: 'allowlist', tools: [] }
+    : raw.toolPolicy;
+  const toolPolicy = normalizeToolPolicy(rawToolPolicy, { strict });
 
   const out = {
     id,
@@ -339,6 +507,15 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
 
   if (kind === 'csharp') {
     out.csharpConfig = normalizeCsharpConfig(raw.csharpConfig, { strict });
+  }
+  if (kind === 'rust') {
+    out.rustConfig = normalizeRustConfig(raw.rustConfig, { strict });
+  }
+  if (kind === 'node') {
+    out.nodeConfig = normalizeNodeConfig(raw.nodeConfig, { strict });
+  }
+  if (kind === 'python') {
+    out.pythonConfig = normalizePythonConfig(raw.pythonConfig, { strict });
   }
   if (kind === 'cli_restricted') {
     const rawCli = Array.isArray(raw.cliTools) ? raw.cliTools : [];
@@ -371,6 +548,39 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
   }
 
   return out;
+}
+
+function canonicalizeForDiff(profile) {
+  if (!profile || typeof profile !== 'object') return null;
+  const tools = Array.isArray(profile.toolPolicy?.tools)
+    ? [...new Set(profile.toolPolicy.tools)].sort()
+    : [];
+  const base = {
+    id: profile.id,
+    name: profile.name,
+    description: profile.description || '',
+    kind: profile.kind,
+    shellPolicy: profile.shellPolicy,
+    readOnlyOverride: profile.readOnlyOverride,
+    toolPolicy: {
+      mode: profile.toolPolicy?.mode || 'all_except_disabled',
+      tools: (profile.toolPolicy?.mode === 'allowlist') ? tools : []
+    }
+  };
+  if (profile.kind === 'csharp') base.csharpConfig = normalizeCsharpConfig(profile.csharpConfig);
+  if (profile.kind === 'rust') base.rustConfig = normalizeRustConfig(profile.rustConfig);
+  if (profile.kind === 'node') base.nodeConfig = normalizeNodeConfig(profile.nodeConfig);
+  if (profile.kind === 'python') base.pythonConfig = normalizePythonConfig(profile.pythonConfig);
+  if (profile.kind === 'cli_restricted') base.cliTools = Array.isArray(profile.cliTools) ? profile.cliTools : [];
+  return base;
+}
+
+function isBuiltInModified(profile) {
+  if (!profile || typeof profile !== 'object') return false;
+  const id = String(profile.id || '').trim().toLowerCase();
+  const template = BUILT_IN_PROFILES[id];
+  if (!template) return false;
+  return JSON.stringify(canonicalizeForDiff(profile)) !== JSON.stringify(canonicalizeForDiff(template));
 }
 
 function defaultProjectKeyOf(dir) {
@@ -502,13 +712,19 @@ function createProfileManager({
 
   function getProfile(id) {
     const key = String(id || '').trim().toLowerCase();
-    return Object.prototype.hasOwnProperty.call(state.profiles, key) ? state.profiles[key] : null;
+    return Object.prototype.hasOwnProperty.call(state.profiles, key) ? serializeProfile(state.profiles[key]) : null;
+  }
+
+  function serializeProfile(p) {
+    const copy = JSON.parse(JSON.stringify(p));
+    copy.modified = isBuiltInModified(copy);
+    return copy;
   }
 
   function sortedProfilesList() {
-    const builtInOrder = ['default', 'csharp', 'cli-sandbox'];
+    const builtInOrder = ['default', 'csharp', 'rust', 'node', 'python', 'cli-sandbox'];
     return Object.values(state.profiles)
-      .map(p => JSON.parse(JSON.stringify(p)))
+      .map(serializeProfile)
       .sort((a, b) => {
         const ai = builtInOrder.indexOf(a.id);
         const bi = builtInOrder.indexOf(b.id);
@@ -520,12 +736,16 @@ function createProfileManager({
   }
 
   function getState() {
+    const profiles = {};
+    for (const [k, v] of Object.entries(state.profiles)) {
+      profiles[k] = serializeProfile(v);
+    }
     return {
       version: PROFILES_SCHEMA_VERSION,
       activeProfileId: state.activeProfileId,
       autoSwitchByProject: !!state.autoSwitchByProject,
       projectDefaults: { ...state.projectDefaults },
-      profiles: JSON.parse(JSON.stringify(state.profiles)),
+      profiles,
       profilesList: sortedProfilesList()
     };
   }
@@ -552,6 +772,8 @@ function createProfileManager({
       activeProfileId: active.id,
       activeProfileName: active.name,
       activeProfileKind: active.kind,
+      activeProfileBuiltIn: !!active.builtIn,
+      activeProfileModified: isBuiltInModified(active),
       activeProfileShellDisabled: active.shellPolicy === 'disabled',
       activeProfileReadOnly: active.readOnlyOverride === 'force_read_only',
       profilesCount: Object.keys(state.profiles).length,
@@ -597,7 +819,7 @@ function createProfileManager({
     return {
       changed,
       previousId,
-      profile: JSON.parse(JSON.stringify(state.profiles[targetId]))
+      profile: serializeProfile(state.profiles[targetId])
     };
   }
 
@@ -615,7 +837,7 @@ function createProfileManager({
     state.profiles[norm.id] = norm;
     saveState();
     return {
-      profile: JSON.parse(JSON.stringify(norm)),
+      profile: serializeProfile(norm),
       isActive: state.activeProfileId === norm.id,
       created: !exists
     };
@@ -655,7 +877,7 @@ function createProfileManager({
     state.profiles[targetId] = fresh;
     saveState();
     return {
-      profile: JSON.parse(JSON.stringify(fresh)),
+      profile: serializeProfile(fresh),
       isActive: state.activeProfileId === targetId
     };
   }
@@ -695,7 +917,7 @@ function createProfileManager({
     return {
       switched: true,
       previousId,
-      profile: JSON.parse(JSON.stringify(state.profiles[pinned]))
+      profile: serializeProfile(state.profiles[pinned])
     };
   }
 
@@ -729,11 +951,14 @@ module.exports = {
   READ_ONLY_OVERRIDES,
   TOOL_POLICY_MODES,
   DOTNET_CONFIGURATIONS,
+  NODE_PACKAGE_MANAGERS,
+  PYTHON_TYPECHECKERS,
   CLI_MODES,
   VALID_CLI_IDENTIFIER_RE,
   SHELL_BINARY_BASENAMES,
   BUILT_IN_PROFILES,
   isShellBinaryPath,
+  isBuiltInModified,
   validatePromptPattern,
   normalizeCliTool,
   normalizeProfile,

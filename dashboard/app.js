@@ -10,6 +10,9 @@ const TOOL_ICON_CAT = {
   move_file: 'write', create_directory: 'write', set_project: 'write',
   execute_command: 'shell', background_job: 'shell', run_preset: 'shell',
   dotnet_build: 'csharp', dotnet_test: 'csharp', dotnet_format: 'csharp', dotnet_project: 'csharp',
+  cargo_check: 'rust', cargo_build: 'rust', cargo_test: 'rust', cargo_lint: 'rust',
+  node_script: 'node', node_test: 'node', node_typecheck: 'node',
+  python_test: 'python', python_lint: 'python', python_typecheck: 'python',
   available_paths: 'cli', execute: 'cli',
   git: 'git',
   fetch_url: 'web',
@@ -42,6 +45,16 @@ const TOOL_ICONS = {
   dotnet_test: '<path d="M9 3h6"/><path d="M10 3v5.4a2 2 0 0 1-.4 1.2L5 16a3 3 0 0 0 2.4 4.8h9.2A3 3 0 0 0 19 16l-4.6-6.4a2 2 0 0 1-.4-1.2V3"/><path d="M8.5 14h7"/>',
   dotnet_format: '<line x1="4" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="6" y1="18" x2="20" y2="18"/>',
   dotnet_project: '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>',
+  cargo_check: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
+  cargo_build: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+  cargo_test: '<path d="M9 3h6"/><path d="M10 3v5.4a2 2 0 0 1-.4 1.2L5 16a3 3 0 0 0 2.4 4.8h9.2A3 3 0 0 0 19 16l-4.6-6.4a2 2 0 0 1-.4-1.2V3"/><path d="M8.5 14h7"/>',
+  cargo_lint: '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  node_script: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  node_test: '<path d="M9 3h6"/><path d="M10 3v5.4a2 2 0 0 1-.4 1.2L5 16a3 3 0 0 0 2.4 4.8h9.2A3 3 0 0 0 19 16l-4.6-6.4a2 2 0 0 1-.4-1.2V3"/><path d="M8.5 14h7"/>',
+  node_typecheck: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+  python_test: '<path d="M9 3h6"/><path d="M10 3v5.4a2 2 0 0 1-.4 1.2L5 16a3 3 0 0 0 2.4 4.8h9.2A3 3 0 0 0 19 16l-4.6-6.4a2 2 0 0 1-.4-1.2V3"/><path d="M8.5 14h7"/>',
+  python_lint: '<line x1="4" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="6" y1="18" x2="20" y2="18"/>',
+  python_typecheck: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
   available_paths: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="8 13 10.5 15.5 8 18"/><line x1="13" y1="18" x2="16.5" y2="18"/>',
   execute: '<rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="7 9 10 12 7 15"/><line x1="12" y1="15" x2="17" y2="15"/>',
   batch: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>'
@@ -317,6 +330,60 @@ function formatCallTableSummaryHtml(c){
       const act = m.action || a.action || 'project';
       const target = m.target || a.target || '';
       return verb('dotnet ' + act) + (target ? rest(' (' + baseOf(target) + ')') : '');
+    }
+    case 'cargo_check': {
+      const pkg = m.package || a.package || '';
+      const rel = (m.release ?? a.release) ? 'release' : '';
+      const bits = [pkg, rel].filter(Boolean).join(' · ');
+      return verb('cargo check') + (bits ? rest(' (' + bits + ')') : '');
+    }
+    case 'cargo_build': {
+      const pkg = m.package || a.package || m.bin || a.bin || '';
+      const rel = (m.release ?? a.release) ? 'release' : '';
+      const bits = [pkg, rel].filter(Boolean).join(' · ');
+      return verb('cargo build') + (bits ? rest(' (' + bits + ')') : '');
+    }
+    case 'cargo_test': {
+      const pkg = m.package || a.package || '';
+      const filt = m.filter || a.filter || '';
+      const bits = [pkg, filt ? 'filter: ' + String(filt).slice(0, 40) : ''].filter(Boolean).join(' · ');
+      return verb('cargo test') + (bits ? rest(' (' + bits + ')') : '');
+    }
+    case 'cargo_lint': {
+      const act = m.action || a.action || 'clippy';
+      const pkg = m.package || a.package || '';
+      return verb('cargo ' + act) + (pkg ? rest(' (' + pkg + ')') : '');
+    }
+    case 'node_script': {
+      if (m.listOnly || a.list_only) return verb('Listed scripts') + rest(m.count != null ? ' (' + m.count + ')' : '');
+      const pm = m.packageManager || 'npm';
+      const script = m.script || a.script || '(script)';
+      return verb(pm + ' run') + rest(' ' + script);
+    }
+    case 'node_test': {
+      const runner = m.runner || a.runner || 'node';
+      const pat = m.testNamePattern || a.test_name_pattern || '';
+      const label = runner === 'pm' ? ((m.packageManager || 'npm') + ' test') : 'node --test';
+      return verb(label) + (pat ? rest(' (' + String(pat).slice(0, 35) + ')') : '');
+    }
+    case 'node_typecheck': {
+      const proj = m.project || a.project || '';
+      return verb('tsc --noEmit') + (proj ? rest(' (' + baseOf(proj) + ')') : '');
+    }
+    case 'python_test': {
+      const k = m.kExpr || a.k_expr || '';
+      const ps = Array.isArray(m.paths) && m.paths.length ? m.paths.map(baseOf).slice(0, 2).join(', ') : '';
+      const bits = [ps, k ? '-k ' + String(k).slice(0, 35) : ''].filter(Boolean).join(' · ');
+      return verb('pytest') + (bits ? rest(' (' + bits + ')') : '');
+    }
+    case 'python_lint': {
+      const act = m.action || a.action || 'check';
+      const fix = (m.fix ?? a.fix) ? ' --fix' : '';
+      return verb('ruff ' + act) + (fix ? rest(fix) : '');
+    }
+    case 'python_typecheck': {
+      const tc = m.tool || a.tool || 'pyright';
+      return verb(tc);
     }
     case 'available_paths': {
       const cnt = m.count != null ? Number(m.count) : null;
@@ -778,6 +845,34 @@ function renderStructuredArgs(tool, parsedArgs, meta){
     if (a.outdated) html += detailRow('Packages', 'outdated only');
     if (Array.isArray(a.include) && a.include.length) html += detailRow('Include', a.include.join(', '));
     if (a.blame_hang_timeout) html += detailRow('Hang Timeout', a.blame_hang_timeout);
+  } else if (tool === 'cargo_check' || tool === 'cargo_build' || tool === 'cargo_test' || tool === 'cargo_lint') {
+    if (a.action) html += detailRow('Action', a.action);
+    if (m.manifestPath || a.manifest_path) html += detailRow('Manifest', m.manifestPath || a.manifest_path);
+    if (m.package || a.package) html += detailRow('Package', m.package || a.package);
+    if (m.bin || a.bin) html += detailRow('Binary', m.bin || a.bin);
+    if (m.release ?? a.release) html += detailRow('Profile', 'release (--release)');
+    if (m.allTargets ?? a.all_targets) html += detailRow('Targets', 'all (--all-targets)');
+    if (a.filter) html += detailRow('Filter', a.filter);
+    if (a.nocapture) html += detailRow('Output', '--nocapture');
+    if (a.deny_warnings) html += detailRow('Warnings', 'denied (-D warnings)');
+    if (Array.isArray(a.features) && a.features.length) html += detailRow('Features', a.features.join(', '));
+  } else if (tool === 'node_script' || tool === 'node_test' || tool === 'node_typecheck') {
+    if (m.packageManager) html += detailRow('Package Manager', m.packageManager);
+    if (m.script || a.script) html += detailRow('Script', m.script || a.script);
+    if (a.runner) html += detailRow('Runner', a.runner);
+    if (m.project || a.project) html += detailRow('Project', m.project || a.project);
+    if (m.dir || a.dir) html += detailRow('Directory', m.dir || a.dir);
+    if (a.test_name_pattern) html += detailRow('Test Pattern', a.test_name_pattern);
+    if (Array.isArray(a.paths) && a.paths.length) html += detailRow('Paths', a.paths.join(', '));
+    if (Array.isArray(a.args) && a.args.length) html += detailRow('Args', a.args.join(' '));
+  } else if (tool === 'python_test' || tool === 'python_lint' || tool === 'python_typecheck') {
+    if (a.action) html += detailRow('Action', a.action);
+    if (m.tool || a.tool) html += detailRow('Typechecker', m.tool || a.tool);
+    if (a.k_expr) html += detailRow('Filter (-k)', a.k_expr);
+    if (a.marker) html += detailRow('Marker (-m)', a.marker);
+    if (a.fix) html += detailRow('Auto-fix', 'enabled (--fix)');
+    if (Array.isArray(m.paths) && m.paths.length) html += detailRow('Paths', m.paths.join(', '));
+    else if (Array.isArray(a.paths) && a.paths.length) html += detailRow('Paths', a.paths.join(', '));
   } else if (tool === 'available_paths') {
     if (m.count != null) html += detailRow('Configured CLIs', String(m.count));
     if (a.include_status === false) html += detailRow('Status Check', 'skipped');
@@ -802,7 +897,14 @@ function renderToolResult(d){
   if (!d || !d.ok) return '';
   const m = (d.meta && typeof d.meta === 'object') ? d.meta : {};
   const resultStr = String(d.result ?? '');
-  if (d.tool === 'execute_command' || d.tool === 'run_preset' || d.tool === 'dotnet_build' || d.tool === 'dotnet_test' || d.tool === 'dotnet_format' || d.tool === 'dotnet_project' || d.tool === 'execute') {
+  const STRUCTURED_EXEC_TOOLS = new Set([
+    'execute_command', 'run_preset', 'execute',
+    'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
+    'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
+    'node_script', 'node_test', 'node_typecheck',
+    'python_test', 'python_lint', 'python_typecheck'
+  ]);
+  if (STRUCTURED_EXEC_TOOLS.has(d.tool) && !(d.tool === 'node_script' && m.listOnly)) {
     const match = resultStr.match(/^Exit code:\s*(-?\d+)\r?\n\r?\n([\s\S]*)$/);
     const exitCode = m.exitCode != null ? m.exitCode : (match ? Number(match[1]) : null);
     const outBody = match ? match[2] : resultStr;
@@ -1098,9 +1200,11 @@ async function openLiveCall(id){
       const sessMeta = d.sessionId ? '<span>·</span><span>Session ' + esc(d.sessionId) + '</span>' : '';
       headMeta.innerHTML =
         '<div class="call-head-title">' +
+        '<div class="call-head-title-row">' +
         toolIconSvg(d.tool) +
-        '<strong>' + esc(canonicalName) + '</strong> ' +
-        '<span class="pill info">' + esc(d.tool) + '</span>' +
+        '<strong>' + esc(canonicalName) + '</strong>' +
+        '</div>' +
+        '<div class="call-head-pills"><span class="pill info">' + esc(d.tool) + '</span></div>' +
         '</div>' +
         '<div class="call-head-meta">' +
         '<span>#' + d.id + '</span><span>·</span>' +
@@ -1195,9 +1299,11 @@ async function openCallDetail(id, opts){
       const sessMeta = d.sessionId ? '<span>·</span><span>Session ' + esc(d.sessionId) + '</span>' : '';
       headMeta.innerHTML =
         '<div class="call-head-title">' +
+        '<div class="call-head-title-row">' +
         toolIconSvg(d.tool, d.ok ? '' : 'ico-err') +
-        '<strong>' + esc(canonicalName) + '</strong> ' +
-        '<span class="pill info">' + esc(d.tool) + '</span>' +
+        '<strong>' + esc(canonicalName) + '</strong>' +
+        '</div>' +
+        '<div class="call-head-pills"><span class="pill info">' + esc(d.tool) + '</span></div>' +
         '</div>' +
         '<div class="call-head-meta">' +
         '<span>#' + d.id + '</span><span>·</span>' +
@@ -1304,6 +1410,9 @@ const CATEGORY_ICON_CLASS = {
   'Web': 'web',
   'Shell': 'shell',
   'C# / .NET': 'csharp',
+  'Rust / Cargo': 'rust',
+  'Node.js / TS': 'node',
+  'Python': 'python',
   'CLI': 'cli',
   'Workflow': 'workflow'
 };
@@ -1345,7 +1454,7 @@ function renderToolList(d){
   const body = document.getElementById('toolDrawerBody');
   const list = d.allTools || [];
   const filtered = filterToolsList(list, labels, toolDrawerSearch, toolDrawerHideLocked);
-  const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'CLI', 'Workflow'];
+  const cats = d.toolCategories || ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'Rust / Cargo', 'Node.js / TS', 'Python', 'CLI', 'Workflow'];
   const activeProfName = d.profilesSummary?.activeProfileName || 'Default';
   prevToolListKey = JSON.stringify([activeProfName, d.toolsCount, toolDrawerSearch, toolDrawerHideLocked, list.map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
   const chipsHtml = '<div class="cat-chips">' + cats.map(cat => {
@@ -1443,7 +1552,7 @@ function showToolHoverCard(name, anchorEl){
       ).join('') + '</div>'
     : '<div class="thc-sec">Parameters</div><div class="muted" style="font-size:11px;">No parameters required.</div>';
   card.innerHTML =
-    '<div class="thc-head"><span class="thc-title">' + esc(labels[t.name] || t.name) + '</span>' + pills + '</div>' +
+    '<div class="thc-head"><span class="thc-title">' + esc(labels[t.name] || t.name) + '</span><div class="thc-pills">' + pills + '</div></div>' +
     '<div class="thc-desc">' + esc(t.description || '') + '</div>' +
     paramsHtml;
   card.scrollTop = 0;
@@ -2153,6 +2262,9 @@ async function refreshProfilesMetaFromApi(){
 
 function profileKindLabel(kind){
   if (kind === 'csharp') return 'C# / .NET';
+  if (kind === 'rust') return 'Rust / Cargo';
+  if (kind === 'node') return 'Node.js / TS';
+  if (kind === 'python') return 'Python';
   if (kind === 'cli_restricted') return 'CLI Sandbox';
   if (kind === 'standard') return 'Standard';
   return 'Custom';
@@ -2189,7 +2301,8 @@ function renderProfilesBadge(d){
   const fab = document.getElementById('profilesFab');
   if (fab) {
     fab.classList.toggle('profile-engaged', isCustomOrRestricted);
-    fab.title = 'Active profile: ' + activeName + ' (click to switch or configure Tool Call Profiles)';
+    fab.removeAttribute('title');
+    fab.setAttribute('aria-label', 'Active profile: ' + activeName + ' (click to switch or configure Tool Call Profiles)');
   }
 
   const shellBadge = document.getElementById('shellProfileOverrideBadge');
@@ -2337,6 +2450,9 @@ function closeProfileDetailDrawer(opts){
     drawer.classList.remove('open');
     drawer.setAttribute('aria-hidden', 'true');
   }
+  const saveBtn = document.getElementById('profSaveBtn');
+  if (saveBtn) saveBtn.style.display = 'none';
+  setProfileEditorMsg('');
   const creator = document.getElementById('newProfileCreator');
   if (creator) creator.style.display = 'none';
   const sec = document.getElementById('profileEditorSection');
@@ -2360,6 +2476,9 @@ function openNewProfilePanel(){
   if (sec) sec.style.display = 'none';
   const body = document.getElementById('profileEditorBody');
   if (body) body.innerHTML = '';
+  const saveBtn = document.getElementById('profSaveBtn');
+  if (saveBtn) saveBtn.style.display = 'none';
+  setProfileEditorMsg('');
   const heading = document.getElementById('profileDetailHeading');
   if (heading) heading.textContent = 'Create Profile';
   const idTag = document.getElementById('profileEditorIdTag');
@@ -2424,7 +2543,10 @@ function renderProfilesDrawer(d, opts){
   const banner = document.getElementById('profilesActiveBanner');
   if (banner && activeProf) {
     const bannerPills =
-      (activeProf.builtIn ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' : '') +
+      (activeProf.builtIn
+        ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' +
+          (activeProf.modified ? '<span class="pill info">Modified</span>' : '')
+        : '<span class="pill custom">Custom</span>') +
       '<span class="pill ok">Active</span>';
     banner.innerHTML =
       '<div class="profile-banner-top">' +
@@ -2454,7 +2576,10 @@ function renderProfilesDrawer(d, opts){
       const isActive = p.id === activeId;
       const isSelected = p.id === selectedProfileEditId;
       const pills =
-        (p.builtIn ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' : '') +
+        (p.builtIn
+          ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' +
+            (p.modified ? '<span class="pill info">Modified</span>' : '')
+          : '<span class="pill custom">Custom</span>') +
         (isActive ? '<span class="pill ok">Active</span>' : '');
       const actions =
         (isActive
@@ -2463,7 +2588,7 @@ function renderProfilesDrawer(d, opts){
         '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-profile-configure="' + esc(p.id) + '">' + (isSelected ? 'Editing' : 'Configure') + '</button>' +
         '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-profile-duplicate="' + esc(p.id) + '">Duplicate</button>' +
         (p.builtIn
-          ? '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-profile-reset="' + esc(p.id) + '">Reset</button>'
+          ? '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;' + (p.modified ? '' : 'opacity:.45;') + '" data-profile-reset="' + esc(p.id) + '"' + (p.modified ? '' : ' disabled title="Already at factory defaults"') + '>Reset</button>'
           : '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-profile-delete="' + esc(p.id) + '">Delete</button>');
       return '<div class="profile-card' + (isActive ? ' active' : '') + (isSelected ? ' selected' : '') + '">' +
         '<div class="profile-card-head">' +
@@ -2500,11 +2625,21 @@ function loadProfileIntoEditor(profile){
   cliToolDraft = null;
   if (!profileEditorDraft.toolPolicy) profileEditorDraft.toolPolicy = { mode: 'all_except_disabled', tools: [] };
   if (profileEditorDraft.kind === 'csharp' && !profileEditorDraft.csharpConfig) {
-    profileEditorDraft.csharpConfig = { dotnetPath: 'dotnet', defaultConfiguration: 'Debug', defaultTarget: '', allowRun: false };
+    profileEditorDraft.csharpConfig = { dotnetPath: 'dotnet', defaultConfiguration: 'Debug', defaultTarget: '' };
+  }
+  if (profileEditorDraft.kind === 'rust' && !profileEditorDraft.rustConfig) {
+    profileEditorDraft.rustConfig = { cargoPath: 'cargo', defaultRelease: false, defaultManifestPath: '', allTargets: false };
+  }
+  if (profileEditorDraft.kind === 'node' && !profileEditorDraft.nodeConfig) {
+    profileEditorDraft.nodeConfig = { packageManager: 'npm', pmPath: '', nodePath: 'node', defaultWorkspaceDir: '' };
+  }
+  if (profileEditorDraft.kind === 'python' && !profileEditorDraft.pythonConfig) {
+    profileEditorDraft.pythonConfig = { pythonPath: 'python', defaultTestPath: '', typechecker: 'pyright' };
   }
   if (profileEditorDraft.kind === 'cli_restricted' && !Array.isArray(profileEditorDraft.cliTools)) {
     profileEditorDraft.cliTools = [];
   }
+  setProfileEditorMsg('');
   renderProfileEditor();
   if (profileEditorDraft.kind === 'cli_restricted') {
     refreshProfilesMetaFromApi();
@@ -2608,7 +2743,7 @@ function renderCliToolFormHtml(){
       '</div>' +
     '</details>' +
     '<div class="key-form-foot">' +
-      '<span class="muted" style="font-size:10.5px;">Click <strong>Save Profile</strong> below after applying changes.</span>' +
+      '<span class="muted" style="font-size:10.5px;">Click <strong>Save</strong> above after applying changes.</span>' +
       '<button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:11.5px;" data-cli-form-apply="1">' + (cliToolEditIndex >= 0 ? 'Update CLI Entry' : 'Add CLI Entry') + '</button>' +
     '</div>' +
     '<div id="cliToolFormMsg" class="profile-form-msg"></div>' +
@@ -2753,7 +2888,7 @@ function applyCliToolFormToDraft(){
   cliToolDraft = null;
   const sub = document.getElementById('profCliSubpanel');
   if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
-  setProfileEditorMsg('CLI list updated in draft — click "Save Profile" to persist.', true);
+  setProfileEditorMsg('CLI list updated in draft — click "Save" to persist.', true);
 }
 
 async function browseCliExecutablePath(btn){
@@ -2826,7 +2961,7 @@ async function stopCliReplSession(key, btn){
 
 function renderProfileToolMatrixHtml(draft, d){
   const allTools = (d && Array.isArray(d.allTools)) ? d.allTools : [];
-  const cats = (d && Array.isArray(d.toolCategories)) ? d.toolCategories : ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'CLI', 'Workflow'];
+  const cats = (d && Array.isArray(d.toolCategories)) ? d.toolCategories : ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'Rust / Cargo', 'Node.js / TS', 'Python', 'CLI', 'Workflow'];
   const eligible = allTools.filter(t => !Array.isArray(t.profileKinds) || t.profileKinds.includes(draft.kind));
   const mode = draft.toolPolicy?.mode || 'all_except_disabled';
   const allowSet = new Set(Array.isArray(draft.toolPolicy?.tools) ? draft.toolPolicy.tools : []);
@@ -2880,68 +3015,182 @@ function renderProfileEditor(){
   const body = document.getElementById('profileEditorBody');
   const heading = document.getElementById('profileDetailHeading');
   const idTag = document.getElementById('profileEditorIdTag');
+  const saveBtn = document.getElementById('profSaveBtn');
   const creator = document.getElementById('newProfileCreator');
   if (!sec || !body) return;
   if (!profileEditorDraft) {
     sec.style.display = 'none';
     body.innerHTML = '';
+    if (saveBtn) saveBtn.style.display = 'none';
     return;
   }
   const p = profileEditorDraft;
   if (creator) creator.style.display = 'none';
   sec.style.display = 'block';
-  if (heading) heading.textContent = 'Configure: ' + p.name;
+  if (heading) heading.textContent = 'Configure Profile: ' + p.name;
   if (idTag) idTag.textContent = p.id;
+  if (saveBtn) saveBtn.style.display = '';
   openProfileDetailDrawer('edit');
 
-  const csharpHtml = p.kind === 'csharp'
-    ? '<div class="profile-subpanel">' +
-        '<div class="profile-subpanel-title">C# / .NET Settings</div>' +
-        '<div>' +
-          '<label class="profile-field-label" for="profEditDotnetPath">dotnet Executable Path</label>' +
-          '<div class="input-row">' +
-            '<input type="text" class="input-text mono" id="profEditDotnetPath" maxlength="500" value="' + esc(p.csharpConfig?.dotnetPath || 'dotnet') + '" placeholder="dotnet or full path to dotnet.exe">' +
-            '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfileDotnetPath(this)">Browse</button>' +
+  let kindSettingsHtml = '';
+  if (p.kind === 'csharp') {
+    kindSettingsHtml =
+      '<div class="sec-section">' +
+        '<div class="sec-title"><span style="color:var(--gold);">C# / .NET Settings</span></div>' +
+        '<div class="profile-editor-fields">' +
+          '<div>' +
+            '<label class="profile-field-label" for="profEditDotnetPath">dotnet Executable Path</label>' +
+            '<div class="input-row">' +
+              '<input type="text" class="input-text mono" id="profEditDotnetPath" maxlength="500" value="' + esc(p.csharpConfig?.dotnetPath || 'dotnet') + '" placeholder="dotnet or full path to dotnet.exe">' +
+              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfileDotnetPath(this)">Browse</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="preset-form-row">' +
+            '<div style="flex:0 0 150px;">' +
+              '<label class="profile-field-label" for="profEditDotnetCfg">Default Configuration</label>' +
+              '<select class="input-text profile-select" id="profEditDotnetCfg">' +
+                '<option value="Debug"' + ((p.csharpConfig?.defaultConfiguration || 'Debug') === 'Debug' ? ' selected' : '') + '>Debug</option>' +
+                '<option value="Release"' + (p.csharpConfig?.defaultConfiguration === 'Release' ? ' selected' : '') + '>Release</option>' +
+              '</select>' +
+            '</div>' +
+            '<div style="flex:1;min-width:170px;">' +
+              '<label class="profile-field-label" for="profEditDotnetTarget">Default .sln / .csproj (optional)</label>' +
+              '<input type="text" class="input-text mono" id="profEditDotnetTarget" maxlength="300" value="' + esc(p.csharpConfig?.defaultTarget || '') + '" placeholder="e.g. App.sln or src/App.csproj">' +
+            '</div>' +
           '</div>' +
         '</div>' +
-        '<div class="preset-form-row">' +
-          '<div style="flex:0 0 150px;">' +
-            '<label class="profile-field-label" for="profEditDotnetCfg">Default Configuration</label>' +
-            '<select class="input-text profile-select" id="profEditDotnetCfg">' +
-              '<option value="Debug"' + ((p.csharpConfig?.defaultConfiguration || 'Debug') === 'Debug' ? ' selected' : '') + '>Debug</option>' +
-              '<option value="Release"' + (p.csharpConfig?.defaultConfiguration === 'Release' ? ' selected' : '') + '>Release</option>' +
-            '</select>' +
+      '</div>';
+  } else if (p.kind === 'rust') {
+    kindSettingsHtml =
+      '<div class="sec-section">' +
+        '<div class="sec-title"><span style="color:var(--ico-rust);">Rust / Cargo Settings</span></div>' +
+        '<div class="profile-editor-fields">' +
+          '<div>' +
+            '<label class="profile-field-label" for="profEditCargoPath">cargo Executable Path</label>' +
+            '<div class="input-row">' +
+              '<input type="text" class="input-text mono" id="profEditCargoPath" maxlength="500" value="' + esc(p.rustConfig?.cargoPath || 'cargo') + '" placeholder="cargo or full path to cargo.exe">' +
+              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditCargoPath\', this, \'cargo\')">Browse</button>' +
+            '</div>' +
           '</div>' +
-          '<div style="flex:1;min-width:170px;">' +
-            '<label class="profile-field-label" for="profEditDotnetTarget">Default .sln / .csproj (optional)</label>' +
-            '<input type="text" class="input-text mono" id="profEditDotnetTarget" maxlength="300" value="' + esc(p.csharpConfig?.defaultTarget || '') + '" placeholder="e.g. App.sln or src/App.csproj">' +
+          '<div>' +
+            '<label class="profile-field-label" for="profEditRustManifest">Default Cargo.toml (optional)</label>' +
+            '<input type="text" class="input-text mono" id="profEditRustManifest" maxlength="300" value="' + esc(p.rustConfig?.defaultManifestPath || '') + '" placeholder="e.g. Cargo.toml or crates/app/Cargo.toml">' +
+          '</div>' +
+          '<div class="toggle-group">' +
+            '<div class="toggle-item" style="padding:6px 0;">' +
+              '<div class="toggle-meta">' +
+                '<div class="t-title">Default to --release</div>' +
+                '<div class="t-desc">Run cargo check, build, and test in release mode unless overridden per call</div>' +
+              '</div>' +
+              '<label class="switch"><input type="checkbox" id="profEditRustRelease"' + (p.rustConfig?.defaultRelease ? ' checked' : '') + '><span class="slider"></span></label>' +
+            '</div>' +
+            '<div class="toggle-item" style="padding:6px 0;">' +
+              '<div class="toggle-meta">' +
+                '<div class="t-title">Default to --all-targets</div>' +
+                '<div class="t-desc">Include tests, benches, and examples in cargo check and cargo clippy</div>' +
+              '</div>' +
+              '<label class="switch"><input type="checkbox" id="profEditRustAllTargets"' + (p.rustConfig?.allTargets ? ' checked' : '') + '><span class="slider"></span></label>' +
+            '</div>' +
           '</div>' +
         '</div>' +
-      '</div>'
-    : '';
-
-  const cliHtml = p.kind === 'cli_restricted'
-    ? '<div class="profile-subpanel" id="profCliSubpanel">' + renderCliToolsSubpanelInnerHtml(p, lastDashboard) + '</div>'
-    : '';
+      '</div>';
+  } else if (p.kind === 'node') {
+    const pm = p.nodeConfig?.packageManager || 'npm';
+    kindSettingsHtml =
+      '<div class="sec-section">' +
+        '<div class="sec-title"><span style="color:var(--ico-node);">Node.js / TS Settings</span></div>' +
+        '<div class="profile-editor-fields">' +
+          '<div class="preset-form-row">' +
+            '<div style="flex:0 0 150px;">' +
+              '<label class="profile-field-label" for="profEditNodePm">Package Manager</label>' +
+              '<select class="input-text profile-select" id="profEditNodePm">' +
+                '<option value="npm"' + (pm === 'npm' ? ' selected' : '') + '>npm</option>' +
+                '<option value="pnpm"' + (pm === 'pnpm' ? ' selected' : '') + '>pnpm</option>' +
+                '<option value="yarn"' + (pm === 'yarn' ? ' selected' : '') + '>yarn</option>' +
+                '<option value="bun"' + (pm === 'bun' ? ' selected' : '') + '>bun</option>' +
+              '</select>' +
+            '</div>' +
+            '<div style="flex:1;min-width:170px;">' +
+              '<label class="profile-field-label" for="profEditNodeDir">Default Workspace Subdir (optional)</label>' +
+              '<input type="text" class="input-text mono" id="profEditNodeDir" maxlength="300" value="' + esc(p.nodeConfig?.defaultWorkspaceDir || '') + '" placeholder="e.g. packages/web">' +
+            '</div>' +
+          '</div>' +
+          '<div>' +
+            '<label class="profile-field-label" for="profEditNodePath">Node Executable Path</label>' +
+            '<div class="input-row">' +
+              '<input type="text" class="input-text mono" id="profEditNodePath" maxlength="500" value="' + esc(p.nodeConfig?.nodePath || 'node') + '" placeholder="node or full path to node.exe">' +
+              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditNodePath\', this, \'node\')">Browse</button>' +
+            '</div>' +
+          '</div>' +
+          '<div>' +
+            '<label class="profile-field-label" for="profEditNodePmPath">Package Manager Path Override (optional)</label>' +
+            '<div class="input-row">' +
+              '<input type="text" class="input-text mono" id="profEditNodePmPath" maxlength="500" value="' + esc(p.nodeConfig?.pmPath || '') + '" placeholder="Leave blank to resolve from PATH">' +
+              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditNodePmPath\', this, \'package manager\')">Browse</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+  } else if (p.kind === 'python') {
+    const tc = p.pythonConfig?.typechecker || 'pyright';
+    kindSettingsHtml =
+      '<div class="sec-section">' +
+        '<div class="sec-title"><span style="color:var(--ico-python);">Python Settings</span></div>' +
+        '<div class="profile-editor-fields">' +
+          '<div>' +
+            '<label class="profile-field-label" for="profEditPythonPath">Python Executable Path (system or .venv)</label>' +
+            '<div class="input-row">' +
+              '<input type="text" class="input-text mono" id="profEditPythonPath" maxlength="500" value="' + esc(p.pythonConfig?.pythonPath || 'python') + '" placeholder="python or full path to .venv python">' +
+              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditPythonPath\', this, \'python\')">Browse</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="preset-form-row">' +
+            '<div style="flex:0 0 150px;">' +
+              '<label class="profile-field-label" for="profEditPythonTc">Default Typechecker</label>' +
+              '<select class="input-text profile-select" id="profEditPythonTc">' +
+                '<option value="pyright"' + (tc === 'pyright' ? ' selected' : '') + '>pyright</option>' +
+                '<option value="mypy"' + (tc === 'mypy' ? ' selected' : '') + '>mypy</option>' +
+              '</select>' +
+            '</div>' +
+            '<div style="flex:1;min-width:170px;">' +
+              '<label class="profile-field-label" for="profEditPythonTestPath">Default Test Path (optional)</label>' +
+              '<input type="text" class="input-text mono" id="profEditPythonTestPath" maxlength="300" value="' + esc(p.pythonConfig?.defaultTestPath || '') + '" placeholder="e.g. tests">' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+  } else if (p.kind === 'cli_restricted') {
+    kindSettingsHtml =
+      '<div class="sec-section">' +
+        '<div class="sec-title"><span style="color:var(--ico-cli);">CLI Sandbox Settings</span></div>' +
+        '<div class="profile-editor-fields" id="profCliSubpanel">' + renderCliToolsSubpanelInnerHtml(p, lastDashboard) + '</div>' +
+      '</div>';
+  }
 
   const toolPolicyLabel = p.toolPolicy?.mode === 'allowlist'
     ? ('Allowlist (' + (p.toolPolicy?.tools?.length || 0) + ' tools)')
     : 'All Eligible Tools';
 
   body.innerHTML =
-    '<div class="key-form profile-editor-grid">' +
-      '<div>' +
-        '<div class="profile-field-head">' +
-          '<label class="profile-field-label" for="profEditName" style="margin-bottom:0;">Profile Name</label>' +
-          '<span class="mono muted" id="profEditNameCount" style="font-size:10.5px;">' + String(p.name || '').length + '/' + PROFILE_NAME_MAX_LEN + '</span>' +
+    '<div class="sec-section">' +
+      '<div class="sec-title"><span>Profile Details</span></div>' +
+      '<div class="profile-editor-fields">' +
+        '<div>' +
+          '<div class="profile-field-head">' +
+            '<label class="profile-field-label" for="profEditName" style="margin-bottom:0;">Profile Name</label>' +
+            '<span class="mono muted" id="profEditNameCount" style="font-size:10.5px;">' + String(p.name || '').length + '/' + PROFILE_NAME_MAX_LEN + '</span>' +
+          '</div>' +
+          '<input type="text" class="input-text" id="profEditName" maxlength="' + PROFILE_NAME_MAX_LEN + '" value="' + esc(p.name) + '">' +
         '</div>' +
-        '<input type="text" class="input-text" id="profEditName" maxlength="' + PROFILE_NAME_MAX_LEN + '" value="' + esc(p.name) + '">' +
+        '<div>' +
+          '<label class="profile-field-label" for="profEditDesc">Description</label>' +
+          '<input type="text" class="input-text" id="profEditDesc" maxlength="240" value="' + esc(p.description || '') + '" placeholder="Describe when to use this profile">' +
+        '</div>' +
       '</div>' +
-      '<div>' +
-        '<label class="profile-field-label" for="profEditDesc">Description</label>' +
-        '<input type="text" class="input-text" id="profEditDesc" maxlength="240" value="' + esc(p.description || '') + '" placeholder="Describe when to use this profile">' +
-      '</div>' +
-      '<div class="toggle-group" style="margin:2px 0;">' +
+    '</div>' +
+    '<div class="sec-section">' +
+      '<div class="sec-title"><span>General Settings</span></div>' +
+      '<div class="toggle-group">' +
         '<div class="toggle-item" style="padding:6px 0;">' +
           '<div class="toggle-meta">' +
             '<div class="t-title">Force General Shell OFF</div>' +
@@ -2957,17 +3206,11 @@ function renderProfileEditor(){
           '<label class="switch"><input type="checkbox" id="profEditReadOnly"' + (p.readOnlyOverride === 'force_read_only' ? ' checked' : '') + '><span class="slider"></span></label>' +
         '</div>' +
       '</div>' +
-      csharpHtml +
-      cliHtml +
-      '<details class="profile-matrix-details"' + (p.toolPolicy?.mode === 'allowlist' ? ' open' : '') + '>' +
-        '<summary><span>Tool Access Matrix</span><span class="mono muted" style="font-size:10.5px;">' + esc(toolPolicyLabel) + '</span></summary>' +
-        '<div class="profile-matrix-body" id="profToolMatrixBody">' + renderProfileToolMatrixHtml(p, lastDashboard) + '</div>' +
-      '</details>' +
-      '<div class="key-form-foot">' +
-        '<button type="button" class="btn" style="padding:6px 11px;font-size:11.5px;" onclick="closeProfileEditor()">Close Editor</button>' +
-        '<button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:7px 15px;font-size:12px;" onclick="saveProfileEditor(this)">Save Profile</button>' +
-      '</div>' +
-      '<div id="profileEditorMsg" class="profile-form-msg"></div>' +
+    '</div>' +
+    kindSettingsHtml +
+    '<div class="sec-section">' +
+      '<div class="sec-title"><span>Tool Access</span><span class="mono muted" style="font-size:10.5px;text-transform:none;letter-spacing:0;">' + esc(toolPolicyLabel) + '</span></div>' +
+      '<div class="profile-editor-fields" id="profToolMatrixBody">' + renderProfileToolMatrixHtml(p, lastDashboard) + '</div>' +
     '</div>';
 }
 
@@ -2990,24 +3233,58 @@ function syncDraftFromEditorInputs(){
     const dc = document.getElementById('profEditDotnetCfg');
     const dt = document.getElementById('profEditDotnetTarget');
     profileEditorDraft.csharpConfig = {
-      ...(profileEditorDraft.csharpConfig || {}),
       dotnetPath: dp ? dp.value.trim() : 'dotnet',
       defaultConfiguration: dc ? dc.value : 'Debug',
-      defaultTarget: dt ? dt.value.trim() : '',
-      allowRun: !!(profileEditorDraft.csharpConfig && profileEditorDraft.csharpConfig.allowRun)
+      defaultTarget: dt ? dt.value.trim() : ''
+    };
+  } else if (profileEditorDraft.kind === 'rust') {
+    const cp = document.getElementById('profEditCargoPath');
+    const rm = document.getElementById('profEditRustManifest');
+    const rr = document.getElementById('profEditRustRelease');
+    const ra = document.getElementById('profEditRustAllTargets');
+    profileEditorDraft.rustConfig = {
+      cargoPath: cp ? cp.value.trim() : 'cargo',
+      defaultManifestPath: rm ? rm.value.trim() : '',
+      defaultRelease: !!(rr && rr.checked),
+      allTargets: !!(ra && ra.checked)
+    };
+  } else if (profileEditorDraft.kind === 'node') {
+    const pm = document.getElementById('profEditNodePm');
+    const pmp = document.getElementById('profEditNodePmPath');
+    const np = document.getElementById('profEditNodePath');
+    const nd = document.getElementById('profEditNodeDir');
+    profileEditorDraft.nodeConfig = {
+      packageManager: pm ? pm.value : 'npm',
+      pmPath: pmp ? pmp.value.trim() : '',
+      nodePath: np ? np.value.trim() : 'node',
+      defaultWorkspaceDir: nd ? nd.value.trim() : ''
+    };
+  } else if (profileEditorDraft.kind === 'python') {
+    const pp = document.getElementById('profEditPythonPath');
+    const pt = document.getElementById('profEditPythonTestPath');
+    const tc = document.getElementById('profEditPythonTc');
+    profileEditorDraft.pythonConfig = {
+      pythonPath: pp ? pp.value.trim() : 'python',
+      defaultTestPath: pt ? pt.value.trim() : '',
+      typechecker: tc ? tc.value : 'pyright'
     };
   }
   if (cliToolFormOpen) syncCliToolDraftFromInputs();
 }
 
 async function browseProfileDotnetPath(btn){
+  return browseProfilePathInput('profEditDotnetPath', btn, 'dotnet');
+}
+
+async function browseProfilePathInput(inputId, btn, label){
   if (btn) btn.disabled = true;
   setProfileEditorMsg('');
   try {
+    const curPath = (document.getElementById(inputId)?.value || '').trim();
     const res = await fetch('/api/pick-file', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: '{}'
+      body: JSON.stringify(curPath && /[\\/]/.test(curPath) ? { initialDir: curPath } : {})
     });
     const d = await res.json();
     if (res.ok && d && d.status === 'cancelled') return;
@@ -3020,16 +3297,16 @@ async function browseProfileDotnetPath(btn){
       return;
     }
     if (!res.ok || !d.success) {
-      setProfileEditorMsg(d.error || 'Native file picker is not available yet — enter the dotnet path manually.');
+      setProfileEditorMsg(d.error || 'Native file picker is not available yet — enter the ' + (label || 'executable') + ' path manually.');
       return;
     }
     if (d.status === 'ok' && d.path) {
-      const inp = document.getElementById('profEditDotnetPath');
+      const inp = document.getElementById(inputId);
       if (inp) inp.value = d.path;
       syncDraftFromEditorInputs();
     }
   } catch (e) {
-    setProfileEditorMsg('Enter the dotnet executable path manually (picker unavailable: ' + e.message + ').');
+    setProfileEditorMsg('Enter the ' + (label || 'executable') + ' path manually (picker unavailable: ' + e.message + ').');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -3108,15 +3385,21 @@ async function createNewProfileFromTemplate(btn){
     id = slugifyProfileId(name).slice(0, 42) + '-' + suffix++;
   }
 
+  const shellOffKinds = new Set(['csharp', 'rust', 'node', 'python', 'cli_restricted']);
   const profile = {
     id,
     name,
     description: '',
     kind,
-    shellPolicy: (kind === 'csharp' || kind === 'cli_restricted') ? 'disabled' : 'inherit',
+    shellPolicy: shellOffKinds.has(kind) ? 'disabled' : 'inherit',
     readOnlyOverride: 'inherit',
-    toolPolicy: { mode: 'all_except_disabled', tools: [] },
-    ...(kind === 'csharp' ? { csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Debug', defaultTarget: '', allowRun: false } } : {}),
+    toolPolicy: kind === 'custom'
+      ? { mode: 'allowlist', tools: [] }
+      : { mode: 'all_except_disabled', tools: [] },
+    ...(kind === 'csharp' ? { csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Debug', defaultTarget: '' } } : {}),
+    ...(kind === 'rust' ? { rustConfig: { cargoPath: 'cargo', defaultRelease: false, defaultManifestPath: '', allTargets: false } } : {}),
+    ...(kind === 'node' ? { nodeConfig: { packageManager: 'npm', pmPath: '', nodePath: 'node', defaultWorkspaceDir: '' } } : {}),
+    ...(kind === 'python' ? { pythonConfig: { pythonPath: 'python', defaultTestPath: '', typechecker: 'pyright' } } : {}),
     ...(kind === 'cli_restricted' ? { cliTools: [] } : {})
   };
 
@@ -3960,10 +4243,12 @@ if (typeof document !== 'undefined') {
     if (btn) setProject(btn.dataset.path);
   });
   document.getElementById('jobsBody').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-job-id]');
+    if (btn) return stopJob(btn.dataset.jobId);
     const logBtn = e.target.closest('button[data-job-logs]');
     if (logBtn) return openJobLogs(logBtn.dataset.jobLogs);
-    const btn = e.target.closest('button[data-job-id]');
-    if (btn) stopJob(btn.dataset.jobId);
+    const row = e.target.closest('tr.job-row[data-job-row-id]');
+    if (row) return openJobLogs(row.dataset.jobRowId);
   });
   const replBodyEl = document.getElementById('replBody');
   if (replBodyEl) {
@@ -4123,7 +4408,7 @@ if (typeof document !== 'undefined') {
         entry.enabled = entry.enabled === false ? true : false;
         const sub = document.getElementById('profCliSubpanel');
         if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
-        setProfileEditorMsg('Toggled "' + entry.identifier + '" — click "Save Profile" to persist.', true);
+        setProfileEditorMsg('Toggled "' + entry.identifier + '" — click "Save" to persist.', true);
       }
       return;
     }
@@ -4144,7 +4429,7 @@ if (typeof document !== 'undefined') {
         }
         const sub = document.getElementById('profCliSubpanel');
         if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
-        setProfileEditorMsg('Removed "' + (removed?.identifier || 'CLI') + '" — click "Save Profile" to persist.', true);
+        setProfileEditorMsg('Removed "' + (removed?.identifier || 'CLI') + '" — click "Save" to persist.', true);
       }
       return;
     }
@@ -4437,8 +4722,12 @@ async function openJobLogs(jobId){
     if (headMeta) {
       headMeta.innerHTML =
         '<div class="call-head-title">' +
+        '<div class="call-head-title-row">' +
         toolIconSvg('background_job') +
-        '<strong>Background Job</strong> <span class="pill info">' + esc(d.id) + '</span></div>' +
+        '<strong>Background Job</strong>' +
+        '</div>' +
+        '<div class="call-head-pills"><span class="pill info">' + esc(d.id) + '</span></div>' +
+        '</div>' +
         '<div class="call-head-meta">' +
         '<span class="pill ' + pillCls + '" id="jobDrawerStatus">' + jobStatusLabel(d) + '</span>' +
         '<span id="jobDrawerTiming" style="display:inline-flex;align-items:center;gap:6px;">' + jobTimingMarkup(d) + '</span>' +
@@ -4530,9 +4819,12 @@ async function openReplLogs(key){
     if (headMeta) {
       headMeta.innerHTML =
         '<div class="call-head-title">' +
+        '<div class="call-head-title-row">' +
         toolIconSvg('execute') +
-        '<strong>CLI REPL Console</strong> <span class="pill info">' + esc(d.identifier) + '</span>' +
+        '<strong>CLI REPL Console</strong>' +
         (!d.exited ? '<button type="button" class="btn btn-danger-ghost" id="replDrawerStopBtn" style="padding:3px 9px;font-size:10.5px;margin-left:auto;">Stop REPL</button>' : '') +
+        '</div>' +
+        '<div class="call-head-pills"><span class="pill info">' + esc(d.identifier) + '</span></div>' +
         '</div>' +
         '<div class="call-head-meta">' +
         '<span class="pill ' + st.cls + '" id="replDrawerStatus">' + st.html + '</span>' +
@@ -4696,7 +4988,7 @@ function formatBatchRowHeadHtml(c, isLive){
   return '<span class="sum-verb ico-workflow">Batch</span><span class="sum-rest"> (' + n + ' call' + (n === 1 ? '' : 's') + ')</span>' + statsHtml;
 }
 
-function renderBatchCallCellHtml(c, isLive, tip){
+function renderBatchCallCellHtml(c, isLive){
   const m = (c && c.meta && typeof c.meta === 'object') ? c.meta : {};
   const steps = isLive
     ? (Array.isArray(c.liveSteps) ? c.liveSteps : [])
@@ -4710,7 +5002,7 @@ function renderBatchCallCellHtml(c, isLive, tip){
   const sublinesHtml = steps.length
     ? '<div class="call-batch-sublines">' + steps.map(st => formatBatchStepSublineHtml(st, false)).join('') + '</div>'
     : (isLive ? '<div class="call-batch-sublines" style="display:none;"></div>' : '');
-  return '<button type="button" class="call-detail-trigger call-batch-trigger" title="' + esc(tip || '') + '">' +
+  return '<button type="button" class="call-detail-trigger call-batch-trigger">' +
     '<div class="call-batch-lines">' +
     '<div class="call-batch-head' + (isLive ? ' is-live-shimmer' : '') + '">' +
     headIcon +
@@ -4906,8 +5198,6 @@ function renderCallsTable(d){
   prevCallsKey = callsKey;
   const cb = document.getElementById('callsBody');
   const liveItems = filteredActive.map(c => {
-    const detail = c.summary || c.tool;
-    const tip = c.tool + (c.sessionId ? ' (session /' + c.sessionId + ')' : '') + ' — ' + detail;
     const isBatch = c.tool === 'batch';
     const liveSteps = Array.isArray(c.liveSteps) ? c.liveSteps : [];
     if (isBatch) {
@@ -4920,7 +5210,7 @@ function renderCallsTable(d){
         stateKey: 'live-batch|' + String(c.totalSteps ?? '') + '|' + liveSteps.map(s => (s.index ?? '') + ':' + batchStepStateCode(s)).join(','),
         html: '<tr class="call-row call-live call-batch-row call-batch-live" data-live-call-id="' + c.id + '">' +
           '<td class="mono muted">#' + c.id + '</td>' +
-          '<td>' + renderBatchCallCellHtml(c, true, tip) + '</td></tr>'
+          '<td>' + renderBatchCallCellHtml(c, true) + '</td></tr>'
       };
     }
     return {
@@ -4928,7 +5218,7 @@ function renderCallsTable(d){
       stateKey: 'live|' + String(c.summary || c.tool),
       html: '<tr class="call-row call-live row-live" data-live-call-id="' + c.id + '">' +
         '<td class="mono muted">#' + c.id + '</td>' +
-        '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
+        '<td><button type="button" class="call-detail-trigger">' +
         spinnerIconSvg() +
         '<span class="call-detail-text mono">' + formatCallTableSummaryHtml({ ...c, ok: true }) + '</span>' +
         formatCallMetaChipHtml(c, true) +
@@ -4936,9 +5226,6 @@ function renderCallsTable(d){
     };
   });
   const doneItems = filteredCalls.map(c => {
-    const detail = c.ok ? (c.summary || c.args || '—') : c.error;
-    const timingTip = (c.ms != null ? ' · ' + formatDurationShort(c.ms) : '') + (c.ts ? ' · ' + timeAgo(c.ts) : '');
-    const tip = c.tool + (c.sessionId ? ' (/' + c.sessionId + ')' : '') + timingTip + ' — ' + detail;
     if (c.tool === 'batch') {
       const stepCnt = Array.isArray(c.meta?.stepSummaries) ? c.meta.stepSummaries.length : 0;
       const revState = c.reverted ? 'all' : (c.partialReverted ? ('p' + (c.revertedCount || 0)) : '0');
@@ -4947,7 +5234,7 @@ function renderCallsTable(d){
         stateKey: 'done-batch|' + revState + '|' + (c.ok ? '1' : '0') + '|' + stepCnt,
         html: '<tr class="call-row call-batch-row" data-call-id="' + c.id + '">' +
           '<td class="mono muted">#' + c.id + '</td>' +
-          '<td>' + renderBatchCallCellHtml(c, false, tip) + '</td></tr>'
+          '<td>' + renderBatchCallCellHtml(c, false) + '</td></tr>'
       };
     }
     const textCls = 'call-detail-text mono' + (c.ok ? '' : ' call-detail-err');
@@ -4960,7 +5247,7 @@ function renderCallsTable(d){
       stateKey: 'done|' + revState + '|' + (c.ok ? '1' : '0'),
       html: '<tr class="call-row" data-call-id="' + c.id + '">' +
         '<td class="mono muted">#' + c.id + '</td>' +
-        '<td><button type="button" class="call-detail-trigger" title="' + esc(tip) + '">' +
+        '<td><button type="button" class="call-detail-trigger">' +
         toolIconSvg(c.tool, c.ok ? '' : 'ico-err') +
         '<span class="' + textCls + '">' + formatCallTableSummaryHtml(c) + '</span>' +
         revPill +
@@ -5219,10 +5506,10 @@ async function tick(){
           key: 'job:' + j.id,
           stateKey: [j.status, j.exitCode ?? '', j.pid ?? '', j.command || '', j.startedAt || ''].join('|'),
           html: '<tr class="' + rowCls + '" data-job-row-id="' + esc(j.id) + '">' +
-            '<td class="mono muted" title="' + (j.pid ? 'PID ' + j.pid : '') + '">' + esc(j.id) + '</td>' +
-            '<td><span class="job-cmd-text mono" title="' + esc(j.command) + '">' + esc(j.command) + '</span></td>' +
+            '<td class="mono muted">' + esc(j.id) + '</td>' +
+            '<td><span class="job-cmd-text mono">' + esc(j.command) + '</span></td>' +
             '<td><span class="pill ' + pillCls + '">' + statusText + '</span></td>' +
-            '<td class="mono muted" title="' + esc(j.startedAt || '') + '"' + (j.startedAt ? ' data-time-ago="' + esc(j.startedAt) + '">' + esc(timeAgo(j.startedAt)) : '>—') + '</td>' +
+            '<td class="mono muted"' + (j.startedAt ? ' data-time-ago="' + esc(j.startedAt) + '">' + esc(timeAgo(j.startedAt)) : '>—') + '</td>' +
             '<td>' + actionHtml + '</td></tr>'
         };
       });
