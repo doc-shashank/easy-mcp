@@ -152,6 +152,48 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(styleCss, /\.thc-head\s*\{[^}]*flex-direction:\s*column/, '.thc-head must stack canonical tool pill below friendly name');
   assert.match(styleCss, /\.call-head-title\s*\{[^}]*flex-direction:\s*column/, '.call-head-title must stack canonical tool pill below friendly name');
   assert.match(styleCss, /\.profile-detail-sticky-head\s*\{[^}]*position:\s*sticky/, 'Profile detail header card must stay sticky during scroll');
+  assert.match(html, /class="profile-detail-sticky-shell"/, 'Profile detail sticky header must sit inside a full-width blur canopy shell');
+  assert.match(styleCss, /\.profile-detail-sticky-shell\s*\{[^}]*backdrop-filter:\s*blur\(/, 'Profile detail sticky shell must blur elements scrolling behind/above the floating card');
+  assert.match(styleCss, /tr\.row-finish-ok\s*\{[^}]*finishSweepOk/, 'Command completion shimmer must define one-shot green sweep');
+  assert.match(styleCss, /tr\.row-finish-err\s*\{[^}]*finishSweepErr/, 'Command completion shimmer must define one-shot red sweep');
+  assert.match(styleCss, /\.profile-card\.is-cli-sandbox\s*\{/, 'CLI Sandbox card in Profile panel must have a subtle highlight style');
+  assert.match(appJs, /is-cli-sandbox/, 'renderProfilesDrawer must tag CLI Sandbox profile cards with is-cli-sandbox');
+
+  // Command completion one-shot shimmer helper: green on exit 0, red on non-zero, empty for non-command/detached calls
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { exitCode: 0 } }), 'row-finish-ok');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: false, meta: { exitCode: 1 } }), 'row-finish-err');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'cargo_test', ok: true, meta: { exitCode: 0 } }), 'row-finish-ok');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'python_test', ok: false, meta: { exitCode: 2 } }), 'row-finish-err');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'execute', ok: true, meta: { exitCode: 0 } }), 'row-finish-ok');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'execute', ok: true, meta: { action: 'session_status' } }), '');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { detached: true } }), '');
+  assert.equal(ui.getCommandFinishShimmer({ tool: 'read_file', ok: true, meta: { path: 'a.js' } }), '');
+
+  // Profile-enforced Force General Shell OFF locks Disable Shell Execution ON, shows FORCE OFF pill, and attributes profile in hover tooltip
+  const forcedShellState = ui.getDisableShellControlState({
+    disableShell: false,
+    profilesSummary: { activeProfileName: 'C# / .NET', activeProfileShellDisabled: true }
+  });
+  assert.equal(forcedShellState.forcedOff, true);
+  assert.equal(forcedShellState.checked, true);
+  assert.equal(forcedShellState.disabled, true);
+  assert.equal(forcedShellState.badgeText, 'FORCE OFF');
+  assert.match(forcedShellState.tip, /C# \/ \.NET/);
+
+  const normalShellState = ui.getDisableShellControlState({
+    disableShell: false,
+    profilesSummary: { activeProfileName: 'Default', activeProfileShellDisabled: false }
+  });
+  assert.equal(normalShellState.forcedOff, false);
+  assert.equal(normalShellState.checked, false);
+  assert.equal(normalShellState.disabled, false);
+  assert.equal(normalShellState.badgeText, '');
+
+  // Structured profile command tools must be included in RESULT_PREVIEW_TOOLS in server/index.js
+  const serverIndexSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+  for (const tName of ['cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint', 'node_script', 'node_test', 'node_typecheck', 'python_test', 'python_lint', 'python_typecheck']) {
+    assert.match(serverIndexSrc, new RegExp(`'${tName}'`), `RESULT_PREVIEW_TOOLS must include ${tName}`);
+  }
   assert.doesNotMatch(hoverCardSrc, />Write<\/span>/, 'Hover description card must not display redundant Write pill');
   assert.doesNotMatch(hoverCardSrc, />Shell<\/span>/, 'Hover description card must not display redundant Shell pill');
   assert.doesNotMatch(hoverCardSrc, /esc\(t\.category/, 'Hover description card must not display redundant category pill');

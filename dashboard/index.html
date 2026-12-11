@@ -180,12 +180,12 @@
           </label>
         </div>
 
-        <div class="toggle-item" data-tip="Shell is off by default. The model reasons and searches on its own cloud VM; Easy MCP only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.">
+        <div class="toggle-item" id="disableShellRow" data-tip="Shell is off by default. The model reasons and searches on its own cloud VM; Easy MCP only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.">
           <div class="toggle-meta">
             <div class="t-title">Disable Shell Execution <span class="pill info profile-override-pill" id="shellProfileOverrideBadge" style="display:none;"></span></div>
             <div class="t-desc">Shell is OFF by default. Models reason and search on their own cloud VMs — Easy MCP only syncs files. Turn shell on only when the model needs to run tests or a build on this machine.</div>
           </div>
-          <label class="switch">
+          <label class="switch" id="disableShellSwitch">
             <input type="checkbox" id="togDisableShell" onchange="toggleDisableShell(this.checked)">
             <span class="slider"></span>
           </label>
@@ -629,18 +629,20 @@
 </aside>
 
 <aside id="profileDetailDrawer" aria-hidden="true">
-  <div class="profile-detail-sticky-head">
-    <div class="profile-detail-head-row">
-      <div style="min-width:0;flex:1;">
-        <h2 id="profileDetailHeading">Create Profile</h2>
-        <div class="mono muted" id="profileEditorIdTag" style="font-size:11px;margin-top:2px;"></div>
+  <div class="profile-detail-sticky-shell">
+    <div class="profile-detail-sticky-head">
+      <div class="profile-detail-head-row">
+        <div style="min-width:0;flex:1;">
+          <h2 id="profileDetailHeading">Create Profile</h2>
+          <div class="mono muted" id="profileEditorIdTag" style="font-size:11px;margin-top:2px;"></div>
+        </div>
+        <div class="profile-detail-head-actions">
+          <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
+          <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeProfileDetailDrawer()">Close</button>
+        </div>
       </div>
-      <div class="profile-detail-head-actions">
-        <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
-        <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeProfileDetailDrawer()">Close</button>
-      </div>
+      <div id="profileEditorMsg" class="profile-form-msg"></div>
     </div>
-    <div id="profileEditorMsg" class="profile-form-msg"></div>
   </div>
 
   <div class="profile-detail-content">

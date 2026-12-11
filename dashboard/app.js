@@ -2286,6 +2286,30 @@ function getProfilesState(d){
   return { activeProfileId: 'default', autoSwitchByProject: false, projectDefaults: {}, profiles: {}, profilesList: [] };
 }
 
+const DEFAULT_DISABLE_SHELL_TIP = 'Shell is off by default. The model reasons and searches on its own cloud VM; Easy MCP only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.';
+
+function getDisableShellControlState(d){
+  const sum = (d && d.profilesSummary) || {};
+  const activeName = sum.activeProfileName || 'Default';
+  const forcedOff = !!sum.activeProfileShellDisabled;
+  if (forcedOff) {
+    return {
+      forcedOff: true,
+      checked: true,
+      disabled: true,
+      badgeText: 'FORCE OFF',
+      tip: 'Force General Shell OFF is enforced by active profile "' + activeName + '". Disable Shell Execution is locked ON and cannot be turned off while this profile enforces it.'
+    };
+  }
+  return {
+    forcedOff: false,
+    checked: !!(d && d.disableShell),
+    disabled: false,
+    badgeText: '',
+    tip: DEFAULT_DISABLE_SHELL_TIP
+  };
+}
+
 function renderProfilesBadge(d){
   if (!d) return;
   const sum = d.profilesSummary || {};
@@ -2305,14 +2329,25 @@ function renderProfilesBadge(d){
     fab.setAttribute('aria-label', 'Active profile: ' + activeName + ' (click to switch or configure Tool Call Profiles)');
   }
 
+  const shellState = getDisableShellControlState(d);
   const shellBadge = document.getElementById('shellProfileOverrideBadge');
   if (shellBadge) {
-    if (sum.activeProfileShellDisabled) {
-      shellBadge.textContent = 'Overridden OFF by profile: ' + activeName;
+    if (shellState.forcedOff) {
+      shellBadge.textContent = shellState.badgeText;
       shellBadge.style.display = 'inline-block';
     } else {
+      shellBadge.textContent = '';
       shellBadge.style.display = 'none';
     }
+  }
+  const togShell = document.getElementById('togDisableShell');
+  if (togShell) {
+    togShell.checked = shellState.checked;
+    togShell.disabled = shellState.disabled;
+    const sw = document.getElementById('disableShellSwitch') || togShell.closest('.switch');
+    if (sw) sw.classList.toggle('is-locked', shellState.disabled);
+    const row = document.getElementById('disableShellRow') || togShell.closest('.toggle-item');
+    if (row) row.setAttribute('data-tip', shellState.tip);
   }
   const roBadge = document.getElementById('readOnlyProfileOverrideBadge');
   if (roBadge) {
@@ -2590,7 +2625,8 @@ function renderProfilesDrawer(d, opts){
         (p.builtIn
           ? '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;' + (p.modified ? '' : 'opacity:.45;') + '" data-profile-reset="' + esc(p.id) + '"' + (p.modified ? '' : ' disabled title="Already at factory defaults"') + '>Reset</button>'
           : '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-profile-delete="' + esc(p.id) + '">Delete</button>');
-      return '<div class="profile-card' + (isActive ? ' active' : '') + (isSelected ? ' selected' : '') + '">' +
+      const isCliSandbox = p.id === 'cli-sandbox' || p.kind === 'cli_restricted';
+      return '<div class="profile-card' + (isCliSandbox ? ' is-cli-sandbox' : '') + (isActive ? ' active' : '') + (isSelected ? ' selected' : '') + '">' +
         '<div class="profile-card-head">' +
           '<div class="profile-card-title" title="' + esc(p.name) + '"><span>' + esc(p.name) + '</span></div>' +
           '<div class="profile-card-actions">' + actions + '</div>' +
@@ -4092,6 +4128,11 @@ async function saveSetting(key, value){
 }
 
 async function toggleDisableShell(checked){
+  if (lastDashboard && lastDashboard.profilesSummary && lastDashboard.profilesSummary.activeProfileShellDisabled) {
+    const el = document.getElementById('togDisableShell');
+    if (el) { el.checked = true; el.disabled = true; }
+    return;
+  }
   if (!checked) {
     const yes = confirm(
       '⚠ WARNING: Enabling Shell Execution allows connected AI clients to run arbitrary OS commands on this machine.\n\n' +
@@ -5167,7 +5208,57 @@ function reconcileTableRows(tbody, items, getKey, emptyRowHtml, opts){
   }
 }
 
+const COMMAND_EXEC_TOOLS = new Set([
+  'execute_command', 'run_preset', 'execute',
+  'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
+  'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
+  'node_script', 'node_test', 'node_typecheck',
+  'python_test', 'python_lint', 'python_typecheck'
+]);
+
+function getCommandFinishShimmer(c){
+  if (!c || typeof c !== 'object') return '';
+  const m = (c.meta && typeof c.meta === 'object') ? c.meta : null;
+  if (c.tool === 'execute' && m && (m.action === 'session_status' || m.action === 'close_session')) return '';
+  const isCmd = COMMAND_EXEC_TOOLS.has(c.tool)
+    || (c.tool === 'background_job' && m && m.action === 'start')
+    || (m && typeof m.exitCode === 'number');
+  if (!isCmd) return '';
+  if (m && m.detached) return '';
+  if (m && m.exitCode !== undefined && m.exitCode !== null) {
+    return Number(m.exitCode) === 0 ? 'row-finish-ok' : 'row-finish-err';
+  }
+  return c.ok === false ? 'row-finish-err' : 'row-finish-ok';
+}
+
+function triggerCallFinishShimmer(tr, shimmerCls){
+  if (!tr || !shimmerCls) return;
+  tr.classList.remove('call-row-enter', 'row-finish-ok', 'row-finish-err');
+  if (tr._enterTimer) {
+    clearTimeout(tr._enterTimer);
+    tr._enterTimer = null;
+  }
+  if (tr._finishShimmerTimer) {
+    clearTimeout(tr._finishShimmerTimer);
+    tr._finishShimmerTimer = null;
+  }
+  void tr.offsetWidth;
+  tr.classList.add(shimmerCls);
+  const cleanup = () => {
+    tr.classList.remove('row-finish-ok', 'row-finish-err');
+    if (tr._finishShimmerTimer) {
+      clearTimeout(tr._finishShimmerTimer);
+      tr._finishShimmerTimer = null;
+    }
+  };
+  tr.addEventListener('animationend', cleanup, { once: true });
+  tr._finishShimmerTimer = setTimeout(cleanup, 1200);
+}
+
 let prevCallsFilterState = '';
+let callsTableHydrated = false;
+let maxSeenDoneCallId = 0;
+const seenDoneCallIds = new Set();
 function renderCallsTable(d){
   if (!d) return;
   const activeCalls = d.inFlightCalls || [];
@@ -5180,9 +5271,10 @@ function renderCallsTable(d){
       liveCallStartMs.set(c.id, Date.now() - Math.max(0, Number(c.elapsedMs) || 0));
     }
   }
+  const allRecent = d.recentCalls || [];
   const filteredActive = filterRecentCalls(activeCalls.map(c => ({ ...c, ok: true })), callsFilterMode, callsSearchQuery);
-  const filteredCalls = filterRecentCalls(d.recentCalls || [], callsFilterMode, callsSearchQuery);
-  const totalCount = (d.recentCalls || []).length;
+  const filteredCalls = filterRecentCalls(allRecent, callsFilterMode, callsSearchQuery);
+  const totalCount = allRecent.length;
   const countLabel = (callsFilterMode !== 'all' || callsSearchQuery.trim())
     ? '(' + filteredCalls.length + '/' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')'
     : '(' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')';
@@ -5196,6 +5288,41 @@ function renderCallsTable(d){
   const filterChanged = prevCallsFilterState !== '' && prevCallsFilterState !== filterState;
   prevCallsFilterState = filterState;
   prevCallsKey = callsKey;
+
+  const newlyFinishedShimmers = [];
+  let curMaxDoneId = 0;
+  for (const c of allRecent) {
+    if (c && Number(c.id) > curMaxDoneId) curMaxDoneId = Number(c.id);
+  }
+  if (!callsTableHydrated) {
+    callsTableHydrated = true;
+    maxSeenDoneCallId = curMaxDoneId;
+    for (const c of allRecent) {
+      if (c && c.id != null) seenDoneCallIds.add(c.id);
+    }
+  } else {
+    if (allRecent.length === 0 || (curMaxDoneId > 0 && curMaxDoneId < maxSeenDoneCallId)) {
+      seenDoneCallIds.clear();
+      maxSeenDoneCallId = 0;
+    }
+    for (const c of allRecent) {
+      if (!c || c.id == null) continue;
+      if (!seenDoneCallIds.has(c.id)) {
+        seenDoneCallIds.add(c.id);
+        if (!filterChanged) {
+          const cls = getCommandFinishShimmer(c);
+          if (cls) newlyFinishedShimmers.push({ id: String(c.id), cls });
+        }
+      }
+    }
+    if (curMaxDoneId > maxSeenDoneCallId) maxSeenDoneCallId = curMaxDoneId;
+    if (seenDoneCallIds.size > 300) {
+      const keep = new Set(allRecent.map(c => c.id));
+      for (const oldId of [...seenDoneCallIds]) {
+        if (!keep.has(oldId)) seenDoneCallIds.delete(oldId);
+      }
+    }
+  }
   const cb = document.getElementById('callsBody');
   const liveItems = filteredActive.map(c => {
     const isBatch = c.tool === 'batch';
@@ -5265,6 +5392,14 @@ function renderCallsTable(d){
     '<tr><td colspan="2" class="empty">' + (totalCount ? 'No tool calls match the current filter.' : 'No tool calls yet.') + '</td></tr>',
     { animateShift: !filterChanged }
   );
+  const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!reducedMotion && newlyFinishedShimmers.length) {
+    for (const item of newlyFinishedShimmers) {
+      const tr = cb.querySelector('tr[data-call-id="' + item.id + '"]');
+      if (tr) triggerCallFinishShimmer(tr, item.cls);
+    }
+  }
 }
 
 function fmtBytesShort(n){
@@ -5307,9 +5442,11 @@ async function tick(){
 
     // Status line in badge
     const folder = folderNameOf(d.project);
+    const effReadOnly = !!d.readOnly || !!d.profilesSummary?.activeProfileReadOnly;
+    const effDisableShell = !!d.disableShell || !!d.profilesSummary?.activeProfileShellDisabled;
     const badgeParts = ['ONLINE', 'v' + (d.version || '?'), folder];
-    if (d.readOnly) badgeParts.push('READ-ONLY');
-    if (d.disableShell) badgeParts.push('SHELL OFF');
+    if (effReadOnly) badgeParts.push('READ-ONLY');
+    if (effDisableShell) badgeParts.push('SHELL OFF');
     if (d.protectSecrets === false) badgeParts.push('SECRETS UNGUARDED');
     if (d.skipJail) badgeParts.push('JAIL BYPASSED');
     const statusLine = document.getElementById('statusLine');
@@ -5325,11 +5462,11 @@ async function tick(){
 
     document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
     const shellWarnEl = document.getElementById('shellWarn');
-    if (shellWarnEl) shellWarnEl.style.display = !d.disableShell ? 'flex' : 'none';
+    if (shellWarnEl) shellWarnEl.style.display = !effDisableShell ? 'flex' : 'none';
     const secretsWarnEl = document.getElementById('secretsWarn');
     if (secretsWarnEl) secretsWarnEl.style.display = d.protectSecrets === false ? 'flex' : 'none';
     document.getElementById('togReadOnly').checked = d.readOnly;
-    document.getElementById('togDisableShell').checked = d.disableShell;
+    document.getElementById('togDisableShell').checked = effDisableShell;
     const tps = document.getElementById('togProtectSecrets');
     if (tps) tps.checked = d.protectSecrets !== false;
     document.getElementById('togSkipJail').checked = d.skipJail;
@@ -5707,6 +5844,8 @@ if (typeof module !== 'undefined' && module.exports) {
     formatBatchRowHeadHtml,
     formatBatchStepSublineHtml,
     renderBatchCallCellHtml,
+    getCommandFinishShimmer,
+    getDisableShellControlState,
     buildProfileFabSummaryHtml,
     filterToolsList,
     isToolLockedOff,

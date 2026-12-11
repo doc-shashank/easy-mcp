@@ -2708,6 +2708,9 @@ function createToolRegistry({
       }
     }
 
+    if (/[\r\n\0&|<>^%!"]/.test(resolvedBin)) {
+      throw new Error('Executable path contains characters not allowed for Windows .cmd shims');
+    }
     for (const a of pargs) {
       if (/[\r\n\0&|<>^%!"]/.test(String(a))) {
         throw new Error('Preset argument contains characters not allowed for Windows .cmd shims');
