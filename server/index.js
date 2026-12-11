@@ -1329,6 +1329,9 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
           policyNotes.push('Arbitrary shell is OFF (ask the user to enable Shell in the Easy MCP dashboard if command execution is needed)');
         }
       }
+      if (toolRegistry.toolList(authCtx).some(t => t.name === 'batch')) {
+        policyNotes.push('Prefer batch meta tool for read only tasks');
+      }
       const instructions = [
         `Active project workspace: ${projectRoot}`,
         ...policyNotes

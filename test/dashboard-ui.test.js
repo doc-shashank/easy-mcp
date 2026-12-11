@@ -137,7 +137,7 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.doesNotMatch(html, /id="stTools">20</, '#stTools must not hardcode stale 20');
   assert.match(html, /id="stTools">—</, '#stTools should use dynamic placeholder before first tick');
 
-  // v2.6.0-beta.2 UI regression guards: profile pills, right-side detail panel, tool drawer/hover card pills & locked switches
+  // v2.6.0 UI regression guards: profile pills, right-side detail panel, tool drawer/hover card pills & locked switches
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'style.css'), 'utf8');
   assert.doesNotMatch(appJs, /Hidden from AI/i, 'Hidden from AI label must be replaced with Hidden');
