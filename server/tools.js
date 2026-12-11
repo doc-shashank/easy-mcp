@@ -79,14 +79,24 @@ const LOCKFILE_EXCLUDES = [
 ];
 
 const SHELL_EXEC_TOOLS = new Set(['execute_command', 'run_preset']);
-const PROFILE_EXEC_TOOLS = new Set(['dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project', 'execute']);
+const PROFILE_EXEC_TOOLS = new Set([
+  'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
+  'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
+  'node_script', 'node_test', 'node_typecheck',
+  'python_test', 'python_lint', 'python_typecheck',
+  'execute'
+]);
 const SHELL_READ_TOOLS = new Set(['background_job']);
 const BATCH_TOOLS = new Set(['batch']);
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_files', 'file_outline', 'list_directory', 'search_files',
   'get_file_info', 'find_files', 'git', 'project_summary', 'fetch_url', 'available_paths'
 ]);
-const TOOL_CATEGORIES = ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'CLI', 'Workflow'];
+const TOOL_CATEGORIES = [
+  'File Read', 'File Write', 'Git', 'Web', 'Shell',
+  'C# / .NET', 'Rust / Cargo', 'Node.js / TS', 'Python',
+  'CLI', 'Workflow'
+];
 
 const FRIENDLY_TOOL_NAMES = {
   read_file: 'Read Single File',
@@ -114,6 +124,16 @@ const FRIENDLY_TOOL_NAMES = {
   dotnet_test: '.NET Test',
   dotnet_format: '.NET Format',
   dotnet_project: '.NET Project',
+  cargo_check: 'Cargo Check',
+  cargo_build: 'Cargo Build',
+  cargo_test: 'Cargo Test',
+  cargo_lint: 'Cargo Clippy / Fmt',
+  node_script: 'Node Package Script',
+  node_test: 'Node Test',
+  node_typecheck: 'TypeScript Typecheck',
+  python_test: 'Python Pytest',
+  python_lint: 'Python Ruff Lint / Fmt',
+  python_typecheck: 'Python Typecheck',
   available_paths: 'Available CLI Paths',
   execute: 'Execute Allowlisted CLI',
   batch: 'Batch Tool Calls'
@@ -145,6 +165,16 @@ const TOOL_SUMMARIES = {
   dotnet_test: 'Run .NET unit tests with optional filter and hang detection (C# / .NET profile).',
   dotnet_format: 'Format or verify C# code style via dotnet format (C# / .NET profile).',
   dotnet_project: 'Run dotnet restore, clean, package/reference inspection, sln list, or SDK info.',
+  cargo_check: 'Type-check a Rust crate or workspace via cargo check (Rust / Cargo profile).',
+  cargo_build: 'Compile a Rust crate or binary target via cargo build (Rust / Cargo profile).',
+  cargo_test: 'Run Rust unit and integration tests via cargo test (Rust / Cargo profile).',
+  cargo_lint: 'Run cargo clippy lints or cargo fmt check/format (Rust / Cargo profile).',
+  node_script: 'Run an allowlisted script defined in package.json via the configured package manager.',
+  node_test: 'Run Node.js built-in tests (node --test) or the package manager test script.',
+  node_typecheck: 'Run TypeScript type-checking via tsc --noEmit (Node.js / TS profile).',
+  python_test: 'Run Python tests via python -m pytest with optional path, -k, or -m filters.',
+  python_lint: 'Run ruff check or ruff format check/apply via python -m ruff (Python profile).',
+  python_typecheck: 'Run static type-checking via pyright or mypy (Python profile).',
   available_paths: 'List configured local CLI executables, modes, paths, and live REPL session status.',
   execute: 'Run an allowlisted local CLI tool in one-shot, persistent REPL, or auto mode.',
   batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo.'
@@ -1917,6 +1947,60 @@ function formatCallSummary(tool, toolArgs, meta) {
       const target = m.target || a.target || '';
       return `dotnet ${act || 'project'}${target ? ` (${fileNameOf(target)})` : ''}`;
     }
+    case 'cargo_check': {
+      const pkg = m.package || a.package || '';
+      const rel = (m.release ?? a.release) ? 'release' : '';
+      const bits = [pkg, rel].filter(Boolean).join(' · ');
+      return `cargo check${bits ? ` (${bits})` : ''}`;
+    }
+    case 'cargo_build': {
+      const pkg = m.package || a.package || m.bin || a.bin || '';
+      const rel = (m.release ?? a.release) ? 'release' : '';
+      const bits = [pkg, rel].filter(Boolean).join(' · ');
+      return `cargo build${bits ? ` (${bits})` : ''}`;
+    }
+    case 'cargo_test': {
+      const pkg = m.package || a.package || '';
+      const filt = m.filter || a.filter || '';
+      const bits = [pkg, filt ? `filter: ${String(filt).slice(0, 40)}` : ''].filter(Boolean).join(' · ');
+      return `cargo test${bits ? ` (${bits})` : ''}`;
+    }
+    case 'cargo_lint': {
+      const act = m.action || a.action || 'clippy';
+      const pkg = m.package || a.package || '';
+      return `cargo ${act}${pkg ? ` (${pkg})` : ''}`;
+    }
+    case 'node_script': {
+      const script = m.script || a.script || '';
+      const pm = m.packageManager || 'npm';
+      if (m.listOnly || a.list_only) return 'Listed package.json scripts';
+      return `${pm} run ${script || '(script)'}`;
+    }
+    case 'node_test': {
+      const runner = m.runner || a.runner || 'node';
+      const pat = m.testNamePattern || a.test_name_pattern || '';
+      const bits = [runner === 'pm' ? `${m.packageManager || 'npm'} test` : 'node --test', pat ? `filter: ${String(pat).slice(0, 35)}` : ''].filter(Boolean).join(' · ');
+      return bits;
+    }
+    case 'node_typecheck': {
+      const proj = m.project || a.project || '';
+      return `tsc --noEmit${proj ? ` (${fileNameOf(proj)})` : ''}`;
+    }
+    case 'python_test': {
+      const k = m.kExpr || a.k_expr || '';
+      const paths = Array.isArray(m.paths) && m.paths.length ? m.paths.map(fileNameOf).slice(0, 2).join(', ') : '';
+      const bits = [paths, k ? `-k ${String(k).slice(0, 35)}` : ''].filter(Boolean).join(' · ');
+      return `pytest${bits ? ` (${bits})` : ''}`;
+    }
+    case 'python_lint': {
+      const act = m.action || a.action || 'check';
+      const fix = (m.fix ?? a.fix) ? ' --fix' : '';
+      return `ruff ${act}${fix}`;
+    }
+    case 'python_typecheck': {
+      const tc = m.tool || a.tool || 'pyright';
+      return `python ${tc}`;
+    }
     case 'available_paths': {
       const cnt = m.count != null ? Number(m.count) : null;
       return cnt != null ? `Listed CLI paths (${cnt} tool${cnt === 1 ? '' : 's'})` : 'Listed available CLI paths';
@@ -2643,7 +2727,7 @@ function createToolRegistry({
     };
   }
 
-  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null } = {}) {
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null } = {}) {
     if (!Array.isArray(argv) || !argv.length) {
       throw new Error('Preset argv must be a non-empty array');
     }
@@ -2651,20 +2735,21 @@ function createToolRegistry({
       throw new Error('Request aborted before preset started');
     }
     const projectRoot = getProjectRoot();
+    const effCwd = cwd || projectRoot;
     const [rawFile, ...pargs] = argv;
     const rawCmd = jobLabel || argv.join(' ');
     const cmdNorm = presetName ? `preset:${presetName}` : normalizeShellCmd(rawCmd);
     const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(cmdNorm, rawCmd);
     let spec;
     try {
-      spec = await resolveWin32PresetSpawn(rawFile, pargs, projectRoot);
+      spec = await resolveWin32PresetSpawn(rawFile, pargs, effCwd);
     } catch (err) {
       releaseShellRun(runId);
       throw err;
     }
     return await new Promise((resolve) => {
       const child = spawn(spec.file, spec.args, {
-        cwd: projectRoot,
+        cwd: effCwd,
         env: buildSafeChildEnv(),
         shell: false,
         windowsHide: true,
@@ -5346,6 +5431,411 @@ function createToolRegistry({
       }
     },
     {
+      name: 'cargo_check',
+      category: 'Rust / Cargo',
+      profileKinds: ['rust'],
+      profileExec: true,
+      description: 'Type-check a Rust crate or workspace using cargo check (shell: false, structured flags). Auto-detaches to background_job if it exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          manifest_path: { type: 'string', description: 'Optional relative path to Cargo.toml inside the project folder (defaults to profile defaultManifestPath or workspace root).' },
+          package: { type: 'string', description: 'Optional workspace package name (-p <package>).' },
+          release: { type: 'boolean', description: 'Check in release profile (--release; defaults to profile defaultRelease).' },
+          all_targets: { type: 'boolean', description: 'Check all targets including tests, benches, and examples (--all-targets; defaults to profile allTargets).' },
+          features: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional list of Cargo features to activate (--features).' },
+          no_default_features: { type: 'boolean', description: 'Disable default Cargo features (--no-default-features).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ manifest_path, package: pkg, release, all_targets, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
+        const relManifest = resolveCargoManifest(manifest_path, profile);
+        const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
+        const effAllTargets = all_targets !== undefined ? !!all_targets : !!profile?.rustConfig?.allTargets;
+        const cleanPkg = validateCargoIdent(pkg, 'package');
+        const cleanFeats = validateCargoFeatures(features);
+        const argv = buildCargoArgv('check', {
+          cargoBin, relManifest, package: cleanPkg, release: effRelease, allTargets: effAllTargets, features: cleanFeats, noDefaultFeatures: !!no_default_features
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: 'cargo_check', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          metaExtra: { manifestPath: relManifest || '', package: cleanPkg, release: effRelease, allTargets: effAllTargets },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'cargo_build',
+      category: 'Rust / Cargo',
+      profileKinds: ['rust'],
+      profileExec: true,
+      description: 'Compile a Rust crate, workspace package, or binary target using cargo build (shell: false, structured flags). Auto-detaches to background_job if it exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          manifest_path: { type: 'string', description: 'Optional relative path to Cargo.toml inside the project folder.' },
+          package: { type: 'string', description: 'Optional workspace package name (-p <package>).' },
+          bin: { type: 'string', description: 'Optional binary target name (--bin <name>).' },
+          release: { type: 'boolean', description: 'Build optimized release artifacts (--release; defaults to profile defaultRelease).' },
+          features: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional list of Cargo features to activate (--features).' },
+          no_default_features: { type: 'boolean', description: 'Disable default Cargo features (--no-default-features).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ manifest_path, package: pkg, bin, release, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
+        const relManifest = resolveCargoManifest(manifest_path, profile);
+        const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
+        const cleanPkg = validateCargoIdent(pkg, 'package');
+        const cleanBin = validateCargoIdent(bin, 'bin');
+        const cleanFeats = validateCargoFeatures(features);
+        const argv = buildCargoArgv('build', {
+          cargoBin, relManifest, package: cleanPkg, bin: cleanBin, release: effRelease, features: cleanFeats, noDefaultFeatures: !!no_default_features
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: 'cargo_build', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          metaExtra: { manifestPath: relManifest || '', package: cleanPkg, bin: cleanBin, release: effRelease },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'cargo_test',
+      category: 'Rust / Cargo',
+      profileKinds: ['rust'],
+      profileExec: true,
+      description: 'Run Rust unit and integration tests using cargo test (shell: false). Auto-detaches to background_job if it exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          manifest_path: { type: 'string', description: 'Optional relative path to Cargo.toml inside the project folder.' },
+          package: { type: 'string', description: 'Optional workspace package name (-p <package>).' },
+          filter: { type: 'string', description: 'Optional test name filter passed to cargo test (single-line, must not start with "-").' },
+          release: { type: 'boolean', description: 'Run tests in release mode (--release; defaults to profile defaultRelease).' },
+          nocapture: { type: 'boolean', description: 'Show test stdout/stderr directly (-- --nocapture).' },
+          lib_only: { type: 'boolean', description: 'Run only library unit tests (--lib).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ manifest_path, package: pkg, filter, release, nocapture, lib_only, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
+        const relManifest = resolveCargoManifest(manifest_path, profile);
+        const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
+        const cleanPkg = validateCargoIdent(pkg, 'package');
+        let cleanFilter = '';
+        if (filter !== undefined) {
+          if (typeof filter !== 'string' || !filter.trim() || /[\r\n\0]/.test(filter) || filter.trim().startsWith('-')) {
+            throw new Error('filter must be a single-line non-empty string not starting with "-"');
+          }
+          cleanFilter = filter.trim();
+        }
+        const argv = buildCargoArgv('test', {
+          cargoBin, relManifest, package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture, libOnly: !!lib_only
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: 'cargo_test', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          metaExtra: { manifestPath: relManifest || '', package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'cargo_lint',
+      category: 'Rust / Cargo',
+      profileKinds: ['rust'],
+      profileExec: true,
+      description: 'Run Rust linting or formatting via cargo clippy, cargo fmt --check, or cargo fmt (shell: false).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['clippy', 'fmt_check', 'fmt'], description: 'Lint/format action: "clippy" (default), "fmt_check", or "fmt".' },
+          manifest_path: { type: 'string', description: 'Optional relative path to Cargo.toml inside the project folder.' },
+          package: { type: 'string', description: 'Optional workspace package name (-p <package>).' },
+          all_targets: { type: 'boolean', description: 'For clippy: lint all targets (--all-targets; defaults to profile allTargets).' },
+          deny_warnings: { type: 'boolean', description: 'For clippy: treat warnings as errors (-- -D warnings).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ action = 'clippy', manifest_path, package: pkg, all_targets, deny_warnings, timeout_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
+        const forMutation = action === 'fmt';
+        const relManifest = resolveCargoManifest(manifest_path, profile, { forMutation });
+        const cleanPkg = validateCargoIdent(pkg, 'package');
+        const effAllTargets = all_targets !== undefined ? !!all_targets : !!profile?.rustConfig?.allTargets;
+        const argv = buildCargoArgv('lint', {
+          cargoBin, action, relManifest, package: cleanPkg, allTargets: effAllTargets, denyWarnings: !!deny_warnings
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: `cargo_lint:${action}`, binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
+          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          metaExtra: { action, manifestPath: relManifest || '', package: cleanPkg, denyWarnings: !!deny_warnings },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'node_script',
+      category: 'Node.js / TS',
+      profileKinds: ['node'],
+      profileExec: true,
+      description: 'Run an allowlisted script strictly defined in package.json (or list available scripts with list_only: true) using the configured package manager (npm/pnpm/yarn/bun, shell: false).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          script: { type: 'string', description: 'Exact script key from package.json "scripts" to run (required unless list_only is true).' },
+          list_only: { type: 'boolean', description: 'Return the list of available package.json scripts without running anything.' },
+          dir: { type: 'string', description: 'Optional relative workspace subdirectory containing package.json (defaults to profile defaultWorkspaceDir or project root).' },
+          args: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 }, description: 'Optional extra CLI arguments passed to the script (up to 20 single-line strings).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ script, list_only, dir, args, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const { cwdAbs, relDir } = resolveNodeWorkspaceDir(dir, profile);
+        const pkgPath = path.join(cwdAbs, 'package.json');
+        let pkg;
+        try {
+          pkg = JSON.parse(await fs.promises.readFile(pkgPath, 'utf8'));
+        } catch (err) {
+          throw new Error(`Could not read package.json in "${relDir || '.'}": ${err.message}`);
+        }
+        const scriptsObj = (pkg && pkg.scripts && typeof pkg.scripts === 'object' && !Array.isArray(pkg.scripts)) ? pkg.scripts : {};
+        const scriptNames = Object.keys(scriptsObj);
+        const pm = profile?.nodeConfig?.packageManager || 'npm';
+        if (list_only) {
+          const lines = scriptNames.length
+            ? scriptNames.map(k => `- ${k}: ${String(scriptsObj[k])}`).join('\n')
+            : '(no scripts defined in package.json)';
+          return {
+            text: `package.json scripts (${relDir || '.'}, packageManager: ${pm}):\n${lines}`,
+            meta: { listOnly: true, packageManager: pm, dir: relDir, count: scriptNames.length }
+          };
+        }
+        const cleanScript = typeof script === 'string' ? script.trim() : '';
+        if (!cleanScript || /[\r\n\0]/.test(cleanScript)) {
+          throw new Error(`script is required (available: ${scriptNames.join(', ') || 'none'})`);
+        }
+        if (!Object.prototype.hasOwnProperty.call(scriptsObj, cleanScript)) {
+          throw new Error(`Script "${cleanScript}" is not defined in package.json (available: ${scriptNames.join(', ') || 'none'})`);
+        }
+        const extraArgs = validateExtraCliArgs(args, 'args');
+        const pmBin = await resolveProfileBinary(profile?.nodeConfig?.pmPath || pm, pm, 'Node.js / TS');
+        const argv = buildNodeArgv('script', { pm, pmBin, script: cleanScript, extraArgs });
+        return runStructuredCommand(argv, {
+          toolLabel: `node_script:${cleanScript}`, binName: pmBin, profileLabel: 'Node.js / TS', settingKey: 'pmPath',
+          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          metaExtra: { script: cleanScript, packageManager: pm, dir: relDir },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'node_test',
+      category: 'Node.js / TS',
+      profileKinds: ['node'],
+      profileExec: true,
+      description: 'Run tests using Node\'s built-in test runner (node --test) or the configured package manager\'s test script (shell: false). Auto-detaches to background_job if it exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runner: { type: 'string', enum: ['node', 'pm'], description: 'Test runner: "node" for `node --test` (default) or "pm" for `<packageManager> test`.' },
+          paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative test file or directory paths inside the workspace (for runner="node").' },
+          test_name_pattern: { type: 'string', description: 'Optional regex passed to `--test-name-pattern` (for runner="node").' },
+          dir: { type: 'string', description: 'Optional relative workspace subdirectory (defaults to profile defaultWorkspaceDir or project root).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ runner = 'node', paths, test_name_pattern, dir, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const { cwdAbs, relDir } = resolveNodeWorkspaceDir(dir, profile);
+        const pm = profile?.nodeConfig?.packageManager || 'npm';
+        const validatedPaths = [];
+        if (Array.isArray(paths) && paths.length) {
+          for (const p of paths) validatedPaths.push(resolveDotnetPathArg(p, 'paths'));
+        }
+        let cleanPat = '';
+        if (test_name_pattern !== undefined) {
+          if (typeof test_name_pattern !== 'string' || !test_name_pattern.trim() || /[\r\n\0]/.test(test_name_pattern)) {
+            throw new Error('test_name_pattern must be a single-line non-empty string');
+          }
+          cleanPat = test_name_pattern.trim();
+        }
+        const bin = runner === 'pm'
+          ? await resolveProfileBinary(profile?.nodeConfig?.pmPath || pm, pm, 'Node.js / TS')
+          : await resolveProfileBinary(profile?.nodeConfig?.nodePath, 'node', 'Node.js / TS');
+        const argv = buildNodeArgv('test', {
+          runner, nodeBin: bin, pmBin: bin, pm, paths: validatedPaths, testNamePattern: cleanPat
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: 'node_test', binName: bin, profileLabel: 'Node.js / TS', settingKey: runner === 'pm' ? 'pmPath' : 'nodePath',
+          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          metaExtra: { runner, packageManager: pm, dir: relDir, testNamePattern: cleanPat, pathCount: validatedPaths.length },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'node_typecheck',
+      category: 'Node.js / TS',
+      profileKinds: ['node'],
+      profileExec: true,
+      description: 'Run TypeScript type-checking via `tsc --noEmit` using the workspace local TypeScript binary or configured package manager (shell: false).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Optional relative path to tsconfig.json inside the project folder (-p <tsconfig>).' },
+          dir: { type: 'string', description: 'Optional relative workspace subdirectory (defaults to profile defaultWorkspaceDir or project root).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ project, dir, timeout_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const { cwdAbs, relDir } = resolveNodeWorkspaceDir(dir, profile);
+        const relProject = project ? resolveDotnetPathArg(project, 'project') : '';
+        const pm = profile?.nodeConfig?.packageManager || 'npm';
+        const localTsc = await resolveLocalNodeBin(cwdAbs, 'tsc');
+        const pmBin = localTsc ? '' : await resolveProfileBinary(profile?.nodeConfig?.pmPath || pm, pm, 'Node.js / TS');
+        const argv = buildNodeArgv('typecheck', { localTsc, pm, pmBin, relProject });
+        return runStructuredCommand(argv, {
+          toolLabel: 'node_typecheck', binName: localTsc || pmBin, profileLabel: 'Node.js / TS', settingKey: 'pmPath',
+          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          metaExtra: { project: relProject, dir: relDir, packageManager: pm },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'python_test',
+      category: 'Python',
+      profileKinds: ['python'],
+      profileExec: true,
+      description: 'Run Python tests via `<python> -m pytest` with optional paths, -k expression, marker, and maxfail (shell: false). Auto-detaches to background_job if it exceeds detach_after_ms.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative test files or directories (defaults to profile defaultTestPath if set).' },
+          k_expr: { type: 'string', description: 'Optional pytest -k substring/expression filter (single-line).' },
+          marker: { type: 'string', description: 'Optional pytest -m marker expression (single-line).' },
+          maxfail: { type: 'integer', minimum: 1, maximum: 1000, description: 'Stop after N failures (--maxfail=N).' },
+          verbose: { type: 'boolean', description: 'Enable verbose pytest output (-v).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ paths, k_expr, marker, maxfail, verbose, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const pythonBin = await resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
+        const validatedPaths = [];
+        if (Array.isArray(paths) && paths.length) {
+          for (const p of paths) validatedPaths.push(resolveDotnetPathArg(p, 'paths'));
+        } else if (profile?.pythonConfig?.defaultTestPath) {
+          validatedPaths.push(resolveDotnetPathArg(profile.pythonConfig.defaultTestPath, 'defaultTestPath'));
+        }
+        const cleanK = validateSingleLineOpt(k_expr, 'k_expr');
+        const cleanM = validateSingleLineOpt(marker, 'marker');
+        const argv = buildPythonArgv('test', {
+          pythonBin, paths: validatedPaths, kExpr: cleanK, marker: cleanM, maxfail, verbose: !!verbose
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: 'python_test', binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          metaExtra: { paths: validatedPaths, kExpr: cleanK, marker: cleanM, verbose: !!verbose },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'python_lint',
+      category: 'Python',
+      profileKinds: ['python'],
+      profileExec: true,
+      description: 'Run Ruff linter or formatter via `<python> -m ruff` (check, format_check, or format; shell: false).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['check', 'format_check', 'format'], description: 'Ruff action: "check" (default), "format_check", or "format".' },
+          paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative files or directories inside the project folder.' },
+          fix: { type: 'boolean', description: 'For action="check": auto-fix safe lint violations (--fix).' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ action = 'check', paths, fix, timeout_ms, max_output_chars }, ctx) => {
+        if (fix && action !== 'check') {
+          throw new Error('fix is only supported when action="check"');
+        }
+        const profile = resolveActiveProfile();
+        const pythonBin = await resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
+        const forMutation = action === 'format' || !!fix;
+        const validatedPaths = [];
+        if (Array.isArray(paths) && paths.length) {
+          for (const p of paths) validatedPaths.push(resolveDotnetPathArg(p, 'paths', { forMutation }));
+        }
+        const argv = buildPythonArgv('lint', {
+          pythonBin, action, paths: validatedPaths, fix: !!fix
+        });
+        return runStructuredCommand(argv, {
+          toolLabel: `python_lint:${action}`, binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',
+          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          metaExtra: { action, paths: validatedPaths, fix: !!fix },
+          ctx
+        });
+      }
+    },
+    {
+      name: 'python_typecheck',
+      category: 'Python',
+      profileKinds: ['python'],
+      profileExec: true,
+      description: 'Run Python static type-checking via `<python> -m pyright` or `<python> -m mypy` (shell: false).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          tool: { type: 'string', enum: ['pyright', 'mypy'], description: 'Typechecker module to invoke (defaults to profile pythonConfig.typechecker).' },
+          paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative files or directories inside the project folder.' },
+          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+        }
+      },
+      run: async ({ tool, paths, timeout_ms, max_output_chars }, ctx) => {
+        const profile = resolveActiveProfile();
+        const pythonBin = await resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
+        const tc = tool || profile?.pythonConfig?.typechecker || 'pyright';
+        const validatedPaths = [];
+        if (Array.isArray(paths) && paths.length) {
+          for (const p of paths) validatedPaths.push(resolveDotnetPathArg(p, 'paths'));
+        }
+        const argv = buildPythonArgv('typecheck', { pythonBin, tool: tc, paths: validatedPaths });
+        return runStructuredCommand(argv, {
+          toolLabel: `python_typecheck:${tc}`, binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',
+          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          metaExtra: { tool: tc, paths: validatedPaths },
+          ctx
+        });
+      }
+    },
+    {
       name: 'batch',
       category: 'Workflow',
       description: 'Execute 1 to 15 Easy MCP tool calls in a single turn. All sub-calls are pre-validated before step 1 runs. By default (mode: "parallel_reads"), consecutive read-only steps execute concurrently (up to 5 at once) while write/shell steps run sequentially as barriers. All file mutations in the batch merge into a single 1-click Undo snapshot. Nested batch calls are not allowed.',
@@ -6216,6 +6706,221 @@ function createToolRegistry({
   }
 
   async function runDotnetCommand(argv, { toolLabel, dotnetBin, timeoutMs, detachAfterMs, maxOutputChars, metaExtra = {}, ctx } = {}) {
+    return runStructuredCommand(argv, {
+      toolLabel,
+      binName: dotnetBin,
+      profileLabel: 'C# / .NET',
+      settingKey: 'dotnetPath',
+      timeoutMs,
+      detachAfterMs,
+      maxOutputChars,
+      metaExtra,
+      ctx
+    });
+  }
+
+  async function resolveProfileBinary(rawPath, fallbackBin, profileLabel) {
+    const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
+    const bin = raw || fallbackBin;
+    if (/[\r\n\0]/.test(bin)) {
+      throw new Error(`Invalid executable path configured in ${profileLabel} profile`);
+    }
+    if (path.isAbsolute(bin)) {
+      let st;
+      try {
+        st = await fs.promises.stat(bin);
+      } catch {
+        throw new Error(`Executable not found at "${bin}" — verify the executable path in ${profileLabel} profile settings.`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`Configured path "${bin}" is not a file — verify the executable path in ${profileLabel} profile settings.`);
+      }
+    }
+    return bin;
+  }
+
+  function validateCargoIdent(raw, fieldName) {
+    if (raw === undefined || raw === null || raw === '') return '';
+    if (typeof raw !== 'string') throw new Error(`${fieldName} must be a string`);
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(trimmed)) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}": must start with a letter/digit and contain only letters, digits, ".", "_", or "-"`);
+    }
+    return trimmed;
+  }
+
+  function validateCargoFeatures(features) {
+    if (!Array.isArray(features) || !features.length) return [];
+    const out = [];
+    for (const f of features.slice(0, 25)) {
+      if (typeof f !== 'string' || !f.trim() || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(f.trim())) {
+        throw new Error(`Invalid Cargo feature name: ${JSON.stringify(f)}`);
+      }
+      out.push(f.trim());
+    }
+    return out;
+  }
+
+  function resolveCargoManifest(rawManifest, profile, { forMutation = false } = {}) {
+    const picked = (rawManifest !== undefined && rawManifest !== null && String(rawManifest).trim())
+      ? String(rawManifest).trim()
+      : String(profile?.rustConfig?.defaultManifestPath || '').trim();
+    if (!picked) return null;
+    const rel = resolveDotnetPathArg(picked, 'manifest_path', { forMutation });
+    return rel === '.' ? null : rel;
+  }
+
+  function buildCargoArgv(kind, opts = {}) {
+    const bin = opts.cargoBin || 'cargo';
+    const manifestArgs = opts.relManifest ? ['--manifest-path', opts.relManifest] : [];
+    const pkgArgs = opts.package ? ['-p', opts.package] : [];
+    const featArgs = [
+      ...(opts.noDefaultFeatures ? ['--no-default-features'] : []),
+      ...(Array.isArray(opts.features) && opts.features.length ? ['--features', opts.features.join(',')] : [])
+    ];
+    if (kind === 'check') {
+      return [
+        bin, 'check', ...manifestArgs, ...pkgArgs,
+        ...(opts.release ? ['--release'] : []),
+        ...(opts.allTargets ? ['--all-targets'] : []),
+        ...featArgs
+      ];
+    }
+    if (kind === 'build') {
+      return [
+        bin, 'build', ...manifestArgs, ...pkgArgs,
+        ...(opts.bin ? ['--bin', opts.bin] : []),
+        ...(opts.release ? ['--release'] : []),
+        ...featArgs
+      ];
+    }
+    if (kind === 'test') {
+      return [
+        bin, 'test', ...manifestArgs, ...pkgArgs,
+        ...(opts.release ? ['--release'] : []),
+        ...(opts.libOnly ? ['--lib'] : []),
+        ...(opts.filter ? [opts.filter] : []),
+        ...(opts.nocapture ? ['--', '--nocapture'] : [])
+      ];
+    }
+    if (kind === 'lint') {
+      const act = opts.action || 'clippy';
+      if (act === 'fmt_check') return [bin, 'fmt', ...manifestArgs, ...pkgArgs, '--check'];
+      if (act === 'fmt') return [bin, 'fmt', ...manifestArgs, ...pkgArgs];
+      if (act === 'clippy') {
+        return [
+          bin, 'clippy', ...manifestArgs, ...pkgArgs,
+          ...(opts.allTargets ? ['--all-targets'] : []),
+          ...(opts.denyWarnings ? ['--', '-D', 'warnings'] : [])
+        ];
+      }
+      throw new Error(`Invalid cargo_lint action: ${act}`);
+    }
+    throw new Error(`Unknown cargo argv kind: ${kind}`);
+  }
+
+  function resolveNodeWorkspaceDir(rawDir, profile) {
+    const picked = (rawDir !== undefined && rawDir !== null && String(rawDir).trim())
+      ? String(rawDir).trim()
+      : String(profile?.nodeConfig?.defaultWorkspaceDir || '').trim();
+    if (!picked || picked === '.' || picked === './') {
+      return { cwdAbs: getProjectRoot(), relDir: '' };
+    }
+    const rel = resolveDotnetPathArg(picked, 'dir');
+    if (rel === '.') return { cwdAbs: getProjectRoot(), relDir: '' };
+    const abs = pathGuard.resolveInProject(rel);
+    return { cwdAbs: abs, relDir: rel };
+  }
+
+  async function resolveLocalNodeBin(cwdAbs, binName) {
+    const candidates = process.platform === 'win32'
+      ? [path.join(cwdAbs, 'node_modules', '.bin', `${binName}.cmd`), path.join(getProjectRoot(), 'node_modules', '.bin', `${binName}.cmd`)]
+      : [path.join(cwdAbs, 'node_modules', '.bin', binName), path.join(getProjectRoot(), 'node_modules', '.bin', binName)];
+    for (const c of candidates) {
+      try {
+        const st = await fs.promises.stat(c);
+        if (st.isFile()) return c;
+      } catch {}
+    }
+    return '';
+  }
+
+  function validateExtraCliArgs(rawArgs, fieldName) {
+    if (!Array.isArray(rawArgs) || !rawArgs.length) return [];
+    const out = [];
+    for (const a of rawArgs.slice(0, 20)) {
+      if (typeof a !== 'string' || !a.length || /[\r\n\0]/.test(a) || a.length > 512) {
+        throw new Error(`Invalid ${fieldName} item: must be a single-line non-empty string <= 512 chars`);
+      }
+      out.push(a);
+    }
+    return out;
+  }
+
+  function buildNodeArgv(kind, opts = {}) {
+    const pm = opts.pm || 'npm';
+    const pmBin = opts.pmBin || pm;
+    if (kind === 'script') {
+      const extra = Array.isArray(opts.extraArgs) && opts.extraArgs.length ? opts.extraArgs : [];
+      if (pm === 'yarn') return [pmBin, 'run', opts.script, ...extra];
+      return [pmBin, 'run', opts.script, ...(extra.length ? ['--', ...extra] : [])];
+    }
+    if (kind === 'test') {
+      if (opts.runner === 'pm') return [pmBin, 'test'];
+      const nodeBin = opts.nodeBin || 'node';
+      return [
+        nodeBin, '--test',
+        ...(opts.testNamePattern ? ['--test-name-pattern', opts.testNamePattern] : []),
+        ...(Array.isArray(opts.paths) ? opts.paths : [])
+      ];
+    }
+    if (kind === 'typecheck') {
+      const tscFlags = ['--noEmit', ...(opts.relProject ? ['-p', opts.relProject] : [])];
+      if (opts.localTsc) return [opts.localTsc, ...tscFlags];
+      if (pm === 'pnpm' || pm === 'yarn') return [pmBin, 'exec', 'tsc', ...tscFlags];
+      if (pm === 'bun') return [pmBin, 'x', 'tsc', ...tscFlags];
+      return [pmBin, 'exec', '--', 'tsc', ...tscFlags];
+    }
+    throw new Error(`Unknown node argv kind: ${kind}`);
+  }
+
+  function validateSingleLineOpt(val, fieldName) {
+    if (val === undefined || val === null || val === '') return '';
+    if (typeof val !== 'string' || !val.trim() || /[\r\n\0]/.test(val) || val.length > 200) {
+      throw new Error(`${fieldName} must be a single-line non-empty string <= 200 chars`);
+    }
+    return val.trim();
+  }
+
+  function buildPythonArgv(kind, opts = {}) {
+    const py = opts.pythonBin || 'python';
+    const paths = Array.isArray(opts.paths) ? opts.paths : [];
+    if (kind === 'test') {
+      return [
+        py, '-m', 'pytest',
+        ...(opts.verbose ? ['-v'] : []),
+        ...(opts.kExpr ? ['-k', opts.kExpr] : []),
+        ...(opts.marker ? ['-m', opts.marker] : []),
+        ...(opts.maxfail ? [`--maxfail=${Math.max(1, Math.round(Number(opts.maxfail)))}`] : []),
+        ...paths
+      ];
+    }
+    if (kind === 'lint') {
+      const act = opts.action || 'check';
+      if (act === 'format_check') return [py, '-m', 'ruff', 'format', '--check', ...paths];
+      if (act === 'format') return [py, '-m', 'ruff', 'format', ...paths];
+      if (act === 'check') return [py, '-m', 'ruff', 'check', ...(opts.fix ? ['--fix'] : []), ...paths];
+      throw new Error(`Invalid python_lint action: ${act}`);
+    }
+    if (kind === 'typecheck') {
+      const tc = opts.tool === 'mypy' ? 'mypy' : 'pyright';
+      return [py, '-m', tc, ...paths];
+    }
+    throw new Error(`Unknown python argv kind: ${kind}`);
+  }
+
+  async function runStructuredCommand(argv, { toolLabel, binName, profileLabel, settingKey, cwd = null, timeoutMs, detachAfterMs, maxOutputChars, metaExtra = {}, ctx } = {}) {
     const effTimeout = timeoutMs !== undefined ? Math.min(Math.max(1000, Number(timeoutMs) || 120000), 600000) : 120000;
     const effDetach = detachAfterMs !== undefined ? Math.min(Math.max(0, Number(detachAfterMs) || 0), 600000) : DEFAULT_DETACH_AFTER_MS;
     const maxOut = maxOutputChars !== undefined ? Math.min(Math.max(2000, Number(maxOutputChars) || 20000), 60000) : 20000;
@@ -6223,10 +6928,11 @@ function createToolRegistry({
     const r = await runPresetArgv(argv, effTimeout, effDetach, label, false, {
       signal: ctx?.signal || null,
       appendLiveOutput: ctx?.appendLiveOutput || null,
-      onDetachedJob: ctx?.onDetachedJob || null
+      onDetachedJob: ctx?.onDetachedJob || null,
+      cwd
     });
     if (r.exitCode === -1 && (r.errorCode === 'ENOENT' || /\bENOENT\b/i.test(String(r.output || '')))) {
-      throw new Error(`dotnet executable not found ("${dotnetBin}") — verify dotnetPath in the C# / .NET profile settings.`);
+      throw new Error(`Executable not found ("${binName}") — verify ${settingKey} in the ${profileLabel} profile settings.`);
     }
     const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
     const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
@@ -6500,7 +7206,7 @@ function createToolRegistry({
     {
       name: 'run-and-fix',
       title: 'Run Tests & Fix Failures',
-      description: 'Run the project test suite using the active profile\'s test runner (dotnet_test, allowlisted CLI execute, run_preset, or execute_command) and fix any failures.',
+      description: 'Run the project test suite using the active profile\'s test runner (dotnet_test, cargo_test, node_test, python_test, allowlisted CLI execute, run_preset, or execute_command) and fix any failures.',
       arguments: [
         { name: 'preset', description: 'Optional preset name to run (defaults to the first test preset if configured).', required: false }
       ]
@@ -6560,6 +7266,12 @@ function createToolRegistry({
       let runnerHint;
       if (activeProfile.kind === 'csharp') {
         runnerHint = 'Run the test suite with dotnet_test (and run dotnet_build if compilation fails).';
+      } else if (activeProfile.kind === 'rust') {
+        runnerHint = 'Run the test suite with cargo_test (and run cargo_check or cargo_lint if compilation or lints fail).';
+      } else if (activeProfile.kind === 'node') {
+        runnerHint = 'Run the test suite with node_test (or node_script for package.json test scripts, and node_typecheck for TypeScript checks).';
+      } else if (activeProfile.kind === 'python') {
+        runnerHint = 'Run the test suite with python_test (and run python_lint or python_typecheck as needed).';
       } else if (activeProfile.kind === 'cli_restricted') {
         runnerHint = chosen
           ? `Call available_paths to inspect the allowlisted CLI tools and run tests via execute (or run the "${chosen}" preset via run_preset(name: "${chosen}")).`
@@ -6750,6 +7462,9 @@ function createToolRegistry({
     runPresetDirect: runPresetArgv,
     buildDotnetArgv,
     resolveDotnetTarget,
+    buildCargoArgv,
+    buildNodeArgv,
+    buildPythonArgv,
     getToolVisibility,
     getEffectivePolicy,
     toolSummaryOf,

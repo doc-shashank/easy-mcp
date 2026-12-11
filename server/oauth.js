@@ -136,6 +136,7 @@ function createOAuthManager({
   getPort,
   getMasterToken,
   getPublicUrl,
+  version = '',
   sendJson,
   readBody,
   pushServerLog,
@@ -554,6 +555,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       const suffix = url.pathname.slice('/.well-known/oauth-protected-resource'.length) || '/mcp';
       sendJson(res, 200, {
         resource: `${base}${suffix}`,
+        resource_name: version ? `Easy MCP v${version}` : 'Easy MCP',
         authorization_servers: [base],
         bearer_methods_supported: ['header'],
         scopes_supported: SUPPORTED_SCOPES

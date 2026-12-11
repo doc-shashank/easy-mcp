@@ -96,17 +96,30 @@ test('Phase 3: profile manager persists profiles.json, recovers from corruption,
   assert.equal(swA.switched, true);
   assert.equal(swA.profile.id, 'review-only');
 
-  // Built-in cannot be deleted, can be customized & reset
+  // Built-in cannot be deleted, can be customized & reset, and tracks modified flag
   assert.throws(() => mgr2.deleteProfile('csharp'), /cannot be deleted/i);
-  mgr2.saveProfile({
+  assert.equal(mgr2.getState().profiles.csharp.modified, false);
+  const modSave = mgr2.saveProfile({
     ...mgr2.getProfile('csharp'),
     name: 'My C# Setup',
-    csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Release', defaultTarget: 'App.sln', allowRun: false }
+    csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Release', defaultTarget: 'App.sln' }
   });
+  assert.equal(modSave.profile.modified, true);
   assert.equal(mgr2.getProfile('csharp').name, 'My C# Setup');
+  assert.equal('allowRun' in mgr2.getProfile('csharp').csharpConfig, false, 'Dead allowRun field must be removed');
   const resetRes = mgr2.resetBuiltInProfile('csharp');
   assert.equal(resetRes.profile.name, BUILT_IN_PROFILES.csharp.name);
   assert.equal(resetRes.profile.csharpConfig.defaultConfiguration, 'Debug');
+  assert.equal(resetRes.profile.modified, false);
+
+  // New built-in structured profiles (rust, node, python) exist with shellPolicy disabled
+  for (const bid of ['rust', 'node', 'python']) {
+    const bp = mgr2.getProfile(bid);
+    assert.ok(bp, `Missing built-in profile: ${bid}`);
+    assert.equal(bp.builtIn, true);
+    assert.equal(bp.shellPolicy, 'disabled');
+    assert.equal(mgr2.getState().profiles[bid].modified, false);
+  }
 
   // Deleting active custom profile falls back to default
   mgr2.activateProfile('review-only');
@@ -191,7 +204,7 @@ test('Phase 3: profile gating in tools/list, callToolDetailed, batch, OAuth scop
   // 2. Switch to C# / .NET profile with mock dotnet binary
   profileMgr.saveProfile({
     ...profileMgr.getProfile('csharp'),
-    csharpConfig: { dotnetPath: mockDotnet, defaultConfiguration: 'Release', defaultTarget: 'src/App.csproj', allowRun: false }
+    csharpConfig: { dotnetPath: mockDotnet, defaultConfiguration: 'Release', defaultTarget: 'src/App.csproj' }
   });
   profileMgr.activateProfile('csharp');
 
@@ -277,7 +290,7 @@ test('Phase 3: profile gating in tools/list, callToolDetailed, batch, OAuth scop
   // Missing absolute dotnetPath produces actionable error
   profileMgr.saveProfile({
     ...profileMgr.getProfile('csharp'),
-    csharpConfig: { dotnetPath: path.join(tmpHome, 'does-not-exist-dotnet.exe'), defaultConfiguration: 'Debug', defaultTarget: '', allowRun: false }
+    csharpConfig: { dotnetPath: path.join(tmpHome, 'does-not-exist-dotnet.exe'), defaultConfiguration: 'Debug', defaultTarget: '' }
   });
   await assert.rejects(
     () => registry.callToolDetailed('dotnet_build', {}),
@@ -393,11 +406,13 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
     return r.json();
   };
 
-  // GET /api/profiles lists 3 built-ins
+  // GET /api/profiles lists 6 built-ins (default, csharp, rust, node, python, cli-sandbox)
   const listRes = await api('GET', '/api/profiles');
   assert.equal(listRes.status, 200);
   assert.equal(listRes.json.activeProfileId, 'default');
-  assert.equal(listRes.json.profilesList.length, 3);
+  assert.equal(listRes.json.profilesList.length, 6);
+  assert.deepEqual(listRes.json.profilesList.map(p => p.id), ['default', 'csharp', 'rust', 'node', 'python', 'cli-sandbox']);
+  assert.ok(listRes.json.profilesList.every(p => p.builtIn === true && p.modified === false));
 
   // Activate C# / .NET profile and pin to dirA
   const actRes = await api('POST', '/api/profiles/activate', { id: 'csharp', pinToProject: true });
@@ -453,4 +468,116 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
   assert.equal(rstRes.status, 200);
   const delCustom = await api('POST', '/api/profiles/delete', { id: 'minimal' });
   assert.equal(delCustom.status, 200);
+});
+
+test('Structured ecosystem profiles (Rust, Node.js, Python): argv builders, tool gating, package.json allowlist, and run-and-fix hints', async (t) => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-eco-home-'));
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-eco-proj-'));
+  t.after(() => {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  });
+
+  fs.writeFileSync(path.join(projDir, 'package.json'), JSON.stringify({
+    name: 'eco-demo',
+    scripts: { hello: 'node -e "console.log(123)"', test: 'node --test' }
+  }, null, 2));
+
+  const mgr = createProfileManager({ easyMcpHome: tmpHome });
+  const guard = createPathGuard({
+    getProjectRoot: () => projDir,
+    isSkipJail: () => false,
+    isDisableShell: () => false,
+    isProtectSecrets: () => true
+  });
+  const snaps = createSnapshotStore({ pathGuard: guard, getProjectRoot: () => projDir });
+  let seq = 0;
+  const reg = createToolRegistry({
+    pathGuard: guard,
+    snapshots: snaps,
+    getProjectRoot: () => projDir,
+    setProjectAsync: async () => projDir,
+    isReadOnly: () => false,
+    isDisableShell: () => false,
+    isSkipJail: () => false,
+    isProtectSecrets: () => true,
+    getDisabledTools: () => new Set(),
+    getActiveProfile: () => mgr.getActiveProfile(),
+    loadPresets: () => ({}),
+    nextCallId: () => ++seq,
+    onCallStarted: () => {},
+    onCallCompleted: () => {}
+  });
+
+  // 1) Rust / Cargo profile gating, argv builders, and prompt hint
+  mgr.activateProfile('rust');
+  const rustNames = new Set(reg.toolList().map(x => x.name));
+  assert.equal(rustNames.has('cargo_check'), true);
+  assert.equal(rustNames.has('cargo_build'), true);
+  assert.equal(rustNames.has('cargo_test'), true);
+  assert.equal(rustNames.has('cargo_lint'), true);
+  assert.equal(rustNames.has('dotnet_build'), false);
+  assert.equal(rustNames.has('execute_command'), false);
+  assert.deepEqual(
+    reg.buildCargoArgv('check', { cargoBin: 'cargo', relManifest: 'Cargo.toml', package: 'app', release: true, allTargets: true, features: ['serde'] }),
+    ['cargo', 'check', '--manifest-path', 'Cargo.toml', '-p', 'app', '--release', '--all-targets', '--features', 'serde']
+  );
+  assert.deepEqual(
+    reg.buildCargoArgv('lint', { cargoBin: 'cargo', action: 'clippy', denyWarnings: true }),
+    ['cargo', 'clippy', '--', '-D', 'warnings']
+  );
+  const rustPrompt = await reg.getPrompt('run-and-fix');
+  assert.match(rustPrompt.messages[0].content.text, /cargo_test/);
+
+  // 2) Node.js / TS profile gating, package.json script allowlist, argv builders, and prompt hint
+  mgr.activateProfile('node');
+  const nodeNames = new Set(reg.toolList().map(x => x.name));
+  assert.equal(nodeNames.has('node_script'), true);
+  assert.equal(nodeNames.has('node_test'), true);
+  assert.equal(nodeNames.has('node_typecheck'), true);
+  assert.equal(nodeNames.has('cargo_check'), false);
+  assert.equal(nodeNames.has('execute_command'), false);
+
+  const listScripts = await reg.callToolDetailed('node_script', { list_only: true }, 's1', 'test', '');
+  assert.equal(listScripts.isError, false);
+  assert.match(listScripts.text, /hello:/);
+
+  await assert.rejects(
+    () => reg.callToolDetailed('node_script', { script: 'rm_rf_nope' }, 's1', 'test', ''),
+    /not defined in package\.json/i
+  );
+
+  assert.deepEqual(
+    reg.buildNodeArgv('script', { pm: 'pnpm', pmBin: 'pnpm', script: 'build', extraArgs: ['--watch'] }),
+    ['pnpm', 'run', 'build', '--', '--watch']
+  );
+  assert.deepEqual(
+    reg.buildNodeArgv('typecheck', { pm: 'npm', pmBin: 'npm', relProject: 'tsconfig.json' }),
+    ['npm', 'exec', '--', 'tsc', '--noEmit', '-p', 'tsconfig.json']
+  );
+  const nodePrompt = await reg.getPrompt('run-and-fix');
+  assert.match(nodePrompt.messages[0].content.text, /node_test/);
+
+  // 3) Python profile gating, argv builders, and prompt hint
+  mgr.activateProfile('python');
+  const pyNames = new Set(reg.toolList().map(x => x.name));
+  assert.equal(pyNames.has('python_test'), true);
+  assert.equal(pyNames.has('python_lint'), true);
+  assert.equal(pyNames.has('python_typecheck'), true);
+  assert.equal(pyNames.has('node_script'), false);
+  assert.equal(pyNames.has('execute_command'), false);
+  assert.deepEqual(
+    reg.buildPythonArgv('test', { pythonBin: 'python', paths: ['tests'], kExpr: 'auth', verbose: true, maxfail: 2 }),
+    ['python', '-m', 'pytest', '-v', '-k', 'auth', '--maxfail=2', 'tests']
+  );
+  assert.deepEqual(
+    reg.buildPythonArgv('lint', { pythonBin: 'python', action: 'format_check', paths: ['src'] }),
+    ['python', '-m', 'ruff', 'format', '--check', 'src']
+  );
+  assert.deepEqual(
+    reg.buildPythonArgv('typecheck', { pythonBin: 'python', tool: 'mypy', paths: ['src'] }),
+    ['python', '-m', 'mypy', 'src']
+  );
+  const pyPrompt = await reg.getPrompt('run-and-fix');
+  assert.match(pyPrompt.messages[0].content.text, /python_test/);
 });
