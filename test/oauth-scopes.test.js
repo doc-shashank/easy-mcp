@@ -468,6 +468,14 @@ test('live server enforces 4-tier OAuth scopes, SSE scope binding, dashboard gat
   assert.ok(token429, 'expected /oauth/token to return 429 after repeated invalid attempts');
   assert.ok(Number(token429.headers.get('retry-after')) >= 1);
 
+  // 5b) GET /oauth/authorize without client_id must return 400 invalid_client (never 500 ReferenceError)
+  const missingClientAuthRes = await fetch(`${baseUrl}/oauth/authorize?response_type=code`, {
+    headers: { 'X-Forwarded-For': '198.51.100.33' }
+  });
+  assert.equal(missingClientAuthRes.status, 400);
+  const missingClientAuthJson = await missingClientAuthRes.json();
+  assert.equal(missingClientAuthJson.error, 'invalid_client');
+
   // 6) OAuth discovery probes, authenticated HEAD /mcp, invalid bearer errors, and rate limiting
   for (const method of ['POST', 'GET', 'HEAD']) {
     const probe = await fetch(`${baseUrl}/mcp`, {

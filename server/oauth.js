@@ -215,10 +215,15 @@ function createOAuthManager({
         const tokensSnap = serializeActiveTokens();
         await fs.promises.mkdir(easyMcpHome, { recursive: true, mode: 0o700 });
         for (const [file, data] of [[oauthClientsFile, clientsSnap], [oauthTokensFile, tokensSnap]]) {
-          const tmp = file + '.tmp';
-          await fs.promises.writeFile(tmp, data, { mode: 0o600 });
-          await fs.promises.rename(tmp, file);
-          if (process.platform !== 'win32') await fs.promises.chmod(file, 0o600);
+          const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+          try {
+            await fs.promises.writeFile(tmp, data, { mode: 0o600 });
+            await fs.promises.rename(tmp, file);
+            if (process.platform !== 'win32') await fs.promises.chmod(file, 0o600);
+          } catch (err) {
+            try { await fs.promises.unlink(tmp); } catch {}
+            throw err;
+          }
         }
       } while (oauthSaveQueued);
     } catch {} finally {
@@ -239,10 +244,15 @@ function createOAuthManager({
         [oauthClientsFile, JSON.stringify(Object.fromEntries(oauthClients))],
         [oauthTokensFile, serializeActiveTokens()]
       ]) {
-        const tmp = file + '.tmp';
-        fs.writeFileSync(tmp, data, { mode: 0o600 });
-        fs.renameSync(tmp, file);
-        if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
+        const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+        try {
+          fs.writeFileSync(tmp, data, { mode: 0o600 });
+          fs.renameSync(tmp, file);
+          if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
+        } catch (err) {
+          try { fs.unlinkSync(tmp); } catch {}
+          throw err;
+        }
       }
     } catch {}
   }
@@ -445,6 +455,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       return { ok: false, status: 400, error: 'Client registration no longer exists' };
     }
     client.authorizedAt = Date.now();
+    client.grantedScope = pending.scope || client.scope || 'mcp';
     const code = crypto.randomBytes(32).toString('hex');
     oauthCodes.set(code, {
       exp: Date.now() + 60000,
@@ -494,7 +505,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         name: c.name || (Array.isArray(c.redirectHosts) && c.redirectHosts[0]) || 'Unnamed MCP Client',
         clientUri: c.clientUri || '',
         redirectHosts: Array.isArray(c.redirectHosts) ? c.redirectHosts : [],
-        scope: c.scope || 'mcp',
+        scope: c.grantedScope || c.scope || 'mcp',
         authorizedAt: new Date(c.authorizedAt).toISOString(),
         lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt).toISOString() : null,
         accessTokenExpiresAt: clientAccessExp.has(id) ? new Date(clientAccessExp.get(id)).toISOString() : null,
@@ -626,7 +637,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         const challenge = url.searchParams.get('code_challenge') || '';
         const method = url.searchParams.get('code_challenge_method') || '';
 
-        const authGetKey = clientId || rateLimitKey(req);
+        const authGetKey = getClientRateKey(req);
         const rl = authorizeGetLimiter.consume(authGetKey);
         if (!rl.allowed) {
           res.setHeader('Retry-After', String(rl.retryAfterSec));
@@ -750,6 +761,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           return true;
         }
         client.authorizedAt = Date.now();
+        client.grantedScope = pending.scope || client.scope || 'mcp';
         saveOAuth();
 
         const code = crypto.randomBytes(32).toString('hex');

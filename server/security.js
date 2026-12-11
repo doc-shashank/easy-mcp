@@ -246,8 +246,9 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
       let entries;
       try {
         entries = await fs.promises.readdir(cur, { withFileTypes: true });
-      } catch {
-        return;
+      } catch (err) {
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return;
+        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: could not inspect directory (${err?.code || 'error'})`);
       }
       for (const e of entries) {
         if (++seen > maxEntries) {
