@@ -33,14 +33,14 @@ function workspace(t, files, redactSecrets) {
   });
 }
 
-test('batch retains both reads when the whole reply fits, in either order and mode', async t => {
+test('batch and read_batch retain both reads when the whole reply fits in either order', async t => {
   const registry = workspace(t, { 'long.txt': 'L'.repeat(7300) + '-end', 'short.txt': 'short' });
   const pair = [read('long.txt'), read('short.txt')];
   const originals = await Promise.all(pair.map(r => registry.callTool(r.tool, r.arguments)));
-  for (const mode of ['parallel_reads', 'sequential']) {
+  for (const [tool, mode] of [['batch', 'parallel_reads'], ['batch', 'sequential'], ['read_batch']]) {
     for (const calls of [pair, [...pair].reverse()]) {
-      const text = await registry.callTool('batch', { calls, mode, max_output_chars: 8000 });
-      assert.ok(!text.includes(marker), mode + ': unnecessary truncation');
+      const text = await registry.callTool(tool, { calls, ...(mode ? { mode } : {}), max_output_chars: 8000 });
+      assert.ok(!text.includes(marker), tool + ': unnecessary truncation');
       assert.deepEqual(bodies(text), calls.map(r => originals[pair.indexOf(r)]));
     }
   }
