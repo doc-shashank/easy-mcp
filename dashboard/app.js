@@ -1,5 +1,22 @@
 const ADMIN = (typeof document !== 'undefined' && document.querySelector('meta[name="easy-mcp-admin"]')?.content) || '';
 
+// The optional tray identifies its app windows by a per-port caption. The
+// fragment stays in the browser and is only a label, never a destination.
+function trayWindowTitle(location) {
+  if (location?.protocol !== 'http:' || location.hostname !== '127.0.0.1') return '';
+  const port = location.port || '80';
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return '';
+  const params = new URLSearchParams((location.hash || '').slice(1));
+  const names = params.getAll('easy-mcp-tray');
+  const name = names[0];
+  if (names.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9 _-]{0,23}$/.test(name) || name.trimEnd() !== name) return '';
+  return 'Easy MCP - ' + name + ' [' + port + ']';
+}
+
+const TRAY_TITLE = typeof window === 'undefined' ? '' : trayWindowTitle(window.location);
+const DASHBOARD_TITLE = TRAY_TITLE || 'Easy MCP';
+if (TRAY_TITLE && typeof document !== 'undefined') document.title = TRAY_TITLE;
+
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 const TOOL_ICON_CAT = {
@@ -3946,12 +3963,12 @@ function renderPendingOAuth(d){
       timerEl.textContent = '';
     }
     prevPendingOAuthKey = '';
-    if (document.title !== 'Easy MCP') document.title = 'Easy MCP';
+    if (document.title !== DASHBOARD_TITLE) document.title = DASHBOARD_TITLE;
     syncBodyScrollLock();
     return;
   }
   const req = list[0];
-  document.title = 'Approval Needed (' + req.verifyCode + ') — Easy MCP';
+  document.title = 'Approval Needed (' + req.verifyCode + ') — ' + DASHBOARD_TITLE;
   const extraQueued = Math.max(0, list.length - 1);
   if (timerEl) {
     timerEl.dataset.expiresAt = req.expiresAt || '';
@@ -5841,6 +5858,7 @@ if (typeof document !== 'undefined') {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    trayWindowTitle,
     TOOL_ICON_CAT,
     TOOL_ICONS,
     toolIconSvg,

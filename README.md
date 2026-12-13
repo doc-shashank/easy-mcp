@@ -40,6 +40,8 @@ Easy MCP opens `http://127.0.0.1:9494/` automatically. Copy the **MCP Link** (de
 
 Paste the MCP URL into the custom MCP connector in **Claude Web**, **ChatGPT**, **Gemini Web**, **Gemini CLI**, or **Antigravity**, and click **Yes** on the local dashboard OAuth consent popup.
 
+Running more than one local dashboard? The optional [Windows tray](windows/README.md) opens them from one icon without managing the servers.
+
 ---
 
 ## Tunnel Modes

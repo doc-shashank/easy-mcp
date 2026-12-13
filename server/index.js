@@ -1678,6 +1678,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Dashboard routes
+    // Let the Windows tray check compatibility without reading the admin page.
+    if (req.method === 'HEAD' && url.pathname === '/dashboard') {
+      res.writeHead(200, { 'Cache-Control': 'no-store', 'X-Easy-MCP-Tray': '1' });
+      return res.end();
+    }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/dashboard')) {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
