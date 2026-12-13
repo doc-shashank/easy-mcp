@@ -53,6 +53,14 @@ test('batch charges the header, id, separators and marker to a single-step budge
   assert.equal(text.length, 8000);
 });
 
+test('read_batch counts its own header and truncation marker within the budget', async t => {
+  const registry = workspace(t, { 'long.txt': 'x'.repeat(12000) });
+  const text = await registry.callTool('read_batch', { calls: [read('long.txt')], max_output_chars: 8000 });
+  assert.match(text, /^read_batch: 1\/1 succeeded/);
+  assert.ok(text.endsWith(marker));
+  assert.equal(text.length, 8000);
+});
+
 test('batch gives spare room to long reads fairly and preserves small bodies', async t => {
   const registry = workspace(t, { 'a.txt': 'a'.repeat(12500), 'b.txt': 'b'.repeat(9900), 'c.txt': 'keep me' });
   const calls = ['a.txt', 'b.txt', 'c.txt'].map(p => read(p));
