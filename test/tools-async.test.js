@@ -1039,20 +1039,32 @@ test('Phase C: batch >=100ms sub-call pacing, abort responsiveness, and natural 
 
 test('all JS files pass syntax check and tools/snapshots avoid fs.*Sync', () => {
   const root = path.resolve(__dirname, '..');
+  const collectJsRel = (relDir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(path.join(root, relDir), { withFileTypes: true })) {
+      const rel = path.join(relDir, entry.name);
+      if (entry.isDirectory()) out.push(...collectJsRel(rel));
+      else if (entry.isFile() && entry.name.endsWith('.js')) out.push(rel);
+    }
+    return out;
+  };
   const jsFiles = [
     'easy-mcp.js',
     'server.js',
     path.join('dashboard', 'app.js'),
-    ...fs.readdirSync(path.join(root, 'server'))
-      .filter(f => f.endsWith('.js'))
-      .map(f => path.join('server', f))
+    ...collectJsRel('server')
   ];
   for (const rel of jsFiles) {
     execFileSync(process.execPath, ['--check', path.join(root, rel)], { stdio: 'pipe' });
   }
 
   const syncRe = /\bfs\.\w*Sync\b|\.(?:exists|stat|lstat|readFile|writeFile|readdir|mkdir|unlink|rename|rm|chmod|realpath|readlink)Sync\b/;
-  for (const rel of [path.join('server', 'tools.js'), path.join('server', 'snapshots.js'), path.join('server', 'cli-runner.js')]) {
+  const asyncOnlyFiles = [
+    ...collectJsRel(path.join('server', 'tools')),
+    path.join('server', 'snapshots.js'),
+    path.join('server', 'cli-runner.js')
+  ];
+  for (const rel of asyncOnlyFiles) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.equal(syncRe.test(content), false, `${rel} must not contain synchronous fs.*Sync calls`);
   }
