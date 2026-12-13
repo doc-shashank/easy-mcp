@@ -60,13 +60,29 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
     onCallCompleted: () => {}
   });
 
-  // All 38 consolidated tools (including batch + dotnet + rust + node + python + CLI sandbox tools) must have an explicit icon + category mapping
-  assert.equal(registry.TOOLS.length, 38);
+  // All 39 consolidated tools (including batch + read_batch + dotnet + rust + node + python + CLI sandbox tools) must have an explicit icon + category mapping
+  assert.equal(registry.TOOLS.length, 39);
   for (const t of registry.TOOLS) {
     assert.ok(ui.TOOL_ICONS[t.name], `Missing TOOL_ICONS entry for ${t.name}`);
     assert.ok(ui.TOOL_ICON_CAT[t.name], `Missing TOOL_ICON_CAT entry for ${t.name}`);
     assert.match(ui.toolIconSvg(t.name), /<svg /);
   }
+
+  // read_batch UI summary & structured args accordion
+  const sReadBatch = ui.formatCallTableSummaryHtml({
+    tool: 'read_batch',
+    ok: true,
+    meta: { totalCount: 2, tools: ['read_file', 'search_files'] }
+  });
+  assert.match(sReadBatch, /sum-verb ico-workflow">Read Batch<\/span>.*2 calls: read_file, search_files/);
+  const rbArgsHtml = ui.renderStructuredArgs('read_batch', { calls: [{ tool: 'read_file', arguments: { path: 'a.js' } }] }, {
+    mode: 'parallel_reads',
+    totalCount: 1,
+    okCount: 1,
+    steps: [{ index: 1, tool: 'read_file', ok: true, ms: 4, summary: 'Read a.js', args: { path: 'a.js' }, meta: { path: 'a.js' } }]
+  });
+  assert.match(rbArgsHtml, /batch-step-card/);
+  assert.match(rbArgsHtml, /read_file/);
 
   // Rust, Node.js, and Python UI summaries, structured args, and result rendering
   assert.match(ui.formatCallTableSummaryHtml({ tool: 'cargo_check', ok: true, meta: { package: 'core', release: true } }), /sum-verb ico-rust">cargo check<\/span>.*core · release/);
