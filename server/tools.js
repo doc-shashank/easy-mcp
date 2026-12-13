@@ -36,7 +36,16 @@ const MAX_READ_FILES_TOTAL_BYTES = 20 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 500;
 const MAX_FINISHED_JOBS = 20;
 const MAX_RUNNING_JOBS = 10;
+const MIN_DETACH_AFTER_MS = 100;
+const MAX_DETACH_AFTER_MS = 25000;
 const DEFAULT_DETACH_AFTER_MS = 10000;
+
+function clampDetachAfterMs(val) {
+  if (val === undefined || val === null) return DEFAULT_DETACH_AFTER_MS;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DETACH_AFTER_MS;
+  return Math.min(Math.max(MIN_DETACH_AFTER_MS, Math.floor(n)), MAX_DETACH_AFTER_MS);
+}
 const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
 
 function sleepAbortable(ms, signal) {
@@ -90,7 +99,14 @@ const SHELL_READ_TOOLS = new Set(['background_job']);
 const BATCH_TOOLS = new Set(['batch']);
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'read_files', 'file_outline', 'list_directory', 'search_files',
-  'get_file_info', 'find_files', 'git', 'project_summary', 'fetch_url', 'available_paths'
+  'get_file_info', 'find_files', 'git', 'project_summary', 'fetch_url', 'available_paths',
+  'read_batch'
+]);
+const DESTRUCTIVE_TOOLS = new Set([
+  'delete_file', 'move_file', 'execute_command', 'run_preset', 'execute', 'batch'
+]);
+const IDEMPOTENT_TOOLS = new Set([
+  'create_directory', 'set_project', ...READ_ONLY_TOOLS
 ]);
 const TOOL_CATEGORIES = [
   'File Read', 'File Write', 'Git', 'Web', 'Shell',
@@ -136,7 +152,8 @@ const FRIENDLY_TOOL_NAMES = {
   python_typecheck: 'Python Typecheck',
   available_paths: 'Available CLI Paths',
   execute: 'Execute Allowlisted CLI',
-  batch: 'Batch Tool Calls'
+  batch: 'Batch Tool Calls',
+  read_batch: 'Batch Read-Only Calls'
 };
 
 const TOOL_SUMMARIES = {
@@ -177,7 +194,8 @@ const TOOL_SUMMARIES = {
   python_typecheck: 'Run static type-checking via pyright or mypy (Python profile).',
   available_paths: 'List configured local CLI executables, modes, paths, and live REPL session status.',
   execute: 'Run an allowlisted local CLI tool in one-shot, persistent REPL, or auto mode.',
-  batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo. Prefer batch meta tool for read only tasks.'
+  batch: 'Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo.',
+  read_batch: 'Execute up to 15 read-only tool calls in parallel in a single turn (readOnlyHint: true).'
 };
 
 function isToolAllowedByScope(tool, scopeSet) {
@@ -1114,6 +1132,100 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
     };
   }
 
+  // Pass 4: Uniform leading-indentation delta match (preserves file indentation)
+  const strippedFileLines = fileLines.map(l => l.trim());
+  const strippedOldLines = oldLines.map(l => l.trim());
+  const hasNonEmptyOldLine = strippedOldLines.some(l => l.length > 0);
+  if (hasNonEmptyOldLine && strippedOldLines.length <= strippedFileLines.length) {
+    const indentMatches = [];
+    for (let i = 0; i <= strippedFileLines.length - strippedOldLines.length; i++) {
+      let ok = true;
+      let deltaMode = null;
+      let deltaPrefix = '';
+      for (let j = 0; j < strippedOldLines.length; j++) {
+        if (strippedFileLines[i + j] !== strippedOldLines[j]) { ok = false; break; }
+        if (strippedOldLines[j].length === 0) continue;
+        const fIndent = (fileLines[i + j].match(/^[ \t]*/) || [''])[0];
+        const oIndent = (oldLines[j].match(/^[ \t]*/) || [''])[0];
+        let curMode = 'none';
+        let curPrefix = '';
+        if (fIndent === oIndent) {
+          curMode = 'none';
+        } else if (fIndent.endsWith(oIndent)) {
+          curMode = 'add';
+          curPrefix = fIndent.slice(0, fIndent.length - oIndent.length);
+        } else if (oIndent.endsWith(fIndent)) {
+          curMode = 'remove';
+          curPrefix = oIndent.slice(0, oIndent.length - fIndent.length);
+        } else {
+          ok = false;
+          break;
+        }
+        if (deltaMode === null) {
+          deltaMode = curMode;
+          deltaPrefix = curPrefix;
+        } else if (deltaMode !== curMode || deltaPrefix !== curPrefix) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && deltaMode !== null) {
+        indentMatches.push({ start: i, deltaMode, deltaPrefix });
+        i += strippedOldLines.length - 1;
+      }
+    }
+    if (indentMatches.length > 0) {
+      if (!replaceAll && indentMatches.length > 1) {
+        const lines = indentMatches.map(m => m.start + 1);
+        throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+      }
+      const rawNewLines = normNew.split('\n');
+      const adjustNewLines = (deltaMode, deltaPrefix) => rawNewLines.map(line => {
+        if (!line.trim()) return '';
+        if (deltaMode === 'add') return deltaPrefix + line;
+        if (deltaMode === 'remove' && line.startsWith(deltaPrefix)) return line.slice(deltaPrefix.length);
+        return line;
+      });
+      const spans = indentMatches.map(m => ({
+        startLine: m.start + 1,
+        endLine: m.start + strippedOldLines.length,
+        rawStartLine: m.start + 1,
+        rawEndLine: m.start + strippedOldLines.length,
+        oldLines: strippedOldLines.length,
+        newLines: rawNewLines.length,
+        delta: rawNewLines.length - strippedOldLines.length,
+        isInsertOnly: false
+      }));
+      const outLines = [];
+      let cursor = 0;
+      for (const m of indentMatches) {
+        outLines.push(...fileLines.slice(cursor, m.start), ...adjustNewLines(m.deltaMode, m.deltaPrefix));
+        cursor = m.start + strippedOldLines.length;
+      }
+      outLines.push(...fileLines.slice(cursor));
+      let updated = outLines.join('\n');
+      if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
+      const firstAdj = adjustNewLines(indentMatches[0].deltaMode, indentMatches[0].deltaPrefix).join('\n');
+      return {
+        text: updated,
+        spans,
+        info: {
+          startLine: indentMatches[0].start + 1,
+          endLine: indentMatches[0].start + strippedOldLines.length,
+          oldLines: strippedOldLines.length,
+          newLines: rawNewLines.length,
+          occurrences: indentMatches.length,
+          mode: 'indent-adjusted',
+          ...buildDiffTextMeta(
+            fileLines.slice(indentMatches[0].start, indentMatches[0].start + strippedOldLines.length).join('\n'),
+            firstAdj,
+            indentMatches.length
+          )
+        }
+      };
+    }
+  }
+
   const newAlreadyNote = (() => {
     const trimmedNew = normNew.trim();
     if (!trimmedNew || (trimmedNew.length < 8 && !trimmedNew.includes('\n'))) return '';
@@ -2016,6 +2128,7 @@ function formatCallSummary(tool, toolArgs, meta) {
         : (Array.isArray(a.args) && a.args.length ? a.args.join(' ').slice(0, 60) : '');
       return `CLI ${id}${cmdPreview ? ': ' + cmdPreview : ''}`;
     }
+    case 'read_batch':
     case 'batch': {
       const toolsList = Array.isArray(m.tools)
         ? m.tools
@@ -2216,8 +2329,29 @@ function createToolRegistry({
     return content;
   }
 
+  const SHELL_DEDUP_COOLDOWN_MS = 8000;
+  const SHELL_DEDUP_MAX = 100;
   const activeShellRuns = new Map();
+  const recentCompletedShellRuns = new Map();
   let shellRunSeq = 0;
+
+  function pruneCompletedShellRuns() {
+    const now = Date.now();
+    for (const [k, v] of recentCompletedShellRuns.entries()) {
+      if (now - v.ts > SHELL_DEDUP_COOLDOWN_MS) recentCompletedShellRuns.delete(k);
+    }
+    while (recentCompletedShellRuns.size > SHELL_DEDUP_MAX) {
+      const oldest = recentCompletedShellRuns.keys().next().value;
+      if (oldest === undefined) break;
+      recentCompletedShellRuns.delete(oldest);
+    }
+  }
+
+  function recordCompletedShellRun(cmdNorm, exitCode, output, errorCode = '') {
+    if (!cmdNorm) return;
+    recentCompletedShellRuns.set(cmdNorm, { ts: Date.now(), exitCode, output, errorCode });
+    pruneCompletedShellRuns();
+  }
 
   function normalizeShellCmd(cmd) {
     return String(cmd || '').trim().replace(/\s+/g, ' ');
@@ -2239,34 +2373,75 @@ function createToolRegistry({
     }
   }
 
-  function checkAndRegisterShellRun(cmdNorm, rawCmd) {
+  function canonKeyPath(p) {
+    return process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || '');
+  }
+
+  function clearCommandDedupCache() {
+    recentCompletedShellRuns.clear();
+    if (cliRunner && typeof cliRunner.clearCompletedCache === 'function') {
+      cliRunner.clearCompletedCache();
+    }
+  }
+
+  function checkAndRegisterShellRun(cmdNorm, rawCmd, { force = false, allowCompletedCache = true } = {}) {
     const now = Date.now();
+    pruneCompletedShellRuns();
     let latestAny = null;
     let latestSame = null;
     for (const entry of activeShellRuns.values()) {
       if (!latestAny || entry.startedAt > latestAny.startedAt) latestAny = entry;
       if (entry.cmdNorm === cmdNorm && (!latestSame || entry.startedAt > latestSame.startedAt)) latestSame = entry;
     }
-    let overlapWarning = '';
-    if (latestSame) {
-      const elapsed = now - latestSame.startedAt;
-      if (elapsed < 2000) {
-        const ref = latestSame.jobId ? `, ${latestSame.jobId}` : '';
-        throw new Error(`Rate limited: the exact same command is already running (started ${elapsed}ms ago${ref}, pid ${latestSame.pid ?? 'unknown'}). Wait ${2000 - elapsed}ms or inspect it via background_job before re-running.`);
+    if (!force && latestSame) {
+      if (!latestSame.jobId && typeof latestSame.promoteNow === 'function') {
+        try { latestSame.promoteNow(); } catch {}
       }
-      const ref = latestSame.jobId ? `, ${latestSame.jobId}` : '';
-      overlapWarning = `[Warning: an identical command was already running (started ${(elapsed / 1000).toFixed(1)}s ago${ref}, pid ${latestSame.pid ?? 'unknown'}) when this command started.]`;
+      const elapsedMs = now - latestSame.startedAt;
+      const partial = typeof latestSame.getPartialOutput === 'function' ? latestSame.getPartialOutput() : '';
+      return {
+        coalesced: true,
+        running: true,
+        jobId: latestSame.jobId,
+        pid: latestSame.pid,
+        elapsedMs,
+        output: partial,
+        overlapWarning: ''
+      };
     }
-    if (latestAny) {
+    if (!force && allowCompletedCache) {
+      const cached = recentCompletedShellRuns.get(cmdNorm);
+      if (cached && (now - cached.ts) <= SHELL_DEDUP_COOLDOWN_MS) {
+        return {
+          coalesced: true,
+          cached: true,
+          ageMs: now - cached.ts,
+          exitCode: cached.exitCode,
+          output: cached.output,
+          errorCode: cached.errorCode || '',
+          overlapWarning: ''
+        };
+      }
+    }
+    if (latestAny && latestAny.cmdNorm !== cmdNorm) {
       const elapsed = now - latestAny.startedAt;
       if (elapsed < 500) {
         throw new Error(`Rate limited: another command ("${String(latestAny.rawCmd || '').slice(0, 60)}") started ${elapsed}ms ago and is still running. Wait ${500 - elapsed}ms before starting a new command.`);
       }
     }
     const runId = ++shellRunSeq;
-    const entry = { runId, cmdNorm, rawCmd: String(rawCmd || ''), startedAt: now, pid: null, jobId: null };
+    const entry = {
+      runId,
+      cmdNorm,
+      rawCmd: String(rawCmd || ''),
+      startedAt: now,
+      pid: null,
+      jobId: null,
+      promoteNow: null,
+      getPartialOutput: null
+    };
     activeShellRuns.set(runId, entry);
-    return { runId, entry, overlapWarning };
+    return { coalesced: false, runId, entry, overlapWarning: '' };
   }
 
   function notifyJobsChanged() {
@@ -2295,7 +2470,15 @@ function createToolRegistry({
     if (job && job.id) releaseShellRunByJobId(job.id);
     if (!job || !job.pid) return;
     if (process.platform === 'win32') {
-      try { execFile('taskkill', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true }, () => {}); return; } catch {}
+      try {
+        const tk = execFile('taskkill', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true, timeout: 4000 }, (err) => {
+          if (err) {
+            try { process.kill(job.pid); } catch {}
+          }
+        });
+        if (tk && typeof tk.unref === 'function') tk.unref();
+        return;
+      } catch {}
     }
     try { process.kill(-job.pid, 'SIGTERM'); } catch {
       try { process.kill(job.pid, 'SIGTERM'); } catch {}
@@ -2343,14 +2526,25 @@ function createToolRegistry({
       : { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
   }
 
-  async function startJob(command, shellOpt = 'auto') {
+  async function startJob(command, shellOpt = 'auto', { force = false } = {}) {
     let running = 0;
     for (const j of jobs.values()) { if (j.status === 'running') running++; }
     if (running >= MAX_RUNNING_JOBS) {
       throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
     }
-    const normCmd = normalizeShellCmd(command);
-    const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(normCmd, command);
+    const normCmd = `${canonKeyPath(getProjectRoot())}::shell:${shellOpt || 'auto'}::${normalizeShellCmd(command)}`;
+    const reg = checkAndRegisterShellRun(normCmd, command, { force, allowCompletedCache: false });
+    if (reg.coalesced && reg.running) {
+      return {
+        id: reg.jobId,
+        pid: reg.pid,
+        command,
+        coalesced: true,
+        elapsedMs: reg.elapsedMs,
+        overlapWarning: ''
+      };
+    }
+    const { runId, entry: runEntry, overlapWarning } = reg;
     let spec;
     try {
       spec = await resolveShellCommandAsync(command, shellOpt);
@@ -2379,6 +2573,7 @@ function createToolRegistry({
       log: '',
       overlapWarning
     };
+    runEntry.getPartialOutput = () => job.log.trim();
     const push = d => { job.log += d.toString(); if (job.log.length > 200000) job.log = job.log.slice(-200000); };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
@@ -2476,12 +2671,28 @@ function createToolRegistry({
     return job;
   }
 
-  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null } = {}) {
+  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
     if (signal && signal.aborted) {
       throw new Error('Request aborted before command started');
     }
-    const normCmd = normalizeShellCmd(command);
-    const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(normCmd, command);
+    const normCmd = `${canonKeyPath(getProjectRoot())}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
+    const reg = checkAndRegisterShellRun(normCmd, command, { force });
+    if (reg.coalesced) {
+      return {
+        coalesced: true,
+        running: !!reg.running,
+        cached: !!reg.cached,
+        detached: !!reg.running,
+        jobId: reg.jobId || null,
+        pid: reg.pid || null,
+        elapsedMs: reg.elapsedMs || 0,
+        ageMs: reg.ageMs || 0,
+        exitCode: reg.running ? null : reg.exitCode,
+        output: reg.output || '',
+        overlapWarning: ''
+      };
+    }
+    const { runId, entry: runEntry, overlapWarning } = reg;
     let spec;
     try {
       spec = await resolveShellCommandAsync(command, shell);
@@ -2504,6 +2715,20 @@ function createToolRegistry({
       let forceTimer = null;
       let detachTimer = null;
       let onAbort = null;
+      runEntry.getPartialOutput = () => (detachedJob ? detachedJob.log : out).trim();
+      runEntry.promoteNow = () => {
+        if (detachedJob) return detachedJob;
+        if (settled) return null;
+        const job = promoteChildToJob(child, command, out, runEntry.startedAt);
+        if (!job) return null;
+        detachedJob = job;
+        runEntry.jobId = job.id;
+        if (typeof onDetachedJob === 'function') {
+          try { onDetachedJob(job.id); } catch {}
+        }
+        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
+        return job;
+      };
       const cleanupSignal = () => {
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
@@ -2544,6 +2769,9 @@ function createToolRegistry({
             killJob(detachedJob);
             pruneFinishedJobs();
           }
+          if (!settled) {
+            done({ exitCode: -1, output: detachedJob.log.trim() });
+          }
           return;
         }
         killJob({ pid: child.pid });
@@ -2555,34 +2783,41 @@ function createToolRegistry({
         }, 2500);
         forceTimer.unref();
       }, timeoutMs);
-      if (detachAfterMs > 0 && detachAfterMs < timeoutMs) {
+      const effDetachMs = clampDetachAfterMs(detachAfterMs);
+      if (effDetachMs > 0 && effDetachMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
-          const job = promoteChildToJob(child, command, out, runEntry.startedAt);
+          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt);
           if (!job) return;
-          detachedJob = job;
-          runEntry.jobId = job.id;
-          if (typeof onDetachedJob === 'function') {
-            try { onDetachedJob(job.id); } catch {}
-          }
-          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
-          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
-        }, detachAfterMs);
-        if (typeof detachTimer.unref === 'function') detachTimer.unref();
-      }
-      if (signal) {
-        onAbort = () => {
-          if (settled || detachedJob) return;
-          const job = promoteChildToJob(child, command, out, runEntry.startedAt);
-          if (job) {
+          if (!detachedJob) {
             detachedJob = job;
             runEntry.jobId = job.id;
             if (typeof onDetachedJob === 'function') {
               try { onDetachedJob(job.id); } catch {}
             }
+          }
+          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
+          const partial = (detachedJob ? detachedJob.log : out).trim();
+          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: keepTimeoutAfterDetach });
+        }, effDetachMs);
+        if (typeof detachTimer.unref === 'function') detachTimer.unref();
+      }
+      if (signal) {
+        onAbort = () => {
+          if (settled) return;
+          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt);
+          if (job) {
+            if (!detachedJob) {
+              detachedJob = job;
+              runEntry.jobId = job.id;
+              if (typeof onDetachedJob === 'function') {
+                try { onDetachedJob(job.id); } catch {}
+              }
+            }
             if (typeof timer.unref === 'function') timer.unref();
             onLog('warn', `Client disconnected mid-command — promoted PID ${child.pid} to ${job.id}`);
-            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
+            const partial = (detachedJob ? detachedJob.log : out).trim();
+            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
           } else {
             releaseShellRun(runId);
             killJob({ pid: child.pid });
@@ -2600,8 +2835,13 @@ function createToolRegistry({
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
           pruneFinishedJobs();
+          if (settled) return;
+          const finalOut = detachedJob.log.trim();
+          recordCompletedShellRun(normCmd, code, finalOut);
+          done({ exitCode: code, output: finalOut });
           return;
         }
+        recordCompletedShellRun(normCmd, code, out.trim());
         done({ exitCode: code, output: out.trim() });
       });
       child.on('error', err => {
@@ -2612,6 +2852,8 @@ function createToolRegistry({
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.log += `\n${err.message}`;
           pruneFinishedJobs();
+          if (settled) return;
+          done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
           return;
         }
         done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
@@ -2730,7 +2972,7 @@ function createToolRegistry({
     };
   }
 
-  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = 0, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null } = {}) {
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null, force = false } = {}) {
     if (!Array.isArray(argv) || !argv.length) {
       throw new Error('Preset argv must be a non-empty array');
     }
@@ -2741,8 +2983,25 @@ function createToolRegistry({
     const effCwd = cwd || projectRoot;
     const [rawFile, ...pargs] = argv;
     const rawCmd = jobLabel || argv.join(' ');
-    const cmdNorm = presetName ? `preset:${presetName}` : normalizeShellCmd(rawCmd);
-    const { runId, entry: runEntry, overlapWarning } = checkAndRegisterShellRun(cmdNorm, rawCmd);
+    const cmdNorm = `${canonKeyPath(projectRoot)}::cwd:${canonKeyPath(effCwd)}::${normalizeShellCmd(rawCmd)}`;
+    const reg = checkAndRegisterShellRun(cmdNorm, rawCmd, { force });
+    if (reg.coalesced) {
+      return {
+        coalesced: true,
+        running: !!reg.running,
+        cached: !!reg.cached,
+        detached: !!reg.running,
+        jobId: reg.jobId || null,
+        pid: reg.pid || null,
+        elapsedMs: reg.elapsedMs || 0,
+        ageMs: reg.ageMs || 0,
+        exitCode: reg.running ? null : reg.exitCode,
+        output: reg.output || '',
+        errorCode: reg.errorCode || '',
+        overlapWarning: ''
+      };
+    }
+    const { runId, entry: runEntry, overlapWarning } = reg;
     let spec;
     try {
       spec = await resolveWin32PresetSpawn(rawFile, pargs, effCwd);
@@ -2766,6 +3025,20 @@ function createToolRegistry({
       let forceTimer = null;
       let detachTimer = null;
       let onAbort = null;
+      runEntry.getPartialOutput = () => (detachedJob ? detachedJob.log : out).trim();
+      runEntry.promoteNow = () => {
+        if (detachedJob) return detachedJob;
+        if (settled) return null;
+        const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
+        if (!job) return null;
+        detachedJob = job;
+        runEntry.jobId = job.id;
+        if (typeof onDetachedJob === 'function') {
+          try { onDetachedJob(job.id); } catch {}
+        }
+        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
+        return job;
+      };
       const cleanupSignal = () => {
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
@@ -2806,6 +3079,9 @@ function createToolRegistry({
             killJob(detachedJob);
             pruneFinishedJobs();
           }
+          if (!settled) {
+            done({ exitCode: -1, output: detachedJob.log.trim() });
+          }
           return;
         }
         killJob({ pid: child.pid });
@@ -2817,34 +3093,41 @@ function createToolRegistry({
         }, 2500);
         forceTimer.unref();
       }, timeoutMs);
-      if (detachAfterMs > 0 && detachAfterMs < timeoutMs) {
+      const effDetachMs = clampDetachAfterMs(detachAfterMs);
+      if (effDetachMs > 0 && effDetachMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
-          const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
+          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
           if (!job) return;
-          detachedJob = job;
-          runEntry.jobId = job.id;
-          if (typeof onDetachedJob === 'function') {
-            try { onDetachedJob(job.id); } catch {}
-          }
-          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
-          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: keepTimeoutAfterDetach });
-        }, detachAfterMs);
-        if (typeof detachTimer.unref === 'function') detachTimer.unref();
-      }
-      if (signal) {
-        onAbort = () => {
-          if (settled || detachedJob) return;
-          const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
-          if (job) {
+          if (!detachedJob) {
             detachedJob = job;
             runEntry.jobId = job.id;
             if (typeof onDetachedJob === 'function') {
               try { onDetachedJob(job.id); } catch {}
             }
+          }
+          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
+          const partial = (detachedJob ? detachedJob.log : out).trim();
+          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: keepTimeoutAfterDetach });
+        }, effDetachMs);
+        if (typeof detachTimer.unref === 'function') detachTimer.unref();
+      }
+      if (signal) {
+        onAbort = () => {
+          if (settled) return;
+          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
+          if (job) {
+            if (!detachedJob) {
+              detachedJob = job;
+              runEntry.jobId = job.id;
+              if (typeof onDetachedJob === 'function') {
+                try { onDetachedJob(job.id); } catch {}
+              }
+            }
             if (typeof timer.unref === 'function') timer.unref();
             onLog('warn', `Client disconnected mid-preset — promoted PID ${child.pid} to ${job.id}`);
-            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
+            const partial = (detachedJob ? detachedJob.log : out).trim();
+            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
           } else {
             releaseShellRun(runId);
             killJob({ pid: child.pid });
@@ -2862,8 +3145,13 @@ function createToolRegistry({
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
           pruneFinishedJobs();
+          if (settled) return;
+          const finalOut = detachedJob.log.trim();
+          recordCompletedShellRun(cmdNorm, code, finalOut);
+          done({ exitCode: code, output: finalOut });
           return;
         }
+        recordCompletedShellRun(cmdNorm, code, out.trim());
         done({ exitCode: code, output: out.trim() });
       });
       child.on('error', err => {
@@ -2874,6 +3162,8 @@ function createToolRegistry({
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.log += `\n${err.message}`;
           pruneFinishedJobs();
+          if (settled) return;
+          done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
           return;
         }
         done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
@@ -2881,13 +3171,13 @@ function createToolRegistry({
     });
   }
 
-  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, appendLiveOutput = null, onDetachedJob = null } = {}) {
+  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
     const presets = loadPresets();
     const names = Object.keys(presets);
     if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
     const argv = presets[presetName];
     if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
-    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach, { signal, presetName, appendLiveOutput, onDetachedJob });
+    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach, { signal, presetName, appendLiveOutput, onDetachedJob, force });
   }
 
   function runGit(gitArgs, timeoutMs = 30000, cwd = getProjectRoot()) {
@@ -3954,7 +4244,7 @@ function createToolRegistry({
     {
       name: 'edit_file',
       category: 'File Write',
-      description: 'Edit a file using either search/replace (old_text + new_text with exact/CRLF/trailing-ws matching) OR line-range mode (start_line[/end_line] or insert_after_line + new_text, with optional expected_start/expected_end safety guards). Pass edits: [...] for atomic multi-edits — by default (line_coords: "original"), line numbers are always evaluated against the pre-call file and auto-shifted when earlier edits insert or delete lines. Passing new_text: "" in line-range mode cleanly deletes those lines.',
+      description: 'Edit an existing file. Prefer search/replace mode (old_text + new_text with 2–3 lines of surrounding context). Use line-range mode (start_line[/end_line] or insert_after_line + expected_start/expected_end) only for large contiguous blocks, and NEVER combine old_text with line numbers or mix top-level edit params with edits: [...]. If old_text fails, call read_file to inspect the current lines before retrying.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3999,6 +4289,12 @@ function createToolRegistry({
         const lineCoordsMode = line_coords === 'sequential' ? 'sequential' : 'original';
         let list;
         if (edits !== undefined) {
+          const hasTopLevelEdit = old_text !== undefined || new_text !== undefined ||
+            start_line !== undefined || end_line !== undefined ||
+            insert_after_line !== undefined || expected_start !== undefined || expected_end !== undefined;
+          if (hasTopLevelEdit) {
+            throw new Error('Cannot combine edits: [...] with top-level edit parameters (old_text, new_text, start_line, end_line, insert_after_line).');
+          }
           if (!Array.isArray(edits) || edits.length === 0) throw new Error('edits must be a non-empty array of edit objects');
           if (edits.length > 50) throw new Error('Too many edits in one call (limit 50)');
           list = edits;
@@ -4120,7 +4416,7 @@ function createToolRegistry({
     {
       name: 'edit_files',
       category: 'File Write',
-      description: 'Apply search/replace or line-range edits atomically across multiple files (up to 25 unique files and 100 total edits). By default (line_coords: "original"), line numbers per file are evaluated against the pre-call file and auto-shifted when earlier edits insert or delete lines. Computes all edits in memory before writing anything on disk, preserves CRLF/LF per file, and records one combined Undo snapshot.',
+      description: 'Apply edits atomically across multiple files (up to 25 files, 100 edits) with one combined Undo snapshot. Prefer old_text + new_text with 2–3 lines of surrounding context and NEVER combine old_text with line numbers. Keep batches focused (3–8 edits) since any single mismatch aborts the whole call; on failure, call read_file on the failing path before retrying.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4802,41 +5098,58 @@ function createToolRegistry({
     {
       name: 'execute_command',
       category: 'Shell',
-      description: 'Run a shell command inside the project folder (cmd by default on Windows, or pass shell:"powershell" to avoid cmd.exe quoting traps; sh elsewhere). Returns exit code and ANSI-stripped output (preserving middle compiler/test error diagnostics when sliced). Commands still running past detach_after_ms (default 10s) automatically detach into a tracked background_job. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
+      description: 'Run a shell command in the project folder (pass shell: "powershell" on Windows for pipes/regexes/quoting). Mandatory auto-detach: commands running past detach_after_ms (default 10s, max 25s, cannot be disabled) detach to background_job — poll background_job(action: "status", id) instead of re-running. For dev servers/watchers, call background_job(action: "start") directly. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
       inputSchema: {
         type: 'object',
         properties: {
           command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow command to background_job (0 to disable, default 10000).' },
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes.' },
-          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         },
         required: ['command']
       },
       shell: true,
-      run: async ({ command, timeout_ms, detach_after_ms, shell, max_output_chars }, ctx) => {
+      run: async ({ command, timeout_ms, detach_after_ms, shell, max_output_chars, force }, ctx) => {
         if (!String(command).trim()) throw new Error('command must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
         }
-        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < 0 || detach_after_ms > 600000)) {
-          throw new Error('detach_after_ms must be a number between 0 and 600000');
+        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < MIN_DETACH_AFTER_MS || detach_after_ms > MAX_DETACH_AFTER_MS)) {
+          throw new Error(`detach_after_ms must be a number between ${MIN_DETACH_AFTER_MS} and ${MAX_DETACH_AFTER_MS} (cannot be disabled)`);
         }
         if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
           throw new Error('max_output_chars must be an integer between 2000 and 60000');
         }
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
-        const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
+        const effDetach = clampDetachAfterMs(detach_after_ms);
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
         const r = await runCommand(command, effTimeout, effDetach, timeout_ms !== undefined, {
           signal: ctx?.signal || null,
           shell: shell || 'auto',
           appendLiveOutput: ctx?.appendLiveOutput || null,
-          onDetachedJob: ctx?.onDetachedJob || null
+          onDetachedJob: ctx?.onDetachedJob || null,
+          force: !!force
         });
         const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
+        if (r.coalesced && r.running) {
+          const text = r.jobId
+            ? `[Coalesced: exact same command is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`
+            : `[Coalesced: exact same command is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          return { text, meta: { command, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' } };
+        }
+        if (r.coalesced && r.cached) {
+          const text = `[Deduplicated: exact same command finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+          return {
+            text,
+            meta: { command, coalesced: true, cached: true, exitCode: r.exitCode, shell: shell || 'auto' },
+            isError: r.exitCode !== 0,
+            error: r.exitCode !== 0 ? text : ''
+          };
+        }
         if (r.detached) {
           const text = `${warnPrefix}Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
           return {
@@ -4856,7 +5169,7 @@ function createToolRegistry({
     {
       name: 'background_job',
       category: 'Shell',
-      description: 'Manage long-running background shell jobs (dev server, watcher). action: "start" (requires command), "status" (requires id), "stop" (requires id), or "list" (optional active_only).',
+      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers; use action: "status" (with id) to poll detached commands instead of re-running them; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4864,14 +5177,24 @@ function createToolRegistry({
           command: { type: 'string', minLength: 1, description: 'Shell command to launch (required when action="start").' },
           id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override when action="start".' },
-          active_only: { type: 'boolean', description: 'When action="list", return only currently running jobs.' }
+          active_only: { type: 'boolean', description: 'When action="list", return only currently running jobs.' },
+          force: { type: 'boolean', description: 'When action="start", bypass duplicate-command coalescing and force a fresh run.' }
         },
         required: ['action']
       },
-      run: async ({ action, command, id, shell, active_only }) => {
+      run: async ({ action, command, id, shell, active_only, force }) => {
         if (action === 'start') {
           if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string for action="start"');
-          const job = await startJob(command, shell || 'auto');
+          const job = await startJob(command, shell || 'auto', { force: !!force });
+          if (job.coalesced) {
+            const msg = job.id
+              ? `[Coalesced: exact same command is already running as ${job.id} (pid ${job.pid}, started ${formatDurationMs(job.elapsedMs)} ago). Use background_job(action: "status", id: "${job.id}") to inspect it, or pass force: true.]`
+              : `[Coalesced: exact same command is already running (pid ${job.pid ?? 'unknown'}, started ${formatDurationMs(job.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]`;
+            return {
+              text: redactSecrets(msg),
+              meta: { action: 'start', coalesced: true, id: job.id, pid: job.pid, command, shell: shell || 'auto' }
+            };
+          }
           const warnPrefix = job.overlapWarning ? `${job.overlapWarning}\n\n` : '';
           return { text: redactSecrets(`${warnPrefix}Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', id: job.id, pid: job.pid, command, shell: shell || 'auto' } };
         }
@@ -5185,39 +5508,56 @@ function createToolRegistry({
     {
       name: 'run_preset',
       category: 'Shell',
-      description: 'Run a human-allowlisted preset command configured in ~/.easy-mcp/config.json (executed without a shell; ANSI-stripped and sliced while preserving middle compiler/test error diagnostics). Slow presets still running past detach_after_ms (default 10s) automatically detach into a tracked background_job.',
+      description: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json (shell: false). Mandatory auto-detach: presets running past detach_after_ms (default 10s, max 25s) detach to background_job — poll background_job(action: "status", id) instead of re-running. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
       inputSchema: {
         type: 'object',
         properties: {
           name: { type: 'string', minLength: 1, description: 'Name of the allowlisted preset to run.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', description: 'Optional ms before auto-detaching a slow preset to background_job (0 to disable, default 10000).' },
-          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow preset to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         },
         required: ['name']
       },
       preset: true,
-      run: async ({ name, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ name, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         if (!String(name).trim()) throw new Error('name must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
         }
-        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < 0 || detach_after_ms > 600000)) {
-          throw new Error('detach_after_ms must be a number between 0 and 600000');
+        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < MIN_DETACH_AFTER_MS || detach_after_ms > MAX_DETACH_AFTER_MS)) {
+          throw new Error(`detach_after_ms must be a number between ${MIN_DETACH_AFTER_MS} and ${MAX_DETACH_AFTER_MS} (cannot be disabled)`);
         }
         if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
           throw new Error('max_output_chars must be an integer between 2000 and 60000');
         }
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
-        const effDetach = detach_after_ms !== undefined ? detach_after_ms : DEFAULT_DETACH_AFTER_MS;
+        const effDetach = clampDetachAfterMs(detach_after_ms);
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
         const r = await runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined, {
           signal: ctx?.signal || null,
           appendLiveOutput: ctx?.appendLiveOutput || null,
-          onDetachedJob: ctx?.onDetachedJob || null
+          onDetachedJob: ctx?.onDetachedJob || null,
+          force: !!force
         });
         const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
+        if (r.coalesced && r.running) {
+          const text = r.jobId
+            ? `[Coalesced: preset "${name}" is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`
+            : `[Coalesced: preset "${name}" is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          return { text, meta: { name, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
+        }
+        if (r.coalesced && r.cached) {
+          const text = `[Deduplicated: preset "${name}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+          return {
+            text,
+            meta: { name, coalesced: true, cached: true, exitCode: r.exitCode },
+            isError: r.exitCode !== 0,
+            error: r.exitCode !== 0 ? text : ''
+          };
+        }
         if (r.detached) {
           const text = `${warnPrefix}Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
           return {
@@ -5263,11 +5603,12 @@ function createToolRegistry({
           no_restore: { type: 'boolean', description: 'Skip implicit NuGet restore (--no-restore).' },
           verbosity: { type: 'string', enum: ['quiet', 'minimal', 'normal', 'detailed'], description: 'MSBuild verbosity level (default "minimal").' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ target, configuration, no_restore, verbosity, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ target, configuration, no_restore, verbosity, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
         const relTarget = resolveDotnetTarget(target, profile);
@@ -5280,6 +5621,7 @@ function createToolRegistry({
           timeoutMs: timeout_ms,
           detachAfterMs: detach_after_ms,
           maxOutputChars: max_output_chars,
+          force: !!force,
           metaExtra: { target: relTarget || '', configuration: cfg, noRestore: !!no_restore, verbosity: verb },
           ctx
         });
@@ -5301,11 +5643,12 @@ function createToolRegistry({
           verbosity: { type: 'string', enum: ['quiet', 'minimal', 'normal', 'detailed'], description: 'Test runner verbosity level (default "minimal").' },
           blame_hang_timeout: { type: 'string', description: 'Optional per-test hang timeout such as "30s", "5000ms", or "2m" (--blame-hang-timeout).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ target, filter, configuration, no_build, verbosity, blame_hang_timeout, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ target, filter, configuration, no_build, verbosity, blame_hang_timeout, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
         const relTarget = resolveDotnetTarget(target, profile);
@@ -5336,6 +5679,7 @@ function createToolRegistry({
           timeoutMs: timeout_ms,
           detachAfterMs: detach_after_ms,
           maxOutputChars: max_output_chars,
+          force: !!force,
           metaExtra: { target: relTarget || '', configuration: cfg, filter: filter ? filter.trim() : '', noBuild: !!no_build },
           ctx
         });
@@ -5360,10 +5704,11 @@ function createToolRegistry({
             description: 'Optional list of up to 25 relative file or directory paths to include (--include).'
           },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ target, verify_no_changes, severity, include, timeout_ms, max_output_chars }, ctx) => {
+      run: async ({ target, verify_no_changes, severity, include, timeout_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
         const forMutation = !verify_no_changes;
@@ -5387,6 +5732,7 @@ function createToolRegistry({
           timeoutMs: timeout_ms,
           detachAfterMs: DEFAULT_DETACH_AFTER_MS,
           maxOutputChars: max_output_chars,
+          force: !!force,
           metaExtra: { target: relTarget || '', verifyNoChanges: !!verify_no_changes, severity: severity || '', includeCount: validatedIncludes.length },
           ctx
         });
@@ -5405,11 +5751,12 @@ function createToolRegistry({
           target: { type: 'string', description: 'Optional relative path to a .sln, .slnx, or .csproj inside the project folder (ignored for action="info").' },
           outdated: { type: 'boolean', description: 'Show outdated NuGet packages (valid only for action="list_packages").' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         },
         required: ['action']
       },
-      run: async ({ action, target, outdated, timeout_ms, max_output_chars }, ctx) => {
+      run: async ({ action, target, outdated, timeout_ms, max_output_chars, force }, ctx) => {
         if (outdated && action !== 'list_packages') {
           throw new Error('outdated is only supported when action="list_packages"');
         }
@@ -5428,6 +5775,7 @@ function createToolRegistry({
           timeoutMs: timeout_ms,
           detachAfterMs: DEFAULT_DETACH_AFTER_MS,
           maxOutputChars: max_output_chars,
+          force: !!force,
           metaExtra: { action, target: relTarget || '', outdated: !!outdated },
           ctx
         });
@@ -5449,11 +5797,12 @@ function createToolRegistry({
           features: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional list of Cargo features to activate (--features).' },
           no_default_features: { type: 'boolean', description: 'Disable default Cargo features (--no-default-features).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ manifest_path, package: pkg, release, all_targets, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ manifest_path, package: pkg, release, all_targets, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
         const relManifest = resolveCargoManifest(manifest_path, profile);
@@ -5466,7 +5815,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: 'cargo_check', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
-          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { manifestPath: relManifest || '', package: cleanPkg, release: effRelease, allTargets: effAllTargets },
           ctx
         });
@@ -5488,11 +5837,12 @@ function createToolRegistry({
           features: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional list of Cargo features to activate (--features).' },
           no_default_features: { type: 'boolean', description: 'Disable default Cargo features (--no-default-features).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ manifest_path, package: pkg, bin, release, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ manifest_path, package: pkg, bin, release, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
         const relManifest = resolveCargoManifest(manifest_path, profile);
@@ -5505,7 +5855,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: 'cargo_build', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
-          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { manifestPath: relManifest || '', package: cleanPkg, bin: cleanBin, release: effRelease },
           ctx
         });
@@ -5527,11 +5877,12 @@ function createToolRegistry({
           nocapture: { type: 'boolean', description: 'Show test stdout/stderr directly (-- --nocapture).' },
           lib_only: { type: 'boolean', description: 'Run only library unit tests (--lib).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ manifest_path, package: pkg, filter, release, nocapture, lib_only, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ manifest_path, package: pkg, filter, release, nocapture, lib_only, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
         const relManifest = resolveCargoManifest(manifest_path, profile);
@@ -5549,7 +5900,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: 'cargo_test', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
-          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { manifestPath: relManifest || '', package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture },
           ctx
         });
@@ -5570,10 +5921,11 @@ function createToolRegistry({
           all_targets: { type: 'boolean', description: 'For clippy: lint all targets (--all-targets; defaults to profile allTargets).' },
           deny_warnings: { type: 'boolean', description: 'For clippy: treat warnings as errors (-- -D warnings).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ action = 'clippy', manifest_path, package: pkg, all_targets, deny_warnings, timeout_ms, max_output_chars }, ctx) => {
+      run: async ({ action = 'clippy', manifest_path, package: pkg, all_targets, deny_warnings, timeout_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const cargoBin = await resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
         const forMutation = action === 'fmt';
@@ -5585,7 +5937,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: `cargo_lint:${action}`, binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
-          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { action, manifestPath: relManifest || '', package: cleanPkg, denyWarnings: !!deny_warnings },
           ctx
         });
@@ -5605,11 +5957,12 @@ function createToolRegistry({
           dir: { type: 'string', description: 'Optional relative workspace subdirectory containing package.json (defaults to profile defaultWorkspaceDir or project root).' },
           args: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 }, description: 'Optional extra CLI arguments passed to the script (up to 20 single-line strings).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ script, list_only, dir, args, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ script, list_only, dir, args, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const { cwdAbs, relDir } = resolveNodeWorkspaceDir(dir, profile);
         const pkgPath = path.join(cwdAbs, 'package.json');
@@ -5643,7 +5996,7 @@ function createToolRegistry({
         const argv = buildNodeArgv('script', { pm, pmBin, script: cleanScript, extraArgs });
         return runStructuredCommand(argv, {
           toolLabel: `node_script:${cleanScript}`, binName: pmBin, profileLabel: 'Node.js / TS', settingKey: 'pmPath',
-          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { script: cleanScript, packageManager: pm, dir: relDir },
           ctx
         });
@@ -5663,11 +6016,12 @@ function createToolRegistry({
           test_name_pattern: { type: 'string', description: 'Optional regex passed to `--test-name-pattern` (for runner="node").' },
           dir: { type: 'string', description: 'Optional relative workspace subdirectory (defaults to profile defaultWorkspaceDir or project root).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ runner = 'node', paths, test_name_pattern, dir, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ runner = 'node', paths, test_name_pattern, dir, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const { cwdAbs, relDir } = resolveNodeWorkspaceDir(dir, profile);
         const pm = profile?.nodeConfig?.packageManager || 'npm';
@@ -5690,7 +6044,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: 'node_test', binName: bin, profileLabel: 'Node.js / TS', settingKey: runner === 'pm' ? 'pmPath' : 'nodePath',
-          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { runner, packageManager: pm, dir: relDir, testNamePattern: cleanPat, pathCount: validatedPaths.length },
           ctx
         });
@@ -5708,10 +6062,11 @@ function createToolRegistry({
           project: { type: 'string', description: 'Optional relative path to tsconfig.json inside the project folder (-p <tsconfig>).' },
           dir: { type: 'string', description: 'Optional relative workspace subdirectory (defaults to profile defaultWorkspaceDir or project root).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ project, dir, timeout_ms, max_output_chars }, ctx) => {
+      run: async ({ project, dir, timeout_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const { cwdAbs, relDir } = resolveNodeWorkspaceDir(dir, profile);
         const relProject = project ? resolveDotnetPathArg(project, 'project') : '';
@@ -5721,7 +6076,7 @@ function createToolRegistry({
         const argv = buildNodeArgv('typecheck', { localTsc, pm, pmBin, relProject });
         return runStructuredCommand(argv, {
           toolLabel: 'node_typecheck', binName: localTsc || pmBin, profileLabel: 'Node.js / TS', settingKey: 'pmPath',
-          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { project: relProject, dir: relDir, packageManager: pm },
           ctx
         });
@@ -5742,11 +6097,12 @@ function createToolRegistry({
           maxfail: { type: 'integer', minimum: 1, maximum: 1000, description: 'Stop after N failures (--maxfail=N).' },
           verbose: { type: 'boolean', description: 'Enable verbose pytest output (-v).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'Auto-detach to background_job after this many ms (0 disables; default 10000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ paths, k_expr, marker, maxfail, verbose, timeout_ms, detach_after_ms, max_output_chars }, ctx) => {
+      run: async ({ paths, k_expr, marker, maxfail, verbose, timeout_ms, detach_after_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const pythonBin = await resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
         const validatedPaths = [];
@@ -5762,7 +6118,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: 'python_test', binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',
-          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { paths: validatedPaths, kExpr: cleanK, marker: cleanM, verbose: !!verbose },
           ctx
         });
@@ -5781,10 +6137,11 @@ function createToolRegistry({
           paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative files or directories inside the project folder.' },
           fix: { type: 'boolean', description: 'For action="check": auto-fix safe lint violations (--fix).' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ action = 'check', paths, fix, timeout_ms, max_output_chars }, ctx) => {
+      run: async ({ action = 'check', paths, fix, timeout_ms, max_output_chars, force }, ctx) => {
         if (fix && action !== 'check') {
           throw new Error('fix is only supported when action="check"');
         }
@@ -5800,7 +6157,7 @@ function createToolRegistry({
         });
         return runStructuredCommand(argv, {
           toolLabel: `python_lint:${action}`, binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',
-          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { action, paths: validatedPaths, fix: !!fix },
           ctx
         });
@@ -5818,10 +6175,11 @@ function createToolRegistry({
           tool: { type: 'string', enum: ['pyright', 'mypy'], description: 'Typechecker module to invoke (defaults to profile pythonConfig.typechecker).' },
           paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative files or directories inside the project folder.' },
           timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' }
+          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
+          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         }
       },
-      run: async ({ tool, paths, timeout_ms, max_output_chars }, ctx) => {
+      run: async ({ tool, paths, timeout_ms, max_output_chars, force }, ctx) => {
         const profile = resolveActiveProfile();
         const pythonBin = await resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
         const tc = tool || profile?.pythonConfig?.typechecker || 'pyright';
@@ -5832,7 +6190,7 @@ function createToolRegistry({
         const argv = buildPythonArgv('typecheck', { pythonBin, tool: tc, paths: validatedPaths });
         return runStructuredCommand(argv, {
           toolLabel: `python_typecheck:${tc}`, binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',
-          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars,
+          timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars, force: !!force,
           metaExtra: { tool: tc, paths: validatedPaths },
           ctx
         });
@@ -5841,7 +6199,7 @@ function createToolRegistry({
     {
       name: 'batch',
       category: 'Workflow',
-      description: 'Execute 1 to 15 Easy MCP tool calls in a single turn. Prefer batch meta tool for read only tasks. All sub-calls are pre-validated before step 1 runs. By default (mode: "parallel_reads"), consecutive read-only steps execute concurrently (up to 5 at once) while write/shell steps run sequentially as barriers. All file mutations in the batch merge into a single 1-click Undo snapshot. Nested batch calls are not allowed.',
+      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, and unified 1-click Undo. For purely read-only exploration, prefer read_batch instead (readOnlyHint: true). Do not put long-running commands that need intermediate inspection inside batch.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -5854,7 +6212,7 @@ function createToolRegistry({
               type: 'object',
               properties: {
                 id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
-                tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch").' },
+                tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch" or "read_batch").' },
                 arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
               },
               required: ['tool']
@@ -5892,7 +6250,7 @@ function createToolRegistry({
           const rawStep = calls[i] || {};
           const stepToolName = String(rawStep.tool || '').trim();
           if (!stepToolName) throw new Error(`Invalid calls[${i}].tool: must be a non-empty string`);
-          if (stepToolName === 'batch') throw new Error(`Nested batch calls are not allowed (calls[${i}])`);
+          if (stepToolName === 'batch' || stepToolName === 'read_batch') throw new Error(`Nested batch calls are not allowed (calls[${i}])`);
           const target = TOOLS.find(t => t.name === stepToolName);
           if (!target) throw new Error(`Unknown tool in calls[${i}]: ${stepToolName}`);
           if (ctx?.authCtx && ctx.authCtx.scopes && !isToolAllowedByScope(target, ctx.authCtx.scopes)) {
@@ -6290,7 +6648,8 @@ function createToolRegistry({
         }
 
         const totalMs = Date.now() - batchT0;
-        const headerLine = `batch: ${okCount}/${totalCount} succeeded (${failedCount} failed, ${skippedCount} skipped) in ${totalMs}ms`;
+        const batchLabel = (ctx && ctx._batchLabel) ? ctx._batchLabel : 'batch';
+        const headerLine = `${batchLabel}: ${okCount}/${totalCount} succeeded (${failedCount} failed, ${skippedCount} skipped) in ${totalMs}ms`;
 
         // Fair output budgeting across steps
         let remBudget = effMaxOut;
@@ -6357,6 +6716,68 @@ function createToolRegistry({
           isError: batchIsError,
           error: batchIsError ? (firstErrorMsg || headerLine) : ''
         };
+      }
+    },
+    {
+      name: 'read_batch',
+      category: 'Workflow',
+      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn. Prefer read_batch over batch for parallel read-only exploration (reading files, searching, git status/diff, outlines, background_job status/list). Rejects any mutating or command-executing sub-call before execution.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          calls: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 15,
+            description: 'Ordered list of 1 to 15 read-only sub-tool calls to execute in parallel.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
+                tool: { type: 'string', minLength: 1, description: 'Name of a read-only tool to invoke (cannot be "batch" or "read_batch").' },
+                arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
+              },
+              required: ['tool']
+            }
+          },
+          stop_on_error: {
+            type: 'boolean',
+            description: 'Stop executing remaining steps after the first error (defaults to false).'
+          },
+          max_output_chars: {
+            type: 'integer',
+            minimum: 8000,
+            maximum: 100000,
+            description: 'Total character budget distributed fairly across step outputs (8000–100000, default 60000).'
+          }
+        },
+        required: ['calls']
+      },
+      run: async ({ calls, stop_on_error, max_output_chars }, ctx) => {
+        for (let i = 0; i < calls.length; i++) {
+          const rawStep = calls[i] || {};
+          const stepToolName = String(rawStep.tool || '').trim();
+          if (!stepToolName) throw new Error(`Invalid calls[${i}].tool: must be a non-empty string`);
+          if (stepToolName === 'batch' || stepToolName === 'read_batch') {
+            throw new Error(`Nested batch calls are not allowed (calls[${i}])`);
+          }
+          const { normalizedArgs } = validateToolInvocation(
+            stepToolName,
+            rawStep.arguments,
+            ctx?.authCtx || null,
+            { argFieldPrefix: `calls[${i}].arguments`, disallowBatch: true }
+          );
+          if (!isStepReadOnly(stepToolName, normalizedArgs)) {
+            throw new Error(`Tool "${stepToolName}" is not read-only and cannot be used inside read_batch (calls[${i}]); use batch instead.`);
+          }
+        }
+        const batchTool = TOOLS.find(t => t.name === 'batch');
+        return await batchTool.run({
+          calls,
+          mode: 'parallel_reads',
+          stop_on_error: stop_on_error ?? false,
+          max_output_chars
+        }, { ...ctx, _batchLabel: 'read_batch' });
       }
     },
     {
@@ -6444,7 +6865,7 @@ function createToolRegistry({
       category: 'CLI',
       profileKinds: ['cli_restricted'],
       profileExec: true,
-      description: 'Execute an allowlisted local CLI tool configured in the active CLI Sandbox profile. Supports one-shot invocations, persistent interactive REPL sessions, and auto-detect hybrid mode. Call available_paths first to see configured identifiers and modes.',
+      description: 'Execute an allowlisted local CLI tool in the active CLI Sandbox profile (oneshot, persistent REPL, or auto mode). Call available_paths first to see configured identifiers. Slow oneshot runs automatically detach to background_job (default 10s, max 25s) — poll background_job(action: "status", id) instead of re-running.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -6483,20 +6904,24 @@ function createToolRegistry({
           },
           detach_after_ms: {
             type: 'number',
-            minimum: 0,
-            maximum: 300000,
-            description: 'Milliseconds before auto-detaching a slow oneshot run to background_job (0 to disable, default 10000; ignored in repl mode).'
+            minimum: 100,
+            maximum: 25000,
+            description: 'Milliseconds before auto-detaching a slow oneshot run to background_job (1000–25000, default 10000; cannot be disabled; ignored in repl mode).'
           },
           max_output_chars: {
             type: 'integer',
             minimum: 2000,
             maximum: 60000,
             description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).'
+          },
+          force: {
+            type: 'boolean',
+            description: 'Bypass duplicate-command coalescing and force a fresh oneshot run.'
           }
         },
         required: ['identifier']
       },
-      async run({ identifier, action = 'run', args, command, input, timeout_ms, detach_after_ms, max_output_chars } = {}, ctx = {}) {
+      async run({ identifier, action = 'run', args, command, input, timeout_ms, detach_after_ms, max_output_chars, force } = {}, ctx = {}) {
         const profile = resolveActiveProfile();
         const reqId = String(identifier || '').trim();
         const cliTools = Array.isArray(profile.cliTools) ? profile.cliTools : [];
@@ -6529,6 +6954,7 @@ function createToolRegistry({
           timeoutMs: timeout_ms,
           detachAfterMs: detach_after_ms,
           maxOutputChars: max_output_chars,
+          force: !!force,
           ctx
         });
       }
@@ -6708,7 +7134,7 @@ function createToolRegistry({
     throw new Error(`Unknown dotnet argv kind: ${kind}`);
   }
 
-  async function runDotnetCommand(argv, { toolLabel, dotnetBin, timeoutMs, detachAfterMs, maxOutputChars, metaExtra = {}, ctx } = {}) {
+  async function runDotnetCommand(argv, { toolLabel, dotnetBin, timeoutMs, detachAfterMs, maxOutputChars, force = false, metaExtra = {}, ctx } = {}) {
     return runStructuredCommand(argv, {
       toolLabel,
       binName: dotnetBin,
@@ -6717,6 +7143,7 @@ function createToolRegistry({
       timeoutMs,
       detachAfterMs,
       maxOutputChars,
+      force,
       metaExtra,
       ctx
     });
@@ -6923,22 +7350,38 @@ function createToolRegistry({
     throw new Error(`Unknown python argv kind: ${kind}`);
   }
 
-  async function runStructuredCommand(argv, { toolLabel, binName, profileLabel, settingKey, cwd = null, timeoutMs, detachAfterMs, maxOutputChars, metaExtra = {}, ctx } = {}) {
+  async function runStructuredCommand(argv, { toolLabel, binName, profileLabel, settingKey, cwd = null, timeoutMs, detachAfterMs, maxOutputChars, force = false, metaExtra = {}, ctx } = {}) {
     const effTimeout = timeoutMs !== undefined ? Math.min(Math.max(1000, Number(timeoutMs) || 120000), 600000) : 120000;
-    const effDetach = detachAfterMs !== undefined ? Math.min(Math.max(0, Number(detachAfterMs) || 0), 600000) : DEFAULT_DETACH_AFTER_MS;
+    const effDetach = clampDetachAfterMs(detachAfterMs);
     const maxOut = maxOutputChars !== undefined ? Math.min(Math.max(2000, Number(maxOutputChars) || 20000), 60000) : 20000;
     const label = `${toolLabel} (${argv.join(' ')})`;
     const r = await runPresetArgv(argv, effTimeout, effDetach, label, false, {
       signal: ctx?.signal || null,
       appendLiveOutput: ctx?.appendLiveOutput || null,
       onDetachedJob: ctx?.onDetachedJob || null,
-      cwd
+      cwd,
+      force: !!force
     });
     if (r.exitCode === -1 && (r.errorCode === 'ENOENT' || /\bENOENT\b/i.test(String(r.output || '')))) {
       throw new Error(`Executable not found ("${binName}") — verify ${settingKey} in the ${profileLabel} profile settings.`);
     }
     const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
     const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
+    if (r.coalesced && r.running) {
+      const text = r.jobId
+        ? `[Coalesced: ${toolLabel} is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`
+        : `[Coalesced: ${toolLabel} is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+      return { text, meta: { ...metaExtra, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
+    }
+    if (r.coalesced && r.cached) {
+      const text = `[Deduplicated: ${toolLabel} finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+      return {
+        text,
+        meta: { ...metaExtra, coalesced: true, cached: true, exitCode: r.exitCode },
+        isError: r.exitCode !== 0,
+        error: r.exitCode !== 0 ? text : ''
+      };
+    }
     if (r.detached) {
       const text = `${warnPrefix}${toolLabel} is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
       return {
@@ -6957,7 +7400,7 @@ function createToolRegistry({
 
   function validateToolInvocation(name, toolArgs, authCtx = null, opts = {}) {
     const argFieldPrefix = opts.argFieldPrefix || 'arguments';
-    if (opts.disallowBatch && name === 'batch') {
+    if (opts.disallowBatch && (name === 'batch' || name === 'read_batch')) {
       throw new Error('Nested batch calls are not allowed');
     }
     const tool = TOOLS.find(t => t.name === name);
@@ -7022,6 +7465,9 @@ function createToolRegistry({
 
   async function runSingleToolCore(tool, normalizedArgs, subCtx, projectRoot, canonicalRoot) {
     const raw = await tool.run(normalizedArgs, subCtx);
+    if (tool.write || tool.name === 'set_project') {
+      clearCommandDedupCache();
+    }
     const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';
     const text = isRich ? raw.text : String(raw);
     const meta = isRich ? (raw.meta || null) : null;
@@ -7048,12 +7494,23 @@ function createToolRegistry({
     }));
   }
 
+  function hasDetachableToolsActive(profile, presetNames, disabledTools) {
+    if (presetNames.length > 0) {
+      const presetTool = TOOLS.find(x => x.name === 'run_preset');
+      if (presetTool && !isToolBlockedByProfile(presetTool, profile) && !disabledTools.has('run_preset')) {
+        return true;
+      }
+    }
+    return TOOLS.some(x => x.profileExec && !isToolBlockedByProfile(x, profile) && !disabledTools.has(x.name));
+  }
+
   function isToolVisibleInProfile(t, { profile, effReadOnly, effDisableShell, disabledTools, skipJail, presetNames, scopes }) {
     if (isToolBlockedByProfile(t, profile)) return false;
     if (!skipJail && t.name === 'set_project') return false;
     if (effReadOnly && (t.write || t.shell || t.preset || t.profileExec)) return false;
     if (effDisableShell && t.shell) return false;
-    if (t.name === 'background_job' && (effDisableShell || effReadOnly) && jobs.size === 0) return false;
+    const hasDetachable = hasDetachableToolsActive(profile, presetNames, disabledTools);
+    if (t.name === 'background_job' && (effReadOnly ? jobs.size === 0 : (effDisableShell && jobs.size === 0 && !hasDetachable))) return false;
     if (t.name === 'run_preset' && presetNames.length === 0) return false;
     if (disabledTools.has(t.name)) return false;
     if (scopes && !isToolAllowedByScope(t, scopes)) return false;
@@ -7068,11 +7525,13 @@ function createToolRegistry({
     const profileBlocked = !!(profileReason || profileShellBlocked || profileReadOnlyBlocked);
     const skipJail = isSkipJail();
     const presetNames = Object.keys(loadPresets());
+    const disabledTools = getDisabledTools();
+    const hasDetachable = hasDetachableToolsActive(profile, presetNames, disabledTools);
     const policyHidden = !profileBlocked && (
       (!skipJail && t.name === 'set_project') ||
       (effReadOnly && !!(t.write || t.shell || t.preset || t.profileExec)) ||
       (effDisableShell && !!t.shell) ||
-      (t.name === 'background_job' && (effDisableShell || effReadOnly) && jobs.size === 0) ||
+      (t.name === 'background_job' && (effReadOnly ? jobs.size === 0 : (effDisableShell && jobs.size === 0 && !hasDetachable))) ||
       (t.name === 'run_preset' && presetNames.length === 0)
     );
     return {
@@ -7106,8 +7565,13 @@ function createToolRegistry({
         : t.description,
       inputSchema: t.inputSchema,
       annotations: READ_ONLY_TOOLS.has(t.name)
-        ? { readOnlyHint: true, destructiveHint: false, openWorldHint: t.name === 'fetch_url' }
-        : { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+        ? { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: t.name === 'fetch_url' }
+        : {
+            readOnlyHint: false,
+            destructiveHint: DESTRUCTIVE_TOOLS.has(t.name),
+            idempotentHint: IDEMPOTENT_TOOLS.has(t.name),
+            openWorldHint: false
+          }
     }));
   }
 
@@ -7462,6 +7926,7 @@ function createToolRegistry({
     killJob,
     stopAllJobs,
     resetJobs,
+    clearCommandDedupCache,
     runPresetDirect: runPresetArgv,
     buildDotnetArgv,
     resolveDotnetTarget,
@@ -7484,7 +7949,10 @@ function createToolRegistry({
 }
 
 module.exports = {
+  MIN_DETACH_AFTER_MS,
+  MAX_DETACH_AFTER_MS,
   DEFAULT_DETACH_AFTER_MS,
+  clampDetachAfterMs,
   SHELL_EXEC_TOOLS,
   PROFILE_EXEC_TOOLS,
   SHELL_READ_TOOLS,

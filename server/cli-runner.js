@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { buildSafeChildEnv, parsePresetCommand } = require('./security');
 
@@ -10,7 +11,16 @@ const MAX_TURN_BUFFER_CHARS = 300000;
 const MAX_BG_BUFFER_CHARS = 100000;
 const MAX_TRANSCRIPT_CHARS = 100000;
 const DUPLICATE_LAUNCH_WINDOW_MS = 2000;
+const MIN_DETACH_AFTER_MS = 100;
+const MAX_DETACH_AFTER_MS = 25000;
 const DEFAULT_DETACH_AFTER_MS = 10000;
+
+function clampDetachAfterMs(val) {
+  if (val === undefined || val === null) return DEFAULT_DETACH_AFTER_MS;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DETACH_AFTER_MS;
+  return Math.min(Math.max(MIN_DETACH_AFTER_MS, Math.floor(n)), MAX_DETACH_AFTER_MS);
+}
 const AUTO_PROMPT_RE = /(?:>>>|\.\.\.|>>|>|\$|#|sqlite>|irb[^>]*>|λ|In \[\d+\]:)[ \t]*$/;
 const IDLE_REAPER_INTERVAL_MS = 30000;
 
@@ -26,15 +36,51 @@ function createCliRunner({
   onLog = () => {},
   onReplStateChanged = () => {}
 } = {}) {
+  const ONESHOT_DEDUP_COOLDOWN_MS = 8000;
   const replSessions = new Map();
   const activeOneshotLaunches = new Map();
+  const recentCompletedOneshot = new Map();
 
-  function acquireOneshotLaunchGuard(identifier, fullArgs) {
-    const dupKey = `${String(identifier || '').toLowerCase()}::${JSON.stringify(fullArgs || [])}`;
-    const existingLaunch = activeOneshotLaunches.get(dupKey);
+  function pruneCompletedOneshot() {
+    const now = Date.now();
+    for (const [k, v] of recentCompletedOneshot.entries()) {
+      if (now - v.ts > ONESHOT_DEDUP_COOLDOWN_MS) recentCompletedOneshot.delete(k);
+    }
+    while (recentCompletedOneshot.size > 100) {
+      const oldest = recentCompletedOneshot.keys().next().value;
+      if (oldest === undefined) break;
+      recentCompletedOneshot.delete(oldest);
+    }
+  }
+
+  function clearCompletedCache() {
+    recentCompletedOneshot.clear();
+  }
+
+  function acquireOneshotLaunchGuard(identifier, fullArgs, { force = false, input = null, projectRoot = '' } = {}) {
+    const rootKey = process.platform === 'win32' ? String(projectRoot || '').toLowerCase() : String(projectRoot || '');
+    const inputTag = (input !== undefined && input !== null)
+      ? crypto.createHash('sha256').update(String(input)).digest('hex').slice(0, 16)
+      : '';
+    const dupKey = `${rootKey}::${String(identifier || '').toLowerCase()}::${JSON.stringify(fullArgs || [])}::in:${inputTag}`;
     const startedAt = Date.now();
-    if (existingLaunch && (startedAt - existingLaunch.startedAt) < DUPLICATE_LAUNCH_WINDOW_MS) {
-      throw new Error(`Duplicate launch of "${identifier}" with identical arguments is already running (started ${startedAt - existingLaunch.startedAt}ms ago).`);
+    pruneCompletedOneshot();
+    if (!force) {
+      const existingLaunch = activeOneshotLaunches.get(dupKey);
+      if (existingLaunch && (startedAt - existingLaunch.startedAt) < DUPLICATE_LAUNCH_WINDOW_MS) {
+        throw new Error(`Duplicate launch of "${identifier}" with identical arguments is already running (started ${startedAt - existingLaunch.startedAt}ms ago). Pass force: true to bypass.`);
+      }
+      const cached = recentCompletedOneshot.get(dupKey);
+      if (cached && (startedAt - cached.ts) <= ONESHOT_DEDUP_COOLDOWN_MS) {
+        return {
+          cached: true,
+          ageMs: startedAt - cached.ts,
+          result: cached.result,
+          release: () => {},
+          recordCompleted: () => {},
+          startedAt
+        };
+      }
     }
     const launchRecord = { startedAt };
     activeOneshotLaunches.set(dupKey, launchRecord);
@@ -43,7 +89,11 @@ function createCliRunner({
         activeOneshotLaunches.delete(dupKey);
       }
     };
-    return { release, startedAt };
+    const recordCompleted = (result) => {
+      recentCompletedOneshot.set(dupKey, { ts: Date.now(), result });
+      pruneCompletedOneshot();
+    };
+    return { cached: false, release, recordCompleted, startedAt };
   }
 
   function sessionKeyOf(profileId, identifier) {
@@ -751,14 +801,18 @@ function createCliRunner({
     return next;
   }
 
-  async function runOneshot(entry, callArgs, { input, timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null } = {}) {
+  async function runOneshot(entry, callArgs, { input, timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
     if (signal && signal.aborted) {
       throw new Error('Request aborted before CLI execution started');
     }
     const projectRoot = getProjectRoot();
     await assertExecutableFileAsync(entry.executablePath, entry.identifier);
     const fullArgs = [...(entry.defaultArgs || []), ...(callArgs || [])];
-    const { release: releaseDup, startedAt: now } = acquireOneshotLaunchGuard(entry.identifier, fullArgs);
+    const guard = acquireOneshotLaunchGuard(entry.identifier, fullArgs, { force, input, projectRoot });
+    if (guard.cached) {
+      return { ...guard.result, cached: true, ageMs: guard.ageMs };
+    }
+    const { release: releaseDup, recordCompleted, startedAt: now } = guard;
 
     let spec;
     try {
@@ -769,9 +823,7 @@ function createCliRunner({
     }
 
     const effTimeout = Math.min(Math.max(1000, Number(timeoutMs ?? entry.timeoutMs ?? 60000)), 300000);
-    const effDetach = detachAfterMs !== undefined
-      ? Math.min(Math.max(0, Number(detachAfterMs) || 0), 300000)
-      : DEFAULT_DETACH_AFTER_MS;
+    const effDetach = clampDetachAfterMs(detachAfterMs);
     const jobLabel = `cli:${entry.identifier}${fullArgs.length ? ' ' + fullArgs.join(' ') : ''}`;
 
     return await new Promise((resolve) => {
@@ -900,7 +952,9 @@ function createCliRunner({
           pruneFinishedJobs();
           return;
         }
-        done({ exitCode: code, output: out.trim() });
+        const trimmedOut = out.trim();
+        recordCompleted({ exitCode: code, output: trimmedOut });
+        done({ exitCode: code, output: trimmedOut });
       });
 
       child.on('error', (err) => {
@@ -917,14 +971,18 @@ function createCliRunner({
     });
   }
 
-  async function runAutoFresh(profileId, entry, callArgs, command, { timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null } = {}) {
+  async function runAutoFresh(profileId, entry, callArgs, command, { timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
     if (signal && signal.aborted) {
       throw new Error('Request aborted before CLI execution started');
     }
     const projectRoot = getProjectRoot();
     await assertExecutableFileAsync(entry.executablePath, entry.identifier);
     const fullArgs = [...(entry.defaultArgs || []), ...(callArgs || [])];
-    const { release: releaseDup, startedAt: spawnStartedAt } = acquireOneshotLaunchGuard(entry.identifier, fullArgs);
+    const guard = acquireOneshotLaunchGuard(entry.identifier, fullArgs, { force, projectRoot });
+    if (guard.cached) {
+      return { promoted: false, mode: 'oneshot', ...guard.result, cached: true, ageMs: guard.ageMs };
+    }
+    const { release: releaseDup, recordCompleted, startedAt: spawnStartedAt } = guard;
     let spec;
     try {
       spec = await resolveWin32PresetSpawn(entry.executablePath, fullArgs, projectRoot);
@@ -934,9 +992,7 @@ function createCliRunner({
     }
 
     const effTimeout = Math.min(Math.max(1000, Number(timeoutMs ?? entry.timeoutMs ?? 60000)), 300000);
-    const effDetach = detachAfterMs !== undefined
-      ? Math.min(Math.max(0, Number(detachAfterMs) || 0), 300000)
-      : DEFAULT_DETACH_AFTER_MS;
+    const effDetach = clampDetachAfterMs(detachAfterMs);
     const probeMs = Math.min(Math.max(300, Number(entry.probeMs) || 1500), 10000);
     const promptRe = compilePromptRegex(entry.promptPattern);
     const jobLabel = `cli:${entry.identifier}${fullArgs.length ? ' ' + fullArgs.join(' ') : ''}`;
@@ -1070,7 +1126,9 @@ function createCliRunner({
           pruneFinishedJobs();
           return;
         }
-        finish({ promoted: false, mode: 'oneshot', exitCode: code, output: out.trim() });
+        const trimmedOut = out.trim();
+        recordCompleted({ exitCode: code, output: trimmedOut });
+        finish({ promoted: false, mode: 'oneshot', exitCode: code, output: trimmedOut });
       };
 
       const onError = (err) => {
@@ -1203,6 +1261,7 @@ function createCliRunner({
     timeoutMs,
     detachAfterMs,
     maxOutputChars = 20000,
+    force = false,
     ctx = {}
   } = {}) {
     const profileId = profile.id || 'default';
@@ -1328,9 +1387,19 @@ function createCliRunner({
         detachAfterMs,
         signal: ctx.signal,
         appendLiveOutput: ctx.appendLiveOutput,
-        onDetachedJob: ctx.onDetachedJob
+        onDetachedJob: ctx.onDetachedJob,
+        force: !!force
       });
       const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
+      if (r.cached) {
+        const text = `[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        return {
+          text,
+          meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
+          isError: r.exitCode !== 0,
+          error: r.exitCode !== 0 ? text : ''
+        };
+      }
       if (r.detached) {
         const text = `CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
         return {
@@ -1458,9 +1527,19 @@ function createCliRunner({
         detachAfterMs,
         signal: ctx.signal,
         appendLiveOutput: ctx.appendLiveOutput,
-        onDetachedJob: ctx.onDetachedJob
+        onDetachedJob: ctx.onDetachedJob,
+        force: !!force
       });
       const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
+      if (r.cached) {
+        const text = `[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        return {
+          text,
+          meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
+          isError: r.exitCode !== 0,
+          error: r.exitCode !== 0 ? text : ''
+        };
+      }
       if (r.detached) {
         const text = `CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
         return {
@@ -1483,10 +1562,20 @@ function createCliRunner({
       detachAfterMs,
       signal: ctx.signal,
       appendLiveOutput: ctx.appendLiveOutput,
-      onDetachedJob: ctx.onDetachedJob
+      onDetachedJob: ctx.onDetachedJob,
+      force: !!force
     });
 
     const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
+    if (r.cached) {
+      const text = `[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+      return {
+        text,
+        meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
+        isError: r.exitCode !== 0,
+        error: r.exitCode !== 0 ? text : ''
+      };
+    }
     if (r.mode === 'repl') {
       const text = [clean || '(no output)', r.statusNote || ''].filter(Boolean).join('\n\n');
       return {
@@ -1531,6 +1620,7 @@ function createCliRunner({
     closeReplSession,
     stopAllReplSessions,
     stopAffectedReplSessions,
+    clearCompletedCache,
     executeCli
   };
 }

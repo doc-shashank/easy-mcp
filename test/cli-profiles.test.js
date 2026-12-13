@@ -433,6 +433,31 @@ test('Phase 4: available_paths, execute access control, OAuth scopes, and 3-mode
   assert.equal(asRes.meta.exitCode, 0);
   assert.match(asRes.text, /PROGRESS_LINE_1/);
   assert.match(asRes.text, /STREAM_DONE/);
+
+  // Auto-fresh oneshot dedup & force: true bypass
+  const asDedup = await registry.callToolDetailed('execute', { identifier: 'auto-stream', args: ['--stream'] }, '', 'TEST', '', shellAuth);
+  assert.equal(asDedup.isError, false);
+  assert.equal(asDedup.meta.cached, true);
+  assert.match(asDedup.text, /\[Deduplicated:/);
+  const asForce = await registry.callToolDetailed('execute', { identifier: 'auto-stream', args: ['--stream'], force: true }, '', 'TEST', '', shellAuth);
+  assert.equal(asForce.isError, false);
+  assert.notEqual(asForce.meta.cached, true);
+
+  // Oneshot 8s dedup, force: true bypass, and distinct stdin input non-collision
+  const osIn1 = await registry.callToolDetailed('execute', { identifier: 'one', args: ['stdin'], input: 'INPUT_A' }, '', 'TEST', '', shellAuth);
+  assert.equal(osIn1.isError, false);
+  assert.match(osIn1.text, /INPUT_A/);
+  const osIn1Dup = await registry.callToolDetailed('execute', { identifier: 'one', args: ['stdin'], input: 'INPUT_A' }, '', 'TEST', '', shellAuth);
+  assert.equal(osIn1Dup.isError, false);
+  assert.equal(osIn1Dup.meta.cached, true);
+  assert.match(osIn1Dup.text, /\[Deduplicated:/);
+  const osIn1Force = await registry.callToolDetailed('execute', { identifier: 'one', args: ['stdin'], input: 'INPUT_A', force: true }, '', 'TEST', '', shellAuth);
+  assert.equal(osIn1Force.isError, false);
+  assert.notEqual(osIn1Force.meta.cached, true);
+  const osIn2 = await registry.callToolDetailed('execute', { identifier: 'one', args: ['stdin'], input: 'INPUT_B' }, '', 'TEST', '', shellAuth);
+  assert.equal(osIn2.isError, false);
+  assert.notEqual(osIn2.meta.cached, true);
+  assert.match(osIn2.text, /INPUT_B/);
 });
 
 test('Phase 4: live server shell-binary confirmation guard, prompt regex validation, MCP initialize, and REPL cleanup on profile & folder switch', async (t) => {

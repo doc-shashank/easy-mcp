@@ -387,11 +387,11 @@ test('shell rate limiting, background_job list metadata/active_only, and PowerSh
     try { await registry.callTool('background_job', { action: 'stop', id: jobId }); } catch {}
   });
 
-  // Same command within 2000ms is rejected
-  await assert.rejects(
-    registry.callTool('execute_command', { command: cmdSlow }),
-    /Rate limited: the exact same command is already running/
-  );
+  // Same command while running coalesces gracefully to the active jobId
+  const coalescedSame = await registry.callToolDetailed('execute_command', { command: cmdSlow });
+  assert.equal(coalescedSame.isError, false);
+  assert.match(coalescedSame.text, /\[Coalesced: exact same command is already running as job#\d+/);
+  assert.equal(coalescedSame.meta.jobId, jobId);
   // Different command within 500ms is rejected
   await assert.rejects(
     registry.callTool('execute_command', { command: `"${process.execPath}" -e "console.log(1)"` }),
@@ -1018,8 +1018,9 @@ test('Phase C: batch >=100ms sub-call pacing, abort responsiveness, and natural 
     try { await registry.callTool('background_job', { action: 'stop', id: sameJobId }); } catch {}
   }
   assert.equal(rlSame.meta.steps[0].ok, true);
-  assert.equal(rlSame.meta.steps[1].ok, false);
-  assert.match(rlSame.meta.steps[1].error, /Rate limited: the exact same command is already running/);
+  assert.equal(rlSame.meta.steps[1].ok, true);
+  assert.equal(rlSame.meta.steps[1].meta?.coalesced, true);
+  assert.equal(rlSame.meta.steps[1].meta?.jobId, sameJobId);
 
   // 7. Fast sequential commands in batch succeed cleanly after >= 100ms pacing
   const fastCmds = await registry.callToolDetailed('batch', {
@@ -1053,4 +1054,165 @@ test('all JS files pass syntax check and tools/snapshots avoid fs.*Sync', () => 
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.equal(syncRe.test(content), false, `${rel} must not contain synchronous fs.*Sync calls`);
   }
+});
+
+test('v2.7.0 harness: annotations, read_batch, background_job visibility, mandatory detach clamp, dedup, and edit_file Pass 4', async (t) => {
+  const { clampDetachAfterMs, MIN_DETACH_AFTER_MS, MAX_DETACH_AFTER_MS } = require('../server/tools');
+  assert.equal(clampDetachAfterMs(undefined), 10000);
+  assert.equal(clampDetachAfterMs(0), 10000);
+  assert.equal(clampDetachAfterMs(-5), 10000);
+  assert.equal(clampDetachAfterMs(600000), MAX_DETACH_AFTER_MS);
+  assert.equal(clampDetachAfterMs(50), MIN_DETACH_AFTER_MS);
+  assert.equal(clampDetachAfterMs(5000), 5000);
+
+  // 1. Annotations matrix & read_batch enforcement
+  const { dir, registry } = setupWorkspace(t, { disableShell: false });
+  const tools = registry.toolList();
+  const byName = Object.fromEntries(tools.map(x => [x.name, x]));
+  assert.equal(byName.read_batch.annotations.readOnlyHint, true);
+  assert.equal(byName.read_batch.annotations.destructiveHint, false);
+  assert.equal(byName.read_batch.annotations.idempotentHint, true);
+  assert.equal(byName.edit_file.annotations.destructiveHint, false);
+  assert.equal(byName.create_directory.annotations.destructiveHint, false);
+  assert.equal(byName.create_directory.annotations.idempotentHint, true);
+  assert.equal(byName.delete_file.annotations.destructiveHint, true);
+  assert.equal(byName.execute_command.annotations.destructiveHint, true);
+
+  fs.writeFileSync(path.join(dir, 'sample.txt'), 'line1\nline2\n');
+  const rbOk = await registry.callToolDetailed('read_batch', {
+    calls: [{ tool: 'read_file', arguments: { path: 'sample.txt' } }]
+  });
+  assert.equal(rbOk.isError, false);
+  assert.match(rbOk.text, /line1/);
+
+  await assert.rejects(
+    registry.callTool('read_batch', {
+      calls: [{ tool: 'write_file', arguments: { path: 'bad.txt', content: 'x' } }]
+    }),
+    /not read-only/
+  );
+
+  // 2. background_job visible when Shell is OFF if presets are configured
+  const presetReg = createToolRegistry({
+    pathGuard: createPathGuard(() => dir, () => false, () => true),
+    snapshots: createSnapshotStore({ maxSnapshots: 5, maxBytes: 1024 * 1024 }),
+    getProjectRoot: () => dir,
+    setProjectAsync: async () => dir,
+    isReadOnly: () => false,
+    isDisableShell: () => true,
+    isSkipJail: () => false,
+    isProtectSecrets: () => true,
+    getDisabledTools: () => new Set(),
+    loadPresets: () => ({ hello: ['node', '-e', 'console.log(1)'] }),
+    nextCallId: () => 1,
+    onCallStarted: () => {},
+    onCallCompleted: () => {}
+  });
+  const presetTools = presetReg.toolList().map(x => x.name);
+  assert.ok(presetTools.includes('run_preset'));
+  assert.ok(presetTools.includes('background_job'));
+
+  // 3. Post-completion 8s deduplication & force: true bypass
+  const fastCmd = `"${process.execPath}" -e "console.log('DEDUP_TEST')"`;
+  const run1 = await registry.callToolDetailed('execute_command', { command: fastCmd });
+  assert.equal(run1.isError, false);
+  assert.match(run1.text, /DEDUP_TEST/);
+  const run2 = await registry.callToolDetailed('execute_command', { command: fastCmd });
+  assert.equal(run2.isError, false);
+  assert.match(run2.text, /\[Deduplicated:/);
+  const run3 = await registry.callToolDetailed('execute_command', { command: fastCmd, force: true });
+  assert.equal(run3.isError, false);
+  assert.doesNotMatch(run3.text, /\[Deduplicated:/);
+
+  // 4. edit_file rejects conflicting top-level + edits[] and supports Pass 4 uniform indentation delta
+  fs.writeFileSync(path.join(dir, 'indent.js'), 'function demo() {\n    const a = 1;\n    const b = 2;\n    return a + b;\n}\n');
+  await assert.rejects(
+    registry.callTool('edit_file', {
+      path: 'indent.js',
+      old_text: 'const a = 1;',
+      new_text: 'const a = 10;',
+      edits: [{ old_text: 'const b = 2;', new_text: 'const b = 20;' }]
+    }),
+    /Cannot combine edits:/
+  );
+  const indentRes = await registry.callToolDetailed('edit_file', {
+    path: 'indent.js',
+    old_text: '  const a = 1;\n  const b = 2;',
+    new_text: '  const a = 10;\n  const b = 20;'
+  });
+  assert.equal(indentRes.isError, false);
+  assert.equal(indentRes.meta.edits[0].mode, 'indent-adjusted');
+  const updatedIndent = fs.readFileSync(path.join(dir, 'indent.js'), 'utf8');
+  assert.match(updatedIndent, /    const a = 10;\n    const b = 20;/);
+
+  // 5. Pass 4 mixed tab+space indentation preserves leading prefix order (add & remove)
+  fs.writeFileSync(path.join(dir, 'mixed.js'), 'function m() {\n  \tconst x = 1;\n  \tconst y = 2;\n}\n');
+  const mixedAdd = await registry.callToolDetailed('edit_file', {
+    path: 'mixed.js',
+    old_text: '\tconst x = 1;\n\tconst y = 2;',
+    new_text: '\tconst x = 11;\n\tconst y = 22;'
+  });
+  assert.equal(mixedAdd.isError, false);
+  assert.equal(mixedAdd.meta.edits[0].mode, 'indent-adjusted');
+  assert.match(fs.readFileSync(path.join(dir, 'mixed.js'), 'utf8'), /  \tconst x = 11;\n  \tconst y = 22;/);
+
+  const mixedRem = await registry.callToolDetailed('edit_file', {
+    path: 'mixed.js',
+    old_text: '    \tconst x = 11;\n    \tconst y = 22;',
+    new_text: '    \tconst x = 111;\n    \tconst y = 222;'
+  });
+  assert.equal(mixedRem.isError, false);
+  assert.equal(mixedRem.meta.edits[0].mode, 'indent-adjusted');
+  assert.match(fs.readFileSync(path.join(dir, 'mixed.js'), 'utf8'), /  \tconst x = 111;\n  \tconst y = 222;/);
+
+  // 6. File write invalidates post-completion 8s dedup cache
+  const invCmd = `"${process.execPath}" -e "console.log('INV_CHECK')"`;
+  const inv1 = await registry.callToolDetailed('execute_command', { command: invCmd });
+  assert.equal(inv1.isError, false);
+  await registry.callToolDetailed('write_file', { path: 'invalidate-trigger.txt', content: 'changed' });
+  const inv2 = await registry.callToolDetailed('execute_command', { command: invCmd });
+  assert.equal(inv2.isError, false);
+  assert.doesNotMatch(inv2.text, /\[Deduplicated:/);
+
+  // 7. startJob right after identical execute_command exits within 8s does not crash
+  const bgAfterExitCmd = `"${process.execPath}" -e "console.log('BG_AFTER_EXIT')"`;
+  const ex1 = await registry.callToolDetailed('execute_command', { command: bgAfterExitCmd });
+  assert.equal(ex1.isError, false);
+  const bgStart = await registry.callToolDetailed('background_job', { action: 'start', command: bgAfterExitCmd });
+  assert.equal(bgStart.isError, false);
+  assert.ok(bgStart.meta.id);
+  try { await registry.callTool('background_job', { action: 'stop', id: bgStart.meta.id }); } catch {}
+
+  // 8. promoteNow() coalescing: Call #1 settles normally if child exits before detach_after_ms
+  const coalCmd = `"${process.execPath}" -e "setTimeout(() => console.log('COAL_OK'), 350)"`;
+  const pCall1 = registry.callToolDetailed('execute_command', { command: coalCmd, detach_after_ms: 5000 });
+  await new Promise(r => setTimeout(r, 80));
+  const call2 = await registry.callToolDetailed('execute_command', { command: coalCmd, detach_after_ms: 5000 });
+  const call1 = await pCall1;
+  assert.equal(call2.isError, false);
+  assert.equal(call2.meta.coalesced, true);
+  assert.ok(call2.meta.jobId);
+  assert.equal(call1.isError, false);
+  assert.equal(call1.meta.exitCode, 0);
+  assert.match(call1.text, /COAL_OK/);
+
+  // 9. hasDetachableToolsActive hides background_job when run_preset is disabled
+  const disabledPresetReg = createToolRegistry({
+    pathGuard: createPathGuard(() => dir, () => false, () => true),
+    snapshots: createSnapshotStore({ maxSnapshots: 5, maxBytes: 1024 * 1024 }),
+    getProjectRoot: () => dir,
+    setProjectAsync: async () => dir,
+    isReadOnly: () => false,
+    isDisableShell: () => true,
+    isSkipJail: () => false,
+    isProtectSecrets: () => true,
+    getDisabledTools: () => new Set(['run_preset']),
+    loadPresets: () => ({ hello: ['node', '-e', 'console.log(1)'] }),
+    nextCallId: () => 1,
+    onCallStarted: () => {},
+    onCallCompleted: () => {}
+  });
+  const disabledPresetTools = disabledPresetReg.toolList().map(x => x.name);
+  assert.equal(disabledPresetTools.includes('run_preset'), false);
+  assert.equal(disabledPresetTools.includes('background_job'), false);
 });

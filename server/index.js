@@ -633,6 +633,9 @@ async function setProjectAsync(p) {
   saveRecents();
   if (changed) {
     stopActiveReplSessions('project-changed');
+    if (toolRegistry && typeof toolRegistry.clearCommandDedupCache === 'function') {
+      toolRegistry.clearCommandDedupCache();
+    }
     const switched = profileManager.handleProjectChanged(projectRoot);
     if (switched.switched) {
       pushServerLog('info', 'server', `Auto-switched profile to "${switched.profile.name}" for active folder ${projectRoot}`);
@@ -776,7 +779,7 @@ const RESULT_PREVIEW_TOOLS = new Set([
   'node_script', 'node_test', 'node_typecheck',
   'python_test', 'python_lint', 'python_typecheck',
   'available_paths', 'execute',
-  'batch'
+  'batch', 'read_batch'
 ]);
 
 function recordCall(tool, ok, ms, extra = {}) {
@@ -844,7 +847,7 @@ const toolRegistry = createToolRegistry({
   redactSecrets: redactLogSecrets,
   onLog: (level, text) => pushServerLog(level || 'info', 'server', text),
   nextCallId: () => ++callSeq,
-  onJobsChanged: () => { broadcastToolsListChanged(); scheduleDashboardPush('jobs'); },
+  onJobsChanged: () => { scheduleDashboardPush('jobs'); },
   onJobActivity: () => scheduleDashboardPush('jobs'),
   onReplStateChanged: () => scheduleDashboardPush('repl'),
   onCallStarted: (entry) => {
@@ -1244,7 +1247,7 @@ function dashboardData() {
     serverLogs: serverLogs.slice(-250),
     recentCalls: recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {
       const snap = snapshots.getSnapshotMeta(summary.id);
-      const compactMeta = (summary.tool === 'batch' && summary.meta && typeof summary.meta === 'object')
+      const compactMeta = ((summary.tool === 'batch' || summary.tool === 'read_batch') && summary.meta && typeof summary.meta === 'object')
         ? { ...summary.meta, steps: undefined }
         : summary.meta;
       return {
@@ -1280,7 +1283,7 @@ function pruneRecentRpcCalls() {
   }
 }
 
-async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = null) {
+async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = null, rpcOpts = {}) {
   const { id, method, params } = msg || {};
   const reply = (result) => ({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -1329,12 +1332,22 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
           policyNotes.push('Arbitrary shell is OFF (ask the user to enable Shell in the Easy MCP dashboard if command execution is needed)');
         }
       }
-      if (toolRegistry.toolList(authCtx).some(t => t.name === 'batch')) {
-        policyNotes.push('Prefer batch meta tool for read only tasks');
-      }
+      const exposedTools = toolRegistry.toolList(authCtx);
+      const hasReadBatch = exposedTools.some(t => t.name === 'read_batch');
+      const hasBatch = exposedTools.some(t => t.name === 'batch');
+      const protocolRules = [
+        'Always read files (read_file/read_files) before editing them',
+        'For edit_file/edit_files, prefer old_text + new_text with 2–3 lines of surrounding context and never combine old_text with start_line/end_line/insert_after_line',
+        hasReadBatch
+          ? 'Prefer read_batch for parallel read-only exploration; use batch only when combining mutations'
+          : (hasBatch ? 'Prefer batch meta tool for read only tasks' : ''),
+        'Long-running commands automatically detach to background_job (default 10s, max 25s, cannot be disabled); never re-run a detached command — poll background_job(action: "status", id) until finished, and use background_job(action: "start") directly for dev servers or watchers',
+        'On Windows, pass shell: "powershell" to execute_command when using pipes, regexes, or complex quoting'
+      ].filter(Boolean);
       const instructions = [
         `Active project workspace: ${projectRoot}`,
-        ...policyNotes
+        ...policyNotes,
+        ...protocolRules
       ].join('. ') + '.';
       return reply({
         protocolVersion: pv,
@@ -1402,12 +1415,23 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
           }
         }
       }
+      const rawProgressToken = params._meta ? params._meta.progressToken : null;
+      const progressToken = (typeof rawProgressToken === 'string' || (typeof rawProgressToken === 'number' && Number.isFinite(rawProgressToken)))
+        ? rawProgressToken
+        : null;
+      const stopProgress = (progressToken !== null && typeof rpcOpts.startProgress === 'function')
+        ? rpcOpts.startProgress(progressToken, params.name)
+        : null;
       const execPromise = (async () => {
         try {
           const res = await toolRegistry.callToolDetailed(params.name, params.arguments, sessionId, source, userAgent, authCtx, { signal });
           return { content: [{ type: 'text', text: res.text }], isError: !!res.isError };
         } catch (err) {
           return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
+        } finally {
+          if (typeof stopProgress === 'function') {
+            try { stopProgress(); } catch {}
+          }
         }
       })();
       if (rpcKey) {
@@ -1760,6 +1784,9 @@ const server = http.createServer(async (req, res) => {
       try {
         const opts = Array.isArray(body.entryIndices) ? { entryIndices: body.entryIndices } : {};
         const result = await snapshots.revertCallSnapshotAsync(id, !!body.force, opts);
+        if (toolRegistry && typeof toolRegistry.clearCommandDedupCache === 'function') {
+          toolRegistry.clearCommandDedupCache();
+        }
         scheduleDashboardPush('revert');
         return sendJson(res, 200, { success: true, ...result });
       } catch (err) {
@@ -2364,40 +2391,90 @@ const server = http.createServer(async (req, res) => {
       const source = querySseId ? 'SSE' : 'MCP';
       const ua = req.headers['user-agent'] || '';
 
-      // If client accepts text/event-stream and RPC runs >2s, upgrade to SSE with 15s keep-alive pings
-      // so Cloudflare / proxies / web clients don't drop slow tool calls.
+      // If client accepts text/event-stream and RPC runs >2s (or immediately when progressToken is supplied),
+      // upgrade to SSE with keep-alive pings / MCP notifications/progress so proxies and clients know the call was received.
       const acceptHdr = String(req.headers.accept || '');
       const canStreamSse = !isInit && !querySseId && acceptHdr.includes('text/event-stream') && messages.some(m => m && m.id !== undefined);
       let streamedSse = false;
       let sseUpgradeTimer = null;
       let ssePingTimer = null;
+      const activeProgressTimers = new Set();
       const cleanupSseTimers = () => {
         if (sseUpgradeTimer) { clearTimeout(sseUpgradeTimer); sseUpgradeTimer = null; }
         if (ssePingTimer) { clearInterval(ssePingTimer); ssePingTimer = null; }
+        for (const t of activeProgressTimers) clearInterval(t);
+        activeProgressTimers.clear();
+      };
+      const upgradeToSse = () => {
+        if (streamedSse || !canStreamSse || res.headersSent || res.writableEnded || res.destroyed) return streamedSse;
+        if (sseUpgradeTimer) { clearTimeout(sseUpgradeTimer); sseUpgradeTimer = null; }
+        streamedSse = true;
+        req._streamedSse = true;
+        const sseHeaders = {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no'
+        };
+        if (sessionId) sseHeaders['Mcp-Session-Id'] = sessionId;
+        try {
+          res.writeHead(200, sseHeaders);
+          res.write(': ping\n\n');
+          ssePingTimer = setInterval(() => {
+            if (res.writableEnded || res.destroyed) { cleanupSseTimers(); return; }
+            try { res.write(': ping\n\n'); } catch { cleanupSseTimers(); }
+          }, 15000);
+          if (typeof ssePingTimer.unref === 'function') ssePingTimer.unref();
+        } catch {}
+        return streamedSse;
+      };
+      const emitSseNotification = (obj) => {
+        const frame = `event: message\ndata: ${JSON.stringify(obj)}\n\n`;
+        const legacySseRes = querySseId && sseSessions.get(querySseId);
+        if (legacySseRes) {
+          try { legacySseRes.write(frame); } catch {}
+        }
+        if (streamedSse && !res.writableEnded && !res.destroyed) {
+          try { res.write(frame); } catch {}
+        }
+      };
+      const startProgress = (progressToken, toolName) => {
+        const hasLegacySse = !!(querySseId && sseSessions.get(querySseId));
+        if (!canStreamSse && !hasLegacySse) return null;
+        if (canStreamSse) upgradeToSse();
+        let tick = 0;
+        emitSseNotification({
+          jsonrpc: '2.0',
+          method: 'notifications/progress',
+          params: { progressToken, progress: tick, message: `Received tools/call: ${toolName}` }
+        });
+        const iv = setInterval(() => {
+          const legacySseRes = hasLegacySse ? sseSessions.get(querySseId) : null;
+          const closed = hasLegacySse
+            ? (!legacySseRes || legacySseRes.writableEnded || legacySseRes.destroyed)
+            : (res.writableEnded || res.destroyed);
+          if (closed) {
+            clearInterval(iv);
+            activeProgressTimers.delete(iv);
+            return;
+          }
+          tick += 1;
+          emitSseNotification({
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: { progressToken, progress: tick, message: `Running ${toolName}...` }
+          });
+        }, 10000);
+        if (typeof iv.unref === 'function') iv.unref();
+        activeProgressTimers.add(iv);
+        return () => {
+          clearInterval(iv);
+          activeProgressTimers.delete(iv);
+        };
       };
       if (canStreamSse) {
         res.once('close', cleanupSseTimers);
-        sseUpgradeTimer = setTimeout(() => {
-          if (res.headersSent || res.writableEnded || res.destroyed) return;
-          streamedSse = true;
-          req._streamedSse = true;
-          const sseHeaders = {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache, no-transform',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no'
-          };
-          if (sessionId) sseHeaders['Mcp-Session-Id'] = sessionId;
-          try {
-            res.writeHead(200, sseHeaders);
-            res.write(': ping\n\n');
-            ssePingTimer = setInterval(() => {
-              if (res.writableEnded || res.destroyed) { cleanupSseTimers(); return; }
-              try { res.write(': ping\n\n'); } catch { cleanupSseTimers(); }
-            }, 15000);
-            if (typeof ssePingTimer.unref === 'function') ssePingTimer.unref();
-          } catch {}
-        }, 2000);
+        sseUpgradeTimer = setTimeout(upgradeToSse, 2000);
         if (typeof sseUpgradeTimer.unref === 'function') sseUpgradeTimer.unref();
       }
 
@@ -2415,11 +2492,11 @@ const server = http.createServer(async (req, res) => {
       let outs = [];
       try {
         if (messages.length > 1 && messages.every(isReadOnlyRpcMsg)) {
-          const results = await Promise.all(messages.map(m => handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal)));
+          const results = await Promise.all(messages.map(m => handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal, { startProgress })));
           outs = results.filter(Boolean);
         } else {
           for (const m of messages) {
-            const out = await handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal);
+            const out = await handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal, { startProgress });
             if (out) outs.push(out);
           }
         }

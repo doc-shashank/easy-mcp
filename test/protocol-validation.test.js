@@ -347,7 +347,7 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
           name: 'execute_command',
           arguments: {
             command: `"${process.execPath}" -e "setTimeout(()=>{}, 8000)"`,
-            detach_after_ms: 120000,
+            detach_after_ms: 15000,
             timeout_ms: 15000
           }
         }
@@ -361,4 +361,56 @@ test('MCP protocol validation, Mcp-Session-Id enforcement, and tool validation h
   const orphanId = jobsAfterAbort.content[0].text.match(/job#\d+/)?.[0];
   assert.ok(orphanId);
   await callToolRpc('background_job', { action: 'stop', id: orphanId });
+
+  // 10. MCP notifications/progress immediate receipt acknowledgment over SSE
+  const progressRes = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${masterToken}`,
+      'Mcp-Session-Id': sid2
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 304,
+      method: 'tools/call',
+      params: {
+        name: 'read_file',
+        arguments: { path: 'dedup.txt' },
+        _meta: { progressToken: 'tok-ack-1' }
+      }
+    })
+  });
+  assert.equal(progressRes.status, 200);
+  assert.match(String(progressRes.headers.get('content-type') || ''), /text\/event-stream/i);
+  const progressBody = await progressRes.text();
+  assert.match(progressBody, /"method":"notifications\/progress"/);
+  assert.match(progressBody, /"progressToken":"tok-ack-1"/);
+  assert.match(progressBody, /"id":304/);
+
+  // 11. Invalid _meta.progressToken types (object/boolean) are ignored cleanly
+  const badProgressRes = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${masterToken}`,
+      'Mcp-Session-Id': sid2
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 305,
+      method: 'tools/call',
+      params: {
+        name: 'read_file',
+        arguments: { path: 'dedup.txt' },
+        _meta: { progressToken: { invalid: true } }
+      }
+    })
+  });
+  assert.equal(badProgressRes.status, 200);
+  const badProgressBody = await badProgressRes.text();
+  assert.doesNotMatch(badProgressBody, /"method":"notifications\/progress"/);
+  assert.match(badProgressBody, /"id":305/);
 });
