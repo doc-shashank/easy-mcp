@@ -422,7 +422,7 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
 
   // MCP initialize instructions announce C# / .NET profile and dotnet_* tools, and report v2.7.0
   const initRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'test', version: '1.0' } } });
-  assert.equal(initRes.result.serverInfo.version, '2.7.0');
+  assert.equal(initRes.result.serverInfo.version, '2.7.1');
   assert.match(initRes.result.instructions, /Active profile: C# \/ \.NET/);
   assert.match(initRes.result.instructions, /dotnet_build/);
 
@@ -460,7 +460,7 @@ test('Phase 3: live server /api/profiles/* routes, MCP initialize instructions, 
   const swBack = await api('POST', '/api/set-project', { path: dirA });
   assert.equal(swBack.status, 200);
   const dashAfter = await api('GET', '/api/dashboard');
-  assert.equal(dashAfter.json.version, '2.7.0');
+  assert.equal(dashAfter.json.version, '2.7.1');
   assert.equal(dashAfter.json.profilesSummary.activeProfileId, 'csharp');
 
   // Reset built-in & delete custom profile

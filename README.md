@@ -19,9 +19,9 @@ Requires **Node.js 18+**.
 ### 1. Start Easy MCP on your project folder
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.0.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz
 # or pass a target folder:
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.0.tar.gz /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz /path/to/your/project
 ```
 
 Or run from a local clone (on Windows you can also double-click `easy-mcp.bat`):

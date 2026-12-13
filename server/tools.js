@@ -306,6 +306,32 @@ function stripAnsi(str) {
   return String(str ?? '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
+function safePrefix(text, limit) {
+  const s = String(text ?? '');
+  const n = Math.max(0, Math.floor(Number(limit) || 0));
+  if (n === 0) return '';
+  if (s.length <= n) return s;
+  return s.slice(0, n).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function safeSuffix(text, limit) {
+  const s = String(text ?? '');
+  const n = Math.max(0, Math.floor(Number(limit) || 0));
+  if (n === 0) return '';
+  if (s.length <= n) return s;
+  return s.slice(s.length - n).replace(/^[\uDC00-\uDFFF]/, '');
+}
+
+function formatWrappedCommandOutput(prefix, rawOutput, maxOut, emptyFallback, redactFn) {
+  const pfx = String(prefix ?? '');
+  const cap = Math.max(0, Math.floor(Number(maxOut) || 0));
+  const avail = cap - pfx.length;
+  if (avail <= 0) return safePrefix(pfx, cap);
+  const cleanRaw = redactFn ? redactFn(stripAnsi(rawOutput || '')) : stripAnsi(rawOutput || '');
+  if (!cleanRaw) return pfx + safePrefix(emptyFallback, avail);
+  return pfx + sliceCommandOutput(cleanRaw, avail);
+}
+
 function sliceHeadTail(str, headChars = 3000, tailChars = 12000) {
   const clean = stripAnsi(str);
   if (clean.length <= headChars + tailChars + 200) return clean;
@@ -332,48 +358,101 @@ function isDiagnosticLine(line) {
 
 function sliceCommandOutput(str, maxChars = 20000) {
   const clean = stripAnsi(str);
-  const cap = Math.max(2000, Math.min(60000, Number(maxChars) || 20000));
+  const cap = Math.max(1, Math.min(60000, Math.floor(Number(maxChars) || 20000)));
   if (clean.length <= cap) return clean;
 
-  const headChars = Math.min(3000, Math.floor(cap * 0.15));
-  const tailChars = Math.min(11000, Math.floor(cap * 0.55));
-  const diagBudget = Math.max(1500, cap - headChars - tailChars - 350);
+  const minMarkerEstimate = 80;
+  if (cap <= minMarkerEstimate + 20) {
+    return safePrefix(clean, cap);
+  }
 
-  const head = clean.slice(0, headChars);
-  const tail = clean.slice(clean.length - tailChars);
-  const omitted = clean.slice(headChars, clean.length - tailChars);
+  let headChars = Math.min(3000, Math.floor(cap * 0.15));
+  let tailChars = Math.min(11000, Math.floor(cap * 0.55));
+  if (headChars + tailChars + minMarkerEstimate > cap) {
+    const avail = Math.max(0, cap - minMarkerEstimate);
+    headChars = Math.floor(avail * 0.25);
+    tailChars = avail - headChars;
+  }
+
+  let head = safePrefix(clean, headChars);
+  let tail = safeSuffix(clean, tailChars);
+  const omittedStart = head.length;
+  const omittedEnd = Math.max(omittedStart, clean.length - tail.length);
+  const omitted = clean.slice(omittedStart, omittedEnd);
   const omittedLinesArr = omitted.split('\n');
   const omittedLinesCount = omittedLinesArr.length;
   const headLineOffset = head.split('\n').length;
 
+  const buildPlain = (h, t) => {
+    const om = clean.slice(h.length, Math.max(h.length, clean.length - t.length));
+    const omLines = om.split('\n').length;
+    return `${h}\n\n[... omitted ${om.length.toLocaleString('en-US')} chars (${omLines.toLocaleString('en-US')} lines) ...]\n\n${t}`;
+  };
+
+  const buildWithDiag = (h, t, dLines, totalMatches) => {
+    const extraNote = totalMatches > dLines.length ? ` (showing ${dLines.length} unique of ${totalMatches} total)` : '';
+    return `${h}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLinesCount.toLocaleString('en-US')} lines); extracted ${dLines.length} error/failure diagnostic line(s) from middle${extraNote} ...]\n${dLines.join('\n')}\n[... end extracted diagnostics ...]\n\n${t}`;
+  };
+
+  // Reserve space for diagnostic header/footer before collecting diagnostic lines
   const diagLines = [];
   const seenDiag = new Set();
-  let diagChars = 0;
   let totalDiagMatches = 0;
-  for (let i = 0; i < omittedLinesArr.length; i++) {
-    const rawLine = omittedLinesArr[i];
-    if (!isDiagnosticLine(rawLine)) continue;
-    totalDiagMatches++;
-    const key = rawLine.trim();
-    if (seenDiag.has(key)) continue;
-    seenDiag.add(key);
-    const lineNum = headLineOffset + i;
-    const formatted = `L${lineNum}: ${rawLine.trimEnd().slice(0, 400)}`;
-    if (diagLines.length > 0 && diagChars + formatted.length + 1 > diagBudget) break;
-    if (formatted.length > diagBudget) {
-      diagLines.push(formatted.slice(0, diagBudget - 3) + '...');
-      diagChars += diagBudget;
-      break;
+  const diagOverheadProbe = buildWithDiag(head, tail, [''], 9999).length;
+  if (diagOverheadProbe < cap) {
+    for (let i = 0; i < omittedLinesArr.length; i++) {
+      const rawLine = omittedLinesArr[i];
+      if (!isDiagnosticLine(rawLine)) continue;
+      totalDiagMatches++;
+      const key = rawLine.trim();
+      if (seenDiag.has(key)) continue;
+      seenDiag.add(key);
+      const lineNum = headLineOffset + i;
+      const formatted = `L${lineNum}: ${rawLine.trimEnd().slice(0, 400)}`;
+      diagLines.push(formatted);
+      if (buildWithDiag(head, tail, diagLines, Math.max(totalDiagMatches, diagLines.length)).length > cap) {
+        diagLines.pop();
+        if (diagLines.length === 0) {
+          const room = cap - buildWithDiag(head, tail, [''], Math.max(totalDiagMatches, 1)).length;
+          if (room > 10) {
+            diagLines.push(safePrefix(formatted, room - 3) + '...');
+          }
+        }
+        break;
+      }
     }
-    diagLines.push(formatted);
-    diagChars += formatted.length + 1;
+    // Count remaining diagnostic matches for accurate totalMatches note
+    if (diagLines.length > 0) {
+      let allMatches = 0;
+      for (let i = 0; i < omittedLinesArr.length; i++) {
+        if (isDiagnosticLine(omittedLinesArr[i])) allMatches++;
+      }
+      totalDiagMatches = allMatches;
+      while (diagLines.length > 0 && buildWithDiag(head, tail, diagLines, totalDiagMatches).length > cap) {
+        diagLines.pop();
+      }
+      if (diagLines.length > 0) {
+        return buildWithDiag(head, tail, diagLines, totalDiagMatches);
+      }
+    }
   }
 
-  if (diagLines.length > 0) {
-    const extraNote = totalDiagMatches > diagLines.length ? ` (showing ${diagLines.length} unique of ${totalDiagMatches} total)` : '';
-    return `${head}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLinesCount.toLocaleString('en-US')} lines); extracted ${diagLines.length} error/failure diagnostic line(s) from middle${extraNote} ...]\n${diagLines.join('\n')}\n[... end extracted diagnostics ...]\n\n${tail}`;
+  let plain = buildPlain(head, tail);
+  if (plain.length > cap) {
+    const excess = plain.length - cap;
+    if (tail.length > excess) {
+      tail = safeSuffix(clean, tail.length - excess);
+    } else {
+      const remExcess = excess - tail.length;
+      tail = '';
+      head = safePrefix(clean, Math.max(0, head.length - remExcess));
+    }
+    plain = buildPlain(head, tail);
+    if (plain.length > cap) {
+      return safePrefix(clean, cap);
+    }
   }
-  return `${head}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLinesCount.toLocaleString('en-US')} lines) ...]\n\n${tail}`;
+  return plain;
 }
 
 function decodeHtmlEntities(str) {
@@ -680,23 +759,24 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 300
   });
 }
 
-function extractFileOutline(text, absPath) {
+function extractFileOutline(text, absPath, maxChars = 15000) {
   const ext = path.extname(absPath).toLowerCase();
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const symbols = [];
   const MAX_SYMBOLS = 200;
-  const MAX_OUTLINE_CHARS = 15000;
+  const MAX_OUTLINE_CHARS = Math.max(0, Math.floor(Number(maxChars) || 15000));
   let chars = 0;
   let truncated = false;
   const push = (lineNum, label) => {
-    if (symbols.length >= MAX_SYMBOLS || chars >= MAX_OUTLINE_CHARS) {
+    const clean = label.trim().replace(/\s+/g, ' ').slice(0, 140);
+    const entry = `${lineNum}: ${clean}`;
+    const nextChars = chars + (symbols.length ? 1 : 0) + entry.length;
+    if (symbols.length >= MAX_SYMBOLS || nextChars > MAX_OUTLINE_CHARS) {
       truncated = true;
       return false;
     }
-    const clean = label.trim().replace(/\s+/g, ' ').slice(0, 140);
-    const entry = `${lineNum}: ${clean}`;
     symbols.push(entry);
-    chars += entry.length + 1;
+    chars = nextChars;
     return true;
   };
 
@@ -3357,6 +3437,21 @@ function createToolRegistry({
       const entriesWithMatches = [...fileMap.entries()].filter(([, e]) => e && e.matchCount > 0);
       const totalMatchingFiles = entriesWithMatches.length;
       let displayedFiles = 0;
+      const sep = files_only ? '\n' : '\n\n';
+      const buildNote = (isCharCapped, dispFiles) => {
+        const starved = Math.max(0, totalMatchingFiles - offset - dispFiles);
+        const notes = [];
+        if (offset > 0) notes.push(`skipped first ${offset} matching file(s) via offset`);
+        if (matchCount >= maxMatches) notes.push(`results capped at ${maxMatches} matches`);
+        if (isCharCapped) notes.push(`output capped at ${maxOutputChars.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
+        if (starved > 0) notes.push(`${starved} more matching file${starved === 1 ? '' : 's'} omitted — pass offset=${offset + dispFiles} to continue`);
+        if (skippedSecretCount > 0) notes.push(`skipped ${skippedSecretCount} protected secret file${skippedSecretCount === 1 ? '' : 's'}`);
+        if (cappedBuf) notes.push('search output buffer capped — pass path or file_pattern to narrow');
+        if (timedOut) notes.push('search timed out; results may be incomplete');
+        return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
+      };
+      const reservedNoteLen = buildNote(true, 0).length;
+      const bodyBudget = Math.max(0, maxOutputChars - reservedNoteLen);
       for (let idx = offset; idx < entriesWithMatches.length; idx++) {
         const [rel, entry] = entriesWithMatches[idx];
         if (matchCount >= maxMatches || charCapped) break;
@@ -3367,10 +3462,20 @@ function createToolRegistry({
         if (files_only) {
           const shownCnt = perFileTruncated ? entry.matchCount : takeMatches;
           const line = `${rel} (${shownCnt} match${shownCnt === 1 ? '' : 'es'})`;
-          if (blocks.length > 0 && totalChars + line.length + 1 > maxOutputChars) { charCapped = true; break; }
+          const addLen = (blocks.length ? 1 : 0) + line.length;
+          if (totalChars + addLen > bodyBudget) {
+            if (blocks.length === 0 && bodyBudget > 0) {
+              blocks.push(safePrefix(line, bodyBudget));
+              totalChars = blocks[0].length;
+              matchCount += takeMatches;
+              displayedFiles++;
+            }
+            charCapped = true;
+            break;
+          }
           matchCount += takeMatches;
           blocks.push(line);
-          totalChars += line.length + 1;
+          totalChars += addLen;
           displayedFiles++;
           continue;
         }
@@ -3385,9 +3490,9 @@ function createToolRegistry({
           if (ctx > 0 && prevLineNum >= 0 && row.lineNum > prevLineNum + 1) {
             outLines.push('--');
           }
-          const sep = ctx > 0 ? (row.isMatch ? ':' : '-') : ':';
+          const sepChar = ctx > 0 ? (row.isMatch ? ':' : '-') : ':';
           const text = ctx > 0 ? row.text.trimEnd().slice(0, 200) : row.text.trim().slice(0, 200);
-          outLines.push(`${row.lineNum}${sep} ${text}`);
+          outLines.push(`${row.lineNum}${sepChar} ${text}`);
           prevLineNum = row.lineNum;
         }
         if (perFileTruncated) {
@@ -3395,31 +3500,46 @@ function createToolRegistry({
           outLines.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or increase max_matches_per_file)`);
         }
         const block = outLines.join('\n');
-        if (blocks.length > 0 && totalChars + block.length + 2 > maxOutputChars) {
+        const addLen = (blocks.length ? 2 : 0) + block.length;
+        if (totalChars + addLen > bodyBudget) {
+          if (blocks.length === 0 && bodyBudget > 0) {
+            const fitted = [];
+            let fitLen = 0;
+            for (const l of outLines) {
+              const lAdd = (fitted.length ? 1 : 0) + l.length;
+              if (fitLen + lAdd > bodyBudget) {
+                if (fitted.length === 0) fitted.push(safePrefix(l, bodyBudget));
+                break;
+              }
+              fitted.push(l);
+              fitLen += lAdd;
+            }
+            const trimmedBlock = fitted.join('\n');
+            if (trimmedBlock) {
+              blocks.push(trimmedBlock);
+              totalChars = trimmedBlock.length;
+              matchCount += takeMatches;
+              displayedFiles++;
+            }
+          }
           charCapped = true;
           break;
         }
         matchCount += takeMatches;
         blocks.push(block);
-        totalChars += block.length + 2;
+        totalChars += addLen;
         displayedFiles++;
       }
-      const starvedFiles = Math.max(0, totalMatchingFiles - offset - displayedFiles);
-      const notes = [];
-      if (offset > 0) notes.push(`skipped first ${offset} matching file(s) via offset`);
-      if (matchCount >= maxMatches) notes.push(`results capped at ${maxMatches} matches`);
-      if (charCapped) notes.push(`output capped at ${maxOutputChars.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
-      if (starvedFiles > 0) notes.push(`${starvedFiles} more matching file${starvedFiles === 1 ? '' : 's'} omitted — pass offset=${offset + displayedFiles} to continue`);
-      if (skippedSecretCount > 0) notes.push(`skipped ${skippedSecretCount} protected secret file${skippedSecretCount === 1 ? '' : 's'}`);
-      if (cappedBuf) notes.push('search output buffer capped — pass path or file_pattern to narrow');
-      if (timedOut) notes.push('search timed out; results may be incomplete');
-      const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
-      const sep = files_only ? '\n' : '\n\n';
+      const note = buildNote(charCapped, displayedFiles);
       const emptyMsg = offset > 0 && totalMatchingFiles > 0
         ? `No matches at offset ${offset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
         : 'No matches.';
+      const bodyText = blocks.length ? blocks.join(sep) : emptyMsg;
+      const finalText = (bodyText.length + note.length > maxOutputChars)
+        ? safePrefix(bodyText, Math.max(0, maxOutputChars - note.length)) + note
+        : bodyText + note;
       return {
-        text: (blocks.length ? blocks.join(sep) : emptyMsg) + note,
+        text: finalText,
         meta: { query, path: targetRel, matchCount, totalMatchingFiles, offset, backend: backendName, filesOnly: !!files_only }
       };
     };
@@ -3838,6 +3958,16 @@ function createToolRegistry({
         const maxLines = ranged ? 1000 : 350;
         const maxChars = ranged ? 60000 : 25000;
         const requestedEnd = Math.min(total, rawEnd);
+        const buildHeader = (endLn, isCapped) => (ranged || isCapped)
+          ? `File: ${rel} (lines ${start}-${endLn} of ${total})`
+          : `File: ${rel} (${total} lines)`;
+        const buildFooter = (endLn) => ranged
+          ? `\n\n[Showing lines ${start}-${endLn} of ${total} (capped at ${maxLines} lines / ${(maxChars / 1000).toFixed(0)} KB). Pass start_line=${endLn + 1} to continue.]`
+          : `\n\n[Showing lines ${start}-${endLn} of ${total}. Pass start_line/end_line to read more, or use file_outline / search_files to jump to a specific symbol.]`;
+        const maxHeaderLen = Math.max(buildHeader(requestedEnd, false).length, buildHeader(requestedEnd, true).length);
+        const maxFooterLen = buildFooter(requestedEnd).length;
+        const fullBodyBudget = Math.max(0, maxChars - buildHeader(requestedEnd, false).length - 2);
+        const cappedBodyBudget = Math.max(0, maxChars - maxHeaderLen - 2 - maxFooterLen);
         const outLines = [];
         let charCount = 0;
         let actualEnd = start - 1;
@@ -3845,20 +3975,39 @@ function createToolRegistry({
         for (let ln = start; ln <= requestedEnd; ln++) {
           if (outLines.length >= maxLines) { capped = true; break; }
           const formatted = `${ln}|${lines[ln - 1]}`;
-          if (outLines.length > 0 && charCount + formatted.length + 1 > maxChars) { capped = true; break; }
+          const nextChars = charCount + (outLines.length ? 1 : 0) + formatted.length;
+          if (nextChars > fullBodyBudget) {
+            capped = true;
+            if (outLines.length === 0 && cappedBodyBudget > 0) {
+              const clipped = cappedBodyBudget > 1 ? safePrefix(formatted, cappedBodyBudget - 1) + '…' : safePrefix(formatted, cappedBodyBudget);
+              outLines.push(clipped);
+              charCount = clipped.length;
+              actualEnd = ln;
+            }
+            break;
+          }
           outLines.push(formatted);
-          charCount += formatted.length + 1;
+          charCount = nextChars;
           actualEnd = ln;
         }
-        const header = (ranged || capped)
-          ? `File: ${rel} (lines ${start}-${actualEnd} of ${total})`
-          : `File: ${rel} (${total} lines)`;
-        let footer = '';
         if (capped) {
-          footer = ranged
-            ? `\n\n[Showing lines ${start}-${actualEnd} of ${total} (capped at ${maxLines} lines / ${(maxChars / 1000).toFixed(0)} KB). Pass start_line=${actualEnd + 1} to continue.]`
-            : `\n\n[Showing lines ${start}-${actualEnd} of ${total}. Pass start_line/end_line to read more, or use file_outline / search_files to jump to a specific symbol.]`;
+          while (outLines.length > 0) {
+            const h = buildHeader(actualEnd, true);
+            const f = buildFooter(actualEnd);
+            if (h.length + 2 + charCount + f.length <= maxChars) break;
+            if (outLines.length === 1) {
+              const room = Math.max(0, maxChars - h.length - 2 - f.length);
+              outLines[0] = room > 1 ? safePrefix(outLines[0], room - 1) + '…' : safePrefix(outLines[0], room);
+              charCount = outLines[0].length;
+              break;
+            }
+            const popped = outLines.pop();
+            charCount -= popped.length + 1;
+            actualEnd--;
+          }
         }
+        const header = buildHeader(actualEnd, capped);
+        const footer = capped ? buildFooter(actualEnd) : '';
         return {
           text: `${header}\n\n${outLines.join('\n')}${footer}`,
           meta: { path: rel, startLine: start, endLine: actualEnd, totalLines: total, ranged }
@@ -3868,7 +4017,7 @@ function createToolRegistry({
     {
       name: 'read_files',
       category: 'File Read',
-      description: 'Read several text files at once (up to 20 files). Pass paths: [string] for whole files or ranges: [{ path, start_line?, end_line? }] for targeted slices. Compact N| line numbers; soft-capped at 15 KB/file and 60 KB total.',
+      description: 'Read several text files at once (up to 20 files). Pass paths: [string] for whole files or ranges: [{ path, start_line?, end_line? }] for targeted slices. Compact N| line numbers; fairly budgeted up to 60 KB total.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -3914,25 +4063,21 @@ function createToolRegistry({
         }
         const projectRoot = getProjectRoot();
         const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
-        const PER_FILE_CHARS = 15000;
         const CUMULATIVE_CHARS = 60000;
         let totalBytes = 0;
-        let totalChars = 0;
-        const out = [];
         const readPaths = [];
         const fileMetas = [];
         const fileCache = new Map();
+        const entries = [];
         let successCount = 0;
         let failedCount = 0;
-        let skippedCount = 0;
+        const skippedCount = 0;
         let firstError = '';
-        for (const item of items) {
+
+        // Pass 1: resolve, validate, and collect all entries in request order
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
           const p = item.path;
-          if (totalChars >= CUMULATIVE_CHARS) {
-            skippedCount++;
-            out.push(`===== ${p} =====\n[skipped: cumulative 60 KB output limit reached]`);
-            continue;
-          }
           try {
             const abs = pathGuard.resolveInProject(p);
             pathGuard.assertNotSensitive(abs);
@@ -3968,56 +4113,132 @@ function createToolRegistry({
             if (start > total) {
               successCount++;
               readPaths.push(rel);
-              fileMetas.push({ path: rel, startLine: start, endLine: total, ranged });
+              const metaObj = { path: rel, startLine: start, endLine: total, ranged };
+              fileMetas.push(metaObj);
               const block = `===== ${rel} (${total} lines — requested start_line ${start} is past end of file) =====`;
-              out.push(block);
-              totalChars += block.length + 2;
+              entries.push({ kind: 'fixed', block, fullLen: block.length, metaObj });
               continue;
             }
             const rawEnd = item.end_line != null ? Math.floor(Number(item.end_line)) : total;
             const end = Math.min(total, rawEnd);
             successCount++;
             readPaths.push(rel);
-            const budget = Math.min(PER_FILE_CHARS, CUMULATIVE_CHARS - totalChars);
-            const formatted = [];
-            let fileChars = 0;
-            let actualEnd = start - 1;
-            let capped = false;
+            const metaObj = { path: rel, startLine: start, endLine: end, ranged };
+            fileMetas.push(metaObj);
+            const rangeLabel = ranged ? ` (lines ${start}-${end} of ${total})` : ` (${total} lines)`;
+            const fullHeader = `===== ${rel}${rangeLabel} =====`;
+            let bodyLen = 0;
             for (let ln = start; ln <= end; ln++) {
-              const lineStr = `${ln}|${lines[ln - 1]}`;
-              if (formatted.length > 0 && fileChars + lineStr.length + 1 > budget) { capped = true; break; }
-              formatted.push(lineStr);
-              fileChars += lineStr.length + 1;
-              actualEnd = ln;
+              bodyLen += (ln > start ? 1 : 0) + String(ln).length + 1 + lines[ln - 1].length;
             }
-            fileMetas.push({ path: rel, startLine: start, endLine: actualEnd, ranged });
-            const rangeLabel = (ranged || capped)
-              ? ` (lines ${start}-${actualEnd} of ${total})`
-              : ` (${total} lines)`;
-            const note = capped ? `\n[truncated at ${formatBytesShort(fileChars)} — use read_file with start_line=${actualEnd + 1}]` : '';
-            const block = `===== ${rel}${rangeLabel} =====\n${formatted.join('\n')}${note}`;
-            out.push(block);
-            totalChars += block.length + 2;
+            entries.push({
+              kind: 'file',
+              rel,
+              lines,
+              total,
+              start,
+              end,
+              ranged,
+              metaObj,
+              fullLen: fullHeader.length + 1 + bodyLen,
+              block: ''
+            });
           } catch (e) {
             failedCount++;
             const cleanErr = sanitizeFsError(e, p, projectRoot, canonicalRoot);
             if (!firstError) firstError = cleanErr;
             const block = `===== ${p} =====\n[error] ${cleanErr}`;
-            out.push(block);
-            totalChars += block.length + 2;
+            entries.push({ kind: 'fixed', block, fullLen: block.length });
           }
         }
+
         const hadError = failedCount > 0;
         const allFailed = failedCount > 0 && successCount === 0;
         let header = '';
-        if (skippedCount > 0) {
-          const parts = [`${successCount} succeeded`];
-          if (failedCount > 0) parts.push(`${failedCount} failed`);
-          parts.push(`${skippedCount} skipped due to 60 KB output cap`);
-          header = `read_files: ${parts.join(', ')}\n\n`;
-        } else if (failedCount > 0 && successCount > 0) {
+        if (failedCount > 0 && successCount > 0) {
           header = `read_files: ${successCount} succeeded, ${failedCount} failed (see [error] entries below)\n\n`;
         }
+
+        // Pass 2: shortest-first water-filling across all entries within CUMULATIVE_CHARS
+        const totalSepLen = entries.length > 1 ? (entries.length - 1) * 2 : 0;
+        let remBudget = Math.max(0, CUMULATIVE_CHARS - header.length - totalSepLen);
+        const byLength = entries.slice().sort((a, b) => a.fullLen - b.fullLen);
+
+        for (let i = 0; i < byLength.length; i++) {
+          const entry = byLength[i];
+          const share = Math.floor(remBudget / (byLength.length - i));
+          if (entry.kind === 'fixed') {
+            if (entry.block.length > share) {
+              entry.block = safePrefix(entry.block, share);
+            }
+            remBudget -= entry.block.length;
+            continue;
+          }
+          const { rel, lines, total, start, end, ranged, metaObj } = entry;
+          if (entry.fullLen <= share) {
+            const formatted = [];
+            for (let ln = start; ln <= end; ln++) formatted.push(`${ln}|${lines[ln - 1]}`);
+            const rangeLabel = ranged ? ` (lines ${start}-${end} of ${total})` : ` (${total} lines)`;
+            entry.block = `===== ${rel}${rangeLabel} =====\n${formatted.join('\n')}`;
+            metaObj.endLine = end;
+            remBudget -= entry.block.length;
+            continue;
+          }
+          // Truncate to fit strictly within share
+          const buildFileBlock = (outLines, actualEnd, fileChars) => {
+            const rangeLabel = ` (lines ${start}-${actualEnd} of ${total})`;
+            const note = `\n[truncated at ${formatBytesShort(fileChars)} — use read_file with start_line=${actualEnd + 1}]`;
+            return `===== ${rel}${rangeLabel} =====\n${outLines.join('\n')}${note}`;
+          };
+          const probeHeaderLen = `===== ${rel} (lines ${start}-${end} of ${total}) =====\n`.length;
+          const probeNoteLen = `\n[truncated at 999.9 KB — use read_file with start_line=${end + 1}]`.length;
+          const lineBudget = Math.max(0, share - probeHeaderLen - probeNoteLen);
+          const formatted = [];
+          let fileChars = 0;
+          let actualEnd = start - 1;
+          for (let ln = start; ln <= end; ln++) {
+            const lineStr = `${ln}|${lines[ln - 1]}`;
+            const nextChars = fileChars + (formatted.length ? 1 : 0) + lineStr.length;
+            if (nextChars > lineBudget) {
+              if (formatted.length === 0 && lineBudget > 0) {
+                const clipped = lineBudget > 1 ? safePrefix(lineStr, lineBudget - 1) + '…' : safePrefix(lineStr, lineBudget);
+                formatted.push(clipped);
+                fileChars = clipped.length;
+                actualEnd = ln;
+              }
+              break;
+            }
+            formatted.push(lineStr);
+            fileChars = nextChars;
+            actualEnd = ln;
+          }
+          let block = formatted.length > 0
+            ? buildFileBlock(formatted, actualEnd, fileChars)
+            : `===== ${rel} (lines ${start}-${start} of ${total}) =====\n[truncated — use read_file with start_line=${start}]`;
+          while (block.length > share && formatted.length > 1) {
+            const popped = formatted.pop();
+            fileChars -= popped.length + 1;
+            actualEnd--;
+            block = buildFileBlock(formatted, actualEnd, fileChars);
+          }
+          if (block.length > share) {
+            if (formatted.length === 1) {
+              const overhead = buildFileBlock([''], actualEnd, fileChars).length;
+              const room = Math.max(0, share - overhead);
+              formatted[0] = room > 1 ? safePrefix(formatted[0], room - 1) + '…' : safePrefix(formatted[0], room);
+              fileChars = formatted[0].length;
+              block = buildFileBlock(formatted, actualEnd, fileChars);
+            }
+            if (block.length > share) {
+              block = safePrefix(block, share);
+            }
+          }
+          metaObj.endLine = Math.max(start, actualEnd);
+          entry.block = block;
+          remBudget -= entry.block.length;
+        }
+
+        const out = entries.map(e => e.block);
         return {
           text: header + out.join('\n\n'),
           meta: {
@@ -4054,10 +4275,14 @@ function createToolRegistry({
           if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${await suggestNearbyFilesAsync(abs)}`);
           throw wrapFsErr(err, rel);
         }
-        const { symbols, truncated, totalLines } = extractFileOutline(rawText, abs);
+        const noteStr = '\n\n[note: outline capped at 200 symbols / 15 KB]';
+        const totalLinesEst = rawText.replace(/\r\n/g, '\n').split('\n').length;
+        const headerEstLen = `Outline: ${rel} (200 symbols, ${totalLinesEst} lines)`.length;
+        const bodyBudget = Math.max(0, 15000 - headerEstLen - 2 - noteStr.length);
+        const { symbols, truncated, totalLines } = extractFileOutline(rawText, abs, bodyBudget);
         const header = `Outline: ${rel} (${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, ${totalLines} lines)`;
         const body = symbols.length ? symbols.join('\n') : '(no top-level symbols detected)';
-        const note = truncated ? '\n\n[note: outline capped at 200 symbols / 15 KB]' : '';
+        const note = truncated ? noteStr : '';
         return {
           text: `${header}\n\n${body}${note}`,
           meta: { path: rel, symbolCount: symbols.length, totalLines }
@@ -4791,6 +5016,21 @@ function createToolRegistry({
         let matchCount = 0;
         let charCapped = false;
         let displayedFiles = 0;
+        const sep = files_only ? '\n' : '\n\n';
+        const buildNote = (isCharCapped, dispFiles) => {
+          const starved = Math.max(0, totalMatchingFiles - effOffset - dispFiles);
+          const notes = [];
+          if (effOffset > 0) notes.push(`skipped first ${effOffset} matching file(s) via offset`);
+          if (matchCount >= MAX_MATCHES) notes.push(`results capped at ${MAX_MATCHES} matches`);
+          if (isCharCapped) notes.push(`output capped at ${MAX_SEARCH_OUTPUT_CHARS.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
+          if (starved > 0) notes.push(`${starved} more matching file${starved === 1 ? '' : 's'} omitted — pass offset=${effOffset + dispFiles} to continue`);
+          if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
+          if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
+          if (timedOut) notes.push('search timed out; results may be incomplete');
+          return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
+        };
+        const reservedNoteLen = buildNote(true, 0).length;
+        const bodyBudget = Math.max(0, MAX_SEARCH_OUTPUT_CHARS - reservedNoteLen);
         for (let idx = effOffset; idx < matchedEntries.length; idx++) {
           if (matchCount >= MAX_MATCHES || charCapped) break;
           const { rel, lines, matchedIdx } = matchedEntries[idx];
@@ -4802,10 +5042,20 @@ function createToolRegistry({
           if (files_only) {
             const shownCnt = perFileTruncated ? matchedIdx.length : takeMatches;
             const entry = `${rel} (${shownCnt} match${shownCnt === 1 ? '' : 'es'})`;
-            if (blocks.length > 0 && totalChars + entry.length + 1 > MAX_SEARCH_OUTPUT_CHARS) { charCapped = true; break; }
+            const addLen = (blocks.length ? 1 : 0) + entry.length;
+            if (totalChars + addLen > bodyBudget) {
+              if (blocks.length === 0 && bodyBudget > 0) {
+                blocks.push(safePrefix(entry, bodyBudget));
+                totalChars = blocks[0].length;
+                matchCount += takeMatches;
+                displayedFiles++;
+              }
+              charCapped = true;
+              break;
+            }
             matchCount += takeMatches;
             blocks.push(entry);
-            totalChars += entry.length + 1;
+            totalChars += addLen;
             displayedFiles++;
             continue;
           }
@@ -4830,8 +5080,8 @@ function createToolRegistry({
               const [s, e] = ranges[rIdx];
               if (rIdx > 0) fileLinesOut.push('--');
               for (let i = s; i <= e; i++) {
-                const sep = matchSet.has(i) ? ':' : '-';
-                fileLinesOut.push(`${i + 1}${sep} ${lines[i].trimEnd().slice(0, 200)}`);
+                const sepChar = matchSet.has(i) ? ':' : '-';
+                fileLinesOut.push(`${i + 1}${sepChar} ${lines[i].trimEnd().slice(0, 200)}`);
               }
             }
           }
@@ -4840,31 +5090,46 @@ function createToolRegistry({
             fileLinesOut.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or increase max_matches_per_file)`);
           }
           const block = fileLinesOut.join('\n');
-          if (blocks.length > 0 && totalChars + block.length + 2 > MAX_SEARCH_OUTPUT_CHARS) {
+          const addLen = (blocks.length ? 2 : 0) + block.length;
+          if (totalChars + addLen > bodyBudget) {
+            if (blocks.length === 0 && bodyBudget > 0) {
+              const fitted = [];
+              let fitLen = 0;
+              for (const l of fileLinesOut) {
+                const lAdd = (fitted.length ? 1 : 0) + l.length;
+                if (fitLen + lAdd > bodyBudget) {
+                  if (fitted.length === 0) fitted.push(safePrefix(l, bodyBudget));
+                  break;
+                }
+                fitted.push(l);
+                fitLen += lAdd;
+              }
+              const trimmedBlock = fitted.join('\n');
+              if (trimmedBlock) {
+                blocks.push(trimmedBlock);
+                totalChars = trimmedBlock.length;
+                matchCount += takeMatches;
+                displayedFiles++;
+              }
+            }
             charCapped = true;
             break;
           }
           matchCount += takeMatches;
           blocks.push(block);
-          totalChars += block.length + 2;
+          totalChars += addLen;
           displayedFiles++;
         }
-        const starvedFiles = Math.max(0, totalMatchingFiles - effOffset - displayedFiles);
-        const notes = [];
-        if (effOffset > 0) notes.push(`skipped first ${effOffset} matching file(s) via offset`);
-        if (matchCount >= MAX_MATCHES) notes.push(`results capped at ${MAX_MATCHES} matches`);
-        if (charCapped) notes.push(`output capped at ${MAX_SEARCH_OUTPUT_CHARS.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
-        if (starvedFiles > 0) notes.push(`${starvedFiles} more matching file${starvedFiles === 1 ? '' : 's'} omitted — pass offset=${effOffset + displayedFiles} to continue`);
-        if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
-        if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
-        if (timedOut) notes.push('search timed out; results may be incomplete');
-        const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
-        const sep = files_only ? '\n' : '\n\n';
+        const note = buildNote(charCapped, displayedFiles);
         const emptyMsg = effOffset > 0 && totalMatchingFiles > 0
           ? `No matches at offset ${effOffset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
           : 'No matches.';
+        const bodyText = blocks.length ? blocks.join(sep) : emptyMsg;
+        const finalText = (bodyText.length + note.length > MAX_SEARCH_OUTPUT_CHARS)
+          ? safePrefix(bodyText, Math.max(0, MAX_SEARCH_OUTPUT_CHARS - note.length)) + note
+          : bodyText + note;
         return {
-          text: (blocks.length ? blocks.join(sep) : emptyMsg) + note,
+          text: finalText,
           meta: { query, path: pathGuard.relOf(base), matchCount, totalMatchingFiles, offset: effOffset, filesOnly: !!files_only, backend: 'js' }
         };
       }
@@ -5133,16 +5398,17 @@ function createToolRegistry({
           onDetachedJob: ctx?.onDetachedJob || null,
           force: !!force
         });
-        const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.coalesced && r.running) {
-          const text = r.jobId
-            ? `[Coalesced: exact same command is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`
-            : `[Coalesced: exact same command is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          const prefix = r.jobId
+            ? `[Coalesced: exact same command is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
+            : `[Coalesced: exact same command is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
+          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', redactSecrets);
           return { text, meta: { command, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' } };
         }
         if (r.coalesced && r.cached) {
-          const text = `[Deduplicated: exact same command finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+          const prefix = `[Deduplicated: exact same command finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
+          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output)', redactSecrets);
           return {
             text,
             meta: { command, coalesced: true, cached: true, exitCode: r.exitCode, shell: shell || 'auto' },
@@ -5151,13 +5417,14 @@ function createToolRegistry({
           };
         }
         if (r.detached) {
-          const text = `${warnPrefix}Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          const prefix = `${warnPrefix}Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
+          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', redactSecrets);
           return {
             text,
             meta: { command, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' }
           };
         }
-        const text = `${warnPrefix}Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, effMaxOut, '(no output)', redactSecrets);
         return {
           text,
           meta: { command, exitCode: r.exitCode, shell: shell || 'auto' },
@@ -5335,11 +5602,14 @@ function createToolRegistry({
             out = redactSensitiveDiffOutput(out, sensitivePaths);
           }
           if (!out) out = '(no diff)';
-          if (sensitivePaths.length > 0) {
-            out += `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`;
-          }
-          if (out.length > 25000) {
-            out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass path or stat_only:true to narrow down]';
+          const secretNote = sensitivePaths.length > 0
+            ? `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`
+            : '';
+          const truncNote = '\n\n[output truncated at 25,000 chars — pass path or stat_only:true to narrow down]';
+          if (out.length + secretNote.length > 25000) {
+            out = safePrefix(out, Math.max(0, 25000 - secretNote.length - truncNote.length)) + secretNote + truncNote;
+          } else {
+            out = out + secretNote;
           }
           return {
             text: out,
@@ -5421,11 +5691,14 @@ function createToolRegistry({
             out = redactSensitiveDiffOutput(out, sensitivePaths);
           }
           if (!out) out = '(no output)';
-          if (sensitivePaths.length > 0) {
-            out += `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`;
-          }
-          if (out.length > 25000) {
-            out = out.slice(0, 25000) + '\n\n[output truncated at 25,000 chars — pass patch:false to see diffstat only]';
+          const secretNote = sensitivePaths.length > 0
+            ? `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`
+            : '';
+          const truncNote = '\n\n[output truncated at 25,000 chars — pass patch:false to see diffstat only]';
+          if (out.length + secretNote.length > 25000) {
+            out = safePrefix(out, Math.max(0, 25000 - secretNote.length - truncNote.length)) + secretNote + truncNote;
+          } else {
+            out = out + secretNote;
           }
           return {
             text: out,
@@ -5489,13 +5762,18 @@ function createToolRegistry({
         const res = await fetchUrl(url, 0, 500000);
         const isHtml = /text\/html|application\/xhtml/i.test(res.contentType || '');
         let text = (!raw && isHtml) ? htmlToReadableText(res.body) : res.body;
-        const totalChars = text.length;
-        let note = '';
-        if (totalChars > cap) {
-          text = text.slice(0, cap);
-          note = `\n\n[output truncated at ${cap.toLocaleString('en-US')} of ${totalChars.toLocaleString('en-US')} chars — pass max_chars up to 100000${isHtml && !raw ? ' or raw:true' : ''} if needed]`;
-        }
         const header = `URL: ${res.finalUrl} (HTTP ${res.statusCode}, ${res.contentType || 'unknown'}${isHtml && !raw ? ', extracted text' : ''})`;
+        const totalChars = text.length;
+        const bodyBudget = Math.max(0, cap - header.length - 2);
+        let note = '';
+        if (totalChars > bodyBudget) {
+          note = `\n\n[output truncated at ${cap.toLocaleString('en-US')} of ${totalChars.toLocaleString('en-US')} chars — pass max_chars up to 100000${isHtml && !raw ? ' or raw:true' : ''} if needed]`;
+          const avail = Math.max(0, bodyBudget - note.length);
+          text = safePrefix(text, avail);
+          if (header.length + 2 + text.length + note.length > cap) {
+            note = safePrefix(note, Math.max(0, cap - header.length - 2 - text.length));
+          }
+        }
         const isHttpErr = res.statusCode >= 400;
         return {
           text: `${header}\n\n${text}${note}`,
@@ -5541,16 +5819,17 @@ function createToolRegistry({
           onDetachedJob: ctx?.onDetachedJob || null,
           force: !!force
         });
-        const clean = redactSecrets(sliceCommandOutput(r.output, effMaxOut));
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.coalesced && r.running) {
-          const text = r.jobId
-            ? `[Coalesced: preset "${name}" is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`
-            : `[Coalesced: preset "${name}" is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          const prefix = r.jobId
+            ? `[Coalesced: preset "${name}" is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
+            : `[Coalesced: preset "${name}" is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
+          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', redactSecrets);
           return { text, meta: { name, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
         }
         if (r.coalesced && r.cached) {
-          const text = `[Deduplicated: preset "${name}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+          const prefix = `[Deduplicated: preset "${name}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
+          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output)', redactSecrets);
           return {
             text,
             meta: { name, coalesced: true, cached: true, exitCode: r.exitCode },
@@ -5559,13 +5838,14 @@ function createToolRegistry({
           };
         }
         if (r.detached) {
-          const text = `${warnPrefix}Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+          const prefix = `${warnPrefix}Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
+          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', redactSecrets);
           return {
             text,
             meta: { name, detached: true, jobId: r.jobId, pid: r.pid }
           };
         }
-        const text = `${warnPrefix}Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, effMaxOut, '(no output)', redactSecrets);
         return {
           text,
           meta: { name, exitCode: r.exitCode },
@@ -6239,8 +6519,6 @@ function createToolRegistry({
       run: async ({ calls, mode, stop_on_error, max_output_chars }, ctx) => {
         const BATCH_MAX_PARALLEL_READS = 5;
         const BATCH_STEP_CONTENT_CAP = 16000;
-        // Count UTF-16 units, but never leave half of a surrogate pair at the cut.
-        const batchPrefix = (text, limit) => text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
         const effMode = mode || 'parallel_reads';
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 60000;
         const projectRoot = getProjectRoot();
@@ -6269,7 +6547,7 @@ function createToolRegistry({
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i];
           const stepToolName = String(rawStep.tool).trim();
-          const stepId = rawStep.id != null ? batchPrefix(String(rawStep.id), 80) : '';
+          const stepId = rawStep.id != null ? safePrefix(String(rawStep.id), 80) : '';
           const { tool: targetTool, normalizedArgs } = validateToolInvocation(
             stepToolName,
             rawStep.arguments,
@@ -6682,9 +6960,11 @@ function createToolRegistry({
         const marker = '\n[... truncated for batch budget]';
         const byLength = sections.slice().sort((a, b) => a.body.length - b.body.length);
         for (const [i, section] of byLength.entries()) {
-          const share = Math.floor(remBudget / (totalCount - i));
+          const share = Math.max(0, Math.floor(remBudget / (totalCount - i)));
           if (section.body.length > share) {
-            section.body = batchPrefix(section.body, share - marker.length) + marker;
+            section.body = share < marker.length
+              ? safePrefix(marker, share)
+              : safePrefix(section.body, share - marker.length) + marker;
           }
           remBudget -= section.body.length;
         }
@@ -7372,16 +7652,17 @@ function createToolRegistry({
     if (r.exitCode === -1 && (r.errorCode === 'ENOENT' || /\bENOENT\b/i.test(String(r.output || '')))) {
       throw new Error(`Executable not found ("${binName}") — verify ${settingKey} in the ${profileLabel} profile settings.`);
     }
-    const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
     const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
     if (r.coalesced && r.running) {
-      const text = r.jobId
-        ? `[Coalesced: ${toolLabel} is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`
-        : `[Coalesced: ${toolLabel} is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+      const prefix = r.jobId
+        ? `[Coalesced: ${toolLabel} is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
+        : `[Coalesced: ${toolLabel} is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
+      const text = formatWrappedCommandOutput(prefix, r.output, maxOut, '(no output yet)', redactSecrets);
       return { text, meta: { ...metaExtra, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
     }
     if (r.coalesced && r.cached) {
-      const text = `[Deduplicated: ${toolLabel} finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+      const prefix = `[Deduplicated: ${toolLabel} finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
+      const text = formatWrappedCommandOutput(prefix, r.output, maxOut, '(no output)', redactSecrets);
       return {
         text,
         meta: { ...metaExtra, coalesced: true, cached: true, exitCode: r.exitCode },
@@ -7390,13 +7671,14 @@ function createToolRegistry({
       };
     }
     if (r.detached) {
-      const text = `${warnPrefix}${toolLabel} is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+      const prefix = `${warnPrefix}${toolLabel} is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
+      const text = formatWrappedCommandOutput(prefix, r.output, maxOut, '(no output yet)', redactSecrets);
       return {
         text,
         meta: { ...metaExtra, detached: true, jobId: r.jobId, pid: r.pid }
       };
     }
-    const text = `${warnPrefix}Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+    const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, maxOut, '(no output)', redactSecrets);
     return {
       text,
       meta: { ...metaExtra, exitCode: r.exitCode },
@@ -7885,7 +8167,8 @@ function createToolRegistry({
         throw wrapFsErr(err, rel);
       }
       if (text.length > 60000) {
-        text = text.slice(0, 60000) + '\n\n[truncated at 60,000 chars — use read_file with start_line/end_line for full access]';
+        const resMarker = '\n\n[truncated at 60,000 chars — use read_file with start_line/end_line for full access]';
+        text = safePrefix(text, 60000 - resMarker.length) + resMarker;
       }
       return {
         contents: [

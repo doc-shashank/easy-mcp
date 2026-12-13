@@ -1267,6 +1267,15 @@ function createCliRunner({
     const profileId = profile.id || 'default';
     const key = sessionKeyOf(profileId, entry.identifier);
     const maxOut = Math.min(Math.max(2000, Number(maxOutputChars) || 20000), 60000);
+    const wrapOut = (prefix, rawOut, suffix = '', emptyFallback = '(no output)') => {
+      const pfx = String(prefix ?? '');
+      const sfx = String(suffix ?? '');
+      const avail = maxOut - pfx.length - sfx.length;
+      if (avail <= 0) return (pfx + sfx).slice(0, maxOut).replace(/[\uD800-\uDBFF]$/, '');
+      const redacted = redactSecrets(stripAnsi(rawOut || ''));
+      const body = redacted ? sliceCommandOutput(redacted, avail) : emptyFallback.slice(0, avail);
+      return pfx + body + sfx;
+    };
     const projectRoot = getProjectRoot();
 
     // Session inspection / lifecycle actions
@@ -1331,8 +1340,7 @@ function createCliRunner({
         signal: ctx.signal
       });
       if (spawned.exited) {
-        const cleanBanner = redactSecrets(sliceCommandOutput(stripAnsi(spawned.banner || ''), maxOut));
-        const text = `Reset REPL "${entry.identifier}" exited immediately (code ${spawned.exitCode ?? -1}).\n\n${cleanBanner || '(no output)'}`;
+        const text = wrapOut(`Reset REPL "${entry.identifier}" exited immediately (code ${spawned.exitCode ?? -1}).\n\n`, spawned.banner);
         return {
           text,
           meta: { identifier: entry.identifier, action, mode: 'repl', exited: true, exitCode: spawned.exitCode },
@@ -1346,12 +1354,11 @@ function createCliRunner({
           signal: ctx.signal,
           appendLiveOutput: ctx.appendLiveOutput
         });
-        const cleanOut = redactSecrets(sliceCommandOutput(stripAnsi(turn.output || ''), maxOut));
-        const text = [
-          `Reset REPL "${entry.identifier}" (new pid ${spawned.session.pid}).`,
-          cleanOut || '(no output)',
-          turn.statusNote || ''
-        ].filter(Boolean).join('\n\n');
+        const text = wrapOut(
+          `Reset REPL "${entry.identifier}" (new pid ${spawned.session.pid}).\n\n`,
+          turn.output,
+          turn.statusNote ? `\n\n${turn.statusNote}` : ''
+        );
         return {
           text,
           meta: { identifier: entry.identifier, action, mode: 'repl', pid: spawned.session.pid, exited: !!turn.exited, exitCode: turn.exitCode },
@@ -1359,8 +1366,9 @@ function createCliRunner({
           error: turn.error ? redactSecrets(turn.error) : ''
         };
       }
-      const cleanBanner = redactSecrets(sliceCommandOutput(stripAnsi(spawned.banner || ''), maxOut));
-      const text = `Reset REPL "${entry.identifier}" (new pid ${spawned.session.pid}).${cleanBanner ? '\n\n' + cleanBanner : ''}`;
+      const pfx = `Reset REPL "${entry.identifier}" (new pid ${spawned.session.pid}).`;
+      const redactedBanner = redactSecrets(stripAnsi(spawned.banner || ''));
+      const text = redactedBanner ? wrapOut(`${pfx}\n\n`, spawned.banner, '', '') : pfx;
       return {
         text,
         meta: { identifier: entry.identifier, action, mode: 'repl', pid: spawned.session.pid, running: true },
@@ -1390,9 +1398,8 @@ function createCliRunner({
         onDetachedJob: ctx.onDetachedJob,
         force: !!force
       });
-      const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
       if (r.cached) {
-        const text = `[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        const text = wrapOut(`[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`, r.output);
         return {
           text,
           meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
@@ -1401,14 +1408,14 @@ function createCliRunner({
         };
       }
       if (r.detached) {
-        const text = `CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+        const text = wrapOut(`CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`, r.output, '', '(no output yet)');
         return {
           text,
           meta: { identifier: entry.identifier, action, mode: 'oneshot', detached: true, jobId: r.jobId, pid: r.pid },
           isError: false
         };
       }
-      const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+      const text = wrapOut(`Exit code: ${r.exitCode}\n\n`, r.output);
       return {
         text,
         meta: { identifier: entry.identifier, action, mode: 'oneshot', exitCode: r.exitCode },
@@ -1428,8 +1435,11 @@ function createCliRunner({
         session = spawned.session;
         bannerText = spawned.banner || '';
         if (spawned.exited) {
-          const cleanBanner = redactSecrets(sliceCommandOutput(stripAnsi(bannerText), maxOut));
-          const text = `Exit code: ${spawned.exitCode}\n\n${cleanBanner || '(no output)'}\n\n[repl: process exited during startup with code ${spawned.exitCode ?? -1}]`;
+          const text = wrapOut(
+            `Exit code: ${spawned.exitCode}\n\n`,
+            bannerText,
+            `\n\n[repl: process exited during startup with code ${spawned.exitCode ?? -1}]`
+          );
           return {
             text,
             meta: { identifier: entry.identifier, action, mode: 'repl', exited: true, exitCode: spawned.exitCode },
@@ -1438,11 +1448,12 @@ function createCliRunner({
           };
         }
         if (!hasCmd) {
-          const cleanBanner = redactSecrets(sliceCommandOutput(stripAnsi(bannerText), maxOut));
-          const text = [
-            cleanBanner || '(REPL started with no startup banner)',
-            `[repl: session running (pid ${session.pid}) — send commands via execute(identifier: "${entry.identifier}", command: "...")]`
-          ].join('\n\n');
+          const text = wrapOut(
+            '',
+            bannerText,
+            `\n\n[repl: session running (pid ${session.pid}) — send commands via execute(identifier: "${entry.identifier}", command: "...")]`,
+            '(REPL started with no startup banner)'
+          );
           return {
             text,
             meta: { identifier: entry.identifier, action, mode: 'repl', pid: session.pid, running: true },
@@ -1463,8 +1474,7 @@ function createCliRunner({
         appendLiveOutput: ctx.appendLiveOutput
       });
       const combined = [bannerText ? bannerText.trimEnd() : '', turn.output ? turn.output.trimEnd() : ''].filter(Boolean).join('\n');
-      const cleanOut = redactSecrets(sliceCommandOutput(stripAnsi(combined), maxOut));
-      const text = [cleanOut || '(no output)', turn.statusNote || ''].filter(Boolean).join('\n\n');
+      const text = wrapOut('', combined, turn.statusNote ? `\n\n${turn.statusNote}` : '');
       return {
         text,
         meta: {
@@ -1497,8 +1507,7 @@ function createCliRunner({
         signal: ctx.signal,
         appendLiveOutput: ctx.appendLiveOutput
       });
-      const cleanOut = redactSecrets(sliceCommandOutput(stripAnsi(turn.output || ''), maxOut));
-      const text = [cleanOut || '(no output)', turn.statusNote || ''].filter(Boolean).join('\n\n');
+      const text = wrapOut('', turn.output, turn.statusNote ? `\n\n${turn.statusNote}` : '');
       return {
         text,
         meta: {
@@ -1530,9 +1539,8 @@ function createCliRunner({
         onDetachedJob: ctx.onDetachedJob,
         force: !!force
       });
-      const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
       if (r.cached) {
-        const text = `[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+        const text = wrapOut(`[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`, r.output);
         return {
           text,
           meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
@@ -1541,14 +1549,14 @@ function createCliRunner({
         };
       }
       if (r.detached) {
-        const text = `CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+        const text = wrapOut(`CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`, r.output, '', '(no output yet)');
         return {
           text,
           meta: { identifier: entry.identifier, action, mode: 'oneshot', detached: true, jobId: r.jobId, pid: r.pid },
           isError: false
         };
       }
-      const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+      const text = wrapOut(`Exit code: ${r.exitCode}\n\n`, r.output);
       return {
         text,
         meta: { identifier: entry.identifier, action, mode: 'oneshot', exitCode: r.exitCode },
@@ -1566,9 +1574,8 @@ function createCliRunner({
       force: !!force
     });
 
-    const clean = redactSecrets(sliceCommandOutput(stripAnsi(r.output || ''), maxOut));
     if (r.cached) {
-      const text = `[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+      const text = wrapOut(`[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`, r.output);
       return {
         text,
         meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
@@ -1577,7 +1584,7 @@ function createCliRunner({
       };
     }
     if (r.mode === 'repl') {
-      const text = [clean || '(no output)', r.statusNote || ''].filter(Boolean).join('\n\n');
+      const text = wrapOut('', r.output, r.statusNote ? `\n\n${r.statusNote}` : '');
       return {
         text,
         meta: {
@@ -1594,14 +1601,14 @@ function createCliRunner({
       };
     }
     if (r.detached) {
-      const text = `CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n${clean || '(no output yet)'}`;
+      const text = wrapOut(`CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`, r.output, '', '(no output yet)');
       return {
         text,
         meta: { identifier: entry.identifier, action, mode: 'oneshot', detached: true, jobId: r.jobId, pid: r.pid },
         isError: false
       };
     }
-    const text = `Exit code: ${r.exitCode}\n\n${clean || '(no output)'}`;
+    const text = wrapOut(`Exit code: ${r.exitCode}\n\n`, r.output);
     return {
       text,
       meta: { identifier: entry.identifier, action, mode: 'oneshot', exitCode: r.exitCode },

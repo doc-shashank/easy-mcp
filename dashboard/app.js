@@ -954,7 +954,7 @@ function renderToolResult(d){
     if (!info && m.path) info = m;
     if (!info) return resultStr ? detailTextareaRow('File Info', resultStr, { wrap: false, copyable: true }) : '';
     const sizeLabel = info.size != null
-      ? fmtBytesShort(info.size) + ' (' + Number(info.size).toLocaleString() + ' bytes)'
+      ? fmtBytesShort(info.size) + ' (' + Number(info.size).toLocaleString('en-US') + ' bytes)'
       : '—';
     let out = detailRow('Type', info.type || '—');
     out += detailRow('Size', sizeLabel);

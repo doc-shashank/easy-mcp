@@ -455,7 +455,7 @@ test('Phase 1: read_files mutual exclusion, deduplication, and 60 KB cap skipped
   assert.match(rfMulti.text, /50\|row_50:/);
   assert.match(rfMulti.text, /90\|row_90:/);
 
-  // Reaching 60 KB cumulative output cap marks remaining entries as skipped (not failed)
+  // Reaching 60 KB cumulative output cap fairly budgets all 6 files within 60,000 chars without skipping
   const bigChunk = Array.from({ length: 200 }, (_, i) => `L${String(i + 1).padStart(3, '0')}:${'Z'.repeat(80)}`).join('\n') + '\n';
   for (let i = 1; i <= 6; i++) {
     fs.writeFileSync(path.join(dir, `big_${i}.txt`), bigChunk);
@@ -466,19 +466,21 @@ test('Phase 1: read_files mutual exclusion, deduplication, and 60 KB cap skipped
   assert.equal(rfCap.isError, false);
   assert.equal(rfCap.meta.hadError, false);
   assert.equal(rfCap.meta.partialErrors, 0);
-  assert.ok(rfCap.meta.skippedCount >= 1, `Expected skippedCount >= 1, got ${rfCap.meta.skippedCount}`);
-  assert.match(rfCap.text, /read_files: \d+ succeeded, \d+ skipped due to 60 KB output cap/);
+  assert.equal(rfCap.meta.skippedCount, 0);
+  assert.ok(rfCap.text.length <= 60000, `Expected <= 60000 chars, got ${rfCap.text.length}`);
+  assert.match(rfCap.text, /===== big_6\.txt /);
   assert.doesNotMatch(rfCap.text, /failed/);
 
-  // Mixed success + failure + 60 KB skip reports all three counts accurately
+  // Mixed success + failure under 60 KB cap reports partial failure accurately and stays within 60,000 chars
   const rfMixed = await registry.callToolDetailed('read_files', {
     paths: ['big_1.txt', 'missing_file.txt', 'big_2.txt', 'big_3.txt', 'big_4.txt', 'big_5.txt', 'big_6.txt']
   });
   assert.equal(rfMixed.isError, false);
   assert.equal(rfMixed.meta.hadError, true);
   assert.equal(rfMixed.meta.partialErrors, 1);
-  assert.ok(rfMixed.meta.skippedCount >= 1);
-  assert.match(rfMixed.text, /read_files: \d+ succeeded, 1 failed, \d+ skipped due to 60 KB output cap/);
+  assert.equal(rfMixed.meta.skippedCount, 0);
+  assert.ok(rfMixed.text.length <= 60000, `Expected <= 60000 chars, got ${rfMixed.text.length}`);
+  assert.match(rfMixed.text, /read_files: 6 succeeded, 1 failed/);
 });
 
 test('Phase 1: edit_file and edit_files automatic line-offset resolution, telemetry, and edge cases', async (t) => {
