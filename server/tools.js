@@ -6239,6 +6239,8 @@ function createToolRegistry({
       run: async ({ calls, mode, stop_on_error, max_output_chars }, ctx) => {
         const BATCH_MAX_PARALLEL_READS = 5;
         const BATCH_STEP_CONTENT_CAP = 16000;
+        // Count UTF-16 units, but never leave half of a surrogate pair at the cut.
+        const batchPrefix = (text, limit) => text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
         const effMode = mode || 'parallel_reads';
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 60000;
         const projectRoot = getProjectRoot();
@@ -6267,7 +6269,7 @@ function createToolRegistry({
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i];
           const stepToolName = String(rawStep.tool).trim();
-          const stepId = rawStep.id != null ? String(rawStep.id).slice(0, 80) : '';
+          const stepId = rawStep.id != null ? batchPrefix(String(rawStep.id), 80) : '';
           const { tool: targetTool, normalizedArgs } = validateToolInvocation(
             stepToolName,
             rawStep.arguments,
@@ -6651,9 +6653,8 @@ function createToolRegistry({
         const batchLabel = (ctx && ctx._batchLabel) ? ctx._batchLabel : 'batch';
         const headerLine = `${batchLabel}: ${okCount}/${totalCount} succeeded (${failedCount} failed, ${skippedCount} skipped) in ${totalMs}ms`;
 
-        // Fair output budgeting across steps
-        let remBudget = effMaxOut;
-        const minShare = Math.min(2000, Math.floor(effMaxOut / totalCount));
+        // Budget the exact headers and separators; measure bodies only after redaction.
+        let remBudget = effMaxOut - headerLine.length;
         const sections = [];
         let firstErrorMsg = '';
 
@@ -6661,27 +6662,33 @@ function createToolRegistry({
 
         for (let i = 0; i < totalCount; i++) {
           const r = stepResults[i];
-          const remainingSteps = totalCount - i;
-          const stepCap = Math.max(minShare, Math.floor(remBudget / remainingSteps));
           const statusTag = r.skipped ? ' · SKIPPED' : (r.ok ? ' · ok' : ' · ERROR');
           const idTag = r.id ? ` (${r.id})` : '';
-          const stepHeader = `=== [${i + 1}/${totalCount}] ${r.tool}${idTag}${statusTag} (${r.ms}ms) ===`;
-          let body = r.skipped
+          const stepHeader = `\n\n=== [${i + 1}/${totalCount}] ${r.tool}${idTag}${statusTag} (${r.ms}ms) ===\n`;
+          const body = r.skipped
             ? `Skipped (${r.skipReason || 'stopped on prior error'})`
             : (r.ok && BATCH_KEEP_PROJECT_ROOT_TOOLS.has(r.tool)
               ? redactSecrets(r.text || '')
               : redactSecrets(redactProjectRoot(r.text || '', projectRoot, canonicalRoot)));
-          if (!r.skipped && body.length > stepCap) {
-            body = body.slice(0, stepCap).trimEnd() + '\n[... truncated for batch budget]';
-          }
-          remBudget = Math.max(0, remBudget - body.length);
+          remBudget -= stepHeader.length;
           if (!r.ok && !r.skipped && !firstErrorMsg) {
             firstErrorMsg = `[${i + 1}/${totalCount}] ${r.tool}: ${String(r.error || body).split(/\r?\n/)[0].slice(0, 300)}`;
           }
-          sections.push(`${stepHeader}\n${body}`);
+          sections.push({ stepHeader, body });
         }
 
-        const outText = `${headerLine}\n\n${sections.join('\n\n')}`;
+        // Allocate shortest first so spare space reaches long results in either order.
+        // Sort a copy: the reply and error reporting stay in request order.
+        const marker = '\n[... truncated for batch budget]';
+        const byLength = sections.slice().sort((a, b) => a.body.length - b.body.length);
+        for (const [i, section] of byLength.entries()) {
+          const share = Math.floor(remBudget / (totalCount - i));
+          if (section.body.length > share) {
+            section.body = batchPrefix(section.body, share - marker.length) + marker;
+          }
+          remBudget -= section.body.length;
+        }
+        const outText = headerLine + sections.map(s => s.stepHeader + s.body).join('');
         const batchIsError = okCount === 0 || (stopOnError && failedCount > 0);
         const meta = {
           mode: effMode,
