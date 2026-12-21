@@ -36,7 +36,7 @@
  *     POST /api/revoke-oauth    Revoke all OAuth clients & tokens
  *     POST /api/revoke-oauth-client Revoke a single OAuth client & its tokens
  *     POST /api/oauth/decide    Approve/deny pending OAuth login in dashboard
- *     POST /api/keys/add|select|delete|rotate Manage saved master tokens
+ *     POST /api/keys/rotate     Rotate active master token
  *     POST /api/restart         Soft or hard server restart
  *
  * Auth: Authorization: Bearer <token>, x-easy-mcp-token header, ?token=, or /mcp/<token>.
@@ -2862,63 +2862,6 @@ const server = http.createServer(async (req, res) => {
       }
       console.log(`Dashboard: approved OAuth client ${outcome.client.name || outcome.pending.clientId} (${outcome.pending.redirectHost}, scope: ${outcome.pending.scope || 'mcp'})`);
       return sendJson(res, 200, { success: true, status: 'approved' });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/keys/add') {
-      const { name, token, activate } = await readJsonBody(req);
-      const cleanName = String(name || '').trim().slice(0, 60);
-      if (!cleanName) return sendJson(res, 400, { success: false, error: 'Key name is required' });
-      const cleanToken = String(token || '').trim() || crypto.randomBytes(24).toString('hex');
-      if (!VALID_TOKEN_RE.test(cleanToken)) {
-        return sendJson(res, 400, { success: false, error: 'Key must be 12–256 URL-safe characters (A-Z, a-z, 0-9, ., _, ~, -)' });
-      }
-      if (keyStore.keys.length >= MAX_SAVED_KEYS) {
-        return sendJson(res, 400, { success: false, error: `Maximum of ${MAX_SAVED_KEYS} saved keys reached` });
-      }
-      if (keyStore.keys.some(k => safeEqual(k.token, cleanToken))) {
-        return sendJson(res, 409, { success: false, error: 'That key value is already stored in your keyring' });
-      }
-      const entry = {
-        id: 'key_' + crypto.randomBytes(6).toString('hex'),
-        name: cleanName,
-        token: cleanToken,
-        createdAt: new Date().toISOString()
-      };
-      keyStore.keys.push(entry);
-      registerRedactSecret(entry.token);
-      const shouldActivate = activate !== false;
-      if (shouldActivate) {
-        keyStore.activeKeyId = entry.id;
-        applyRuntimeToken(entry.token, 'saved', entry.id);
-      }
-      saveKeyStore();
-      console.log(`Dashboard: stored master key "${entry.name}"${shouldActivate ? ' (set active)' : ''}`);
-      return sendJson(res, 200, { success: true, key: { id: entry.id, name: entry.name, createdAt: entry.createdAt }, active: shouldActivate });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/keys/select') {
-      const { id } = await readJsonBody(req);
-      const key = typeof id === 'string' ? keyStore.keys.find(k => k.id === id) : null;
-      if (!key) return sendJson(res, 404, { success: false, error: 'Saved key not found' });
-      keyStore.activeKeyId = key.id;
-      applyRuntimeToken(key.token, 'saved', key.id);
-      saveKeyStore();
-      console.log(`Dashboard: switched active master key to "${key.name}"`);
-      return sendJson(res, 200, { success: true, activeKeyId: key.id, activeKeyName: key.name });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/keys/delete') {
-      const { id } = await readJsonBody(req);
-      const idx = typeof id === 'string' ? keyStore.keys.findIndex(k => k.id === id) : -1;
-      if (idx < 0) return sendJson(res, 404, { success: false, error: 'Saved key not found' });
-      if (keyStore.keys.length <= 1) {
-        return sendJson(res, 400, { success: false, error: 'Cannot delete the only saved master key' });
-      }
-      const key = keyStore.keys[idx];
-      if (safeEqual(key.token, TOKEN) || key.id === keyStore.activeKeyId) {
-        return sendJson(res, 400, { success: false, error: 'Select another key as active before deleting this key' });
-      }
-      keyStore.keys.splice(idx, 1);
-      saveKeyStore();
-      console.log(`Dashboard: deleted saved master key "${key.name}"`);
-      return sendJson(res, 200, { success: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/keys/rotate') {
       const body = await readJsonBody(req);

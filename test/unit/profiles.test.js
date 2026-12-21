@@ -24,24 +24,24 @@ describe('profile manager unit behavior', () => {
       const bp = mgr.getProfile(bid);
       assert.ok(bp, `Missing built-in profile: ${bid}`);
       assert.equal(bp.builtIn, true);
-      assert.ok(bp.description.length <= 80, `Built-in "${bid}" description exceeds 80 chars`);
+      assert.ok(bp.description.length <= 150, `Built-in "${bid}" description exceeds 150 chars`);
       if (bid !== 'default') assert.equal(bp.shellPolicy, 'disabled');
     }
 
     assert.throws(() => mgr.saveProfile({ id: 'too-long-name', name: 'x'.repeat(31), kind: 'custom' }));
-    assert.throws(() => mgr.saveProfile({ id: 'too-long-desc', name: 'Long Desc', description: 'x'.repeat(81), kind: 'custom' }));
+    assert.throws(() => mgr.saveProfile({ id: 'too-long-desc', name: 'Long Desc', description: 'x'.repeat(151), kind: 'custom' }));
 
-    const saved = mgr.saveProfile({ id: 'max-len', name: 'a'.repeat(30), description: 'd'.repeat(80), kind: 'custom' });
+    const saved = mgr.saveProfile({ id: 'max-len', name: 'a'.repeat(30), description: 'd'.repeat(150), kind: 'custom' });
     assert.equal(saved.profile.name.length, 30);
-    assert.equal(saved.profile.description.length, 80);
+    assert.equal(saved.profile.description.length, 150);
 
-    // Legacy on-disk description > 80 chars truncates cleanly without crashing
+    // Legacy on-disk description > 150 chars truncates cleanly without crashing
     const profFile = path.join(tmpHome, 'profiles.json');
     const disk = JSON.parse(fs.readFileSync(profFile, 'utf8'));
     disk.profiles['legacy-long'] = {
       id: 'legacy-long',
       name: 'Legacy Long',
-      description: 'L'.repeat(140),
+      description: 'L'.repeat(220),
       kind: 'custom',
       builtIn: false,
       shellPolicy: 'inherit',
@@ -50,7 +50,7 @@ describe('profile manager unit behavior', () => {
     };
     fs.writeFileSync(profFile, JSON.stringify(disk, null, 2), 'utf8');
     const reloaded = createProfileManager({ easyMcpHome: tmpHome });
-    assert.equal(reloaded.getProfile('legacy-long').description.length, 80);
+    assert.equal(reloaded.getProfile('legacy-long').description.length, 150);
   });
 
   it('persists custom profiles, handles project pinning/auto-switch, protects built-ins, and recovers from corrupted JSON', (t) => {

@@ -9,8 +9,8 @@ const { startTestServer } = require('../helpers/server');
 const { createTempDir } = require('../helpers/workspace');
 const { assertNoSecretLeak } = require('../helpers/assertions');
 
-describe('master keyring API and control-plane lifecycle endpoints (in-process)', () => {
-  it('manages master keys via /api/keys/add|select|delete|rotate with auth switching, redaction, and OAuth revocation', async (t) => {
+describe('master key rotation API and control-plane lifecycle endpoints (in-process)', () => {
+  it('rotates active master token via /api/keys/rotate with redaction and default-only OAuth revocation while rejecting removed custom-key endpoints', async (t) => {
     const dirSecondary = createTempDir(t, 'emcp-keys-ws2-');
     const app = await startTestServer(t, {
       tokenExplicit: false,
@@ -18,65 +18,29 @@ describe('master keyring API and control-plane lifecycle endpoints (in-process)'
     });
 
     const dash0 = (await app.admin('/api/dashboard')).data;
-    assert.ok(Array.isArray(dash0.savedKeys) && dash0.savedKeys.length === 1);
     const initialKeyId = dash0.activeKeyId;
     assert.ok(initialKeyId);
+    const initialToken = dash0.masterToken;
+    assert.ok(initialToken && initialToken.length >= 24);
 
-    // Validation & delete protection on sole key
-    assert.equal((await app.admin('/api/keys/add', { method: 'POST', body: { name: '   ' } })).status, 400);
-    assert.equal((await app.admin('/api/keys/add', { method: 'POST', body: { name: 'Short', token: 'short' } })).status, 400);
-    assert.equal((await app.admin('/api/keys/add', { method: 'POST', body: { name: 'Dup', token: app.masterToken } })).status, 409);
-    assert.equal((await app.admin('/api/keys/delete', { method: 'POST', body: { id: initialKeyId } })).status, 400);
-    assert.equal((await app.admin('/api/keys/select', { method: 'POST', body: { id: 'key_missing' } })).status, 404);
-    assert.equal((await app.admin('/api/keys/delete', { method: 'POST', body: { id: 'key_missing' } })).status, 404);
+    // Custom master-key management endpoints have been removed
+    assert.equal((await app.admin('/api/keys/add', { method: 'POST', body: { name: 'Custom', token: 'custom_secondary_key_abcdef123456' } })).status, 404);
+    assert.equal((await app.admin('/api/keys/select', { method: 'POST', body: { id: initialKeyId } })).status, 404);
+    assert.equal((await app.admin('/api/keys/delete', { method: 'POST', body: { id: initialKeyId } })).status, 404);
 
-    // Add inactive key (activate: false) — original masterToken remains active
-    const customTokenB = 'custom_secondary_key_abcdef123456';
-    const addB = await app.admin('/api/keys/add', {
-      method: 'POST',
-      body: { name: 'Secondary Key', token: customTokenB, activate: false }
-    });
-    assert.equal(addB.status, 200);
-    assert.equal(addB.data.active, false);
-    const keyBId = addB.data.key.id;
-    assert.equal((await app.mcp('ping', {}, { bearer: app.masterToken })).status, 200);
-    assert.equal((await app.mcp('ping', {}, { bearer: customTokenB })).status, 401);
-
-    // Add auto-generated active key (activate defaults to true)
-    const addC = await app.admin('/api/keys/add', { method: 'POST', body: { name: 'Auto Key' } });
-    assert.equal(addC.status, 200);
-    assert.equal(addC.data.active, true);
-    const keyCId = addC.data.key.id;
-
-    const keysOnDisk = JSON.parse(fs.readFileSync(path.join(app.homeDir, 'keys.json'), 'utf8'));
-    assert.equal(keysOnDisk.activeKeyId, keyCId);
-    const autoTokenC = keysOnDisk.keys.find(k => k.id === keyCId).token;
-    assert.ok(autoTokenC.length >= 24);
-    assert.equal((await app.mcp('ping', {}, { bearer: app.masterToken })).status, 401);
-    assert.equal((await app.mcp('ping', {}, { bearer: autoTokenC })).status, 200);
-
-    // Select Secondary Key -> switches active auth & redacts it in command output
-    const selB = await app.admin('/api/keys/select', { method: 'POST', body: { id: keyBId } });
-    assert.equal(selB.status, 200);
-    assert.equal(selB.data.activeKeyId, keyBId);
-    assert.equal((await app.mcp('ping', {}, { bearer: customTokenB })).status, 200);
-    assert.equal((await app.mcp('ping', {}, { bearer: autoTokenC })).status, 401);
-
+    // Active master token works and is redacted from command output
+    assert.equal((await app.mcp('ping', {}, { bearer: initialToken })).status, 200);
     const echoRes = await app.callTool(
       'execute_command',
-      { command: `"${process.execPath}" -e "console.log('${customTokenB}')"` },
-      { bearer: customTokenB }
+      { command: `"${process.execPath}" -e "console.log('${initialToken}')"` },
+      { bearer: initialToken }
     );
     assert.equal(echoRes.status, 200);
-    assertNoSecretLeak(echoRes.data.result, [customTokenB]);
+    assertNoSecretLeak(echoRes.data.result, [initialToken]);
     assert.match(echoRes.data.result, /<redacted>/);
 
-    // Cannot delete active key; can delete inactive key
-    assert.equal((await app.admin('/api/keys/delete', { method: 'POST', body: { id: keyBId } })).status, 400);
-    assert.equal((await app.admin('/api/keys/delete', { method: 'POST', body: { id: keyCId } })).status, 200);
-
     // Seed an active MCP session, default OAuth client/token, and secondary workspace OAuth client/token
-    const initDef = await app.mcp('initialize', { protocolVersion: '2025-03-26' }, { bearer: customTokenB });
+    const initDef = await app.mcp('initialize', { protocolVersion: '2025-03-26' }, { bearer: initialToken });
     const defSid = initDef.headers.get('mcp-session-id');
     assert.ok(defSid);
 
@@ -92,9 +56,9 @@ describe('master keyring API and control-plane lifecycle endpoints (in-process)'
     assert.ok(rot.data.revokedTokens >= 1);
 
     const diskAfterRot = JSON.parse(fs.readFileSync(path.join(app.homeDir, 'keys.json'), 'utf8'));
-    const rotatedToken = diskAfterRot.keys.find(k => k.id === keyBId).token;
-    assert.notEqual(rotatedToken, customTokenB);
-    assert.equal((await app.mcp('ping', {}, { bearer: customTokenB })).status, 401);
+    const rotatedToken = diskAfterRot.keys.find(k => k.id === initialKeyId).token;
+    assert.notEqual(rotatedToken, initialToken);
+    assert.equal((await app.mcp('ping', {}, { bearer: initialToken })).status, 401);
     assert.equal((await app.mcp('ping', {}, { bearer: oauthDef.token.access_token })).status, 401);
     assert.equal((await app.mcp('ping', {}, { bearer: rotatedToken })).status, 200);
     assert.equal((await app.mcp('ping', {}, { workspaceId: ws2.id, bearer: oauthWs2.token.access_token })).status, 200);

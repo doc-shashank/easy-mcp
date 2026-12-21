@@ -360,17 +360,14 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(drawerBody.includes('<strong>dotnet_build</strong>'), false);
   });
 
-  it('executes master keyring add, select, delete, and rotate actions via /api/keys/*', async (t) => {
+  it('rotates master token via /api/keys/rotate without custom stored-keys UI', async (t) => {
     const keyCalls = [];
     const app = loadDashboardApp({
       fetchHandler: (url, opts) => {
         if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
-        if (url.startsWith('/api/keys/')) {
+        if (url === '/api/keys/rotate') {
           keyCalls.push({ url, body: JSON.parse(opts.body) });
-          if (url === '/api/keys/add') return { status: 200, json: { success: true, active: true, key: { id: 'key_new', name: 'CI Key' } } };
-          if (url === '/api/keys/select') return { status: 200, json: { success: true, activeKeyId: 'key_new', activeKeyName: 'CI Key' } };
-          if (url === '/api/keys/delete') return { status: 200, json: { success: true } };
-          if (url === '/api/keys/rotate') return { status: 200, json: { success: true, closedSessions: 0, revokedClients: 0, revokedTokens: 0 } };
+          return { status: 200, json: { success: true, closedSessions: 0, revokedClients: 0, revokedTokens: 0 } };
         }
         return { status: 200, json: { success: true } };
       }
@@ -378,34 +375,38 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     t.after(() => app.destroy());
     await app.flush();
 
-    app.document.getElementById('newKeyName').value = 'CI Key';
-    app.document.getElementById('newKeyValue').value = 'ci_custom_token_123456';
-    await app.eval('addSavedKey(null)');
-    await app.eval("selectSavedKey('key_new', null)");
-    await app.eval("deleteSavedKey('key_old', null)");
+    assert.equal(app.document.getElementById('savedKeysSection'), null);
     app.eval('openRotateModal(true)');
     await app.eval('confirmRotateToken(null)');
     await app.flush();
 
-    assert.deepEqual(
-      keyCalls.map(c => c.url),
-      ['/api/keys/add', '/api/keys/select', '/api/keys/delete', '/api/keys/rotate']
-    );
-    assert.equal(keyCalls[0].body.name, 'CI Key');
-    assert.equal(keyCalls[1].body.id, 'key_new');
-    assert.equal(keyCalls[2].body.id, 'key_old');
-    assert.equal(keyCalls[3].body.saveToActiveKey, true);
+    assert.equal(keyCalls.length, 1);
+    assert.equal(keyCalls[0].url, '/api/keys/rotate');
+    assert.equal(keyCalls[0].body.saveToActiveKey, true);
+    assert.match(app.document.getElementById('toastStack').textContent, /Master token rotated/);
   });
 
-  it('guards Tailscale selection with warning modal when unavailable, hides CF Proto unless Cloudflare, disables Copy Link on tunnel error, and drives Workspace Delete/Reset modals', async (t) => {
+  it('guards Tailscale selection, fades CF Transport instead of hiding, supports inline workspace rename, and drives Profiles master-detail + Workspace Delete/Reset modals', async (t) => {
     const apiPosts = [];
+    const profilesState = {
+      activeProfileId: 'default',
+      profilesList: [
+        { id: 'default', name: 'Default', kind: 'standard', builtIn: true, modified: false, description: 'Standard workspace tools', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
+        { id: 'my-review', name: 'My Review', kind: 'custom', builtIn: false, modified: false, description: 'Read-only code review setup', shellPolicy: 'disabled', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
+      ],
+      profiles: {
+        default: { id: 'default', name: 'Default', kind: 'standard', builtIn: true, modified: false, description: 'Standard workspace tools', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
+        'my-review': { id: 'my-review', name: 'My Review', kind: 'custom', builtIn: false, modified: false, description: 'Read-only code review setup', shellPolicy: 'disabled', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
+      }
+    };
     let currentDash = sampleDashboardPayload({
       workspaceTunnelMode: 'cloudflare',
       tunnelMode: 'cloudflare',
       tailscaleInstalled: false,
       mcpBaseUrl: null,
       tunnelError: 'Cloudflare tunnel error',
-      tunnelErrorSeverity: 'error'
+      tunnelErrorSeverity: 'error',
+      profilesState
     });
 
     const app = loadDashboardApp({
@@ -413,7 +414,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
         if (url.startsWith('/api/dashboard')) return { status: 200, json: currentDash };
         if (opts && opts.method === 'POST') {
           apiPosts.push({ url, body: JSON.parse(opts.body || '{}') });
-          return { status: 200, json: { success: true } };
+          return { status: 200, json: { success: true, profile: profilesState.profiles['my-review'] } };
         }
         return { status: 200, json: { success: true } };
       }
@@ -421,15 +422,18 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     t.after(() => app.destroy());
     await app.flush();
 
-    // Fatal tunnel error shows "(tunnel unavailable...)" and disables Copy Link; CF Proto visible on Cloudflare
+    // Fatal tunnel error shows "(tunnel unavailable...)" and disables Copy Link; CF Proto active (not faded) on Cloudflare
     assert.equal(app.document.getElementById('mcpUrl').value, '(tunnel unavailable — see Tunnel & Server)');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, true);
-    assert.equal(app.document.getElementById('cfProtoRow').style.display, '');
+    assert.equal(app.document.getElementById('cfProtoRow').classList.contains('is-faded'), false);
+    assert.equal(app.document.getElementById('cfProtoAuto').disabled, false);
 
-    // Default Workspace hides Rename & Delete and shows Reset
-    assert.equal(app.document.getElementById('wsRenameBtn').style.display, 'none');
+    // Default Workspace hides Delete, shows Reset, and locks inline rename
     assert.equal(app.document.getElementById('wsDeleteBtn').style.display, 'none');
     assert.equal(app.document.getElementById('wsResetBtn').style.display, 'inline-flex');
+    app.eval('startInlineWorkspaceRename()');
+    assert.equal(app.eval('isRenamingWorkspace'), false);
+    assert.notEqual(app.document.getElementById('wsNameInput').style.display, 'inline-block');
 
     // Clicking Tailscale when tailscaleInstalled=false opens warning modal and does NOT call /api/set-tunnel
     await app.eval("setTunnel('funnel')");
@@ -438,12 +442,61 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     app.eval('closeTailscaleMissingModal()');
     assert.equal(app.document.getElementById('tailscaleMissingOverlay').style.display, 'none');
 
-    // Switching to Local Only hides CF Proto row
-    currentDash = sampleDashboardPayload({ workspaceTunnelMode: 'none', tunnelMode: 'none', tailscaleInstalled: false });
+    // Switching to Local Only fades & disables CF Transport (does not collapse it) and shows no Local Only warning dot
+    currentDash = sampleDashboardPayload({
+      workspaceId: 'ws_112233',
+      workspaceName: 'Beta App',
+      isDefaultWorkspace: false,
+      workspaceTunnelMode: 'none',
+      tunnelMode: 'none',
+      tailscaleInstalled: false,
+      readOnly: true,
+      profilesState
+    });
+    app.eval("selectedWorkspaceId = 'ws_112233'");
     await app.eval('tick()');
     await app.flush();
-    assert.equal(app.document.getElementById('cfProtoRow').style.display, 'none');
+    assert.notEqual(app.document.getElementById('cfProtoRow').style.display, 'none');
+    assert.equal(app.document.getElementById('cfProtoRow').classList.contains('is-faded'), true);
+    assert.equal(app.document.getElementById('cfProtoAuto').disabled, true);
+    assert.equal(app.document.getElementById('cfProtoHttp2').disabled, true);
+    assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, false);
+
+    // Custom workspace renders separate status flags and supports inline rename via /api/workspaces/rename
+    assert.equal(app.document.getElementById('statusLine').textContent, 'Beta App');
+    assert.match(app.document.getElementById('wsStatusFlags').innerHTML, /READ-ONLY/);
+    app.eval('startInlineWorkspaceRename()');
+    const wsInp = app.document.getElementById('wsNameInput');
+    assert.equal(wsInp.style.display, 'inline-block');
+    wsInp.value = 'Beta Renamed';
+    await app.eval('commitInlineWorkspaceRename()');
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/rename' && p.body.workspaceId === 'ws_112233' && p.body.name === 'Beta Renamed'));
+    assert.equal(wsInp.style.display, 'none');
+
+    // Profiles page: minimal left selector buttons + right config card with 150-char textarea & Activate/Reset/Delete (no Duplicate)
+    app.eval("enterWorkspaceView('ws_112233', 'profiles', { force: true })");
+    await app.flush();
+    const listHtml = app.document.getElementById('profilesList').innerHTML;
+    assert.match(listHtml, /data-profile-select="default"/);
+    assert.match(listHtml, /profile-active-dot/);
+    assert.equal(listHtml.includes('data-profile-duplicate'), false);
+
+    // Built-in default profile loaded: Activate disabled ("Active"), Reset shown, Delete hidden, textarea maxlength="150"
+    assert.equal(app.document.getElementById('profActivateBtn').disabled, true);
+    assert.equal(app.document.getElementById('profResetBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'none');
+    assert.match(app.document.getElementById('profileEditorBody').innerHTML, /<textarea[^>]+id="profEditDesc"[^>]+maxlength="150"/);
+
+    // Selecting custom profile enables Activate & shows Delete (hides Reset)
+    app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles['my-review'])");
+    assert.equal(app.document.getElementById('profActivateBtn').disabled, false);
+    assert.equal(app.document.getElementById('profActivateBtn').textContent, 'Activate');
+    assert.equal(app.document.getElementById('profResetBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'inline-flex');
+    await app.eval('activateSelectedProfile(null)');
+    assert.ok(apiPosts.some(p => p.url === '/api/profiles/activate' && p.body.id === 'my-review'));
 
     // Landing page renders delete button only for non-default workspace; opening modal + confirming calls /api/workspaces/delete
     const landingHtml = app.document.getElementById('landingWorkspaceList').innerHTML;

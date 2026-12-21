@@ -233,13 +233,14 @@ describe('dashboard pure UI helper functions', () => {
     // Required top-level views, nav tabs, and drawers/modals
     const requiredIds = [
       'landingView', 'landingWorkspaceList', 'landingNewWsBtn', 'landingVersionText', 'landingWhatsNewBtn',
-      'workspaceView', 'wsTopbar', 'topbarVersionBtn', 'topbarLogoBtn',
+      'workspaceView', 'wsTopbar', 'consoleFab', 'consoleErrDot', 'consoleBadge', 'topbarLogoBtn',
+      'topbarWsBadge', 'statusLine', 'wsNameInput', 'wsStatusFlags',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
       'mcpUrl', 'cfProtoRow', 'wsResetBtn', 'wsDeleteBtn', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
-      'profilesAvailableCard', 'profileDetailPane', 'profSaveBtn', 'profResetBtn',
+      'profilesAvailableCard', 'newProfileBtn', 'profileDetailPane', 'profActivateBtn', 'profSaveBtn', 'profResetBtn', 'profDeleteBtn',
       'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
       'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'toastStack'
     ];
@@ -252,10 +253,18 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(toolBody.contains(dom.getElementById('toolSearchInput')), false);
     assert.equal(toolBody.contains(dom.getElementById('toolHideLockedCb')), false);
 
-    // Removed legacy views/modals must not exist
+    // Removed legacy views/modals/chrome must not exist
     assert.equal(dom.getElementById('setupView'), null);
     assert.equal(dom.getElementById('mountRootOverlay'), null);
     assert.equal(dom.getElementById('profilesDrawer'), null);
     assert.equal(dom.getElementById('securityDrawer'), null);
+    assert.equal(dom.getElementById('topbarVersionBtn'), null);
+    assert.equal(dom.getElementById('wsEndpointBadge'), null);
+    assert.equal(dom.getElementById('tunnelUnconfiguredWarn'), null);
+    assert.equal(dom.getElementById('wsRenameBtn'), null);
+    assert.equal(dom.getElementById('workspaceModalOverlay'), null);
+    assert.equal(dom.getElementById('savedKeysSection'), null);
+    assert.equal(dom.getElementById('profilesScrollPrev'), null);
+    assert.equal(dom.getElementById('profilesScrollNext'), null);
   });
 });

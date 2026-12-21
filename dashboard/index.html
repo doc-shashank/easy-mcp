@@ -63,9 +63,20 @@
 <!-- VIEW 2: ACTIVE WORKSPACE DASHBOARD (Fades In)                           -->
 <!-- ======================================================================= -->
 <div id="workspaceView" class="workspace-view" aria-hidden="true">
-  <!-- Sticky Top Strip -->
+  <!-- Sticky Top Navigation Strip -->
   <header id="wsTopbar" class="ws-topbar">
-    <button type="button" id="topbarVersionBtn" class="topbar-version-tag mono" onclick="openReleaseNotesModal()" title="View release notes">v__EASY_MCP_VERSION__</button>
+    <button type="button" class="shell-fab topbar-console-btn" id="consoleFab" onclick="openConsoleDrawer()" aria-label="Open Console" title="Open live server &amp; tool execution console">
+      <span class="console-fab-icon-wrap" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span class="console-err-dot" id="consoleErrDot"></span>
+      </span>
+      <span class="console-fab-expand">
+        <span class="console-fab-expand-inner">
+          <span class="console-fab-label">Console</span>
+          <span class="shell-badge" id="consoleBadge">0</span>
+        </span>
+      </span>
+    </button>
     <div class="ws-topbar-inner">
       <div class="ws-topbar-left">
         <button type="button" id="topbarLogoBtn" class="topbar-logo-btn" onclick="showLandingView({ from: 'workspace' })" title="Return to Workspaces">
@@ -94,15 +105,12 @@
       </div>
 
       <div class="ws-topbar-right">
-        <button type="button" class="topbar-ws-pill" id="topbarWsBadge" onclick="showLandingView({ from: 'workspace' })" title="Switch Workspace">
+        <div class="topbar-ws-pill" id="topbarWsBadge">
           <span class="status-dot"></span>
-          <span id="statusLine">INITIALIZING...</span>
-        </button>
-        <button type="button" class="shell-fab topbar-console-btn" id="consoleFab" onclick="openConsoleDrawer()" title="Open live server &amp; tool execution shell console">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          <span>Console</span>
-          <span class="shell-badge" id="consoleBadge">0</span>
-        </button>
+          <button type="button" id="statusLine" class="topbar-ws-name" onclick="startInlineWorkspaceRename()">INITIALIZING...</button>
+          <input type="text" id="wsNameInput" class="topbar-ws-input" maxlength="40" style="display:none;" aria-label="Workspace Name" onkeydown="handleInlineWorkspaceRenameKey(event)" onblur="commitInlineWorkspaceRename()">
+          <span id="wsStatusFlags" class="topbar-ws-flags" style="display:none;"></span>
+        </div>
       </div>
     </div>
   </header>
@@ -112,10 +120,6 @@
     <div class="danger-alert warn-alert" id="missingRootWarn">
       <div class="alert-text"><strong>⚠ WORKSPACE FOLDER MISSING:</strong> The primary folder for this workspace no longer exists or is unreachable. Pick a valid folder to resume tool calls.</div>
       <button type="button" class="btn alert-btn" onclick="pickFolder(this)">Choose Folder</button>
-    </div>
-    <div class="danger-alert warn-alert" id="tunnelUnconfiguredWarn">
-      <div class="alert-text" id="tunnelUnconfiguredText"><strong>LOCAL-ONLY WORKSPACE:</strong> No public tunnel is configured for this workspace yet. Web AI clients cannot reach it until you enable Cloudflare or Tailscale Funnel.</div>
-      <button type="button" class="btn alert-btn" id="tunnelUnconfiguredActionBtn" onclick="setWorkspaceTab('mcp')">Configure Tunnel</button>
     </div>
     <div class="danger-alert" id="jailWarn">
       <div class="alert-text"><strong>⚠ CRITICAL SECURITY ALERT:</strong> Folder jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.</div>
@@ -158,7 +162,6 @@
             <div class="card-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
               MCP Endpoint
-              <span id="wsEndpointBadge" class="ws-endpoint-badge" style="display:none;"></span>
             </div>
             <span style="font-size: 11px; color: var(--muted);" id="stUptime">⏱ Uptime: --</span>
           </div>
@@ -209,7 +212,6 @@
               Workspace Folders
             </div>
             <div class="workspace-actions" id="wsHeaderActions">
-              <button type="button" class="btn ws-action-btn" id="wsRenameBtn" onclick="openRenameWorkspaceModal()" title="Rename active workspace">Rename</button>
               <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsResetBtn" onclick="openDeleteOrResetWorkspaceModal('default', 'reset')" style="display:none;" title="Reset Default Workspace folders, OAuth clients, and settings">Reset</button>
               <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsDeleteBtn" onclick="openDeleteOrResetWorkspaceModal(selectedWorkspaceId, 'delete')" style="display:none;" title="Delete active workspace">Delete</button>
             </div>
@@ -555,7 +557,7 @@
           </div>
         </div>
 
-        <!-- Card: Active Token & Stored Master Keys -->
+        <!-- Card: Active Token -->
         <div class="card">
           <div class="card-header">
             <div class="card-title">
@@ -571,11 +573,11 @@
             <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap;">
-            <span class="muted" style="font-size:11px;">Persists across runs until rotated or switched.</span>
+            <span class="muted" style="font-size:11px;">Persists across runs until rotated.</span>
             <button class="btn btn-danger-ghost" type="button" style="padding:7px 12px;font-size:11.5px;" onclick="openRotateModal()">Rotate Token</button>
           </div>
 
-          <div class="toggle-item" id="cfRotateTokenRow" style="margin-top:12px;padding:12px 0 0;border-bottom:none;border-top:1px solid var(--border);" data-tip="Optional: mint a fresh ephemeral master token whenever a Cloudflare quick tunnel URL is created/renewed without overwriting your saved tokens.">
+          <div class="toggle-item" id="cfRotateTokenRow" style="margin-top:12px;padding:12px 0 0;border-bottom:none;border-top:1px solid var(--border);" data-tip="Optional: mint a fresh ephemeral master token whenever a Cloudflare quick tunnel URL is created/renewed without overwriting your saved token.">
             <div class="toggle-meta">
               <div class="t-title">Auto-Rotate on Cloudflare Renewal</div>
               <div class="t-desc">Generates a transient master token on every Cloudflare tunnel run</div>
@@ -585,71 +587,43 @@
               <span class="slider"></span>
             </label>
           </div>
-
-          <div id="savedKeysSection">
-            <div class="sec-inline-divider"></div>
-            <div class="sec-title">
-              <span>Stored Master Tokens</span>
-              <span class="mono muted" style="font-size:10px;">~/.easy-mcp/keys.json</span>
-            </div>
-            <div id="savedKeysList" class="key-list"></div>
-            <div class="key-form">
-              <div style="font-size:12px;font-weight:600;color:var(--text);">Store New Token</div>
-              <input type="text" class="input-text" id="newKeyName" maxlength="60" placeholder="Token name (e.g. Tailscale Permanent, Work Token)">
-              <div class="input-row">
-                <input type="text" class="input-text" id="newKeyValue" placeholder="Paste token (12–256 URL-safe chars) or Generate">
-                <button class="btn" type="button" style="padding:0 14px;font-size:12px;" onclick="generateRandomKeyInput()">Generate</button>
-              </div>
-              <div class="key-form-foot">
-                <label class="check-pill" style="font-size:11.5px;">
-                  <input type="checkbox" id="newKeyActivate" checked>
-                  Set as active master token immediately
-                </label>
-                <button class="btn btn-primary" type="button" style="padding:8px 16px;font-size:12px;" onclick="addSavedKey(this)">Store Token</button>
-              </div>
-              <div id="keyFormMsg"></div>
-            </div>
-          </div>
         </div>
       </div>
     </section>
 
     <!-- =================================================================== -->
-    <!-- PAGE 3: PROFILES (Stacked Horizontal Profiles + Inline Editor)      -->
+    <!-- PAGE 3: PROFILES (Master-Detail: Left Selector + Right Config)      -->
     <!-- =================================================================== -->
     <section id="pageProfiles" class="ws-page" role="tabpanel" aria-labelledby="navProfiles" hidden>
       <div class="profiles-page-grid" id="profilesPageGrid">
-        <!-- Top Card: Horizontally Scrollable Available Profiles -->
+        <!-- Left Card: Vertical Profile Selector -->
         <div class="card profiles-available-card" id="profilesAvailableCard">
           <div class="sec-title profiles-available-head">
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <span>Available Profiles</span>
-              <span class="mono muted" id="profilesMetaCount" style="font-size:11px;font-weight:500;">0 profiles</span>
-            </div>
-            <button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:11.5px;" onclick="openNewProfilePanel()">+ New Profile</button>
+            <span>Profiles</span>
+            <span class="mono muted" id="profilesMetaCount" style="font-size:11px;font-weight:500;">0</span>
           </div>
-          <div class="profile-carousel-wrap" id="profilesCarouselWrap">
-            <button type="button" class="profile-scroll-btn is-prev" id="profilesScrollPrev" aria-label="Scroll profiles left" onclick="scrollProfilesCarousel(-1)">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-            </button>
-            <div id="profilesList" class="profile-list"></div>
-            <button type="button" class="profile-scroll-btn is-next" id="profilesScrollNext" aria-label="Scroll profiles right" onclick="scrollProfilesCarousel(1)">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-            </button>
+          <div id="profilesList" class="profile-selector-list" role="listbox" aria-label="Available Profiles"></div>
+          <div class="profiles-selector-foot">
+            <button type="button" class="btn btn-primary profiles-new-btn" id="newProfileBtn" onclick="openNewProfilePanel()">+ New Profile</button>
           </div>
         </div>
 
-        <!-- Bottom Card: Inline Profile Creator / Editor -->
+        <!-- Right Card: Profile Configuration / Creator -->
         <div class="card profiles-pane-editor" id="profileDetailPane">
           <div class="profile-detail-head">
             <div class="profile-detail-head-row">
               <div style="min-width:0;flex:1;">
                 <h2 id="profileDetailHeading">Select a Profile</h2>
-                <div class="mono muted" id="profileEditorIdTag" style="font-size:11px;margin-top:2px;"></div>
+                <div class="profile-editor-meta-row">
+                  <span class="mono muted" id="profileEditorIdTag"></span>
+                  <span id="profileEditorBadges" class="profile-editor-badges"></span>
+                </div>
               </div>
               <div class="profile-detail-head-actions">
+                <button type="button" class="btn btn-activate" id="profActivateBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="activateSelectedProfile(this)">Activate</button>
                 <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
                 <button type="button" class="btn" id="profResetBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="resetSelectedProfile(this)">Reset</button>
+                <button type="button" class="btn btn-danger-ghost" id="profDeleteBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="deleteSelectedProfile(this)">Delete</button>
               </div>
             </div>
             <div id="profileEditorMsg" class="profile-form-msg"></div>
@@ -657,7 +631,7 @@
 
           <div class="profile-detail-content">
             <div id="profileDetailEmpty" class="profile-detail-empty">
-              <p class="muted">Select <strong>Configure</strong> on any profile above to edit its tool policies, language settings, or CLI sandbox entries, or click <strong>+ New Profile</strong> to create one.</p>
+              <p class="muted">Select a profile on the left to configure its details, tool policies, language settings, or CLI sandbox entries, or click <strong>+ New Profile</strong> to create one.</p>
             </div>
 
             <div id="newProfileCreator" class="key-form" style="display:none;">
@@ -899,24 +873,6 @@
     <div style="display:flex;gap:10px;">
       <button type="button" class="btn" style="flex:1;" onclick="closeRotateModal()">Cancel</button>
       <button type="button" class="btn btn-danger-ghost" id="rotateModalConfirmBtn" style="flex:1;background:rgba(239,68,68,.16);" onclick="confirmRotateToken(this)">Rotate Master Token Now</button>
-    </div>
-  </div>
-</div>
-
-<div id="workspaceModalOverlay" onclick="if(event.target===this) closeWorkspaceModal()">
-  <div class="modal-card" id="workspaceModal">
-    <h2 id="wsModalTitle">Rename Workspace</h2>
-    <p id="wsModalDesc">Update the display name for this workspace.</p>
-    <div class="ws-modal-form">
-      <div>
-        <label class="profile-field-label" for="wsModalName">Workspace Name</label>
-        <input type="text" class="input-text" id="wsModalName" maxlength="40" placeholder="e.g. Backend API, Docs" onkeydown="if(event.key==='Enter') submitWorkspaceModal(document.getElementById('wsModalSubmitBtn'))">
-      </div>
-    </div>
-    <div id="wsModalMsg" class="ws-modal-msg"></div>
-    <div style="display:flex;gap:10px;margin-top:14px;">
-      <button type="button" class="btn" style="flex:1;" onclick="closeWorkspaceModal()">Cancel</button>
-      <button type="button" class="btn btn-primary" id="wsModalSubmitBtn" style="flex:1;" onclick="submitWorkspaceModal(this)">Save Name</button>
     </div>
   </div>
 </div>
