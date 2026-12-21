@@ -121,11 +121,11 @@
       <button type="button" class="btn alert-btn" onclick="pickFolder(this)">Choose Folder</button>
     </div>
     <div class="danger-alert" id="jailWarn">
-      <div class="alert-text"><strong>⚠ CRITICAL SECURITY ALERT:</strong> Folder jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.</div>
-      <button type="button" class="btn btn-danger-ghost alert-btn" onclick="saveSetting('skipJail', false)">Re-enable Folder Jail</button>
+      <div class="alert-text"><strong>⚠ CRITICAL SECURITY ALERT:</strong> Workspace jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.</div>
+      <button type="button" class="btn btn-danger-ghost alert-btn" onclick="saveSetting('skipJail', false)">Re-enable Workspace Jail</button>
     </div>
     <div class="danger-alert warn-alert" id="shellWarn">
-      <div class="alert-text"><strong>⚠ SHELL EXECUTION IS ON:</strong> Connected AI clients can run arbitrary OS commands, bypassing Folder Jail, Secret Guard, and Undo Snapshots. Turn Shell off when you are done running tests or builds.</div>
+      <div class="alert-text"><strong>⚠ SHELL EXECUTION IS ON:</strong> Connected AI clients can run arbitrary OS commands, bypassing Workspace Jail, Secret Guard, and Undo Snapshots. Turn Shell off when you are done running tests or builds.</div>
       <button type="button" class="btn alert-btn" onclick="saveSetting('disableShell', true)">Turn Shell Off</button>
     </div>
     <div class="danger-alert warn-alert" id="secretsWarn">
@@ -210,9 +210,6 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               Workspace Folders
             </div>
-            <div class="workspace-actions" id="wsHeaderActions">
-              <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsResetBtn" onclick="openDeleteOrResetWorkspaceModal('default', 'reset')" style="display:none;" title="Reset Default Workspace folders, OAuth clients, and settings">Reset</button>
-            </div>
           </div>
 
           <div id="workspaceFoldersList" class="ws-folders-list" role="list" aria-label="Workspace Folders"></div>
@@ -237,28 +234,28 @@
           <div class="sec-control-stack">
             <div class="sec-control-row">
               <span class="sec-control-label">Link</span>
-              <div class="tun-group">
-                <button type="button" id="linkModeUrlOnly" class="tun-btn" onclick="setLinkMode(false)" title="Copy bare /mcp URL — AI clients authenticate via OAuth 2.1 Yes/No approval on this dashboard">URL Only · OAuth 2.1</button>
-                <button type="button" id="linkModeWithToken" class="tun-btn" onclick="setLinkMode(true)" title="Append token to URL for instant access without OAuth">URL + Token · Instant</button>
+              <div class="pill-option-group" role="group" aria-label="MCP Link Mode">
+                <button type="button" id="linkModeUrlOnly" class="pill-option" onclick="setLinkMode(false)" title="Copy bare /mcp URL — AI clients authenticate via OAuth 2.1 Yes/No approval on this dashboard">URL Only · OAuth 2.1</button>
+                <button type="button" id="linkModeWithToken" class="pill-option" onclick="setLinkMode(true)" title="Append token to URL for instant access without OAuth">URL + Token · Instant</button>
               </div>
             </div>
 
             <div class="sec-control-row">
               <span class="sec-control-label">Tunnel</span>
-              <div class="tun-group">
-                <button type="button" id="tunCloudflare" class="tun-btn" onclick="setTunnel('cloudflare')">Cloudflare</button>
-                <button type="button" id="tunFunnel" class="tun-btn" onclick="setTunnel('funnel')">Tailscale</button>
-                <button type="button" id="tunNone" class="tun-btn" onclick="setTunnel('none')">Local Only</button>
+              <div class="pill-option-group" role="group" aria-label="Tunnel Mode">
+                <button type="button" id="tunCloudflare" class="pill-option" onclick="setTunnel('cloudflare')">Cloudflare</button>
+                <button type="button" id="tunFunnel" class="pill-option" onclick="setTunnel('funnel')">Tailscale</button>
+                <button type="button" id="tunNone" class="pill-option" onclick="setTunnel('none')">Local Only</button>
+                <button type="button" class="btn" id="tunReconnectBtn" style="display:none; padding:5px 10px; font-size:11.5px;" onclick="setTunnel('cloudflare', { reconnect: true })">Reconnect</button>
               </div>
-              <button type="button" class="btn" id="tunReconnectBtn" style="display:none; padding:5px 10px; font-size:11.5px;" onclick="setTunnel('cloudflare', { reconnect: true })">Reconnect</button>
             </div>
-            <div id="tunError" style="font-size:12px; color:#e5484d; min-height:0;"></div>
+            <div id="tunError" class="tun-error-line"></div>
 
             <div class="sec-control-row" id="cfProtoRow">
               <span class="sec-control-label" title="Cloudflare tunnel transport protocol. Auto (QUIC) uses UDP for lower latency; switch to HTTP/2 (TCP) if your VPN or firewall blocks UDP. Changing this reconnects Cloudflare with a new URL.">CF Transport</span>
-              <div class="tun-group">
-                <button type="button" id="cfProtoAuto" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'auto')" title="Use QUIC over UDP (lower latency, auto-falls back to HTTP/2 if UDP is blocked). Switching reconnects with a new URL.">Auto (QUIC)</button>
-                <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')" title="Force HTTP/2 over TCP port 443 — best for VPNs or corporate firewalls that block UDP. Switching reconnects with a new URL.">HTTP/2 (TCP)</button>
+              <div class="pill-option-group" role="group" aria-label="Cloudflare Transport Protocol">
+                <button type="button" id="cfProtoAuto" class="pill-option" onclick="saveSetting('cloudflareProtocol', 'auto')" title="Use QUIC over UDP (lower latency, auto-falls back to HTTP/2 if UDP is blocked). Switching reconnects with a new URL.">Auto (QUIC)</button>
+                <button type="button" id="cfProtoHttp2" class="pill-option" onclick="saveSetting('cloudflareProtocol', 'http2')" title="Force HTTP/2 over TCP port 443 — best for VPNs or corporate firewalls that block UDP. Switching reconnects with a new URL.">HTTP/2 (TCP)</button>
               </div>
             </div>
 
@@ -266,7 +263,7 @@
 
             <div class="sec-control-row" id="mcpServerControlsRow">
               <span class="sec-control-label">Server</span>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <div class="pill-option-group">
                 <button type="button" class="btn" id="restartQuickBtn" style="padding:7px 12px; font-size:12px;" onclick="restartServer('soft')" title="Keep this link. Clear sessions, call history and jobs, then reload.">Quick Restart</button>
                 <button type="button" class="btn btn-danger-ghost" id="restartFullBtn" style="padding:7px 12px; font-size:12px;" onclick="confirmFullRestart()" title="Reload code from disk. Cloudflare tunnel URL will change.">Full Restart</button>
                 <span id="restartMsg" style="font-size:12px; color:var(--muted);"></span>
@@ -466,12 +463,15 @@
               </label>
             </div>
 
-            <div class="toggle-item" data-tip="Human-allowlisted commands for run_preset (e.g. npm test, pytest, cargo test). Executed with shell: false even while arbitrary Shell is OFF. Stored in ~/.easy-mcp/config.json.">
+            <div class="toggle-item" data-tip="Removes the workspace jail: the AI can reach the whole filesystem instead of just the workspace folders. Only for isolated VMs or a VPS. Dangerous on your main machine.">
               <div class="toggle-meta">
-                <div class="t-title">Allowlisted Presets (<code>run_preset</code>)</div>
-                <div class="t-desc" id="presetsSummary">0 configured · runs allowlisted commands without a shell</div>
+                <div class="t-title" style="color: var(--err);">⚠ Disable Workspace Jail</div>
+                <div class="t-desc">Allows AI to access the entire filesystem instead of just the workspace folders. <strong>Dangerous.</strong></div>
               </div>
-              <button type="button" class="btn" style="padding:6px 11px;font-size:11.5px;flex-shrink:0;margin-left:14px;" onclick="openPresetsDrawer()">Manage Presets</button>
+              <label class="switch danger">
+                <input type="checkbox" id="togSkipJail" onchange="toggleJail(this.checked)">
+                <span class="slider"></span>
+              </label>
             </div>
 
             <div class="toggle-item" data-tip="Blocks the AI from reading, outlining, searching, or editing sensitive files (.env, private keys, certificates, credentials) while still allowing safe templates like .env.example and *.pub.">
@@ -485,15 +485,12 @@
               </label>
             </div>
 
-            <div class="toggle-item" data-tip="Removes the folder jail: the AI can reach the whole filesystem instead of just the project folder. Only for isolated VMs or a VPS. Dangerous on your main machine.">
+            <div class="toggle-item" data-tip="Human-allowlisted commands for run_preset (e.g. npm test, pytest, cargo test). Executed with shell: false even while arbitrary Shell is OFF. Stored in ~/.easy-mcp/config.json.">
               <div class="toggle-meta">
-                <div class="t-title" style="color: var(--err);">⚠ Disable Folder Jail</div>
-                <div class="t-desc">Allows AI to access the entire filesystem instead of just the project folder. <strong>Dangerous.</strong></div>
+                <div class="t-title">Allowlisted Presets (<code>run_preset</code>)</div>
+                <div class="t-desc" id="presetsSummary">0 configured · runs allowlisted commands without a shell</div>
               </div>
-              <label class="switch danger">
-                <input type="checkbox" id="togSkipJail" onchange="toggleJail(this.checked)">
-                <span class="slider"></span>
-              </label>
+              <button type="button" class="btn" style="padding:6px 11px;font-size:11.5px;flex-shrink:0;margin-left:14px;" onclick="openPresetsDrawer()">Manage Presets</button>
             </div>
           </div>
         </div>
@@ -528,7 +525,7 @@
                   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
                 </span>
                 <div class="lifetime-name">Master</div>
-                <div class="lifetime-sub">Persistent until rotated</div>
+                <div class="lifetime-sub">Persists until rotated</div>
               </div>
               <div class="lifetime-tile">
                 <span class="lifetime-icon" aria-hidden="true">
@@ -542,7 +539,7 @@
                   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
                 </span>
                 <div class="lifetime-name">OAuth Refresh</div>
-                <div class="lifetime-sub">Persisted until revoked</div>
+                <div class="lifetime-sub">Persists until revoked</div>
               </div>
               <div class="lifetime-tile">
                 <span class="lifetime-icon" aria-hidden="true">
@@ -562,17 +559,18 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
               <span id="secActiveTokenHeading">Active Master Token</span>
             </div>
-            <span id="secTokenSource"><span class="pill ok">Saved Token</span></span>
+            <span id="secTokenSource" style="display:none;"></span>
           </div>
 
-          <div class="input-row">
+          <div class="input-row token-input-row">
             <input type="text" class="input-text token-display-input is-masked" id="secMasterToken" readonly autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" value="">
-            <button class="btn" type="button" id="secMasterTokenToggleBtn" style="padding:8px 12px;font-size:11.5px;" onclick="toggleMaskMasterToken(this)">Show</button>
+            <button class="btn btn-icon" type="button" id="secMasterTokenToggleBtn" aria-label="Show token" title="Show token" aria-pressed="false" data-revealed="false" onclick="toggleMaskMasterToken(this)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            </button>
+            <button class="btn btn-icon btn-danger-ghost" type="button" id="secRotateTokenBtn" aria-label="Rotate Token" title="Rotate Token" onclick="openRotateModal()">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
             <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
-          </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap;">
-            <span class="muted" style="font-size:11px;">Persists across runs until rotated.</span>
-            <button class="btn btn-danger-ghost" type="button" style="padding:7px 12px;font-size:11.5px;" onclick="openRotateModal()">Rotate Token</button>
           </div>
 
           <div class="toggle-item" id="cfRotateTokenRow" style="margin-top:12px;padding:12px 0 0;border-bottom:none;border-top:1px solid var(--border);" data-tip="Optional: mint a fresh ephemeral master token whenever a Cloudflare quick tunnel URL is created/renewed without overwriting your saved token.">
@@ -641,7 +639,7 @@
             <div id="newProfileCreator" class="key-form" style="display:none;">
               <div>
                 <div class="profile-field-head">
-                  <label class="profile-field-label" for="newProfileNameInput" style="margin-bottom:0;">Profile Name</label>
+                  <label class="profile-field-label" for="newProfileNameInput" style="margin-bottom:0;">Name</label>
                   <span class="mono muted" id="newProfileNameCount" style="font-size:10.5px;">0/30</span>
                 </div>
                 <input type="text" class="input-text" id="newProfileNameInput" maxlength="30" placeholder="Profile name (e.g. Review Only, Unity C#)">
@@ -840,6 +838,19 @@
     </div>
     <div id="presetSuggestions" class="preset-sugg-list"><div class="muted" style="font-size:11.5px;">Scanning project manifests…</div></div>
   </div>
+</aside>
+
+<div id="cliToolDrawerOverlay" onclick="closeCliToolDrawer()"></div>
+<aside id="cliToolDrawer" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="cliToolDrawerTitle">
+  <div class="cli-drawer-top-blur" aria-hidden="true"></div>
+  <div class="cli-drawer-float-head">
+    <h2 id="cliToolDrawerTitle">Add CLI Tool</h2>
+    <div class="cli-drawer-head-actions">
+      <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeCliToolDrawer()">Cancel</button>
+      <button type="button" class="btn btn-primary" id="cliToolSaveBtn" style="padding:6px 14px;font-size:12px;" onclick="applyCliToolFormToDraft()">Save</button>
+    </div>
+  </div>
+  <div class="cli-drawer-scroll" id="cliToolDrawerBody"></div>
 </aside>
 
 <!-- Global Modals -->

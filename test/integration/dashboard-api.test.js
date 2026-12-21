@@ -365,16 +365,8 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const oauthCall = await app.callTool('run_preset', { name: 'check_web', force: true }, { bearer: roOAuth.access_token });
     assert.equal(oauthCall.status, 403);
 
-    // 8. Reset Default Workspace clears folders, OAuth clients, readOnly toggle, and workspace presets while keeping /mcp alive
+    // 8. /api/workspaces/reset endpoint is removed (returns 404)
     const rst = await app.admin('/api/workspaces/reset', { method: 'POST', body: { workspaceId: 'default' } });
-    assert.equal(rst.status, 200);
-    assert.equal(rst.data.name, 'Default Workspace');
-    const dashAfter = (await app.admin('/api/dashboard')).data;
-    assert.equal(dashAfter.workspaceName, 'Default Workspace');
-    assert.equal(dashAfter.project, '');
-    assert.deepEqual(dashAfter.extraRoots, []);
-    assert.equal(dashAfter.readOnly, false);
-    assert.equal(dashAfter.oauthApprovedClients, 0);
-    assert.deepEqual(dashAfter.workspacePresets, {});
+    assert.equal(rst.status, 404);
   });
 });

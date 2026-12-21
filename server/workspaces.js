@@ -1090,29 +1090,6 @@ function createWorkspaceManager({
     return ws;
   }
 
-  function resetWorkspace(id) {
-    const ws = requireWorkspace(id);
-    ws.softRestart();
-    if (ws.isDefault) ws.name = DEFAULT_WORKSPACE_NAME;
-    ws.projectRoot = '';
-    ws.rootMissing = false;
-    ws.extraRoots = [];
-    ws.profileId = 'default';
-    ws.readOnly = false;
-    ws.disableShell = true;
-    ws.skipJail = false;
-    ws.protectSecrets = true;
-    ws.disabledTools.clear();
-    if (ws.toolRegistry && typeof ws.toolRegistry.clearCommandDedupCache === 'function') {
-      ws.toolRegistry.clearCommandDedupCache();
-    }
-    save();
-    ws.broadcastToolsListChanged();
-    pushServerLog('info', 'server', `Reset workspace "${ws.name}" (${ws.id}) to clean defaults`, { workspaceId: ws.id });
-    scheduleDashboardPush('workspaces');
-    return ws;
-  }
-
   function deleteWorkspace(id) {
     const ws = requireWorkspace(id);
     if (ws.id === DEFAULT_WORKSPACE_ID) {
@@ -1365,7 +1342,6 @@ function createWorkspaceManager({
     hasWorkspace,
     createWorkspace,
     renameWorkspace,
-    resetWorkspace,
     deleteWorkspace,
     rotateWorkspaceToken,
     addExtraRoot,

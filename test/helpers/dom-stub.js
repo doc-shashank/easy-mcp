@@ -339,7 +339,10 @@ function parseHtmlInto(html, rootEl, doc, idCounts = null) {
     const parent = stack[stack.length - 1];
     if (text !== undefined) {
       const trimmed = decodeBasicEntities(text);
-      if (trimmed.trim()) parent._textContent += trimmed;
+      if (trimmed.trim()) {
+        parent._textContent += trimmed;
+        if (parent.tagName === 'TEXTAREA') parent.value = parent._textContent;
+      }
       continue;
     }
     const lowerTag = tag.toLowerCase();

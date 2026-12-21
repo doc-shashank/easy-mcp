@@ -205,29 +205,11 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(reloaded.hasActiveFolder(), false);
   });
 
-  it('resetWorkspace clears folders, extra roots, and settings back to safe defaults while preserving Default Workspace name', (t) => {
-    const homeDir = createTempDir(t, 'emcp-rst-home-');
-    const primary = createTempDir(t, 'emcp-rst-prim-');
-    const extra = createTempDir(t, 'emcp-rst-ext-');
-
-    const mgr = createWorkspaceManager({
-      easyMcpHome: homeDir,
-      initialProjectRoot: primary,
-      initialReadOnly: true,
-      initialDisableShell: false,
-      initialProtectSecrets: false
-    });
+  it('does not expose resetWorkspace (workspace reset option removed)', (t) => {
+    const homeDir = createTempDir(t, 'emcp-norst-home-');
+    const primary = createTempDir(t, 'emcp-norst-prim-');
+    const mgr = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: primary });
     t.after(() => mgr.stopAll());
-
-    mgr.addExtraRoot('default', { alias: 'docs', path: extra, readOnly: true });
-    const reset = mgr.resetWorkspace('default');
-    assert.equal(reset.name, 'Default Workspace');
-    assert.equal(reset.projectRoot, '');
-    assert.deepEqual(reset.extraRoots, []);
-    assert.equal(reset.readOnly, false);
-    assert.equal(reset.disableShell, true);
-    assert.equal(reset.skipJail, false);
-    assert.equal(reset.protectSecrets, true);
-    assert.equal(reset.profileId, 'default');
+    assert.equal(mgr.resetWorkspace, undefined);
   });
 });

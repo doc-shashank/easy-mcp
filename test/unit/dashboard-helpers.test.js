@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -247,10 +249,11 @@ describe('dashboard pure UI helper functions', () => {
       'topbarWsBadge', 'statusLine', 'wsNameInput', 'wsStatusFlags',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
-      'mcpUrl', 'cfProtoRow', 'wsResetBtn', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
-      'secMasterToken', 'secMasterTokenToggleBtn',
+      'mcpUrl', 'cfProtoRow', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
+      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
+      'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
       'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesSelectorFoot', 'newProfileBtn',
       'profileDetailPane', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profSaveBtn', 'profDeleteBtn',
       'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
@@ -259,6 +262,21 @@ describe('dashboard pure UI helper functions', () => {
     for (const id of requiredIds) {
       assert.ok(dom.getElementById(id), `Missing required element #${id} in dashboard/index.html`);
     }
+
+    // Reset Workspace option must be completely removed from dashboard HTML
+    assert.equal(dom.getElementById('wsResetBtn'), null);
+
+    // Security page wording & ordering checks
+    const html = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'index.html'), 'utf8');
+    assert.match(html, /Disable Workspace Jail/);
+    assert.doesNotMatch(html, /Disable Folder Jail/);
+    assert.doesNotMatch(html, /Persists across runs until rotated\./);
+    assert.match(html, /Persists until rotated/);
+    assert.match(html, /Persists until revoked/);
+    assert.ok(
+      html.indexOf('Disable Workspace Jail') < html.indexOf('Allowlisted Presets'),
+      'Disable Workspace Jail must appear above Allowlisted Presets'
+    );
 
     // Master token must NEVER use type="password" (prevents browser Save Password prompts)
     assert.equal(dom.getElementById('secMasterToken').getAttribute('type'), 'text');

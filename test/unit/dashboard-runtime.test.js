@@ -431,14 +431,22 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     t.after(() => app.destroy());
     await app.flush();
 
-    // Master token displays masked bullets in a type="text" input and reveals on toggle
+    // Master token displays masked bullets in a type="text" input, hides Default Saved Token pill, and toggles eye icon
     const tokInp = app.document.getElementById('secMasterToken');
+    const tokToggle = app.document.getElementById('secMasterTokenToggleBtn');
+    const tokSource = app.document.getElementById('secTokenSource');
     assert.equal(tokInp.getAttribute('type'), 'text');
     assert.equal(tokInp.value.includes('super-secret'), false);
     assert.match(tokInp.value, /^•+$/);
+    assert.equal(tokSource.style.display, 'none', 'Default Saved Token pill should be hidden');
+    assert.equal(tokToggle.getAttribute('aria-label'), 'Show token');
+    assert.equal(tokToggle.dataset.revealed, 'false');
+    assert.match(tokToggle.innerHTML, /<line x1="1" y1="1" x2="23" y2="23"/, 'Masked state shows slashed eye icon');
     app.eval('toggleMaskMasterToken(document.getElementById("secMasterTokenToggleBtn"))');
     assert.equal(tokInp.value, 'super-secret-master-token-xyz');
-    assert.equal(app.document.getElementById('secMasterTokenToggleBtn').textContent, 'Hide');
+    assert.equal(tokToggle.getAttribute('aria-label'), 'Hide token');
+    assert.equal(tokToggle.dataset.revealed, 'true');
+    assert.equal(tokToggle.innerHTML.includes('x1="1" y1="1"'), false, 'Revealed state shows unslashed eye icon');
 
     // Fatal tunnel error shows "(tunnel unavailable...)" and disables Copy Link; CF Proto active (not faded) on Cloudflare
     assert.equal(app.document.getElementById('mcpUrl').value, '(tunnel unavailable — see Tunnel & Server)');
@@ -446,9 +454,9 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('cfProtoRow').classList.contains('is-faded'), false);
     assert.equal(app.document.getElementById('cfProtoAuto').disabled, false);
 
-    // Default Workspace has no inside-workspace Delete button, shows Reset, and locks inline rename
+    // Default Workspace has no Delete or Reset button and locks inline rename
     assert.equal(app.document.getElementById('wsDeleteBtn'), null);
-    assert.equal(app.document.getElementById('wsResetBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('wsResetBtn'), null);
     app.eval('startInlineWorkspaceRename()');
     assert.equal(app.eval('isRenamingWorkspace'), false);
     assert.notEqual(app.document.getElementById('wsNameInput').style.display, 'inline-block');
@@ -480,6 +488,8 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('cfProtoHttp2').disabled, true);
     assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, false);
+    assert.equal(app.document.getElementById('secTokenSource').style.display, '');
+    assert.match(app.document.getElementById('secTokenSource').innerHTML, /Workspace Token/);
 
     // Custom workspace renders separate status flags and supports inline rename via /api/workspaces/rename
     assert.equal(app.document.getElementById('statusLine').textContent, 'Beta App');
@@ -503,7 +513,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(listHtml.includes('ctm21300012'), false, 'Custom profiles should not appear under Built In tab');
     assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'none', '+ New Profile hidden under Built In tab');
 
-    // Built-in default profile: title is just profile name, Activate disabled ("Active"), Modify shown, Save/Delete hidden, Tool Access not collapsed
+    // Built-in default profile: title is just profile name, Activate disabled ("Active"), Modify shown, Save/Delete hidden, Tool Access clean
     assert.equal(app.document.getElementById('profileDetailHeading').textContent, 'Default');
     assert.equal(app.document.getElementById('profActivateBtn').disabled, true);
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'inline-flex');
@@ -512,6 +522,32 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     const defaultEditorHtml = app.document.getElementById('profileEditorBody').innerHTML;
     assert.match(defaultEditorHtml, /<textarea[^>]+id="profEditDesc"[^>]+maxlength="150"/);
     assert.match(defaultEditorHtml, /data-prof-matrix-tool="read_file"/, 'All Eligible mode should keep tool grid expanded');
+    assert.match(defaultEditorHtml, /id="profToolAllEligibleCb"/, 'Tool Access uses All Eligible checkbox');
+    assert.equal(defaultEditorHtml.includes('profToolPolicyLabel'), false, 'All Eligible (N tools) label removed');
+    assert.equal(defaultEditorHtml.includes('Allowlist mode:'), false, 'Verbose allowlist note removed');
+    assert.equal(defaultEditorHtml.includes('>Profile Name<'), false, 'Label renamed from Profile Name to Name');
+    assert.match(defaultEditorHtml, />Name<\/label>/);
+
+    // Tools are sorted by type (File Read before File Write) and filtering fades non-matches without shrinking grid
+    app.eval(`
+      lastDashboard.allTools = [
+        { name: 'write_file', friendlyName: 'Write File', category: 'File Write' },
+        { name: 'read_file', friendlyName: 'Read File', category: 'File Read' },
+        { name: 'git', friendlyName: 'Git', category: 'Git' }
+      ];
+      lastDashboard.toolCategories = ['File Read', 'File Write', 'Git'];
+      profileToolSearch = '';
+      refreshProfileToolMatrixOnly();
+    `);
+    const sortedHtml = app.document.getElementById('profToolMatrixInner').innerHTML;
+    assert.ok(sortedHtml.indexOf('data-prof-matrix-tool="read_file"') < sortedHtml.indexOf('data-prof-matrix-tool="write_file"'), 'File Read should precede File Write');
+    assert.ok(sortedHtml.indexOf('data-prof-matrix-tool="write_file"') < sortedHtml.indexOf('data-prof-matrix-tool="git"'), 'File Write should precede Git');
+    app.eval("profileToolSearch = 'git'; refreshProfileToolMatrixOnly();");
+    const filteredHtml = app.document.getElementById('profToolMatrixInner').innerHTML;
+    assert.ok(filteredHtml.indexOf('data-prof-matrix-tool="git"') < filteredHtml.indexOf('data-prof-matrix-tool="read_file"'), 'Matching tools move to the front');
+    assert.match(filteredHtml, /is-filter-muted/, 'Non-matching tools fade out instead of disappearing');
+    assert.equal((filteredHtml.match(/data-prof-matrix-tool=/g) || []).length, 3, 'All grid items remain rendered so card size stays constant');
+    app.eval("profileToolSearch = ''; refreshProfileToolMatrixOnly();");
 
     // Rust built-in profile must NOT trigger dirty state on untouched switch
     app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles.rust)");
@@ -522,20 +558,38 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('profActivateBtn').style.display, 'none');
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'inline-flex');
 
-    // Clicking Modify opens Fork mode pre-filled with "<Name> - Fork", "Modified from <Name> profile", and ctm... ID
+    // Clicking Modify opens Fork mode pre-filled with "<Name> - Fork", "Modified from <Name> profile", ctm... ID, and shows Activate
     app.eval('startForkBuiltInProfile()');
     assert.equal(app.eval('profileDetailMode'), 'fork');
     assert.equal(app.eval('profilesSelectorScope'), 'custom');
     assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'block');
     assert.equal(app.document.getElementById('profileDetailHeading').textContent, 'CLI Sandbox - Fork');
     assert.match(app.document.getElementById('profileEditorIdTag').textContent, /^ctm\d{8}$/);
+    assert.equal(app.document.getElementById('profActivateBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profActivateBtn').disabled, false);
     assert.equal(app.document.getElementById('profSaveBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profCancelForkBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'none');
-    app.eval('cancelForkBuiltInProfile()');
-    assert.equal(app.eval('profileDetailMode'), 'edit');
 
-    // Switching to Custom tab shows custom profile & + New Profile button; selecting custom shows Activate/Save/Delete
+    // Right-hand CLI Tool drawer opens, accepts entry, updates draft, and closes cleanly
+    app.eval('openCliToolDrawer(-1)');
+    assert.equal(app.document.getElementById('cliToolDrawer').classList.contains('open'), true);
+    assert.equal(app.document.getElementById('cliToolDrawerTitle').textContent, 'Add CLI Tool');
+    app.document.getElementById('cliFormId').value = 'mycli';
+    app.document.getElementById('cliFormPath').value = 'C:\\tools\\mycli.exe';
+    app.eval('applyCliToolFormToDraft()');
+    assert.equal(app.document.getElementById('cliToolDrawer').classList.contains('open'), false);
+    assert.equal(app.eval('profileEditorDraft.cliTools.length'), 1);
+    assert.equal(app.eval('profileEditorDraft.cliTools[0].identifier'), 'mycli');
+
+    // Switching tabs with unsaved fork and confirming discard actually discards the fork
+    app.eval("setWorkspaceTab('mcp')");
+    assert.equal(app.eval('profileDetailMode'), 'edit');
+    assert.equal(app.eval('selectedProfileEditId'), 'cli-sandbox');
+    assert.equal(app.eval('isProfileEditorDirty()'), false);
+    app.eval("setWorkspaceTab('profiles')");
+
+    // Switching to Custom tab shows custom profile & + New Profile button; modifying and discarding reverts draft
     app.eval("setProfilesSelectorScope('custom')");
     assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'block');
     assert.match(app.document.getElementById('profilesList').innerHTML, /data-profile-select="ctm21300012"/);
@@ -546,14 +600,29 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('profSaveBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'none');
-    await app.eval('saveProfileEditor(null)');
-    await app.flush();
-    assert.match(app.document.getElementById('toastStack').textContent, /Saved "My Review"/);
+
+    // Dirty custom edit discarded on tab switch truly resets draft back to saved name
+    app.document.getElementById('profEditName').value = 'Unsaved Edit';
+    assert.equal(app.eval('isProfileEditorDirty()'), true);
+    app.eval("setWorkspaceTab('security')");
+    assert.equal(app.eval('isProfileEditorDirty()'), false);
+    assert.equal(app.eval('profileEditorDraft.name'), 'My Review');
+    app.eval("setWorkspaceTab('profiles')");
+
+    // Auto-save on Activate: modifying an inactive custom profile and clicking Activate saves then activates
+    apiPosts.length = 0;
+    app.document.getElementById('profEditName').value = 'My Review Updated';
+    assert.equal(app.eval('isProfileEditorDirty()'), true);
     await app.eval('activateSelectedProfile(null)');
-    assert.ok(apiPosts.some(p => p.url === '/api/profiles/activate' && p.body.id === 'ctm21300012'));
+    await app.flush();
+    const saveIdx = apiPosts.findIndex(p => p.url === '/api/profiles/save' && p.body.profile.name === 'My Review Updated');
+    const actIdx = apiPosts.findIndex(p => p.url === '/api/profiles/activate' && p.body.id === 'ctm21300012');
+    assert.ok(saveIdx >= 0, 'Activate should auto-save unsaved profile edits');
+    assert.ok(actIdx > saveIdx, 'Activate should run after auto-save succeeds');
+    assert.match(app.document.getElementById('toastStack').textContent, /Saved and activated/);
 
     // Deleting a workspace while inside workspace view is blocked; works from landing page only
-    app.eval("openDeleteOrResetWorkspaceModal('ws_112233', 'delete')");
+    app.eval("openDeleteOrResetWorkspaceModal('ws_112233')");
     assert.notEqual(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
 
     app.eval('showLandingView({ force: true })');
@@ -562,17 +631,14 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.match(landingHtml, /data-ws-delete="ws_112233"/);
     assert.equal(landingHtml.includes('data-ws-delete="default"'), false);
 
-    app.eval("openDeleteOrResetWorkspaceModal('ws_112233', 'delete')");
+    app.eval("openDeleteOrResetWorkspaceModal('ws_112233')");
     assert.equal(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
     await app.eval('confirmDeleteOrResetWorkspace(null)');
     await app.flush();
     assert.ok(apiPosts.some(p => p.url === '/api/workspaces/delete' && p.body.workspaceId === 'ws_112233'));
 
-    // Default workspace reset modal calls /api/workspaces/reset
-    app.eval("openDeleteOrResetWorkspaceModal('default', 'reset')");
-    assert.equal(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
-    await app.eval('confirmDeleteOrResetWorkspace(null)');
-    await app.flush();
-    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/reset' && p.body.workspaceId === 'default'));
+    // Default workspace cannot be reset or deleted
+    app.eval("openDeleteOrResetWorkspaceModal('default')");
+    assert.notEqual(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
   });
 });

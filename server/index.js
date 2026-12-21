@@ -2746,22 +2746,6 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, code, { success: false, ...(err.code ? { code: err.code } : {}), error: err.message });
       }
     }
-    if (req.method === 'POST' && url.pathname === '/api/workspaces/reset') {
-      const body = await readJsonBody(req);
-      try {
-        const targetId = String(body.workspaceId || 'default').trim();
-        const ws = workspaceManager.getWorkspace(targetId);
-        if (!ws) throw new HttpError(404, `Unknown workspace: ${targetId}`);
-        oauth.revokeWorkspaceOAuthState(ws.id);
-        deleteAllWorkspacePresets(ws.id);
-        workspaceManager.resetWorkspace(ws.id);
-        await syncActiveTunnels().catch(() => {});
-        return sendJson(res, 200, { success: true, workspaceId: ws.id, name: ws.name });
-      } catch (err) {
-        const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, ...(err.code ? { code: err.code } : {}), error: err.message });
-      }
-    }
     if (req.method === 'POST' && url.pathname === '/api/workspaces/rotate-token') {
       const body = await readJsonBody(req);
       try {
