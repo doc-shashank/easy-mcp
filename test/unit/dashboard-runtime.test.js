@@ -7,7 +7,7 @@ const { loadDashboardApp } = require('../helpers/dom-stub');
 
 function sampleDashboardPayload(overrides = {}) {
   return {
-    version: '2.7.1',
+    version: '3.0.0-alpha.1',
     workspaceId: 'default',
     workspaceName: 'Default',
     isDefaultWorkspace: true,
@@ -198,7 +198,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       fetchHandler: (url) => {
         if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
         if (url === '/api/release-notes') {
-          return { status: 200, json: { version: '2.7.1', githubUrl: 'https://github.com/doc-shashank/easy-mcp', markdown: '# Notes\n- **Fast** <script>evil()</script>' } };
+          return { status: 200, json: { version: '3.0.0-alpha.1', githubUrl: 'https://github.com/doc-shashank/easy-mcp', markdown: '# Notes\n- **Fast** <script>evil()</script>' } };
         }
         return { status: 200, json: {} };
       }

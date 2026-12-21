@@ -398,7 +398,7 @@ function loadDashboardApp({
 } = {}) {
   const rawHtml = fs.readFileSync(path.join(DASHBOARD_DIR, 'index.html'), 'utf8')
     .replace('__EASY_MCP_ADMIN__', adminSecret)
-    .replace('__EASY_MCP_VERSION__', '2.7.1');
+    .replace('__EASY_MCP_VERSION__', '3.0.0-alpha.1');
   const appSource = fs.readFileSync(path.join(DASHBOARD_DIR, 'app.js'), 'utf8');
 
   const docListeners = new Map();

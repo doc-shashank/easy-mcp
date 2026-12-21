@@ -1,12 +1,54 @@
 # Easy MCP Release Notes
 
-## Highlights
+## Unstable Pre-Release (`v3.0.0-alpha.1`)
 
-- **Multi-Workspace & Multi-Root Support:** Run multiple isolated workspaces (`/mcp` and `/w/ws_<id>/mcp`) from a single Easy MCP server, each with its own folder jail, tool profile, security toggles, workspace-scoped OAuth 2.1 issuer, rotatable instant token, and additional folders accessible via `@alias/path`.
-- **Concurrent Cloudflare + Tailscale Funnel Tunnels:** Run Cloudflare quick tunnels and Tailscale Funnel side-by-side simultaneously on the same server. Workspaces configured for Cloudflare and workspaces configured for Tailscale each stay live on their respective public origins with strict host-matched routing and OAuth discovery.
-- **Redesigned MCP-First Dashboard:**
-  - Clean split Landing Page with workspace switcher, version badge, GitHub link, and in-app release notes viewer.
-  - Clicking **New Workspace** opens the dashboard directly on the new leftmost **MCP** tab in Draft Mode — configure workspace name, primary folder, extra folders (**Add Folder**), tunnel, and link mode in one place.
-  - Dedicated **MCP**, **Tool Calls**, **Security**, and **Profiles** tabs in the sticky top strip.
-  - **Profiles Studio** redesigned into a stacked layout with horizontally scrollable **Available Profiles** above an inline **Configure Profile** editor.
-- **Security & Reliability Hardening:** Fail-closed host & tunnel exposure checks, missing-folder resilience, multi-root secret redaction, and workspace-scoped OAuth revocation.
+**Status:** Unstable alpha preview for testing and feedback. Expect rough edges and breaking changes before `v3.0.0` reaches general availability.
+
+**Latest Stable Release:** Stay on **[v2.7.1 on GitHub Releases](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use. You can run it directly with `npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz`.
+
+## Upcoming Features (v3.0.0)
+
+### Multi-Workspace & Multi-Root Support
+
+- **Isolated Multi-Workspace Routing:** Run multiple workspaces from one server (`/mcp` for `Default Workspace` and `/w/ws_<6-hex>/mcp` for additional workspaces, plus matching `/sse`, `/messages`, and `/call` routes) with immutable IDs, isolated runtime state, and strict cross-workspace auth isolation.
+- **Unified Workspace Folders & `@alias` Mounts:** Manage folders from a scrollable **Workspace Folders** list (**Add Folder** picker, hover delete, primary promotion on removal), mount extra folders as `@alias/path` with optional per-root Read-Only locks, and fan out search/find with `all_roots`.
+- **Folder-Less Workspaces:** Create workspaces with no initial folder; MCP tool and resource calls fail safely with an actionable prompt instructing the AI to ask you to add a folder.
+- **Workspace-Scoped OAuth 2.1 & Migration:** Scope OAuth 2.1 discovery (RFC 8414 / 9728 / 9207), PKCE consent, verification, and revocation per workspace with rotatable instant tokens. Existing pre-v3.0.0 active folders and `recent-projects.json` entries migrate automatically on first run (local-only defaults for migrated recents).
+
+### Concurrent Dual Tunnels
+
+- **Cloudflare + Tailscale Funnel Side-by-Side:** Run Cloudflare Quick Tunnel and Tailscale Funnel simultaneously on one server with multi-host validation, host-matched workspace isolation, and request-aware OAuth 2.1 discovery.
+- **Per-Workspace Tunnel Controls:** Persist `tunnelMode` and `includeTokenInLink` per workspace, fail closed with `403` on tunneled requests to unexposed workspaces, detect Tailscale CLI availability before switching (keeping your active tunnel intact if missing), and surface clean errors instead of stuck `(tunnel starting...)` states.
+
+### Redesigned MCP-First Dashboard
+
+- **Split Landing Page & Release Notes Viewer:** Choose a workspace from the Landing Page (also home to workspace deletion), view version and GitHub links, and open bundled release notes via `GET /api/release-notes`.
+- **Sticky Workspace Top Strip:** Launch **New Workspace** straight into the leftmost **MCP** tab in draft mode, switch between **MCP**, **Tool Calls**, **Security**, and **Profiles**, rename workspaces inline from the centered title (with `Default Workspace` locked), and toggle the left-side **Console** drawer from the far-left hover-expanding button.
+- **Navigation & Accessibility Polish:** Browser Back/Forward history, unsaved profile-edit guards, topmost-only Escape modal dismissal, light-mode contrast fixes, and keyboard-accessible Tool Hover Cards.
+
+### Overhauled Profiles Studio
+
+- **Immutable Built-In Profiles with Fork Flow:** Built-in profiles are read-only (`BUILTIN_PROFILE_IMMUTABLE`) with a **Modify** action to fork into a custom profile, legacy modification migration, and stock CLI Sandbox activation disabled until forked.
+- **Unbounded Custom Profiles:** Generate unique `ctm<hh><mm><ss><ms>` custom IDs and remove the previous 50-profile cap.
+- **Split-Pane Studio & Slide-Out CLI Editor:** Stationary desktop split-pane layout with a **Built In / Custom** switch and scrollable selector card alongside a scrolling config card, flat grouped tool grid with **All Eligible** checkbox, category chips, search filter, **Clear**, auto-save on **Activate**, and a right-hand slide-out **Add/Edit CLI Tool** panel.
+
+### Upgraded Allowlisted Presets (`run_preset`)
+
+- **Workspace-Scoped Storage & Metadata:** Migrate legacy `projectPresets` into workspace-scoped presets with descriptions, optional `@alias/subdir` `cwd`, and extra-root manifest suggestions.
+- **Safer Execution & Testing:** Support human-flagged `readOnly` presets under Read-Only Mode (still requiring the `mcp:shell` OAuth scope), shell-binary confirmation guardrails, and non-detaching `/api/presets/test` execution.
+
+### Security, Reliability & Test Architecture
+
+- **Hardened Multi-Root Guards:** Fail-closed missing-root jail checks, `GIT_CEILING_DIRECTORIES` clamped to the owning mounted root, extra-root path redaction in errors, `EXDEV` cross-drive fallback for moves/reverts, and `assertWritable` checks on mutating profile tool paths. Non-default workspaces always boot with `disableShell: true` and `skipJail: false`.
+- **Streamlined Security UI & API:** Moved **Disable Workspace Jail** above **Allowlisted Presets**, added masked `type="text"` token display with inline `eye | rotate | copy` controls and a 4-icon **Token Lifetimes** grid, and removed custom master-token CRUD APIs (`/api/keys/add|select|delete`, keeping `/api/keys/rotate`) and Workspace Reset (`/api/workspaces/reset`).
+- **Tiered Zero-Dependency Test Suite:** Extracted in-process `createServer(options)`, injectable clock/I/O/process seams, stable machine-readable `err.code` values, a 3-tier `node:test` suite (`test/unit/`, `test/integration/`, `test/e2e/`) with a `node:vm` fake-DOM dashboard harness, expanded control-plane/security/tool coverage, and `AGENTS.md`.
+
+## Latest Stable Highlights (`v2.7.1`)
+
+- **Strict Output Budgeting (`v2.7.1`):** Enforce strict output ceilings across tools, fair `read_files` budgeting for mixed-size results, preserved git Secret Guard notices, and `en-US` dashboard formatting.
+- **39 Profile-Aware MCP Tools:** Full tool catalog across 11 categories, including dedicated read-only `read_batch` and mixed `batch` meta-tools with unified 1-click Undo and accurate per-tool MCP annotations.
+- **Hot-Switchable Tool Call Profiles:** Structured `shell: false` workflows for **C# / .NET**, **Rust / Cargo**, **Node.js / TS**, **Python**, and **CLI Sandbox** (oneshot + persistent REPL).
+- **Mandatory Auto-Detach & Duplicate Coalescing:** Slow commands auto-detach into `background_job` (default 10s, max 25s) to prevent HTTP timeouts, and rapid duplicate commands coalesce cleanly instead of spawning duplicates.
+- **Smart 4-Pass File Editing:** `edit_file` and `edit_files` with exact, CRLF, trailing-whitespace, and uniform indentation-delta matching, line-offset auto-shifting, and granular per-file revert.
+- **Real-Time Local Dashboard:** SSE live tool feed, inline diffs, 1-click Undo/Revert, preset manager, live console, and background job viewer.
+- **Modular Server Package:** Decomposed `server/tools/` registry with zero external dependencies and Node.js 18+ support.
