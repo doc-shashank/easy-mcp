@@ -781,3 +781,151 @@ test('workspace regression fixes: missing extraRoot fails closed, setProjectAsyn
   assert.ok(longAlias.length <= 32, `Expected <= 32 chars, got ${longAlias.length}`);
   assert.match(longAlias, /^[a-z0-9][a-z0-9_-]{0,31}$/);
 });
+
+test('pre-v3.0.0 migration promotes active folder with inherited settings and converts recent folders to local-only workspaces once', (t) => {
+  const homeDir = makeTempDir(t, 'emcp-mig-home-');
+  const base = makeTempDir(t, 'emcp-mig-base-');
+  const activeDir = path.join(base, 'active-project');
+  const recentA = path.join(base, 'notes-repo');
+  const recentB = path.join(base, 'side-tool');
+  const missingRecent = path.join(base, 'deleted-folder');
+  fs.mkdirSync(activeDir, { recursive: true });
+  fs.mkdirSync(recentA, { recursive: true });
+  fs.mkdirSync(recentB, { recursive: true });
+
+  const mgr1 = createWorkspaceManager({
+    easyMcpHome: homeDir,
+    initialProjectRoot: activeDir,
+    initialReadOnly: true,
+    initialProtectSecrets: false,
+    initialTunnelMode: 'funnel',
+    initialIncludeTokenInLink: true,
+    legacyRecentProjects: [activeDir, recentA, recentB, recentA, missingRecent]
+  });
+  t.after(() => mgr1.stopAll());
+
+  const all = mgr1.listWorkspaces();
+  assert.equal(all.length, 3, 'Expected active folder + 2 unique existing recent folders');
+
+  const def = mgr1.getDefaultWorkspace();
+  assert.equal(def.name, 'active-project');
+  assert.equal(def.readOnly, true);
+  assert.equal(def.protectSecrets, false);
+  assert.equal(def.tunnelMode, 'funnel');
+  assert.equal(def.includeTokenInLink, true);
+
+  const migratedA = all.find(w => w.projectRoot === path.resolve(recentA));
+  const migratedB = all.find(w => w.projectRoot === path.resolve(recentB));
+  assert.ok(migratedA && !migratedA.isDefault);
+  assert.ok(migratedB && !migratedB.isDefault);
+  assert.equal(migratedA.name, 'notes-repo');
+  assert.equal(migratedB.name, 'side-tool');
+  for (const m of [migratedA, migratedB]) {
+    assert.equal(m.profileId, 'default');
+    assert.equal(m.readOnly, false);
+    assert.equal(m.protectSecrets, true);
+    assert.equal(m.disableShell, true);
+    assert.equal(m.skipJail, false);
+    assert.equal(m.tunnelMode, 'none');
+    assert.equal(m.includeTokenInLink, false);
+  }
+
+  // Deleting a migrated workspace and restarting must NOT re-migrate it from legacyRecentProjects
+  mgr1.deleteWorkspace(migratedB.id);
+  mgr1.stopAll();
+
+  const mgr2 = createWorkspaceManager({
+    easyMcpHome: homeDir,
+    initialProjectRoot: activeDir,
+    initialTunnelMode: 'funnel',
+    initialIncludeTokenInLink: true,
+    legacyRecentProjects: [activeDir, recentA, recentB]
+  });
+  t.after(() => mgr2.stopAll());
+
+  assert.equal(mgr2.listWorkspaces().length, 2, 'Deleted migrated workspace must not be recreated on next start');
+  assert.equal(mgr2.getDefaultWorkspace().tunnelMode, 'funnel');
+  assert.equal(mgr2.getDefaultWorkspace().includeTokenInLink, true);
+});
+
+test('live per-workspace tunnel exposure blocks tunneled requests to local-only workspaces and persists per-workspace link mode', async (t) => {
+  const homeDir = makeTempDir(t, 'emcp-tun-home-');
+  const dirDef = makeTempDir(t, 'emcp-tun-def-');
+  const dirLocal = makeTempDir(t, 'emcp-tun-local-');
+
+  const port = await getFreePort();
+  const masterToken = 'tunnel_exposure_master_token_123456';
+  const serverEntry = path.resolve(__dirname, '..', 'server', 'index.js');
+  const child = spawn(process.execPath, [serverEntry, dirDef, '--port', String(port), '--no-tunnel'], {
+    env: {
+      ...process.env,
+      EASY_MCP_HOME: homeDir,
+      EASY_MCP_PORT: String(port),
+      EASY_MCP_TOKEN: masterToken,
+      EASY_MCP_TOKEN_EXPLICIT: '1',
+      EASY_MCP_TUNNEL: 'none',
+      EASY_MCP_PUBLIC_URL: 'https://demo.trycloudflare.com'
+    },
+    stdio: 'ignore'
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      try { child.kill(); } catch {}
+      await Promise.race([exited, new Promise(r => setTimeout(r, 3000))]);
+    }
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  await waitForServer(baseUrl);
+  const dashHtml = await (await fetch(`${baseUrl}/dashboard`)).text();
+  const adminSecret = dashHtml.match(/<meta name="easy-mcp-admin" content="([^"]+)">/)?.[1];
+  assert.ok(adminSecret);
+
+  const created = await adminJson(baseUrl, adminSecret, '/api/workspaces/create', {
+    method: 'POST',
+    body: { name: 'Local Vault', path: dirLocal, tunnelMode: 'none', includeTokenInLink: true }
+  });
+  assert.equal(created.status, 200);
+  const wsId = created.data.workspace.id;
+  const wsTok = created.data.workspace.workspaceToken;
+  assert.equal(created.data.workspace.tunnelMode, 'none');
+  assert.equal(created.data.workspace.includeTokenInLink, true);
+
+  // Dashboard payload reflects per-workspace tunnelMode & includeTokenInLink independently of default
+  const dashLocal = await adminJson(baseUrl, adminSecret, `/api/dashboard?ws=${wsId}`);
+  assert.equal(dashLocal.data.workspaceTunnelMode, 'none');
+  assert.equal(dashLocal.data.tunnelExposed, false);
+  assert.equal(dashLocal.data.includeTokenInLink, true);
+  assert.equal(dashLocal.data.mcpBaseUrl, null);
+  assert.match(dashLocal.data.localMcpBaseUrl, new RegExp(`/w/${wsId}/mcp$`));
+
+  const dashDef = await adminJson(baseUrl, adminSecret, '/api/dashboard?ws=default');
+  assert.equal(dashDef.data.includeTokenInLink, false);
+
+  // Direct loopback request succeeds
+  const localPing = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'ping');
+  assert.equal(localPing.status, 200);
+
+  // Simulated tunneled request (X-Forwarded-For present with public tunnel configured) is rejected fail-closed with 403 on MCP and OAuth
+  const tunMcp = await fetch(`${baseUrl}/w/${wsId}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${wsTok}`,
+      'X-Forwarded-For': '203.0.113.10'
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} })
+  });
+  assert.equal(tunMcp.status, 403);
+
+  const tunOAuth = await fetch(`${baseUrl}/w/${wsId}/oauth/register`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': '203.0.113.10'
+    },
+    body: JSON.stringify({ client_name: 'Remote Probe', redirect_uris: ['https://client.example.com/cb'] })
+  });
+  assert.equal(tunOAuth.status, 403);
+});

@@ -97,15 +97,29 @@ function computeDashboardTitle(d, loc){
   return 'Easy MCP' + (port ? ' [' + port + ']' : '');
 }
 
+const VALID_WORKSPACE_TABS = new Set(['tool-calls', 'security', 'profiles']);
 let selectedWorkspaceId = 'default';
+let currentView = 'landing'; // 'landing' | 'setup' | 'workspace'
+let currentWorkspaceTab = 'tool-calls'; // 'tool-calls' | 'security' | 'profiles'
+let setupTunnelMode = 'cloudflare';
+let setupIncludeToken = false;
+
 if (typeof window !== 'undefined') {
   try {
     const params = new URLSearchParams(window.location.search || '');
     const fromUrl = (params.get('ws') || '').trim();
-    const fromSession = (typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem('easyMcpWorkspaceId') || '').trim() : '');
-    selectedWorkspaceId = fromUrl || fromSession || 'default';
+    const rawTab = (params.get('tab') || '').trim();
+    if (fromUrl) {
+      selectedWorkspaceId = fromUrl;
+      currentView = 'workspace';
+      if (VALID_WORKSPACE_TABS.has(rawTab)) currentWorkspaceTab = rawTab;
+    } else {
+      selectedWorkspaceId = 'default';
+      currentView = 'landing';
+    }
   } catch (e) {
     selectedWorkspaceId = 'default';
+    currentView = 'landing';
   }
 }
 
@@ -114,19 +128,271 @@ function withWsQuery(url){
   return url + sep + 'ws=' + encodeURIComponent(selectedWorkspaceId || 'default');
 }
 
+function syncUrlParams(wsId, tab){
+  if (typeof window === 'undefined' || !window.history || typeof window.history.replaceState !== 'function') return;
+  try {
+    const u = new URL(window.location.href);
+    if (wsId) {
+      u.searchParams.set('ws', wsId);
+      if (tab && VALID_WORKSPACE_TABS.has(tab)) u.searchParams.set('tab', tab);
+      else u.searchParams.delete('tab');
+    } else {
+      u.searchParams.delete('ws');
+      u.searchParams.delete('tab');
+    }
+    window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+  } catch (e) {}
+}
+
 function persistSelectedWorkspace(wsId){
   selectedWorkspaceId = wsId || 'default';
   if (typeof window === 'undefined') return;
   try {
     if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('easyMcpWorkspaceId', selectedWorkspaceId);
   } catch (e) {}
-  try {
-    if (window.history && typeof window.history.replaceState === 'function') {
-      const u = new URL(window.location.href);
-      u.searchParams.set('ws', selectedWorkspaceId);
-      window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+  if (currentView === 'workspace') {
+    syncUrlParams(selectedWorkspaceId, currentWorkspaceTab);
+  }
+}
+
+function applyViewStateToDom(){
+  if (typeof document === 'undefined' || !document.body) return;
+  document.body.dataset.view = currentView;
+  const landingEl = document.getElementById('landingView');
+  const setupEl = document.getElementById('setupView');
+  const wsEl = document.getElementById('workspaceView');
+  if (landingEl) landingEl.setAttribute('aria-hidden', currentView === 'landing' ? 'false' : 'true');
+  if (setupEl) setupEl.setAttribute('aria-hidden', currentView === 'setup' ? 'false' : 'true');
+  if (wsEl) wsEl.setAttribute('aria-hidden', currentView === 'workspace' ? 'false' : 'true');
+
+  const tabMap = [
+    ['tool-calls', 'navToolCalls', 'pageToolCalls'],
+    ['security', 'navSecurity', 'pageSecurity'],
+    ['profiles', 'navProfiles', 'pageProfiles']
+  ];
+  for (const [key, navId, pageId] of tabMap) {
+    const active = currentWorkspaceTab === key;
+    const navBtn = document.getElementById(navId);
+    if (navBtn) {
+      navBtn.classList.toggle('active', active);
+      navBtn.setAttribute('aria-selected', active ? 'true' : 'false');
     }
-  } catch (e) {}
+    const pageEl = document.getElementById(pageId);
+    if (pageEl) {
+      pageEl.classList.toggle('is-active', active);
+      pageEl.hidden = !active;
+    }
+  }
+}
+
+function showLandingView(){
+  currentView = 'landing';
+  syncUrlParams('', '');
+  applyViewStateToDom();
+  if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
+  if (typeof lastDashboard !== 'undefined' && lastDashboard) {
+    renderLandingWorkspaces(lastDashboard);
+  }
+}
+
+function renderSetupFormHints(){
+  const tc = document.getElementById('setupTunCloudflare');
+  const tf = document.getElementById('setupTunFunnel');
+  const tn = document.getElementById('setupTunNone');
+  if (tc) tc.classList.toggle('active', setupTunnelMode === 'cloudflare');
+  if (tf) tf.classList.toggle('active', setupTunnelMode === 'funnel');
+  if (tn) tn.classList.toggle('active', setupTunnelMode === 'none');
+
+  const lo = document.getElementById('setupLinkOAuth');
+  const lt = document.getElementById('setupLinkToken');
+  if (lo) lo.classList.toggle('active', !setupIncludeToken);
+  if (lt) lt.classList.toggle('active', !!setupIncludeToken);
+
+  const tunHint = document.getElementById('setupTunnelHint');
+  if (tunHint) {
+    const serverTun = (typeof lastDashboard !== 'undefined' && lastDashboard && lastDashboard.tunnelMode) || 'none';
+    const switchingServer = (setupTunnelMode === 'cloudflare' || setupTunnelMode === 'funnel') && serverTun !== 'none' && serverTun !== setupTunnelMode;
+    tunHint.classList.toggle('is-warn', switchingServer);
+    if (switchingServer) {
+      const fromLbl = serverTun === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
+      const toLbl = setupTunnelMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
+      tunHint.textContent = 'Note: The server is currently running ' + fromLbl + '. Choosing ' + toLbl + ' will switch the active server tunnel to ' + toLbl + '.';
+    } else if (setupTunnelMode === 'cloudflare') {
+      tunHint.textContent = 'Exposes this workspace over a quick Cloudflare HTTPS tunnel.';
+    } else if (setupTunnelMode === 'funnel') {
+      tunHint.textContent = 'Exposes this workspace over your persistent Tailscale Funnel URL.';
+    } else {
+      tunHint.textContent = 'Keeps this workspace local-only on 127.0.0.1 until you enable a tunnel later.';
+    }
+  }
+  const linkHint = document.getElementById('setupLinkHint');
+  if (linkHint) {
+    linkHint.textContent = setupIncludeToken
+      ? 'Appends this workspace\'s token to the MCP URL for instant access without OAuth.'
+      : 'AI clients authenticate with Yes/No OAuth 2.1 approval on this dashboard.';
+  }
+}
+
+function setSetupTunnel(mode){
+  if (!['cloudflare', 'funnel', 'none'].includes(mode)) return;
+  setupTunnelMode = mode;
+  renderSetupFormHints();
+}
+
+function setSetupLinkMode(includeToken){
+  setupIncludeToken = !!includeToken;
+  renderSetupFormHints();
+}
+
+function showSetupView(){
+  const nameInp = document.getElementById('setupWsName');
+  const pathInp = document.getElementById('setupWsPath');
+  const msgEl = document.getElementById('setupFormMsg');
+  if (nameInp) nameInp.value = '';
+  if (pathInp) pathInp.value = '';
+  if (msgEl) msgEl.textContent = '';
+  const serverTun = (typeof lastDashboard !== 'undefined' && lastDashboard && lastDashboard.tunnelMode) || 'cloudflare';
+  setupTunnelMode = (serverTun === 'cloudflare' || serverTun === 'funnel') ? serverTun : 'cloudflare';
+  setupIncludeToken = false;
+  renderSetupFormHints();
+  currentView = 'setup';
+  applyViewStateToDom();
+  if (nameInp) setTimeout(() => nameInp.focus(), 180);
+}
+
+function enterWorkspaceView(wsId, tab){
+  const nextId = String(wsId || 'default').trim() || 'default';
+  const nextTab = VALID_WORKSPACE_TABS.has(tab) ? tab : 'tool-calls';
+  const wsChanged = nextId !== selectedWorkspaceId;
+  selectedWorkspaceId = nextId;
+  currentView = 'workspace';
+  currentWorkspaceTab = nextTab;
+  persistSelectedWorkspace(nextId);
+  syncUrlParams(nextId, nextTab);
+  if (wsChanged && typeof resetTransientWorkspaceState === 'function') {
+    resetTransientWorkspaceState();
+  }
+  applyViewStateToDom();
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  if (typeof tick === 'function') tick();
+  if (nextTab === 'profiles') {
+    if (typeof prevProfilesDrawerKey !== 'undefined') prevProfilesDrawerKey = '';
+    if (typeof lastDashboard !== 'undefined' && lastDashboard && typeof renderProfilesDrawer === 'function') {
+      renderProfilesDrawer(lastDashboard, { force: true });
+    }
+    if (typeof refreshProfilesMetaFromApi === 'function') refreshProfilesMetaFromApi();
+  }
+}
+
+function setWorkspaceTab(tab){
+  if (!VALID_WORKSPACE_TABS.has(tab)) return;
+  currentWorkspaceTab = tab;
+  if (currentView === 'workspace') {
+    syncUrlParams(selectedWorkspaceId, tab);
+  }
+  applyViewStateToDom();
+  if (tab === 'profiles') {
+    if (typeof prevProfilesDrawerKey !== 'undefined') prevProfilesDrawerKey = '';
+    if (typeof lastDashboard !== 'undefined' && lastDashboard) {
+      if (typeof renderProfilesDrawer === 'function') renderProfilesDrawer(lastDashboard, { force: true });
+      if (typeof selectedProfileEditId !== 'undefined' && !selectedProfileEditId && typeof profileDetailMode !== 'undefined' && !profileDetailMode) {
+        const st = typeof getProfilesState === 'function' ? getProfilesState(lastDashboard) : {};
+        const activeId = st.activeProfileId || lastDashboard.profilesSummary?.activeProfileId || 'default';
+        const activeProf = st.profiles && st.profiles[activeId];
+        if (activeProf && typeof loadProfileIntoEditor === 'function') {
+          loadProfileIntoEditor(activeProf);
+        }
+      }
+    }
+    if (typeof refreshProfilesMetaFromApi === 'function') refreshProfilesMetaFromApi();
+  }
+  if (typeof syncScrollFades === 'function') {
+    setTimeout(() => syncScrollFades(), 40);
+  }
+}
+
+async function browseSetupFolder(btn){
+  const orig = btn ? btn.innerHTML : '';
+  const msgEl = document.getElementById('setupFormMsg');
+  if (btn) { btn.disabled = true; btn.textContent = 'Browsing…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/pick-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'pick-only' })
+    });
+    const d = await res.json();
+    if (d && d.status === 'cancelled') return;
+    if (d && d.status === 'busy') {
+      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
+      return;
+    }
+    if (!res.ok || !d.success || !d.path) {
+      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker. Paste the folder path directly.';
+      return;
+    }
+    const pathInp = document.getElementById('setupWsPath');
+    if (pathInp) pathInp.value = d.path;
+    const nameInp = document.getElementById('setupWsName');
+    if (nameInp && !nameInp.value.trim()) nameInp.value = folderNameOf(d.path);
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Folder picker failed: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  }
+}
+
+async function submitWorkspaceSetup(btn){
+  const nameInp = document.getElementById('setupWsName');
+  const pathInp = document.getElementById('setupWsPath');
+  const msgEl = document.getElementById('setupFormMsg');
+  const name = (nameInp ? nameInp.value : '').trim();
+  const wsPath = (pathInp ? pathInp.value : '').trim();
+  if (!name) {
+    if (msgEl) msgEl.textContent = 'Workspace name is required.';
+    if (nameInp) nameInp.focus();
+    return;
+  }
+  if (!wsPath) {
+    if (msgEl) msgEl.textContent = 'Project folder path is required.';
+    if (pathInp) pathInp.focus();
+    return;
+  }
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/workspaces/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({
+        name,
+        path: wsPath,
+        tunnelMode: setupTunnelMode,
+        includeTokenInLink: !!setupIncludeToken
+      })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      if (msgEl) msgEl.textContent = d.error || 'Failed to save workspace setup.';
+      return;
+    }
+    if (d.tunnelWarning && typeof showToast === 'function') {
+      showToast('Workspace created, tunnel notice: ' + d.tunnelWarning, 'warn');
+    } else if (typeof showToast === 'function') {
+      showToast('Workspace "' + name + '" ready.', 'ok');
+    }
+    const newId = (d.workspace && d.workspace.id) || 'default';
+    if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
+    enterWorkspaceView(newId, 'tool-calls');
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  }
 }
 
 function sanitizeMountAlias(name){
@@ -1220,7 +1486,7 @@ async function revertCall(id){
   openRevertModal(id);
 }
 function syncBodyScrollLock(){
-  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open, #profilesDrawer.open, #profileDetailDrawer.open');
+  const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #oauthDrawer.open, #presetsDrawer.open');
   const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'mountRootOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
@@ -1795,34 +2061,10 @@ function syncScrollFades(targetEl){
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      const detailDrawer = document.getElementById('profileDetailDrawer');
-      if (detailDrawer && detailDrawer.classList.contains('open')) {
-        closeProfileDetailDrawer();
-        return;
-      }
-      hideToolHoverCard(); hideProfileHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal(); closeWorkspaceModal(); closeMountRootModal();
+      hideToolHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeRotateModal(); closeWorkspaceModal(); closeMountRootModal();
     }
   });
   document.addEventListener('mouseover', (e) => {
-    const profCard = e.target.closest('#profileHoverCard');
-    if (profCard) {
-      if (profileHideTimer) { clearTimeout(profileHideTimer); profileHideTimer = null; }
-      return;
-    }
-    const profFab = e.target.closest('#profilesFab');
-    if (profFab) {
-      if (profileHideTimer) { clearTimeout(profileHideTimer); profileHideTimer = null; }
-      const drawer = document.getElementById('profilesDrawer');
-      if (!drawer || !drawer.classList.contains('open')) {
-        if (!profileHoverTimer && !profileHoverShown) {
-          profileHoverTimer = setTimeout(() => {
-            profileHoverTimer = null;
-            showProfileHoverCard();
-          }, 220);
-        }
-      }
-      return;
-    }
     const card = e.target.closest('#toolHoverCard');
     if (card) {
       if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
@@ -1852,27 +2094,6 @@ if (typeof document !== 'undefined') {
     }, 1000);
   });
   document.addEventListener('mouseout', (e) => {
-    const profFab = e.target.closest('#profilesFab');
-    if (profFab && (!e.relatedTarget || !profFab.contains(e.relatedTarget))) {
-      if (profileHoverTimer) { clearTimeout(profileHoverTimer); profileHoverTimer = null; }
-      if (profileHoverShown) {
-        if (profileHideTimer) clearTimeout(profileHideTimer);
-        profileHideTimer = setTimeout(() => {
-          profileHideTimer = null;
-          hideProfileHoverCard();
-        }, 200);
-      }
-      return;
-    }
-    const profCard = e.target.closest('#profileHoverCard');
-    if (profCard && (!e.relatedTarget || !profCard.contains(e.relatedTarget))) {
-      if (profileHideTimer) clearTimeout(profileHideTimer);
-      profileHideTimer = setTimeout(() => {
-        profileHideTimer = null;
-        hideProfileHoverCard();
-      }, 180);
-      return;
-    }
     const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
     if (area && (!e.relatedTarget || !area.contains(e.relatedTarget))) {
       if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
@@ -1929,21 +2150,6 @@ async function setLinkMode(includeToken){
   await saveSetting('includeTokenInLink', !!includeToken);
 }
 
-function openSecurityDrawer(){
-  renderSecurity(lastDashboard);
-  const drawer = document.getElementById('securityDrawer');
-  drawer.classList.add('open');
-  drawer.setAttribute('aria-hidden', 'false');
-  document.getElementById('securityDrawerOverlay').style.display = 'block';
-  syncBodyScrollLock();
-}
-function closeSecurityDrawer(){
-  const drawer = document.getElementById('securityDrawer');
-  drawer.classList.remove('open');
-  drawer.setAttribute('aria-hidden', 'true');
-  document.getElementById('securityDrawerOverlay').style.display = 'none';
-  syncBodyScrollLock();
-}
 function renderOAuthDrawer(d, focusClientId){
   const body = document.getElementById('oauthDrawerBody');
   if (!body) return;
@@ -2319,16 +2525,6 @@ async function refreshProfilesMetaFromApi(){
   } catch {}
 }
 
-function profileKindLabel(kind){
-  if (kind === 'csharp') return 'C# / .NET';
-  if (kind === 'rust') return 'Rust / Cargo';
-  if (kind === 'node') return 'Node.js / TS';
-  if (kind === 'python') return 'Python';
-  if (kind === 'cli_restricted') return 'CLI Sandbox';
-  if (kind === 'standard') return 'Standard';
-  return 'Custom';
-}
-
 function slugifyProfileId(name){
   const base = String(name || '')
     .trim()
@@ -2381,12 +2577,6 @@ function renderProfilesBadge(d){
     badge.textContent = activeName;
     badge.classList.toggle('is-restricted', isCustomOrRestricted);
   }
-  const fab = document.getElementById('profilesFab');
-  if (fab) {
-    fab.classList.toggle('profile-engaged', isCustomOrRestricted);
-    fab.removeAttribute('title');
-    fab.setAttribute('aria-label', 'Active profile: ' + activeName + ' (click to switch or configure Tool Call Profiles)');
-  }
 
   const shellState = getDisableShellControlState(d);
   const shellBadge = document.getElementById('shellProfileOverrideBadge');
@@ -2419,117 +2609,12 @@ function renderProfilesBadge(d){
   }
 }
 
-let profileHoverTimer = null;
-let profileHideTimer = null;
-let profileHoverShown = false;
-
-function buildProfileFabSummaryHtml(d){
-  if (!d) return '';
-  const sum = d.profilesSummary || {};
-  const st = getProfilesState(d);
-  const activeId = sum.activeProfileId || st.activeProfileId || 'default';
-  const activeProf = (st.profiles && st.profiles[activeId]) || null;
-  const activeName = sum.activeProfileName || activeProf?.name || 'Default';
-  const kindLabel = profileKindLabel(sum.activeProfileKind || activeProf?.kind || 'standard');
-  const totalTools = Array.isArray(d.allTools) ? d.allTools.length : 0;
-  const exposedTools = d.toolsCount ?? 0;
-  const effReadOnly = !!d.readOnly || !!sum.activeProfileReadOnly;
-  const effShellOn = !d.disableShell && !sum.activeProfileShellDisabled && !effReadOnly;
-  const shellNote = sum.activeProfileShellDisabled
-    ? 'OFF (profile)'
-    : (effReadOnly ? 'OFF (read-only)' : (d.disableShell ? 'OFF (dashboard)' : 'ON'));
-  const roNote = sum.activeProfileReadOnly
-    ? 'ON (profile)'
-    : (d.readOnly ? 'ON (dashboard)' : 'OFF');
-  const pinnedHere = sum.currentProjectPinnedProfileId === activeId;
-  const repls = Array.isArray(d.replSessions) ? d.replSessions : [];
-  const cliTools = (activeProf && activeProf.kind === 'cli_restricted' && Array.isArray(activeProf.cliTools))
-    ? activeProf.cliTools.filter(x => x && x.enabled !== false)
-    : [];
-
-  let cliHtml = '';
-  if (activeProf && activeProf.kind === 'cli_restricted') {
-    const cliNames = cliTools.length
-      ? cliTools.slice(0, 6).map(x => '<span class="pill info" style="text-transform:none;">' + esc(x.identifier) + '</span>').join('') + (cliTools.length > 6 ? '<span class="mono muted">+' + (cliTools.length - 6) + '</span>' : '')
-      : '<span class="muted">None enabled</span>';
-    cliHtml = '<div class="phc-cli-list"><span>CLIs:</span>' + cliNames + '</div>';
-  }
-
-  return '<div class="phc-head">' +
-      '<span class="phc-title">' + esc(activeName) + '</span>' +
-      '<span class="pill info">' + esc(kindLabel) + '</span>' +
-    '</div>' +
-    '<div class="phc-grid">' +
-      '<div class="phc-row"><span class="phc-row-k">Exposed Tools</span><span class="phc-row-v">' + esc(exposedTools) + (totalTools ? (' / ' + esc(totalTools)) : '') + '</span></div>' +
-      '<div class="phc-row"><span class="phc-row-k">Shell Execution</span><span class="phc-row-v" style="color:' + (effShellOn ? 'var(--gold)' : 'var(--muted)') + ';">' + esc(shellNote) + '</span></div>' +
-      '<div class="phc-row"><span class="phc-row-k">Read-Only Mode</span><span class="phc-row-v" style="color:' + (effReadOnly ? '#fcd34d' : 'var(--muted)') + ';">' + esc(roNote) + '</span></div>' +
-      (repls.length ? '<div class="phc-row"><span class="phc-row-k">Active REPLs</span><span class="phc-row-v" style="color:#5eead4;">' + esc(repls.length) + ' running</span></div>' : '') +
-      (pinnedHere ? '<div class="phc-row"><span class="phc-row-k">Folder Pin</span><span class="phc-row-v">' + esc(folderNameOf(d.project)) + '</span></div>' : '') +
-    '</div>' +
-    cliHtml +
-    '<div class="phc-hint">Click Profiles to switch or configure</div>';
-}
-
-function showProfileHoverCard(){
-  if (!lastDashboard) return;
-  const card = document.getElementById('profileHoverCard');
-  const fab = document.getElementById('profilesFab');
-  if (!card || !fab) return;
-  card.innerHTML = buildProfileFabSummaryHtml(lastDashboard);
-  const rect = fab.getBoundingClientRect();
-  card.style.top = Math.round(rect.bottom + 8) + 'px';
-  card.style.left = Math.round(Math.max(10, rect.left)) + 'px';
-  card.style.display = 'block';
-  void card.offsetHeight;
-  card.classList.add('visible');
-  card.setAttribute('aria-hidden', 'false');
-  profileHoverShown = true;
-}
-
-function hideProfileHoverCard(){
-  if (profileHoverTimer) { clearTimeout(profileHoverTimer); profileHoverTimer = null; }
-  if (profileHideTimer) { clearTimeout(profileHideTimer); profileHideTimer = null; }
-  profileHoverShown = false;
-  const card = document.getElementById('profileHoverCard');
-  if (card) {
-    card.classList.remove('visible');
-    card.style.display = 'none';
-    card.setAttribute('aria-hidden', 'true');
-  }
-}
-
-function openProfilesDrawer(){
-  hideProfileHoverCard();
-  prevProfilesDrawerKey = '';
-  const drawer = document.getElementById('profilesDrawer');
-  if (!drawer) return;
-  drawer.classList.add('open');
-  drawer.setAttribute('aria-hidden', 'false');
-  const ov = document.getElementById('profilesDrawerOverlay');
-  if (ov) ov.style.display = 'block';
-  renderProfilesDrawer(lastDashboard, { force: true });
-  refreshProfilesMetaFromApi();
-  syncBodyScrollLock();
-}
-
-function closeProfilesDrawer(){
-  closeProfileDetailDrawer({ skipRender: true });
-  const drawer = document.getElementById('profilesDrawer');
-  if (!drawer) return;
-  drawer.classList.remove('open');
-  drawer.setAttribute('aria-hidden', 'true');
-  const ov = document.getElementById('profilesDrawerOverlay');
-  if (ov) ov.style.display = 'none';
-  syncBodyScrollLock();
-}
-
 function openProfileDetailDrawer(mode){
-  const drawer = document.getElementById('profileDetailDrawer');
-  if (!drawer) return;
   profileDetailMode = mode || '';
-  drawer.classList.add('open');
-  drawer.setAttribute('aria-hidden', 'false');
-  syncBodyScrollLock();
+  const empty = document.getElementById('profileDetailEmpty');
+  if (empty) empty.style.display = 'none';
+  const closeBtn = document.getElementById('profCloseBtn');
+  if (closeBtn) closeBtn.style.display = 'inline-flex';
 }
 
 function closeProfileDetailDrawer(opts){
@@ -2539,13 +2624,14 @@ function closeProfileDetailDrawer(opts){
   cliToolFormOpen = false;
   cliToolEditIndex = -1;
   cliToolDraft = null;
-  const drawer = document.getElementById('profileDetailDrawer');
-  if (drawer) {
-    drawer.classList.remove('open');
-    drawer.setAttribute('aria-hidden', 'true');
-  }
   const saveBtn = document.getElementById('profSaveBtn');
   if (saveBtn) saveBtn.style.display = 'none';
+  const closeBtn = document.getElementById('profCloseBtn');
+  if (closeBtn) closeBtn.style.display = 'none';
+  const heading = document.getElementById('profileDetailHeading');
+  if (heading) heading.textContent = 'Select a Profile';
+  const idTag = document.getElementById('profileEditorIdTag');
+  if (idTag) idTag.textContent = '';
   setProfileEditorMsg('');
   const creator = document.getElementById('newProfileCreator');
   if (creator) creator.style.display = 'none';
@@ -2553,11 +2639,12 @@ function closeProfileDetailDrawer(opts){
   if (sec) sec.style.display = 'none';
   const body = document.getElementById('profileEditorBody');
   if (body) body.innerHTML = '';
+  const empty = document.getElementById('profileDetailEmpty');
+  if (empty) empty.style.display = 'block';
   if (!(opts && opts.skipRender) && lastDashboard) {
     prevProfilesDrawerKey = '';
     renderProfilesDrawer(lastDashboard, { force: true });
   }
-  syncBodyScrollLock();
 }
 
 function openNewProfilePanel(){
@@ -2591,13 +2678,6 @@ function openNewProfilePanel(){
     renderProfilesDrawer(lastDashboard, { force: true });
   }
   if (inp) inp.focus();
-}
-
-function toggleNewProfileCreator(forceOpen){
-  const isOpen = profileDetailMode === 'create' && !!document.getElementById('profileDetailDrawer')?.classList.contains('open');
-  const open = typeof forceOpen === 'boolean' ? forceOpen : !isOpen;
-  if (open) openNewProfilePanel();
-  else closeProfileDetailDrawer();
 }
 
 function setProfileEditorMsg(text, isOk){
@@ -3954,25 +4034,33 @@ async function confirmRotateToken(btn){
 let prevKeysKey = '';
 function renderSecurity(d){
   if (!d) return;
+  const isNonDefault = d.isDefaultWorkspace === false;
   const isDefaultTok = d.activeKeyId === 'key_default' || String(d.activeKeyName || '').toLowerCase() === 'default key';
   const activeDispName = isDefaultTok ? 'Default Token' : (d.activeKeyName || 'Token');
-  const badge = document.getElementById('securityBadge');
-  if (badge) {
-    badge.textContent = d.tokenSource === 'ephemeral' ? 'Ephemeral' : (d.tokenSource === 'cli' ? 'CLI' : activeDispName);
-  }
+
+  const headEl = document.getElementById('secActiveTokenHeading');
+  if (headEl) headEl.textContent = isNonDefault ? 'Active Workspace Token' : 'Active Master Token';
+
   const srcEl = document.getElementById('secTokenSource');
   if (srcEl) {
-    if (d.tokenSource === 'ephemeral') srcEl.innerHTML = '<span class="pill info">Ephemeral · Cloudflare</span>';
+    if (isNonDefault) srcEl.innerHTML = '<span class="pill ok">Workspace Token</span>';
+    else if (d.tokenSource === 'ephemeral') srcEl.innerHTML = '<span class="pill info">Ephemeral · Cloudflare</span>';
     else if (d.tokenSource === 'cli') srcEl.innerHTML = '<span class="pill info">CLI --token override</span>';
     else if (isDefaultTok) srcEl.innerHTML = '<span class="pill ok">Default Saved Token</span>';
     else srcEl.innerHTML = '<span class="pill ok">Saved Token: ' + esc(activeDispName) + '</span>';
   }
   const tokInp = document.getElementById('secMasterToken');
-  if (tokInp && d.masterToken) tokInp.value = d.masterToken;
-  const togInc = document.getElementById('togSecIncludeToken');
-  if (togInc) togInc.checked = !!d.includeTokenInLink;
+  const activeTokenVal = isNonDefault ? (d.workspaceToken || '') : (d.masterToken || '');
+  if (tokInp && activeTokenVal) tokInp.value = activeTokenVal;
+
+  const cfRotRow = document.getElementById('cfRotateTokenRow');
+  if (cfRotRow) cfRotRow.style.display = isNonDefault ? 'none' : '';
   const togCf = document.getElementById('togSecCfRotate');
   if (togCf) togCf.checked = !!d.cloudflareRotateToken;
+
+  const savedKeysSec = document.getElementById('savedKeysSection');
+  if (savedKeysSec) savedKeysSec.style.display = isNonDefault ? 'none' : '';
+
   const cfAuto = document.getElementById('cfProtoAuto');
   const cfHttp2 = document.getElementById('cfProtoHttp2');
   if (cfAuto && cfHttp2) {
@@ -4105,7 +4193,8 @@ async function decideOAuth(decision, btn){
 }
 
 async function setTunnel(mode){
-  document.getElementById('mcpUrl').value = '(switching tunnel...)';
+  const urlEl = document.getElementById('mcpUrl');
+  if (urlEl) urlEl.value = mode === 'none' ? '(switching to local-only...)' : '(switching tunnel...)';
   const te = document.getElementById('tunError');
   const rb = document.getElementById('tunReconnectBtn');
   if (te) te.textContent = '';
@@ -4113,7 +4202,7 @@ async function setTunnel(mode){
   await fetch('/api/set-tunnel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-    body: JSON.stringify({ mode })
+    body: JSON.stringify({ mode, workspaceId: selectedWorkspaceId })
   });
   tick();
 }
@@ -4362,14 +4451,12 @@ async function revokeOAuthClient(clientId, btn){
 }
 
 // ---------------------------------------------------------------------------
-// Multi-Workspace Tabs & Extra Mounted Folders (Multi-Root)
+// Workspaces & Extra Mounted Folders (Multi-Root)
 // ---------------------------------------------------------------------------
 let prevWorkspacesKey = '';
 let prevExtraRootsKey = '';
-let workspaceModalMode = 'create';
 
 function resetTransientWorkspaceState(){
-  prevRecentsKey = '';
   prevCallsKey = '';
   prevEventsKey = '';
   prevJobsKey = '';
@@ -4394,20 +4481,9 @@ function resetTransientWorkspaceState(){
   }
 }
 
-function selectWorkspace(wsId){
-  const nextId = String(wsId || 'default').trim() || 'default';
-  if (nextId === selectedWorkspaceId) return;
-  persistSelectedWorkspace(nextId);
-  resetTransientWorkspaceState();
-  prevWorkspacesKey = '';
-  tick();
-  const pDrawer = document.getElementById('presetsDrawer');
-  if (pDrawer && pDrawer.classList.contains('open')) loadPresetSuggestions();
-}
-
-function renderWorkspaceBar(d){
-  const tabsEl = document.getElementById('workspaceTabs');
-  if (!tabsEl) return;
+function renderLandingWorkspaces(d){
+  const listEl = document.getElementById('landingWorkspaceList');
+  if (!listEl) return;
   const list = Array.isArray(d && d.workspaces) && d.workspaces.length ? d.workspaces : [{
     id: (d && d.workspaceId) || 'default',
     name: (d && d.workspaceName) || 'Default',
@@ -4415,76 +4491,65 @@ function renderWorkspaceBar(d){
     primaryRoot: (d && d.project) || '',
     rootMissing: !!(d && d.rootMissing),
     extraRootsCount: Array.isArray(d && d.extraRoots) ? d.extraRoots.length : 0,
+    tunnelMode: (d && (d.workspaceTunnelMode || d.tunnelMode)) || 'none',
+    tunnelExposed: !!(d && d.tunnelExposed),
     inFlightCalls: Array.isArray(d && d.inFlightCalls) ? d.inFlightCalls.length : 0,
     pendingOAuthCount: Array.isArray(d && d.pendingOAuthRequests) ? d.pendingOAuthRequests.length : 0
   }];
-  const key = selectedWorkspaceId + '|' + JSON.stringify(list.map(w => [
-    w.id, w.name, w.primaryRoot, !!w.rootMissing, w.extraRootsCount || 0, w.inFlightCalls || 0, w.pendingOAuthCount || 0
+  const cntEl = document.getElementById('landingWsCount');
+  if (cntEl) cntEl.textContent = list.length + (list.length === 1 ? ' workspace' : ' workspaces');
+
+  const key = JSON.stringify(list.map(w => [
+    w.id, w.name, w.primaryRoot, !!w.rootMissing, w.extraRootsCount || 0,
+    w.tunnelMode || 'none', !!w.tunnelExposed, w.inFlightCalls || 0, w.pendingOAuthCount || 0
   ]));
   if (key !== prevWorkspacesKey) {
     prevWorkspacesKey = key;
-    tabsEl.innerHTML = list.map(ws => {
-      const isActive = ws.id === selectedWorkspaceId;
+    listEl.innerHTML = list.map(ws => {
+      const displayName = ws.name || folderNameOf(ws.primaryRoot) || ws.id;
       const baseFolder = folderNameOf(ws.primaryRoot);
       const extraCnt = Number(ws.extraRootsCount) || 0;
       const oauthCnt = Number(ws.pendingOAuthCount) || 0;
       const liveCnt = Number(ws.inFlightCalls) || 0;
-      return '<button type="button" role="tab" aria-selected="' + (isActive ? 'true' : 'false') + '" ' +
-        'class="ws-tab' + (isActive ? ' active' : '') + '" data-ws-id="' + esc(ws.id) + '" ' +
-        'title="' + esc((ws.name || ws.id) + (ws.primaryRoot ? ' — ' + ws.primaryRoot : '')) + '">' +
-        (liveCnt > 0 ? '<span class="ws-tab-live-dot" title="' + liveCnt + ' call(s) running"></span>' : '') +
-        (ws.rootMissing ? '<span class="ws-tab-missing" title="Primary folder missing">⚠</span>' : '') +
-        '<span class="ws-tab-name">' + esc(ws.name || ws.id) + '</span>' +
-        (baseFolder ? '<span class="ws-tab-folder">' + esc(baseFolder) + '</span>' : '') +
-        (extraCnt > 0 ? '<span class="ws-tab-roots" title="' + extraCnt + ' extra mounted folder(s)">+' + extraCnt + '</span>' : '') +
-        (oauthCnt > 0 ? '<span class="ws-tab-oauth-badge" title="' + oauthCnt + ' pending OAuth approval(s)">' + oauthCnt + '</span>' : '') +
-        '</button>';
+      const subBits = [];
+      if (baseFolder && baseFolder.toLowerCase() !== String(displayName).toLowerCase()) subBits.push(baseFolder);
+      if (extraCnt > 0) subBits.push('+' + extraCnt + ' mount' + (extraCnt === 1 ? '' : 's'));
+      const subText = subBits.join(' · ');
+
+      const tunMode = ws.tunnelMode || 'none';
+      let tunTag = '<span class="landing-ws-tag">Local</span>';
+      if (tunMode === 'cloudflare' || tunMode === 'funnel') {
+        const lbl = tunMode === 'funnel' ? 'Tailscale' : 'Cloudflare';
+        const cls = ws.tunnelExposed ? 'landing-ws-tag is-exposed' : 'landing-ws-tag is-paused';
+        tunTag = '<span class="' + cls + '">' + lbl + '</span>';
+      }
+
+      return '<button type="button" role="listitem" class="landing-ws-btn" data-ws-id="' + esc(ws.id) + '" title="' + esc(ws.primaryRoot || displayName) + '">' +
+        '<div class="landing-ws-main">' +
+          '<div class="landing-ws-name-row">' +
+            (liveCnt > 0 ? '<span class="ws-tab-live-dot" title="' + liveCnt + ' call(s) running"></span>' : '') +
+            (ws.rootMissing ? '<span class="ws-tab-missing" title="Primary folder missing">⚠</span>' : '') +
+            '<span class="landing-ws-name">' + esc(displayName) + '</span>' +
+          '</div>' +
+          (subText ? '<div class="landing-ws-sub">' + esc(subText) + '</div>' : '') +
+        '</div>' +
+        '<div class="landing-ws-meta">' +
+          (oauthCnt > 0 ? '<span class="ws-tab-oauth-badge" title="' + oauthCnt + ' pending OAuth approval(s)">' + oauthCnt + '</span>' : '') +
+          tunTag +
+          '<svg class="landing-ws-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>' +
+        '</div>' +
+      '</button>';
     }).join('');
   }
   const delBtn = document.getElementById('wsDeleteBtn');
   if (delBtn) delBtn.style.display = (d && !d.isDefaultWorkspace) ? 'inline-flex' : 'none';
 }
 
-function openCreateWorkspaceModal(){
-  workspaceModalMode = 'create';
-  const title = document.getElementById('wsModalTitle');
-  const desc = document.getElementById('wsModalDesc');
-  const nameInp = document.getElementById('wsModalName');
-  const pathInp = document.getElementById('wsModalPath');
-  const pathGroup = document.getElementById('wsModalPathGroup');
-  const roGroup = document.getElementById('wsModalReadOnlyGroup');
-  const roCb = document.getElementById('wsModalReadOnly');
-  const msgEl = document.getElementById('wsModalMsg');
-  const subBtn = document.getElementById('wsModalSubmitBtn');
-  if (title) title.textContent = 'New Workspace';
-  if (desc) desc.textContent = 'Create an isolated workspace tab with its own folder, mounted extra roots, policies, MCP endpoint, and token.';
-  if (nameInp) nameInp.value = '';
-  if (pathInp) pathInp.value = '';
-  if (pathGroup) pathGroup.style.display = '';
-  if (roGroup) roGroup.style.display = 'inline-flex';
-  if (roCb) roCb.checked = false;
-  if (msgEl) msgEl.textContent = '';
-  if (subBtn) { subBtn.textContent = 'Create Workspace'; subBtn.disabled = false; }
-  const ov = document.getElementById('workspaceModalOverlay');
-  if (ov) ov.style.display = 'flex';
-  syncBodyScrollLock();
-  if (nameInp) setTimeout(() => nameInp.focus(), 30);
-}
-
 function openRenameWorkspaceModal(){
-  workspaceModalMode = 'rename';
-  const title = document.getElementById('wsModalTitle');
-  const desc = document.getElementById('wsModalDesc');
   const nameInp = document.getElementById('wsModalName');
-  const pathGroup = document.getElementById('wsModalPathGroup');
-  const roGroup = document.getElementById('wsModalReadOnlyGroup');
   const msgEl = document.getElementById('wsModalMsg');
   const subBtn = document.getElementById('wsModalSubmitBtn');
-  if (title) title.textContent = 'Rename Workspace';
-  if (desc) desc.textContent = 'Update the display name for this workspace tab.';
   if (nameInp) nameInp.value = (lastDashboard && lastDashboard.workspaceName) || '';
-  if (pathGroup) pathGroup.style.display = 'none';
-  if (roGroup) roGroup.style.display = 'none';
   if (msgEl) msgEl.textContent = '';
   if (subBtn) { subBtn.textContent = 'Save Name'; subBtn.disabled = false; }
   const ov = document.getElementById('workspaceModalOverlay');
@@ -4499,104 +4564,35 @@ function closeWorkspaceModal(){
   syncBodyScrollLock();
 }
 
-async function browseWorkspaceModalPath(btn){
-  const orig = btn ? btn.textContent : '';
-  const msgEl = document.getElementById('wsModalMsg');
-  if (btn) { btn.disabled = true; btn.textContent = 'Browsing…'; }
-  if (msgEl) msgEl.textContent = '';
-  try {
-    const res = await fetch('/api/pick-folder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'pick-only' })
-    });
-    const d = await res.json();
-    if (d && d.status === 'cancelled') return;
-    if (d && d.status === 'busy') {
-      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
-      return;
-    }
-    if (!res.ok || !d.success || !d.path) {
-      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker. Paste the folder path directly.';
-      return;
-    }
-    const pathInp = document.getElementById('wsModalPath');
-    if (pathInp) pathInp.value = d.path;
-    const nameInp = document.getElementById('wsModalName');
-    if (nameInp && !nameInp.value.trim()) nameInp.value = folderNameOf(d.path);
-  } catch (e) {
-    if (msgEl) msgEl.textContent = 'Folder picker failed: ' + e.message;
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
-  }
-}
-
 async function submitWorkspaceModal(btn){
   const nameInp = document.getElementById('wsModalName');
-  const pathInp = document.getElementById('wsModalPath');
-  const roCb = document.getElementById('wsModalReadOnly');
   const msgEl = document.getElementById('wsModalMsg');
   const name = (nameInp ? nameInp.value : '').trim();
   if (!name) {
     if (msgEl) msgEl.textContent = 'Workspace name is required.';
     return;
   }
-  if (workspaceModalMode === 'create') {
-    const wsPath = (pathInp ? pathInp.value : '').trim();
-    if (!wsPath) {
-      if (msgEl) msgEl.textContent = 'Primary folder path is required.';
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/workspaces/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, name })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      if (msgEl) msgEl.textContent = d.error || 'Failed to rename workspace.';
       return;
     }
-    if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
-    if (msgEl) msgEl.textContent = '';
-    try {
-      const res = await fetch('/api/workspaces/create', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-        body: JSON.stringify({ name, path: wsPath, readOnly: !!(roCb && roCb.checked) })
-      });
-      const d = await res.json();
-      if (!res.ok || !d.success) {
-        if (msgEl) msgEl.textContent = d.error || 'Failed to create workspace.';
-        return;
-      }
-      closeWorkspaceModal();
-      const newId = d.workspace && d.workspace.id;
-      if (newId) {
-        persistSelectedWorkspace(newId);
-        resetTransientWorkspaceState();
-        prevWorkspacesKey = '';
-      }
-      showToast('Created workspace "' + name + '".', 'ok');
-      tick();
-    } catch (e) {
-      if (msgEl) msgEl.textContent = 'Error: ' + e.message;
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'Create Workspace'; }
-    }
-  } else {
-    if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
-    if (msgEl) msgEl.textContent = '';
-    try {
-      const res = await fetch('/api/workspaces/rename', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-        body: JSON.stringify({ workspaceId: selectedWorkspaceId, name })
-      });
-      const d = await res.json();
-      if (!res.ok || !d.success) {
-        if (msgEl) msgEl.textContent = d.error || 'Failed to rename workspace.';
-        return;
-      }
-      closeWorkspaceModal();
-      prevWorkspacesKey = '';
-      showToast('Renamed workspace to "' + name + '".', 'ok');
-      tick();
-    } catch (e) {
-      if (msgEl) msgEl.textContent = 'Error: ' + e.message;
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'Save Name'; }
-    }
+    closeWorkspaceModal();
+    prevWorkspacesKey = '';
+    showToast('Renamed workspace to "' + name + '".', 'ok');
+    tick();
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Save Name'; }
   }
 }
 
@@ -4617,9 +4613,10 @@ async function deleteActiveWorkspace(btn){
       return;
     }
     showToast('Deleted workspace "' + wsName + '".', 'ok');
-    persistSelectedWorkspace('default');
+    selectedWorkspaceId = 'default';
     resetTransientWorkspaceState();
     prevWorkspacesKey = '';
+    showLandingView();
     tick();
   } catch (e) {
     showToast('Delete failed: ' + e.message, 'err');
@@ -4825,41 +4822,19 @@ async function clearTransportErrors(btn){
   }
 }
 
-async function removeRecentProject(p, btn){
-  if (btn) btn.disabled = true;
-  try {
-    const res = await fetch('/api/remove-recent-project', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ path: p })
-    });
-    const d = await res.json();
-    if (!res.ok || !d.success) {
-      const msgEl = document.getElementById('msg');
-      if (msgEl) msgEl.textContent = d.error || 'Could not remove workspace';
-      return;
-    }
-    tick();
-  } catch (e) {
-    const msgEl = document.getElementById('msg');
-    if (msgEl) msgEl.textContent = e.message;
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
 if (typeof document !== 'undefined') {
-  const wsTabsEl = document.getElementById('workspaceTabs');
-  if (wsTabsEl) {
-    wsTabsEl.addEventListener('click', (e) => {
-      const tab = e.target.closest('button[data-ws-id]');
-      if (tab) selectWorkspace(tab.dataset.wsId);
+  const landingWsEl = document.getElementById('landingWorkspaceList');
+  if (landingWsEl) {
+    landingWsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-ws-id]');
+      if (btn) enterWorkspaceView(btn.dataset.wsId, 'tool-calls');
     });
   }
   const wsBadgeEl = document.getElementById('oauthApprovalWorkspaceBadge');
   if (wsBadgeEl) {
     wsBadgeEl.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-switch-ws]');
-      if (btn) selectWorkspace(btn.dataset.switchWs);
+      if (btn) enterWorkspaceView(btn.dataset.switchWs, 'tool-calls');
     });
   }
   const extraRootsEl = document.getElementById('extraRootsList');
@@ -4871,12 +4846,6 @@ if (typeof document !== 'undefined') {
       if (rem) return removeExtraRoot(rem.dataset.rootRemove, rem);
     });
   }
-  document.getElementById('recent').addEventListener('click', (e) => {
-    const rem = e.target.closest('button[data-remove-recent]');
-    if (rem) return removeRecentProject(rem.dataset.removeRecent, rem);
-    const btn = e.target.closest('button[data-path]');
-    if (btn) setProject(btn.dataset.path);
-  });
   document.getElementById('jobsBody').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-job-id]');
     if (btn) return stopJob(btn.dataset.jobId);
@@ -5254,7 +5223,6 @@ function tickClock(){
   tickLiveTimes();
 }
 
-let prevRecentsKey = '';
 let prevCallsKey = '';
 let prevEventsKey = '';
 let prevJobsKey = '';
@@ -6058,39 +6026,73 @@ async function tick(){
 
     lastDashboard = d;
 
-    // Workspace tab strip & missing root banner
-    renderWorkspaceBar(d);
+    // Landing workspace list & missing root / tunnel banners
+    renderLandingWorkspaces(d);
+    if (currentView === 'setup') renderSetupFormHints();
     const missingWarnEl = document.getElementById('missingRootWarn');
     if (missingWarnEl) missingWarnEl.style.display = d.rootMissing ? 'flex' : 'none';
 
-    // Workspace endpoint badge on Card 1
+    const wsTunMode = d.workspaceTunnelMode || d.tunnelMode || 'none';
+    const tunWarnEl = document.getElementById('tunnelUnconfiguredWarn');
+    if (tunWarnEl) {
+      const tunWarnTxt = document.getElementById('tunnelUnconfiguredText');
+      const tunWarnBtn = document.getElementById('tunnelUnconfiguredActionBtn');
+      if (wsTunMode === 'none') {
+        tunWarnEl.style.display = 'flex';
+        if (tunWarnTxt) tunWarnTxt.innerHTML = '<strong>LOCAL-ONLY WORKSPACE:</strong> No public tunnel is configured for this workspace yet. Web AI clients cannot reach it until you enable Cloudflare or Tailscale Funnel.';
+        if (tunWarnBtn) {
+          tunWarnBtn.textContent = 'Configure Tunnel';
+          tunWarnBtn.onclick = () => setWorkspaceTab('security');
+        }
+      } else if (!d.tunnelExposed && d.tunnelMode && d.tunnelMode !== 'none' && d.tunnelMode !== wsTunMode) {
+        const wantLbl = wsTunMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
+        const curLbl = d.tunnelMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
+        tunWarnEl.style.display = 'flex';
+        if (tunWarnTxt) tunWarnTxt.innerHTML = '<strong>TUNNEL PAUSED FOR THIS WORKSPACE:</strong> Configured for <strong>' + esc(wantLbl) + '</strong>, while the active server tunnel is running <strong>' + esc(curLbl) + '</strong>.';
+        if (tunWarnBtn) {
+          tunWarnBtn.textContent = 'Switch to ' + wantLbl;
+          tunWarnBtn.onclick = () => setTunnel(wsTunMode);
+        }
+      } else {
+        tunWarnEl.style.display = 'none';
+      }
+    }
+
+    // Workspace endpoint badge on Endpoint Card
     const wsEpBadge = document.getElementById('wsEndpointBadge');
     if (wsEpBadge) {
       if (!d.isDefaultWorkspace) {
         const epName = d.workspaceName || d.workspaceId || selectedWorkspaceId;
         const epId = d.workspaceId || selectedWorkspaceId;
-        wsEpBadge.textContent = 'Workspace: ' + epName + ' · /w/' + epId + '/mcp';
+        wsEpBadge.textContent = epName + ' · /w/' + epId + '/mcp';
         wsEpBadge.style.display = 'inline-flex';
       } else {
         wsEpBadge.style.display = 'none';
       }
     }
 
-    // Status line in badge
+    // Topbar status pill & nav dots
     const folder = folderNameOf(d.project);
     const effReadOnly = !!d.readOnly || !!d.profilesSummary?.activeProfileReadOnly;
     const effDisableShell = !!d.disableShell || !!d.profilesSummary?.activeProfileShellDisabled;
-    const badgeParts = ['ONLINE', 'v' + (d.version || '?')];
-    if (!d.isDefaultWorkspace && d.workspaceName) badgeParts.push(d.workspaceName);
-    badgeParts.push(folder);
+    const wsTitleLabel = d.workspaceName || folder || 'Default';
+    const badgeParts = [wsTitleLabel];
     if (effReadOnly) badgeParts.push('READ-ONLY');
-    if (effDisableShell) badgeParts.push('SHELL OFF');
-    if (d.protectSecrets === false) badgeParts.push('SECRETS UNGUARDED');
-    if (d.skipJail) badgeParts.push('JAIL BYPASSED');
+    if (!effDisableShell) badgeParts.push('SHELL ON');
+    if (d.protectSecrets === false) badgeParts.push('SECRETS OFF');
+    if (d.skipJail) badgeParts.push('NO JAIL');
     const statusLine = document.getElementById('statusLine');
-    statusLine.textContent = badgeParts.join(' · ');
-    statusLine.title = 'Project: ' + d.project;
-    statusLine.closest('.hero-badge').title = 'Project: ' + d.project;
+    if (statusLine) {
+      statusLine.textContent = badgeParts.join(' · ');
+      statusLine.title = 'Workspace: ' + wsTitleLabel + ' (' + d.project + ')';
+      const pill = document.getElementById('topbarWsBadge');
+      if (pill) pill.title = 'v' + (d.version || '?') + ' · ' + d.project;
+    }
+    const callsDot = document.getElementById('navCallsLiveDot');
+    if (callsDot) callsDot.style.display = (Array.isArray(d.inFlightCalls) && d.inFlightCalls.length > 0) ? 'inline-block' : 'none';
+    const secDot = document.getElementById('navSecurityWarnDot');
+    if (secDot) secDot.style.display = (d.rootMissing || d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
+
     const activeFolder = document.getElementById('activeFolderName');
     if (activeFolder) {
       activeFolder.textContent = folder;
@@ -6127,12 +6129,9 @@ async function tick(){
     const pDrawer = document.getElementById('presetsDrawer');
     if (pDrawer && pDrawer.classList.contains('open')) renderPresetsDrawer(d);
     renderProfilesBadge(d);
-    if (profileHoverShown) {
-      const phc = document.getElementById('profileHoverCard');
-      if (phc) phc.innerHTML = buildProfileFabSummaryHtml(d);
+    if (currentView === 'workspace' && currentWorkspaceTab === 'profiles') {
+      renderProfilesDrawer(d);
     }
-    const profDrawer = document.getElementById('profilesDrawer');
-    if (profDrawer && profDrawer.classList.contains('open')) renderProfilesDrawer(d);
     const toolDrawer = document.getElementById('toolDrawer');
     if (toolDrawer && toolDrawer.classList.contains('open')) {
       const nextToolKey = JSON.stringify([d.profilesSummary?.activeProfileName || 'Default', d.toolsCount, toolDrawerSearch, toolDrawerHideLocked, (d.allTools || []).map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
@@ -6168,45 +6167,36 @@ async function tick(){
       if (oauthDrawerEl && oauthDrawerEl.classList.contains('open')) renderOAuthDrawer(d);
     }
 
-    const displayedEndpoint = d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl;
-    document.getElementById('mcpUrl').value = displayedEndpoint || '(tunnel starting...)';
+    let displayedEndpoint = '';
+    if (wsTunMode === 'none') {
+      displayedEndpoint = (d.includeTokenInLink ? d.localMcpUrl : d.localMcpBaseUrl) || '(local-only)';
+    } else if (!d.tunnelExposed && d.tunnelMode && d.tunnelMode !== 'none' && d.tunnelMode !== wsTunMode) {
+      displayedEndpoint = '(tunnel paused — server on ' + (d.tunnelMode === 'funnel' ? 'Tailscale' : 'Cloudflare') + ')';
+    } else {
+      displayedEndpoint = (d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl) || '(tunnel starting...)';
+    }
+    document.getElementById('mcpUrl').value = displayedEndpoint;
     const lmUrl = document.getElementById('linkModeUrlOnly'), lmTok = document.getElementById('linkModeWithToken');
     if (lmUrl && lmTok) {
       lmUrl.classList.toggle('active', !d.includeTokenInLink);
       lmTok.classList.toggle('active', !!d.includeTokenInLink);
     }
-    const tc = document.getElementById('tunCloudflare'), tf = document.getElementById('tunFunnel');
+    const tc = document.getElementById('tunCloudflare'), tf = document.getElementById('tunFunnel'), tn = document.getElementById('tunNone');
     if (tc && tf) {
-      tc.classList.toggle('active', d.tunnelMode === 'cloudflare');
-      tf.classList.toggle('active', d.tunnelMode === 'funnel');
+      tc.classList.toggle('active', wsTunMode === 'cloudflare');
+      tf.classList.toggle('active', wsTunMode === 'funnel');
+      if (tn) tn.classList.toggle('active', wsTunMode === 'none');
     }
     const te = document.getElementById('tunError');
     if (te) {
-      te.textContent = d.tunnelError || '';
+      te.textContent = (wsTunMode !== 'none' && d.tunnelError) ? d.tunnelError : '';
       te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
     }
     const rb = document.getElementById('tunReconnectBtn');
-    if (rb) rb.style.display = (d.tunnelMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
+    if (rb) rb.style.display = (wsTunMode === 'cloudflare' && d.tunnelMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
 
     const pp = document.getElementById('projectPath');
-    if (document.activeElement !== pp) pp.value = d.project;
-
-    // Recents (safe data-path attribute + click delegation; no inline JS string concat)
-    const recentsSlice = d.recentProjects.slice(0, 12);
-    const recentsKey = d.project + '|' + recentsSlice.join('\0');
-    if (recentsKey !== prevRecentsKey) {
-      prevRecentsKey = recentsKey;
-      document.getElementById('recent').innerHTML = recentsSlice.map(p =>
-        '<div class="recent-item' + (p === d.project ? ' active' : '') + '">' +
-        '<button type="button" class="recent-select" title="' + esc(p) + '" data-path="' + esc(p) + '">' +
-        '<span class="recent-path" title="' + esc(p) + '">' + esc(folderNameOf(p)) + '</span>' +
-        '</button>' +
-        (p === d.project
-          ? '<span class="tag">CURRENT</span>'
-          : '<button type="button" class="recent-del" data-remove-recent="' + esc(p) + '" title="Remove from recent workspaces" aria-label="Remove from recent workspaces">×</button>') +
-        '</div>'
-      ).join('');
-    }
+    if (pp && document.activeElement !== pp) pp.value = d.project;
 
     // Telemetry
     serverStartedAt = d.startedAt || serverStartedAt;
@@ -6460,6 +6450,7 @@ function closeIntro(){
 }
 
 if (typeof document !== 'undefined') {
+  applyViewStateToDom();
   try {
     if (!localStorage.getItem('emcp-intro-seen')) {
       document.getElementById('introOverlay').style.display = 'flex';
@@ -6491,7 +6482,6 @@ if (typeof module !== 'undefined' && module.exports) {
     renderBatchCallCellHtml,
     getCommandFinishShimmer,
     getDisableShellControlState,
-    buildProfileFabSummaryHtml,
     filterToolsList,
     isToolLockedOff,
     renderToolList,

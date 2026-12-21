@@ -131,18 +131,33 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(dotnetResultHtml, /Exit 0/);
   assert.match(dotnetResultHtml, /Passed: 4/);
 
-  // Dashboard HTML housekeeping & Profiles left-drawer smoke check
+  // Dashboard HTML housekeeping & v3.0.0 multi-view structure smoke check
   const html = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'index.html'), 'utf8');
   assert.equal((html.match(/id="cfProtoAuto"/g) || []).length, 1, 'cfProtoAuto ID must be unique in dashboard/index.html');
   assert.equal((html.match(/id="cfProtoHttp2"/g) || []).length, 1, 'cfProtoHttp2 ID must be unique in dashboard/index.html');
-  assert.match(html, /class="fab-stack-left"/);
-  assert.match(html, /id="profilesFab"/);
-  assert.doesNotMatch(html, /id="profilesFab"[^>]*title=/, '#profilesFab must not set a native title tooltip that blocks #profileHoverCard');
-  assert.match(html, /id="profilesFab"[^>]*aria-label=/);
+  assert.match(html, /id="landingView"/);
+  assert.match(html, /class="landing-sep"/);
+  assert.match(html, /id="landingWorkspaceList"/);
+  assert.match(html, /id="landingNewWsBtn"/);
+  assert.match(html, /id="setupView"/);
+  assert.match(html, /id="setupWsName"/);
+  assert.match(html, /id="setupWsPath"/);
+  assert.match(html, /id="setupBrowseBtn"/);
+  assert.match(html, /id="setupNextBtn"/);
+  assert.match(html, /id="workspaceView"/);
+  assert.match(html, /id="wsTopbar"/);
+  assert.match(html, /id="topbarLogoBtn"/);
+  assert.match(html, /id="navToolCalls"/);
+  assert.match(html, /id="navSecurity"/);
+  assert.match(html, /id="navProfiles"/);
   assert.match(html, /id="profilesBadge"/);
-  assert.match(html, /id="profilesDrawerOverlay"/);
-  assert.match(html, /id="profilesDrawer"/);
-  assert.match(html, /id="profileDetailDrawer"/);
+  assert.match(html, /id="pageToolCalls"/);
+  assert.match(html, /id="pageSecurity"/);
+  assert.match(html, /id="pageProfiles"/);
+  assert.match(html, /id="profileDetailPane"/);
+  assert.doesNotMatch(html, /class="fab-stack-left"/, 'Legacy floating Profiles FAB stack must be removed');
+  assert.doesNotMatch(html, /id="profilesDrawer"/, 'Legacy slide-out Profiles drawer must be replaced by full-page #pageProfiles');
+  assert.doesNotMatch(html, /id="securityDrawer"/, 'Legacy slide-out Security drawer must be replaced by full-page #pageSecurity');
   assert.match(html, /class="profile-detail-sticky-head"/, 'Right panel title and Save/Close buttons must live in a sticky transparent header card');
   assert.match(html, /id="profSaveBtn"[^>]*>Save<\/button>\s*<button[^>]*onclick="closeProfileDetailDrawer\(\)"[^>]*>Close<\/button>/, 'Save button must sit adjacent left of Close in the top header');
   assert.match(html, /value="rust">Rust \/ Cargo<\/option>/);
@@ -214,9 +229,6 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.doesNotMatch(hoverCardSrc, />Write<\/span>/, 'Hover description card must not display redundant Write pill');
   assert.doesNotMatch(hoverCardSrc, />Shell<\/span>/, 'Hover description card must not display redundant Shell pill');
   assert.doesNotMatch(hoverCardSrc, /esc\(t\.category/, 'Hover description card must not display redundant category pill');
-  const badgeFnSrc = appJs.slice(appJs.indexOf('function renderProfilesBadge('), appJs.indexOf('function buildProfileFabSummaryHtml('));
-  assert.doesNotMatch(badgeFnSrc, /fab\.title\s*=/, 'renderProfilesBadge must not set native fab.title tooltip');
-  assert.match(badgeFnSrc, /fab\.removeAttribute\('title'\)/);
   assert.equal(ui.isToolLockedOff({ name: 'dotnet_build', profileBlocked: true, policyHidden: false, hidden: true, disabled: false }), true);
   assert.equal(ui.isToolLockedOff({ name: 'set_project', profileBlocked: false, policyHidden: true, hidden: true, disabled: false }), true);
   assert.equal(ui.isToolLockedOff({ name: 'read_file', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }), false);
@@ -284,7 +296,7 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(doneBatchCell, /sum-verb ico-write">Edited<\/span>.*b\.js/);
 
   // Phase B frontend regression guards in dashboard/app.js
-  const refreshFn = appJs.slice(appJs.indexOf('async function refreshProfilesMetaFromApi'), appJs.indexOf('function profileKindLabel'));
+  const refreshFn = appJs.slice(appJs.indexOf('async function refreshProfilesMetaFromApi'), appJs.indexOf('function slugifyProfileId'));
   assert.match(refreshFn, /if \(sub && !cliToolFormOpen\)/, 'refreshProfilesMetaFromApi must not wipe open CLI form');
   const syncFn = appJs.slice(appJs.indexOf('function syncDraftFromEditorInputs'), appJs.indexOf('async function browseProfileDotnetPath'));
   assert.match(syncFn, /if \(cliToolFormOpen\) syncCliToolDraftFromInputs\(\)/, 'syncDraftFromEditorInputs must preserve open CLI form inputs');
@@ -778,45 +790,14 @@ test('dashboard v2.6 UX & engine upgrades: toasts, tools filter, FAB popover, ho
   assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', false).map(t => t.name), ['dotnet_build']);
   assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', true).map(t => t.name), []);
 
-  // 3. Left FAB profile quick-summary popover computes fail-closed effective state
-  assert.match(html, /id="profileHoverCard"/);
-  const fabPopHtml = ui.buildProfileFabSummaryHtml({
-    project: 'C:\\work\\demo-app',
-    readOnly: false,
-    disableShell: false,
-    toolsCount: 15,
-    allTools: new Array(28).fill({}),
-    replSessions: [{ key: 'cli::py', identifier: 'py', pid: 1234 }],
-    profilesSummary: {
-      activeProfileId: 'cli',
-      activeProfileName: 'CLI Sandbox',
-      activeProfileKind: 'cli_restricted',
-      activeProfileShellDisabled: true,
-      activeProfileReadOnly: false,
-      currentProjectPinnedProfileId: 'cli'
-    },
-    profilesState: {
-      activeProfileId: 'cli',
-      profiles: {
-        cli: {
-          id: 'cli',
-          name: 'CLI Sandbox',
-          kind: 'cli_restricted',
-          cliTools: [
-            { identifier: 'py', enabled: true },
-            { identifier: 'disabled-cli', enabled: false }
-          ]
-        }
-      }
-    }
-  });
-  assert.match(fabPopHtml, /CLI Sandbox/);
-  assert.match(fabPopHtml, /15 \/ 28/);
-  assert.match(fabPopHtml, /OFF \(profile\)/);
-  assert.match(fabPopHtml, /1 running/);
-  assert.match(fabPopHtml, />py</);
-  assert.doesNotMatch(fabPopHtml, /disabled-cli/);
-  assert.match(fabPopHtml, /demo-app/);
+  // 3. v3.0.0 multi-view navigation & slide/fade transitions exist cleanly in HTML/CSS/JS
+  assert.match(html, /data-view="landing"/);
+  assert.match(html, /id="tunnelUnconfiguredWarn"/);
+  assert.match(appJs, /function showLandingView\(/);
+  assert.match(appJs, /function showSetupView\(/);
+  assert.match(appJs, /function enterWorkspaceView\(/);
+  assert.match(appJs, /function setWorkspaceTab\(/);
+  assert.match(appJs, /function submitWorkspaceSetup\(/);
 
   // 4. Hover duration/timestamp chip & running batch step sublines + click-through attributes
   assert.equal(ui.formatDurationShort(142), '142 ms');

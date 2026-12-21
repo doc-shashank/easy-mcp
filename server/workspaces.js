@@ -24,8 +24,20 @@ const RPC_DEDUP_TTL_MS = 60000;
 const RPC_DEDUP_MAX = 200;
 
 const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
+const VALID_TUNNEL_MODES = new Set(['cloudflare', 'funnel', 'none']);
 const FALLBACK_ROOT_ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const RESERVED_ROOT_ALIASES = new Set(['primary', 'default']);
+
+function normalizeTunnelMode(raw, fallback = 'none') {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return VALID_TUNNEL_MODES.has(s) ? s : fallback;
+}
+
+function folderBaseName(dir, fallback = 'Default') {
+  const clean = String(dir || '').replace(/[\\/]+$/, '');
+  const base = path.basename(clean);
+  return sanitizePersistedName(base, fallback);
+}
 
 const RESULT_PREVIEW_TOOLS = new Set([
   'execute_command', 'run_preset', 'background_job',
@@ -110,6 +122,9 @@ function createWorkspaceManager({
   hasReadOnlyOverride = false,
   hasProtectSecretsOverride = false,
   initialDisabledTools = new Set(),
+  initialTunnelMode = 'cloudflare',
+  initialIncludeTokenInLink = false,
+  legacyRecentProjects = [],
   profileManager,
   loadPresetsDetailedForRoot = () => ({ globalPresets: {}, projectPresets: {}, effectivePresets: {}, projectKey: '' }),
   onRecentProjectAdded = () => {},
@@ -269,6 +284,8 @@ function createWorkspaceManager({
       protectSecrets: !!ws.protectSecrets,
       disabledTools: [...ws.disabledTools].sort(),
       revokeOnFolderSwitch: !!ws.revokeOnFolderSwitch,
+      tunnelMode: normalizeTunnelMode(ws.tunnelMode, ws.isDefault ? 'cloudflare' : 'none'),
+      includeTokenInLink: !!ws.includeTokenInLink,
       instantToken: ws.isDefault ? null : (ws.instantToken || null),
       createdAt: ws.createdAt
     };
@@ -310,6 +327,8 @@ function createWorkspaceManager({
       skipJail: isDefault ? !!cfg.skipJail : false,
       protectSecrets: cfg.protectSecrets !== false,
       revokeOnFolderSwitch: !!cfg.revokeOnFolderSwitch,
+      tunnelMode: normalizeTunnelMode(cfg.tunnelMode, isDefault ? normalizeTunnelMode(initialTunnelMode, 'cloudflare') : 'none'),
+      includeTokenInLink: !!cfg.includeTokenInLink,
       disabledTools: sanitizeDisabledTools(cfg.disabledTools),
       instantToken: isDefault ? null : (cfg.instantToken || null),
 
@@ -573,6 +592,18 @@ function createWorkspaceManager({
         ws.revokeOnFolderSwitch = patch.revokeOnFolderSwitch;
         anyChanged = true;
       }
+      if (typeof patch.tunnelMode === 'string') {
+        const nextTun = normalizeTunnelMode(patch.tunnelMode, '');
+        if (!nextTun) throw new HttpError(400, `Invalid tunnel mode: ${patch.tunnelMode}`);
+        if (nextTun !== ws.tunnelMode) {
+          ws.tunnelMode = nextTun;
+          anyChanged = true;
+        }
+      }
+      if (typeof patch.includeTokenInLink === 'boolean' && patch.includeTokenInLink !== ws.includeTokenInLink) {
+        ws.includeTokenInLink = patch.includeTokenInLink;
+        anyChanged = true;
+      }
       if (patch.disabledTools !== undefined) {
         ws.disabledTools = sanitizeDisabledTools(patch.disabledTools);
         policyChanged = true;
@@ -710,10 +741,11 @@ function createWorkspaceManager({
     const defaultProfileSeed = (profileManager && typeof profileManager.getActiveProfile === 'function')
       ? (profileManager.getActiveProfile()?.id || 'default')
       : 'default';
+    const normalizedInitialTunnel = normalizeTunnelMode(initialTunnelMode, 'cloudflare');
 
     const defaultCfg = {
       id: DEFAULT_WORKSPACE_ID,
-      name: sanitizePersistedName(savedDefault?.name, 'Default'),
+      name: sanitizePersistedName(savedDefault?.name, folderBaseName(defaultRoot, 'Default')),
       primaryRoot: defaultRoot,
       extraRoots: sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot),
       profileId: resolveValidProfileId(savedDefault ? savedDefault.profileId : defaultProfileSeed, 'default'),
@@ -729,6 +761,12 @@ function createWorkspaceManager({
         ? savedDefault.disabledTools
         : initialDisabledTools,
       revokeOnFolderSwitch: savedDefault ? !!savedDefault.revokeOnFolderSwitch : false,
+      tunnelMode: (savedDefault && typeof savedDefault.tunnelMode === 'string')
+        ? normalizeTunnelMode(savedDefault.tunnelMode, normalizedInitialTunnel)
+        : normalizedInitialTunnel,
+      includeTokenInLink: (savedDefault && typeof savedDefault.includeTokenInLink === 'boolean')
+        ? savedDefault.includeTokenInLink
+        : !!initialIncludeTokenInLink,
       instantToken: null,
       createdAt: (typeof savedDefault?.createdAt === 'string' && savedDefault.createdAt)
         ? savedDefault.createdAt
@@ -759,7 +797,7 @@ function createWorkspaceManager({
 
       const wsCfg = {
         id,
-        name: sanitizePersistedName(item.name, id),
+        name: sanitizePersistedName(item.name, folderBaseName(absPrimary, id)),
         primaryRoot: absPrimary,
         extraRoots: sanitizePersistedExtraRoots(item.extraRoots, absPrimary),
         profileId: resolveValidProfileId(item.profileId, 'default'),
@@ -770,6 +808,12 @@ function createWorkspaceManager({
         protectSecrets: item.protectSecrets !== false,
         disabledTools: Array.isArray(item.disabledTools) ? item.disabledTools : [],
         revokeOnFolderSwitch: !!item.revokeOnFolderSwitch,
+        tunnelMode: typeof item.tunnelMode === 'string'
+          ? normalizeTunnelMode(item.tunnelMode, 'none')
+          : normalizedInitialTunnel,
+        includeTokenInLink: typeof item.includeTokenInLink === 'boolean'
+          ? item.includeTokenInLink
+          : false,
         instantToken: token,
         createdAt: (typeof item.createdAt === 'string' && item.createdAt)
           ? item.createdAt
@@ -780,6 +824,47 @@ function createWorkspaceManager({
       workspaces.set(id, ws);
       if (ws.rootMissing) {
         pushServerLog('warn', 'server', `Workspace "${ws.name}" (${ws.id}) primary folder is missing: ${ws.projectRoot}`, { workspaceId: ws.id });
+      }
+    }
+
+    // 3. One-time pre-v3.0.0 migration: turn remaining valid recent-projects folders into local-only workspaces.
+    if (!fileExists && Array.isArray(legacyRecentProjects) && legacyRecentProjects.length > 0) {
+      const seenRoots = new Set([canonicalDirKey(defaultRoot)]);
+      let migratedCount = 0;
+      for (const rawDir of legacyRecentProjects) {
+        if (workspaces.size >= MAX_WORKSPACES) break;
+        if (typeof rawDir !== 'string' || !rawDir.trim() || /[\r\n\0]/.test(rawDir)) continue;
+        const absDir = path.resolve(rawDir.trim());
+        if (!dirExistsSync(absDir)) continue;
+        const dirKey = canonicalDirKey(absDir);
+        if (seenRoots.has(dirKey)) continue;
+        seenRoots.add(dirKey);
+
+        const id = generateWorkspaceId(workspaces);
+        const token = generateInstantToken();
+        const migratedWs = buildWorkspaceContext({
+          id,
+          name: folderBaseName(absDir, id),
+          primaryRoot: absDir,
+          extraRoots: [],
+          profileId: 'default',
+          readOnly: false,
+          disableShell: true,
+          skipJail: false,
+          protectSecrets: true,
+          disabledTools: [],
+          revokeOnFolderSwitch: false,
+          tunnelMode: 'none',
+          includeTokenInLink: false,
+          instantToken: token,
+          createdAt: new Date().toISOString()
+        });
+        workspaces.set(id, migratedWs);
+        migratedCount++;
+        needsSave = true;
+      }
+      if (migratedCount > 0) {
+        pushServerLog('info', 'server', `Migrated ${migratedCount} recent folder(s) into local-only workspaces`);
       }
     }
 
@@ -814,6 +899,8 @@ function createWorkspaceManager({
       skipJail: ws.skipJail,
       protectSecrets: ws.protectSecrets,
       revokeOnFolderSwitch: ws.revokeOnFolderSwitch,
+      tunnelMode: ws.tunnelMode,
+      includeTokenInLink: !!ws.includeTokenInLink,
       activeSessions: ws.mcpSessions.size + ws.sseSessions.size,
       inFlightCalls: ws.inFlightCalls.size,
       totalCalls: ws.totalCalls,
@@ -840,7 +927,9 @@ function createWorkspaceManager({
     profileId = 'default',
     readOnly = false,
     protectSecrets = true,
-    revokeOnFolderSwitch = false
+    revokeOnFolderSwitch = false,
+    tunnelMode = 'none',
+    includeTokenInLink = false
   } = {}) {
     if (workspaces.size >= MAX_WORKSPACES) {
       throw new HttpError(400, `Maximum of ${MAX_WORKSPACES} workspaces reached`);
@@ -857,6 +946,10 @@ function createWorkspaceManager({
     const targetProfileId = String(profileId || 'default').trim() || 'default';
     if (profileManager && typeof profileManager.getProfile === 'function' && !profileManager.getProfile(targetProfileId)) {
       throw new HttpError(400, `Unknown profile: ${targetProfileId}`);
+    }
+    const cleanTunnelMode = normalizeTunnelMode(tunnelMode, '');
+    if (!cleanTunnelMode) {
+      throw new HttpError(400, `Invalid tunnel mode: ${tunnelMode}`);
     }
 
     const validatedExtra = validateExtraRootInput({ projectRoot: absPrimary }, extraRoots);
@@ -875,6 +968,8 @@ function createWorkspaceManager({
       protectSecrets: protectSecrets !== false,
       disabledTools: [],
       revokeOnFolderSwitch: !!revokeOnFolderSwitch,
+      tunnelMode: cleanTunnelMode,
+      includeTokenInLink: !!includeTokenInLink,
       instantToken,
       createdAt: new Date().toISOString()
     });

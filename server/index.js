@@ -628,7 +628,12 @@ function saveRecents() {
     fs.writeFileSync(recentFile, JSON.stringify(recentProjects.slice(0, 12), null, 2), { mode: 0o600 });
   } catch {}
 }
-const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 12);
+const legacyRecentFolders = loadRecents();
+const recentProjects = [...new Set([projectRoot, ...legacyRecentFolders])].slice(0, 12);
+const initialTunnelModeSeed = (() => {
+  const raw = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
+  return ['cloudflare', 'funnel', 'none'].includes(raw) ? raw : 'cloudflare';
+})();
 
 let callSeq = 0;
 let oauth = null;
@@ -693,6 +698,9 @@ workspaceManager = createWorkspaceManager({
   hasReadOnlyOverride: HAS_READ_ONLY_OVERRIDE,
   hasProtectSecretsOverride: HAS_PROTECT_SECRETS_OVERRIDE,
   initialDisabledTools: disabledTools,
+  initialTunnelMode: initialTunnelModeSeed,
+  initialIncludeTokenInLink: INCLUDE_TOKEN_IN_LINK,
+  legacyRecentProjects: legacyRecentFolders,
   profileManager,
   loadPresetsDetailedForRoot: loadPresetsDetailed,
   onRecentProjectAdded,
@@ -798,7 +806,7 @@ const tunnel = createTunnelManager({
   restorePersistentToken,
   rotateMasterToken,
   getCloudflareRotateToken: () => CLOUDFLARE_ROTATE_TOKEN,
-  getIncludeTokenInLink: () => INCLUDE_TOKEN_IN_LINK,
+  getIncludeTokenInLink: () => !!workspaceManager.getDefaultWorkspace().includeTokenInLink,
   pushServerLog,
   origConsoleWarn,
   origConsoleError,
@@ -901,6 +909,22 @@ function isPublicPath(p) {
 const WS_TRANSPORT_RE = /^\/w\/(ws_[a-f0-9]{6,12})(\/(mcp|sse|messages|call)(?:\/([^/]+))?)$/;
 const ROOT_MCP_TOKEN_RE = /^\/mcp\/([^/]+)$/;
 const WS_PATH_PREFIX_RE = /^\/w\/([^/]+)(?:\/|$)/;
+const WS_OAUTH_ANY_RE = /\/w\/(ws_[a-f0-9]{6,12})(?:\/|$)/;
+
+function extractOAuthWorkspaceId(pathname) {
+  if (typeof pathname !== 'string') return 'default';
+  const m = WS_OAUTH_ANY_RE.exec(pathname);
+  return m ? m[1] : 'default';
+}
+
+function isWorkspaceExposedOnRequest(ws, req, listenPort) {
+  if (!ws) return false;
+  if (isLocalAdminRequest(req, listenPort)) return true;
+  const activeMode = tunnel.getTunnelMode();
+  const hasPublicTunnel = activeMode !== 'none' || !!tunnel.getPublicUrl();
+  if (!hasPublicTunnel) return true;
+  return ws.tunnelMode !== 'none' && (activeMode === 'none' || ws.tunnelMode === activeMode);
+}
 
 function parseTransportRoute(pathname) {
   if (typeof pathname !== 'string') return null;
@@ -1096,6 +1120,11 @@ function dashboardData(wsId = 'default') {
   };
   const mcpPath = ws.isDefault ? '/mcp' : `/w/${ws.id}/mcp`;
   const activeTok = ws.isDefault ? TOKEN : ws.instantToken;
+  const activeServerTunnel = tunnel.getTunnelMode();
+  const wsTunnelExposed = ws.tunnelMode !== 'none' && activeServerTunnel !== 'none' && ws.tunnelMode === activeServerTunnel;
+  const localOrigin = `http://127.0.0.1:${boundPort || PORT}`;
+  const exposedPublicBase = (wsTunnelExposed && publicUrl) ? `${publicUrl}${mcpPath}` : null;
+  const exposedPublicUrl = (wsTunnelExposed && publicUrl) ? `${publicUrl}${mcpPath}${activeTok ? '/' + activeTok : ''}` : null;
 
   return {
     status: 'online',
@@ -1110,6 +1139,7 @@ function dashboardData(wsId = 'default') {
     localPort: boundPort || PORT,
     workspaces: workspaceManager.listSummaries().map(s => ({
       ...s,
+      tunnelExposed: s.tunnelMode !== 'none' && activeServerTunnel !== 'none' && s.tunnelMode === activeServerTunnel,
       pendingOAuthCount: (pendingCountsByWorkspace && pendingCountsByWorkspace[s.id]) || 0
     })),
     project: ws.projectRoot,
@@ -1174,13 +1204,17 @@ function dashboardData(wsId = 'default') {
       startedAt: j.startedAt,
       finishedAt: j.finishedAt ?? null
     })),
-    tunnelMode: tunnel.getTunnelMode(),
+    tunnelMode: activeServerTunnel,
+    workspaceTunnelMode: ws.tunnelMode,
+    tunnelExposed: wsTunnelExposed,
     cloudflareProtocol: tunnel.getCloudflareProtocol(),
     tunnelError: tunnelError || null,
     tunnelErrorSeverity: tunnelError ? (tunnelErrorSeverity || 'error') : null,
-    mcpBaseUrl: publicUrl ? `${publicUrl}${mcpPath}` : null,
-    mcpUrl: publicUrl ? `${publicUrl}${mcpPath}${activeTok ? '/' + activeTok : ''}` : null,
-    includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
+    mcpBaseUrl: exposedPublicBase,
+    mcpUrl: exposedPublicUrl,
+    localMcpBaseUrl: `${localOrigin}${mcpPath}`,
+    localMcpUrl: `${localOrigin}${mcpPath}${activeTok ? '/' + activeTok : ''}`,
+    includeTokenInLink: !!ws.includeTokenInLink,
     cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
     tokenSource,
     activeKeyId,
@@ -1596,6 +1630,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { error: 'Workspace not found' });
       }
       const authTargetWs = activeWs || workspaceManager.getDefaultWorkspace();
+      if (!isWorkspaceExposedOnRequest(authTargetWs, req, listenPort)) {
+        if (transportRoute) recordTransportError(req, 403, `Workspace "${authTargetWs.name}" is not exposed on the active tunnel`);
+        return sendJson(res, 403, { error: 'Workspace is not exposed on the active tunnel' });
+      }
       const rateKey = getClientRateKey(req);
       const isProtectedTransport = !!transportRoute;
       const preCheck = bearerFailLimiter.check(rateKey);
@@ -1639,6 +1677,14 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
       req._auth = authCtx;
+    }
+
+    if (isPublicPath(url.pathname) && !isLocalAdminRequest(req, listenPort)) {
+      const oauthWsId = extractOAuthWorkspaceId(url.pathname);
+      const oauthWs = workspaceManager.getWorkspace(oauthWsId);
+      if (oauthWs && !isWorkspaceExposedOnRequest(oauthWs, req, listenPort)) {
+        return sendJson(res, 403, { error: 'Workspace is not exposed on the active tunnel' });
+      }
     }
 
     if (await oauth.handleOAuthRoute(req, res, url)) {
@@ -1842,17 +1888,42 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: false, status: result.status, path: null, error: result.error || null });
     }
     if (req.method === 'POST' && url.pathname === '/api/set-tunnel') {
-      const { mode } = await readJsonBody(req);
+      const body = await readJsonBody(req);
+      const { mode } = body;
+      const ws = resolveAdminWorkspace(url, body);
       try {
-        await tunnel.setTunnel(mode);
+        if (!['cloudflare', 'funnel', 'none'].includes(mode)) {
+          throw new Error('Unknown tunnel mode: ' + mode);
+        }
+        ws.updateSettings({ tunnelMode: mode });
+        if (mode === 'cloudflare' || mode === 'funnel') {
+          await tunnel.setTunnel(mode);
+        } else {
+          const curServerMode = tunnel.getTunnelMode();
+          const anyOtherNeedsTunnel = curServerMode !== 'none' && workspaceManager.listWorkspaces().some(
+            w => w.id !== ws.id && w.tunnelMode === curServerMode
+          );
+          if (!anyOtherNeedsTunnel && curServerMode !== 'none') {
+            await tunnel.setTunnel('none');
+          }
+        }
+        scheduleDashboardPush('tunnel');
         return sendJson(res, 200, {
-          success: !tunnel.getTunnelError(),
+          success: mode === 'none' ? true : !tunnel.getTunnelError(),
+          workspaceId: ws.id,
+          workspaceTunnelMode: ws.tunnelMode,
           tunnelMode: tunnel.getTunnelMode(),
           publicUrl: tunnel.getPublicUrl() || null,
-          error: tunnel.getTunnelError() || null
+          error: mode === 'none' ? null : (tunnel.getTunnelError() || null)
         });
       } catch (err) {
-        return sendJson(res, 200, { success: false, tunnelMode: tunnel.getTunnelMode(), error: err.message });
+        return sendJson(res, 200, {
+          success: false,
+          workspaceId: ws.id,
+          workspaceTunnelMode: ws.tunnelMode,
+          tunnelMode: tunnel.getTunnelMode(),
+          error: err.message
+        });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
@@ -1865,8 +1936,11 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.protectSecrets === 'boolean') wsPatch.protectSecrets = body.protectSecrets;
       if (typeof body.revokeOnFolderSwitch === 'boolean') wsPatch.revokeOnFolderSwitch = body.revokeOnFolderSwitch;
       if (typeof body.includeTokenInLink === 'boolean') {
-        INCLUDE_TOKEN_IN_LINK = body.includeTokenInLink;
-        saveConfig({ includeTokenInLink: INCLUDE_TOKEN_IN_LINK });
+        wsPatch.includeTokenInLink = body.includeTokenInLink;
+        if (ws.isDefault) {
+          INCLUDE_TOKEN_IN_LINK = body.includeTokenInLink;
+          saveConfig({ includeTokenInLink: INCLUDE_TOKEN_IN_LINK });
+        }
       }
       if (typeof body.cloudflareRotateToken === 'boolean') {
         CLOUDFLARE_ROTATE_TOKEN = body.cloudflareRotateToken;
@@ -1905,7 +1979,8 @@ const server = http.createServer(async (req, res) => {
         skipJail: ws.skipJail,
         protectSecrets: ws.protectSecrets,
         revokeOnFolderSwitch: ws.revokeOnFolderSwitch,
-        includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
+        workspaceTunnelMode: ws.tunnelMode,
+        includeTokenInLink: !!ws.includeTokenInLink,
         cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
         cloudflareProtocol: tunnel.getCloudflareProtocol(),
         disabledTools: [...ws.disabledTools]
@@ -2293,10 +2368,24 @@ const server = http.createServer(async (req, res) => {
           readOnly: body.readOnly,
           protectSecrets: body.protectSecrets,
           revokeOnFolderSwitch: body.revokeOnFolderSwitch,
+          tunnelMode: body.tunnelMode !== undefined ? body.tunnelMode : 'none',
+          includeTokenInLink: !!body.includeTokenInLink,
           extraRoots: Array.isArray(body.extraRoots) ? body.extraRoots : []
         });
+        let tunnelWarning = null;
+        if (created.tunnelMode === 'cloudflare' || created.tunnelMode === 'funnel') {
+          if (tunnel.getTunnelMode() !== created.tunnelMode || !tunnel.getPublicUrl()) {
+            try {
+              await tunnel.setTunnel(created.tunnelMode);
+              tunnelWarning = tunnel.getTunnelError() || null;
+            } catch (tunErr) {
+              tunnelWarning = tunErr?.message || 'Tunnel setup failed';
+            }
+          }
+        }
         return sendJson(res, 200, {
           success: true,
+          tunnelWarning,
           workspace: {
             id: created.id,
             name: created.name,
@@ -2309,6 +2398,8 @@ const server = http.createServer(async (req, res) => {
             skipJail: created.skipJail,
             protectSecrets: created.protectSecrets,
             revokeOnFolderSwitch: created.revokeOnFolderSwitch,
+            tunnelMode: created.tunnelMode,
+            includeTokenInLink: !!created.includeTokenInLink,
             workspaceToken: created.instantToken
           }
         });
