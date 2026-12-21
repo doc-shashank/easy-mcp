@@ -131,34 +131,55 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(dotnetResultHtml, /Exit 0/);
   assert.match(dotnetResultHtml, /Passed: 4/);
 
-  // Dashboard HTML housekeeping & v3.0.0 multi-view structure smoke check
+  // Dashboard HTML housekeeping & multi-view MCP-first structure smoke check
   const html = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'index.html'), 'utf8');
   assert.equal((html.match(/id="cfProtoAuto"/g) || []).length, 1, 'cfProtoAuto ID must be unique in dashboard/index.html');
   assert.equal((html.match(/id="cfProtoHttp2"/g) || []).length, 1, 'cfProtoHttp2 ID must be unique in dashboard/index.html');
   assert.match(html, /id="landingView"/);
   assert.match(html, /class="landing-sep"/);
+  assert.match(html, /class="landing-meta-bar"/);
+  assert.match(html, /id="landingVersionText"/);
+  assert.match(html, /id="landingWhatsNewBtn"/);
   assert.match(html, /id="landingWorkspaceList"/);
-  assert.match(html, /id="landingNewWsBtn"/);
-  assert.match(html, /id="setupView"/);
-  assert.match(html, /id="setupWsName"/);
-  assert.match(html, /id="setupWsPath"/);
-  assert.match(html, /id="setupBrowseBtn"/);
-  assert.match(html, /id="setupNextBtn"/);
+  assert.match(html, /id="landingNewWsBtn"[^>]*onclick="openNewWorkspaceDashboard\(\)"/);
+  assert.doesNotMatch(html, /id="setupView"/, 'Separate setupView page must be removed in favor of direct MCP tab draft mode');
   assert.match(html, /id="workspaceView"/);
   assert.match(html, /id="wsTopbar"/);
+  assert.match(html, /id="topbarVersionBtn"/);
   assert.match(html, /id="topbarLogoBtn"/);
+  assert.match(html, /id="navMcp"/);
   assert.match(html, /id="navToolCalls"/);
   assert.match(html, /id="navSecurity"/);
   assert.match(html, /id="navProfiles"/);
+  assert.ok(html.indexOf('id="navMcp"') < html.indexOf('id="navToolCalls"'), 'MCP nav option must appear to the left of Tool Calls');
+  assert.ok(html.indexOf('id="topbarVersionBtn"') < html.indexOf('id="topbarLogoBtn"'), 'Version string must sit at the far left of the dashboard strip');
   assert.match(html, /id="profilesBadge"/);
+  assert.match(html, /id="pageMcp"/);
   assert.match(html, /id="pageToolCalls"/);
   assert.match(html, /id="pageSecurity"/);
   assert.match(html, /id="pageProfiles"/);
   assert.match(html, /id="profileDetailPane"/);
+  assert.match(html, /id="releaseNotesOverlay"/);
+  const pageMcpHtml = html.slice(html.indexOf('<section id="pageMcp"'), html.indexOf('<section id="pageToolCalls"'));
+  const pageToolCallsHtml = html.slice(html.indexOf('<section id="pageToolCalls"'), html.indexOf('<section id="pageSecurity"'));
+  const pageSecurityHtml = html.slice(html.indexOf('<section id="pageSecurity"'), html.indexOf('<section id="pageProfiles"'));
+  const pageProfilesHtml = html.slice(html.indexOf('<section id="pageProfiles"'), html.indexOf('<!-- First-visit intro -->'));
+  assert.match(pageMcpHtml, /id="mcpUrl"/, 'MCP Endpoint Link must live on the MCP page');
+  assert.match(pageMcpHtml, /class="connectors-strip"/, 'Plugin redirect links must live on the MCP page');
+  assert.match(pageMcpHtml, /id="restartQuickBtn"/, 'Server Restart controls must live on the MCP page');
+  assert.match(pageMcpHtml, /id="restartFullBtn"/, 'Server Restart controls must live on the MCP page');
+  assert.match(pageMcpHtml, /class="disclaimer"/, 'Disclaimer must live at the bottom of the MCP page');
+  assert.match(pageMcpHtml, /id="mountRootBtn"[^>]*>\+ Add Folder<\/button>/, 'Mount Folder button must be renamed to + Add Folder');
+  assert.doesNotMatch(pageToolCallsHtml, /id="mcpUrl"|class="connectors-strip"|class="disclaimer"/, 'Tool Calls page must not contain MCP Endpoint, connectors, or disclaimer');
+  assert.doesNotMatch(pageSecurityHtml, /Workspace &amp; Tunnel|id="projectPath"|id="restartQuickBtn"/, 'Security page must not contain redundant Workspace & Tunnel or Server Restart');
+  assert.doesNotMatch(html, /Mount Folder|Mount Extra Folder/, 'UI copy must use Add Folder instead of Mount Folder');
+  assert.match(html, /id="mountRootSubmitBtn"[^>]*>Add Folder<\/button>/);
+  assert.doesNotMatch(pageProfilesHtml, /id="profilesActiveSection"/, 'Redundant Active Profile box must be removed');
+  assert.doesNotMatch(pageProfilesHtml, /class="profile-detail-sticky-head"|class="profile-detail-sticky-shell"/, 'Floating sticky title card must be removed from Configure Profile');
+  assert.ok(pageProfilesHtml.indexOf('id="profilesAvailableCard"') < pageProfilesHtml.indexOf('id="profileDetailPane"'), 'Available Profiles card must be placed above Configure Profile card');
   assert.doesNotMatch(html, /class="fab-stack-left"/, 'Legacy floating Profiles FAB stack must be removed');
   assert.doesNotMatch(html, /id="profilesDrawer"/, 'Legacy slide-out Profiles drawer must be replaced by full-page #pageProfiles');
   assert.doesNotMatch(html, /id="securityDrawer"/, 'Legacy slide-out Security drawer must be replaced by full-page #pageSecurity');
-  assert.match(html, /class="profile-detail-sticky-head"/, 'Right panel title and Save/Close buttons must live in a sticky transparent header card');
   assert.match(html, /id="profSaveBtn"[^>]*>Save<\/button>\s*<button[^>]*onclick="closeProfileDetailDrawer\(\)"[^>]*>Close<\/button>/, 'Save button must sit adjacent left of Close in the top header');
   assert.match(html, /value="rust">Rust \/ Cargo<\/option>/);
   assert.match(html, /value="node">Node\.js \/ TS<\/option>/);
@@ -168,7 +189,7 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.doesNotMatch(html, /id="stTools">20</, '#stTools must not hardcode stale 20');
   assert.match(html, /id="stTools">—</, '#stTools should use dynamic placeholder before first tick');
 
-  // v2.6.0 UI regression guards: profile pills, right-side detail panel, tool drawer/hover card pills & locked switches
+  // v2.6.0+ UI regression guards: profile pills, horizontal profiles strip, inline editor header, tool drawer/hover card pills & locked switches
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'style.css'), 'utf8');
   assert.doesNotMatch(appJs, /Hidden from AI/i, 'Hidden from AI label must be replaced with Hidden');
@@ -182,9 +203,10 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(hoverCardSrc, /<div class="thc-pills">/, 'Canonical tool pill must sit in stacked row below friendly title in hover card');
   assert.match(styleCss, /\.thc-head\s*\{[^}]*flex-direction:\s*column/, '.thc-head must stack canonical tool pill below friendly name');
   assert.match(styleCss, /\.call-head-title\s*\{[^}]*flex-direction:\s*column/, '.call-head-title must stack canonical tool pill below friendly name');
-  assert.match(styleCss, /\.profile-detail-sticky-head\s*\{[^}]*position:\s*sticky/, 'Profile detail header card must stay sticky during scroll');
-  assert.match(html, /class="profile-detail-sticky-shell"/, 'Profile detail sticky header must sit inside a full-width blur canopy shell');
-  assert.match(styleCss, /\.profile-detail-sticky-shell\s*\{[^}]*backdrop-filter:\s*blur\(/, 'Profile detail sticky shell must blur elements scrolling behind/above the floating card');
+  assert.doesNotMatch(styleCss, /\.profile-detail-sticky-head\s*\{/, 'Floating sticky profile header styles must be removed');
+  assert.doesNotMatch(styleCss, /\.profile-detail-sticky-shell\s*\{/, 'Floating sticky blur shell styles must be removed');
+  assert.match(styleCss, /\.profile-list\s*\{[^}]*flex-direction:\s*row[^}]*overflow-x:\s*auto/s, 'Available Profiles list must lay out horizontally with horizontal scrolling');
+  assert.match(styleCss, /\.profiles-page-grid\s*\{[^}]*flex-direction:\s*column/s, 'Profiles page must stack Available Profiles above Configure Profile');
   assert.match(styleCss, /tr\.row-finish-ok\s*\{[^}]*finishSweepOk/, 'Command completion shimmer must define one-shot green sweep');
   assert.match(styleCss, /tr\.row-finish-err\s*\{[^}]*finishSweepErr/, 'Command completion shimmer must define one-shot red sweep');
   assert.match(styleCss, /\.profile-card\.is-cli-sandbox\s*\{/, 'CLI Sandbox card in Profile panel must have a subtle highlight style');
@@ -790,14 +812,21 @@ test('dashboard v2.6 UX & engine upgrades: toasts, tools filter, FAB popover, ho
   assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', false).map(t => t.name), ['dotnet_build']);
   assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', true).map(t => t.name), []);
 
-  // 3. v3.0.0 multi-view navigation & slide/fade transitions exist cleanly in HTML/CSS/JS
+  // 3. Multi-view navigation, MCP-first draft mode, and release notes renderer exist cleanly in HTML/CSS/JS
   assert.match(html, /data-view="landing"/);
   assert.match(html, /id="tunnelUnconfiguredWarn"/);
   assert.match(appJs, /function showLandingView\(/);
-  assert.match(appJs, /function showSetupView\(/);
+  assert.match(appJs, /function openNewWorkspaceDashboard\(/);
+  assert.match(appJs, /function submitNewWorkspaceDraft\(/);
   assert.match(appJs, /function enterWorkspaceView\(/);
   assert.match(appJs, /function setWorkspaceTab\(/);
-  assert.match(appJs, /function submitWorkspaceSetup\(/);
+  assert.match(appJs, /function openReleaseNotesModal\(/);
+  const rnHtml = ui.renderReleaseNotesMarkdown('# Release\n\n## New\n- Added **Dual Tunnels** with `cloudflared` and <script>alert(1)</script>');
+  assert.match(rnHtml, /<h1>Release<\/h1>/);
+  assert.match(rnHtml, /<h2>New<\/h2>/);
+  assert.match(rnHtml, /<strong>Dual Tunnels<\/strong>/);
+  assert.match(rnHtml, /<code>cloudflared<\/code>/);
+  assert.doesNotMatch(rnHtml, /<script>/, 'Release notes markdown renderer must escape raw HTML');
 
   // 4. Hover duration/timestamp chip & running batch step sublines + click-through attributes
   assert.equal(ui.formatDurationShort(142), '142 ms');
@@ -902,6 +931,19 @@ test('live server supports /api/events SSE push, running batch step status, gran
   // 1. /api/events rejects unauthenticated requests and pushes ready + dirty events with header auth
   const unauthEvents = await fetch(`${baseUrl}/api/events`);
   assert.equal(unauthEvents.status, 401);
+
+  // Release notes endpoint requires admin secret and serves bundled RELEASE_NOTES.md + version
+  const unauthNotes = await fetch(`${baseUrl}/api/release-notes`);
+  assert.equal(unauthNotes.status, 401);
+  const notesRes = await fetch(`${baseUrl}/api/release-notes`, {
+    headers: { 'X-Easy-Mcp-Admin': adminSecret }
+  });
+  assert.equal(notesRes.status, 200);
+  const notesJson = await notesRes.json();
+  assert.ok(notesJson.version && /^\d+\.\d+\.\d+/.test(notesJson.version));
+  assert.match(notesJson.githubUrl, /^https:\/\/github\.com\/doc-shashank\/easy-mcp$/);
+  assert.match(notesJson.markdown, /Easy MCP Release Notes/);
+  assert.doesNotMatch(html, /__EASY_MCP_VERSION__/, 'Server must inject version into dashboard HTML');
 
   const sseAc = new AbortController();
   const sseRes = await fetch(`${baseUrl}/api/events`, {

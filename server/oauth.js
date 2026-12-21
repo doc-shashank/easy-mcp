@@ -164,6 +164,7 @@ function createOAuthManager({
   getPort,
   getMasterToken,
   getPublicUrl,
+  getPublicUrlForRequest = null,
   version = '',
   sendJson,
   readBody,
@@ -173,6 +174,13 @@ function createOAuthManager({
   getWorkspaceInfo = () => null
 }) {
   const resolvePort = () => (typeof getPort === 'function' ? getPort() : port);
+  const resolvePublicUrl = (req, wsId = 'default') => {
+    if (typeof getPublicUrlForRequest === 'function') {
+      const matched = getPublicUrlForRequest(req, wsId);
+      if (matched) return matched;
+    }
+    return typeof getPublicUrl === 'function' ? (getPublicUrl() || '') : '';
+  };
   const oauthClientsFile = path.join(easyMcpHome, 'oauth-clients.json');
   const oauthTokensFile = path.join(easyMcpHome, 'oauth-tokens.json');
 
@@ -309,9 +317,9 @@ function createOAuthManager({
   }
 
   function buildOAuthRedirectUrl(pending, req, { code, error }) {
-    const publicUrl = getPublicUrl();
-    const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
     const wsId = normWs(pending && pending.workspaceId);
+    const publicUrl = (pending && pending.originBase) || resolvePublicUrl(req, wsId);
+    const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
     const issBase = wsId === 'default' ? base : `${base}/w/${wsId}`;
     const target = new URL(pending.redirectUri);
     if (pending.state) target.searchParams.set('state', pending.state);
@@ -653,11 +661,13 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
    * Returns true if handled, false if path is not an OAuth route.
    */
   async function handleOAuthRoute(req, res, url) {
-    const publicUrl = getPublicUrl();
-    const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
+    const baseFor = (wsId = 'default') => {
+      const publicUrl = resolvePublicUrl(req, wsId);
+      return publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
+    };
     const baseResourceName = version ? `Easy MCP v${version}` : 'Easy MCP';
 
-    const sendAuthServerMeta = (issuerBase, oauthPrefix) => {
+    const sendAuthServerMeta = (base, issuerBase, oauthPrefix) => {
       sendJson(res, 200, {
         issuer: issuerBase,
         authorization_endpoint: `${base}${oauthPrefix}/oauth/authorize`,
@@ -681,6 +691,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
           return true;
         }
+        const base = baseFor(prWsId);
         const wsInfo = typeof getWorkspaceInfo === 'function' ? getWorkspaceInfo(prWsId) : null;
         const resourceName = wsInfo && wsInfo.name ? `${baseResourceName} (${wsInfo.name})` : baseResourceName;
         sendJson(res, 200, {
@@ -692,6 +703,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         });
         return true;
       }
+      const base = baseFor('default');
       sendJson(res, 200, {
         resource: `${base}${suffix}`,
         resource_name: baseResourceName,
@@ -709,7 +721,8 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
         return true;
       }
-      sendAuthServerMeta(`${base}/w/${wsId}`, `/w/${wsId}`);
+      const base = baseFor(wsId);
+      sendAuthServerMeta(base, `${base}/w/${wsId}`, `/w/${wsId}`);
       return true;
     }
 
@@ -728,8 +741,9 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     }
 
     if (routePath === '/.well-known/oauth-authorization-server' || routePath === '/.well-known/openid-configuration') {
+      const base = baseFor(wsId);
       const issuerBase = wsId === 'default' ? base : `${base}/w/${wsId}`;
-      sendAuthServerMeta(issuerBase, oauthPrefix);
+      sendAuthServerMeta(base, issuerBase, oauthPrefix);
       return true;
     }
 
@@ -843,6 +857,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           workspaceId: wsId,
           workspaceName,
           workspaceRoot,
+          originBase: baseFor(wsId),
           clientId,
           clientName: client.name || '',
           clientUri: client.clientUri || '',

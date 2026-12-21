@@ -128,39 +128,70 @@ function createTunnelManager({
   restorePersistentToken,
   rotateMasterToken,
   getCloudflareRotateToken,
+  isDefaultWorkspaceCloudflare = () => true,
   getIncludeTokenInLink,
   pushServerLog,
   origConsoleWarn,
   origConsoleError,
   onStateChanged = () => {}
 }) {
-  let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
-  let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
-  if (!['cloudflare', 'funnel', 'none'].includes(tunnelMode)) tunnelMode = 'cloudflare';
+  const overridePublicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  const overrideCloudflareUrl = (process.env.EASY_MCP_CLOUDFLARE_URL || '').trim().replace(/\/+$/, '');
+  const overrideFunnelUrl = (process.env.EASY_MCP_FUNNEL_URL || '').trim().replace(/\/+$/, '');
+
+  let initialMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
+  if (!['cloudflare', 'funnel', 'none', 'both'].includes(initialMode)) initialMode = 'cloudflare';
   let cloudflareProtocol = process.env.EASY_MCP_CF_PROTOCOL || loadConfig().cloudflareProtocol || 'auto';
   if (cloudflareProtocol !== 'auto' && cloudflareProtocol !== 'http2') cloudflareProtocol = 'auto';
-  if (!publicUrl && tunnelMode === 'funnel') {
+
+  const providers = {
+    cloudflare: {
+      active: false,
+      url: overrideCloudflareUrl || '',
+      proc: null,
+      error: '',
+      severity: '',
+      gen: 0
+    },
+    funnel: {
+      active: false,
+      url: overrideFunnelUrl || '',
+      proc: null,
+      error: '',
+      severity: '',
+      gen: 0
+    }
+  };
+
+  if (!providers.funnel.url) {
     const cachedHost = String(process.env.EASY_MCP_FUNNEL_HOST || loadConfig().lastFunnelHost || '').trim().replace(/\.$/, '');
-    if (cachedHost) publicUrl = 'https://' + cachedHost;
+    if (cachedHost && (initialMode === 'funnel' || initialMode === 'both')) {
+      providers.funnel.url = 'https://' + cachedHost;
+    }
   }
 
-  let tunnelProc = null;
-  let tunnelError = '';
-  let tunnelErrorSeverity = ''; // '' | 'warn' | 'error'
-  let tunnelGen = 0;
   let cloudflaredDownloadPromise = null;
 
-  function setTunnelStatus(msg, severity = 'error') {
-    tunnelError = msg ? String(msg) : '';
-    tunnelErrorSeverity = tunnelError ? (severity === 'warn' ? 'warn' : 'error') : '';
+  function setProviderStatus(provider, msg, severity = 'error') {
+    const slot = providers[provider];
+    if (!slot) return;
+    slot.error = msg ? String(msg) : '';
+    slot.severity = slot.error ? (severity === 'warn' ? 'warn' : 'error') : '';
     try { onStateChanged('tunnel'); } catch {}
+  }
+
+  function setTunnelStatus(msg, severity = 'error', provider = null) {
+    const target = provider && providers[provider]
+      ? provider
+      : (providers.cloudflare.active ? 'cloudflare' : (providers.funnel.active ? 'funnel' : 'cloudflare'));
+    setProviderStatus(target, msg, severity);
   }
 
   function writePidFile() {
     try {
       fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
       const tmp = pidFile + '.tmp.' + process.pid;
-      const payload = { serverPid: process.pid, tunnelPid: tunnelProc?.pid || null, port };
+      const payload = { serverPid: process.pid, tunnelPid: providers.cloudflare.proc?.pid || null, port };
       fs.writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, pidFile);
       if (process.platform !== 'win32') fs.chmodSync(pidFile, 0o600);
@@ -339,10 +370,11 @@ function createTunnelManager({
     return cloudflaredDownloadPromise;
   }
 
-  function stopTunnel() {
-    tunnelGen++;
-    const proc = tunnelProc;
-    tunnelProc = null;
+  function killCloudflareProc() {
+    const slot = providers.cloudflare;
+    slot.gen++;
+    const proc = slot.proc;
+    slot.proc = null;
     if (proc) {
       try {
         if (process.platform === 'win32' && proc.pid) {
@@ -353,161 +385,15 @@ function createTunnelManager({
       } catch {}
     }
     writePidFile();
-    publicUrl = '';
   }
 
-  async function startTunnel(mode, { protocolOverride = null, fallbackAttempted = false } = {}) {
-    const gen = ++tunnelGen;
-    setTunnelStatus('', '');
-    const explicitOverride = getTokenExplicitOverride();
-    if (mode === 'none') {
-      tunnelMode = 'none';
-      if (getTokenSource() === 'ephemeral' && !explicitOverride) restorePersistentToken();
-      pushServerLog('info', 'tunnel', 'Tunnel disabled (--no-tunnel / local only)');
-      return;
-    }
-    if (mode === 'funnel') {
-      tunnelMode = 'funnel';
-      if (getTokenSource() === 'ephemeral' && !explicitOverride) restorePersistentToken();
-      pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${port}...`);
-      let funnelStartErr = '';
-      try {
-        await execFileAsync('tailscale', ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
-      } catch (err) {
-        funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0];
-        pushServerLog('warn', 'tunnel', `tailscale funnel --bg ${port} failed: ${funnelStartErr}`);
-        origConsoleWarn(`Tailscale Funnel warning: ${funnelStartErr}`);
-      }
-      if (gen !== tunnelGen) return;
-      let dnsName = '';
-      try {
-        const { stdout } = await execFileAsync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
-        dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
-      } catch {}
-      if (gen !== tunnelGen) return;
-      dnsName = dnsName || process.env.EASY_MCP_FUNNEL_HOST || '';
-      if (!dnsName) {
-        const msg = funnelStartErr
-          ? `Tailscale Funnel failed: ${funnelStartErr}`
-          : 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
-        setTunnelStatus(msg, 'error');
-        pushServerLog('error', 'tunnel', msg);
-        origConsoleError(msg);
-        return;
-      }
-      publicUrl = 'https://' + dnsName;
-      try { onStateChanged('tunnel'); } catch {}
-      try { saveConfig({ lastFunnelHost: dnsName }); }
-      catch (err) { pushServerLog('warn', 'tunnel', `Could not persist lastFunnelHost: ${err?.message || err}`); }
-      if (funnelStartErr) {
-        setTunnelStatus(`Tailscale Funnel warning: ${funnelStartErr}`, 'warn');
-      }
-      pushServerLog('ok', 'tunnel', `Tailscale Funnel ready: ${publicUrl}`);
-      const tok = getToken();
-      console.log(`MCP link:  ${publicUrl}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
-      return;
-    }
-    // cloudflare
-    tunnelMode = 'cloudflare';
-    if (getCloudflareRotateToken() && !explicitOverride && !fallbackAttempted) {
-      rotateMasterToken({ revokeOAuthAndSessions: false, saveToActiveKey: false, ephemeral: true });
-      pushServerLog('info', 'tunnel', 'Generated fresh ephemeral master token for Cloudflare tunnel');
-    } else if (getTokenSource() === 'ephemeral' && !explicitOverride) {
-      restorePersistentToken();
-    }
-    const effectiveProtocol = (protocolOverride === 'auto' || protocolOverride === 'http2') ? protocolOverride : cloudflareProtocol;
-    const cfArgs = ['tunnel'];
-    if (effectiveProtocol === 'http2') cfArgs.push('--protocol', 'http2');
-    cfArgs.push('--url', `http://127.0.0.1:${port}`);
-    pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel (${effectiveProtocol.toUpperCase()}) to 127.0.0.1:${port}...`);
-    const bin = await ensureCloudflared();
-    if (gen !== tunnelGen) return;
-    const proc = spawn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    tunnelProc = proc;
-    writePidFile();
-    let outputBuf = '';
-    let lastErrLine = '';
-    let quicUdpErrors = 0;
-    let fallbackRestarting = false;
-    const onData = (d) => {
-      if (gen !== tunnelGen || tunnelProc !== proc) return;
-      const chunk = String(d);
-      outputBuf = (outputBuf + chunk).slice(-16384);
-      for (const rawLine of chunk.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        if (/Registered tunnel connection/i.test(line)) {
-          quicUdpErrors = 0;
-          if (tunnelErrorSeverity === 'warn') setTunnelStatus('', '');
-        }
-        if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line) || isCloudflareQuicUdpError(line)) {
-          lastErrLine = line.slice(0, 260);
-          pushServerLog(/\b(ERR|error|failed)\b/i.test(line) ? 'error' : 'warn', 'tunnel', `[cloudflared] ${lastErrLine}`);
-          if (!publicUrl) {
-            if (effectiveProtocol === 'auto' && !fallbackAttempted && isCloudflareQuicUdpError(line)) {
-              quicUdpErrors++;
-              if (quicUdpErrors >= 2 && !fallbackRestarting) {
-                fallbackRestarting = true;
-                pushServerLog('warn', 'tunnel', 'QUIC/UDP 7844 unreachable — retrying Cloudflare tunnel over HTTP/2 (TCP)');
-                stopTunnel();
-                startTunnel('cloudflare', { protocolOverride: 'http2', fallbackAttempted: true }).catch(err => {
-                  setTunnelStatus(friendlyCloudflareMessage(err?.message || ''), 'error');
-                  pushServerLog('error', 'tunnel', `Cloudflare HTTP/2 fallback failed: ${err?.message || err}`);
-                });
-                return;
-              }
-            }
-          } else {
-            if (/connection refused/i.test(line) && /127\.0\.0\.1|localhost|origin/i.test(line)) {
-              setTunnelStatus('Local server not responding — try Quick Restart.', 'error');
-            } else if (isCloudflareQuicUdpError(line)) {
-              setTunnelStatus('Cloudflare QUIC/UDP unreachable — reconnecting (try HTTP/2 protocol or Reconnect if persistent).', 'warn');
-            } else if (/unregistered|connection reset|context canceled|EOF|broken pipe|retrying|failed to serve quic/i.test(line)) {
-              setTunnelStatus('Cloudflare reconnecting — active sessions may briefly drop.', 'warn');
-            }
-          }
-        }
-      }
-      if (!publicUrl) {
-        const m = outputBuf.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
-        if (m) {
-          publicUrl = m[0];
-          try { onStateChanged('tunnel'); } catch {}
-          if (tunnelErrorSeverity === 'warn') setTunnelStatus('', '');
-          pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${publicUrl}`);
-          const tok = getToken();
-          console.log(`MCP link:  ${publicUrl}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
-        }
-      }
-    };
-    proc.stdout.on('data', onData);
-    proc.stderr.on('data', onData);
-    proc.on('error', (err) => {
-      if (gen !== tunnelGen || tunnelProc !== proc) return;
-      tunnelProc = null;
-      writePidFile();
-      const rawMsg = `Cloudflare tunnel failed to launch: ${err.message}`;
-      setTunnelStatus(friendlyCloudflareMessage(err.message, { launchError: true }), 'error');
-      pushServerLog('error', 'tunnel', rawMsg);
-      origConsoleError(rawMsg);
-    });
-    proc.on('exit', (code, signal) => {
-      if (gen !== tunnelGen || tunnelProc !== proc) return;
-      tunnelProc = null;
-      writePidFile();
-      if (!publicUrl) {
-        const rawMsg = lastErrLine
-          ? `Cloudflare tunnel exited (${code ?? signal}): ${lastErrLine}`
-          : `Cloudflare tunnel failed to start (exit ${code ?? signal}, no internet route?)`;
-        setTunnelStatus(friendlyCloudflareMessage(lastErrLine || rawMsg), 'error');
-        pushServerLog('error', 'tunnel', rawMsg);
-        origConsoleError(rawMsg);
-      } else {
-        publicUrl = '';
-        setTunnelStatus(friendlyCloudflareMessage(lastErrLine, { exitedAfterReady: true }), 'error');
-        pushServerLog('warn', 'tunnel', `Cloudflare tunnel exited (code ${code ?? signal})`);
-      }
-    });
+  function stopTunnel() {
+    killCloudflareProc();
+    providers.cloudflare.active = false;
+    providers.cloudflare.url = overrideCloudflareUrl || '';
+    providers.funnel.gen++;
+    providers.funnel.active = false;
+    providers.funnel.url = overrideFunnelUrl || '';
   }
 
   async function disableTailscaleFunnel() {
@@ -526,18 +412,283 @@ function createTunnelManager({
     }
   }
 
-  async function setTunnel(mode) {
-    if (!['cloudflare', 'funnel', 'none'].includes(mode)) throw new Error('Unknown tunnel mode: ' + mode);
-    const prevMode = tunnelMode;
-    stopTunnel();
-    let funnelOffWarning = '';
-    if (prevMode === 'funnel' && mode !== 'funnel') {
-      funnelOffWarning = await disableTailscaleFunnel();
+  async function stopProvider(provider, { disableFunnelRemote = true } = {}) {
+    const slot = providers[provider];
+    if (!slot) return '';
+    const wasActive = slot.active;
+    slot.active = false;
+    setProviderStatus(provider, '', '');
+    if (provider === 'cloudflare') {
+      killCloudflareProc();
+      slot.url = overrideCloudflareUrl || '';
+      const explicitOverride = getTokenExplicitOverride();
+      if (getTokenSource() === 'ephemeral' && !explicitOverride) restorePersistentToken();
+      if (wasActive) pushServerLog('info', 'tunnel', 'Cloudflare tunnel stopped');
+      try { onStateChanged('tunnel'); } catch {}
+      return '';
     }
-    try { saveConfig({ tunnel: mode }); }
+    if (provider === 'funnel') {
+      slot.gen++;
+      slot.url = overrideFunnelUrl || '';
+      let warn = '';
+      if (wasActive && disableFunnelRemote && !overrideFunnelUrl) {
+        warn = await disableTailscaleFunnel();
+      }
+      if (wasActive) pushServerLog('info', 'tunnel', 'Tailscale Funnel stopped');
+      try { onStateChanged('tunnel'); } catch {}
+      return warn;
+    }
+    return '';
+  }
+
+  async function startProvider(provider, { protocolOverride = null, fallbackAttempted = false } = {}) {
+    if (provider !== 'cloudflare' && provider !== 'funnel') return;
+    const slot = providers[provider];
+    const gen = ++slot.gen;
+    slot.active = true;
+    setProviderStatus(provider, '', '');
+    const explicitOverride = getTokenExplicitOverride();
+
+    if (provider === 'funnel') {
+      if (overrideFunnelUrl) {
+        slot.url = overrideFunnelUrl;
+        try { onStateChanged('tunnel'); } catch {}
+        pushServerLog('ok', 'tunnel', `Tailscale Funnel ready (override): ${slot.url}`);
+        return;
+      }
+      if (!isDefaultWorkspaceCloudflare() && getTokenSource() === 'ephemeral' && !explicitOverride) {
+        restorePersistentToken();
+      }
+      pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${port}...`);
+      let funnelStartErr = '';
+      try {
+        await execFileAsync('tailscale', ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
+      } catch (err) {
+        funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0];
+        pushServerLog('warn', 'tunnel', `tailscale funnel --bg ${port} failed: ${funnelStartErr}`);
+        origConsoleWarn(`Tailscale Funnel warning: ${funnelStartErr}`);
+      }
+      if (gen !== slot.gen || !slot.active) return;
+      let dnsName = '';
+      try {
+        const { stdout } = await execFileAsync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+        dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
+      } catch {}
+      if (gen !== slot.gen || !slot.active) return;
+      dnsName = dnsName || process.env.EASY_MCP_FUNNEL_HOST || '';
+      if (!dnsName) {
+        const msg = funnelStartErr
+          ? `Tailscale Funnel failed: ${funnelStartErr}`
+          : 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
+        setProviderStatus('funnel', msg, 'error');
+        pushServerLog('error', 'tunnel', msg);
+        origConsoleError(msg);
+        return;
+      }
+      slot.url = 'https://' + dnsName;
+      try { onStateChanged('tunnel'); } catch {}
+      try { saveConfig({ lastFunnelHost: dnsName }); }
+      catch (err) { pushServerLog('warn', 'tunnel', `Could not persist lastFunnelHost: ${err?.message || err}`); }
+      if (funnelStartErr) {
+        setProviderStatus('funnel', `Tailscale Funnel warning: ${funnelStartErr}`, 'warn');
+      }
+      pushServerLog('ok', 'tunnel', `Tailscale Funnel ready: ${slot.url}`);
+      const tok = getToken();
+      console.log(`MCP link (Tailscale):  ${slot.url}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
+      return;
+    }
+
+    // cloudflare
+    if (overrideCloudflareUrl) {
+      slot.url = overrideCloudflareUrl;
+      try { onStateChanged('tunnel'); } catch {}
+      pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready (override): ${slot.url}`);
+      return;
+    }
+    if (getCloudflareRotateToken() && isDefaultWorkspaceCloudflare() && !explicitOverride && !fallbackAttempted) {
+      rotateMasterToken({ revokeOAuthAndSessions: false, saveToActiveKey: false, ephemeral: true });
+      pushServerLog('info', 'tunnel', 'Generated fresh ephemeral master token for Cloudflare tunnel');
+    } else if (getTokenSource() === 'ephemeral' && !explicitOverride && !isDefaultWorkspaceCloudflare()) {
+      restorePersistentToken();
+    }
+    const effectiveProtocol = (protocolOverride === 'auto' || protocolOverride === 'http2') ? protocolOverride : cloudflareProtocol;
+    const cfArgs = ['tunnel'];
+    if (effectiveProtocol === 'http2') cfArgs.push('--protocol', 'http2');
+    cfArgs.push('--url', `http://127.0.0.1:${port}`);
+    pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel (${effectiveProtocol.toUpperCase()}) to 127.0.0.1:${port}...`);
+    const bin = await ensureCloudflared();
+    if (gen !== slot.gen || !slot.active) return;
+    const proc = spawn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    slot.proc = proc;
+    writePidFile();
+    let outputBuf = '';
+    let lastErrLine = '';
+    let quicUdpErrors = 0;
+    let fallbackRestarting = false;
+    const onData = (d) => {
+      if (gen !== slot.gen || slot.proc !== proc) return;
+      const chunk = String(d);
+      outputBuf = (outputBuf + chunk).slice(-16384);
+      for (const rawLine of chunk.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (/Registered tunnel connection/i.test(line)) {
+          quicUdpErrors = 0;
+          if (slot.severity === 'warn') setProviderStatus('cloudflare', '', '');
+        }
+        if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line) || isCloudflareQuicUdpError(line)) {
+          lastErrLine = line.slice(0, 260);
+          pushServerLog(/\b(ERR|error|failed)\b/i.test(line) ? 'error' : 'warn', 'tunnel', `[cloudflared] ${lastErrLine}`);
+          if (!slot.url) {
+            if (effectiveProtocol === 'auto' && !fallbackAttempted && isCloudflareQuicUdpError(line)) {
+              quicUdpErrors++;
+              if (quicUdpErrors >= 2 && !fallbackRestarting) {
+                fallbackRestarting = true;
+                pushServerLog('warn', 'tunnel', 'QUIC/UDP 7844 unreachable — retrying Cloudflare tunnel over HTTP/2 (TCP)');
+                killCloudflareProc();
+                slot.url = '';
+                startProvider('cloudflare', { protocolOverride: 'http2', fallbackAttempted: true }).catch(err => {
+                  setProviderStatus('cloudflare', friendlyCloudflareMessage(err?.message || ''), 'error');
+                  pushServerLog('error', 'tunnel', `Cloudflare HTTP/2 fallback failed: ${err?.message || err}`);
+                });
+                return;
+              }
+            }
+          } else {
+            if (/connection refused/i.test(line) && /127\.0\.0\.1|localhost|origin/i.test(line)) {
+              setProviderStatus('cloudflare', 'Local server not responding — try Quick Restart.', 'error');
+            } else if (isCloudflareQuicUdpError(line)) {
+              setProviderStatus('cloudflare', 'Cloudflare QUIC/UDP unreachable — reconnecting (try HTTP/2 protocol or Reconnect if persistent).', 'warn');
+            } else if (/unregistered|connection reset|context canceled|EOF|broken pipe|retrying|failed to serve quic/i.test(line)) {
+              setProviderStatus('cloudflare', 'Cloudflare reconnecting — active sessions may briefly drop.', 'warn');
+            }
+          }
+        }
+      }
+      if (!slot.url) {
+        const m = outputBuf.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
+        if (m) {
+          slot.url = m[0];
+          try { onStateChanged('tunnel'); } catch {}
+          if (slot.severity === 'warn') setProviderStatus('cloudflare', '', '');
+          pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${slot.url}`);
+          const tok = getToken();
+          console.log(`MCP link (Cloudflare):  ${slot.url}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
+        }
+      }
+    };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.on('error', (err) => {
+      if (gen !== slot.gen || slot.proc !== proc) return;
+      slot.proc = null;
+      writePidFile();
+      const rawMsg = `Cloudflare tunnel failed to launch: ${err.message}`;
+      setProviderStatus('cloudflare', friendlyCloudflareMessage(err.message, { launchError: true }), 'error');
+      pushServerLog('error', 'tunnel', rawMsg);
+      origConsoleError(rawMsg);
+    });
+    proc.on('exit', (code, signal) => {
+      if (gen !== slot.gen || slot.proc !== proc) return;
+      slot.proc = null;
+      writePidFile();
+      if (!slot.url) {
+        const rawMsg = lastErrLine
+          ? `Cloudflare tunnel exited (${code ?? signal}): ${lastErrLine}`
+          : `Cloudflare tunnel failed to start (exit ${code ?? signal}, no internet route?)`;
+        setProviderStatus('cloudflare', friendlyCloudflareMessage(lastErrLine || rawMsg), 'error');
+        pushServerLog('error', 'tunnel', rawMsg);
+        origConsoleError(rawMsg);
+      } else {
+        slot.url = '';
+        setProviderStatus('cloudflare', friendlyCloudflareMessage(lastErrLine, { exitedAfterReady: true }), 'error');
+        pushServerLog('warn', 'tunnel', `Cloudflare tunnel exited (code ${code ?? signal})`);
+      }
+    });
+  }
+
+  function getActiveProviders() {
+    const out = [];
+    if (providers.cloudflare.active) out.push('cloudflare');
+    if (providers.funnel.active) out.push('funnel');
+    return out;
+  }
+
+  function getTunnelMode() {
+    const active = getActiveProviders();
+    if (active.length === 2) return 'both';
+    if (active.length === 1) return active[0];
+    return 'none';
+  }
+
+  function persistTunnelConfig() {
+    const mode = getTunnelMode();
+    try { saveConfig({ tunnel: mode === 'both' ? 'cloudflare' : mode, activeTunnels: getActiveProviders() }); }
     catch (err) { pushServerLog('warn', 'tunnel', `Could not persist tunnel mode: ${err?.message || err}`); }
-    await startTunnel(mode);
-    if (funnelOffWarning && !tunnelError) setTunnelStatus(funnelOffWarning, 'warn');
+  }
+
+  async function syncProviders(desired) {
+    const want = new Set([...(desired || [])].filter(p => p === 'cloudflare' || p === 'funnel'));
+    const tasks = [];
+    for (const p of ['cloudflare', 'funnel']) {
+      if (want.has(p)) {
+        const slot = providers[p];
+        const needsStart = !slot.active || (p === 'cloudflare' && !slot.proc && !overrideCloudflareUrl && !slot.url);
+        if (needsStart) {
+          tasks.push(startProvider(p).catch(err => {
+            setProviderStatus(p, p === 'cloudflare' ? friendlyCloudflareMessage(err?.message || '') : (err?.message || 'Tunnel failed'), 'error');
+            pushServerLog('error', 'tunnel', `${p} startup failed: ${err?.message || err}`);
+          }));
+        }
+      } else if (providers[p].active) {
+        tasks.push(stopProvider(p).then(warn => {
+          if (warn) pushServerLog('warn', 'tunnel', warn);
+        }));
+      }
+    }
+    if (!want.size && !providers.cloudflare.active && !providers.funnel.active) {
+      const explicitOverride = getTokenExplicitOverride();
+      if (getTokenSource() === 'ephemeral' && !explicitOverride) restorePersistentToken();
+    }
+    await Promise.all(tasks);
+    persistTunnelConfig();
+    try { onStateChanged('tunnel'); } catch {}
+  }
+
+  async function reconnectProvider(provider) {
+    if (provider !== 'cloudflare' && provider !== 'funnel') {
+      throw new Error('Unknown tunnel provider: ' + provider);
+    }
+    await stopProvider(provider, { disableFunnelRemote: false });
+    await startProvider(provider);
+    persistTunnelConfig();
+  }
+
+  async function startTunnel(mode, opts = {}) {
+    if (mode === 'none') {
+      await syncProviders([]);
+      pushServerLog('info', 'tunnel', 'Tunnel disabled (--no-tunnel / local only)');
+      return;
+    }
+    if (mode === 'both') {
+      await syncProviders(['cloudflare', 'funnel']);
+      return;
+    }
+    await startProvider(mode, opts);
+    persistTunnelConfig();
+  }
+
+  async function setTunnel(mode) {
+    if (!['cloudflare', 'funnel', 'none', 'both'].includes(mode)) throw new Error('Unknown tunnel mode: ' + mode);
+    if (mode === 'none') {
+      await syncProviders([]);
+      return;
+    }
+    if (mode === 'both') {
+      await syncProviders(['cloudflare', 'funnel']);
+      return;
+    }
+    await syncProviders([mode]);
   }
 
   async function setCloudflareProtocol(proto) {
@@ -545,24 +696,94 @@ function createTunnelManager({
     cloudflareProtocol = proto;
     try { saveConfig({ cloudflareProtocol: proto }); }
     catch (err) { pushServerLog('warn', 'tunnel', `Could not persist cloudflareProtocol: ${err?.message || err}`); }
-    if (tunnelMode === 'cloudflare') {
-      stopTunnel();
-      await startTunnel('cloudflare');
+    if (providers.cloudflare.active) {
+      await reconnectProvider('cloudflare');
     }
   }
 
+  function getProviderState(provider) {
+    const slot = providers[provider];
+    if (!slot) return { active: false, url: '', error: '', severity: '' };
+    return {
+      active: !!slot.active,
+      url: slot.url || '',
+      error: slot.error || '',
+      severity: slot.severity || ''
+    };
+  }
+
+  function getPublicUrl(provider = null) {
+    if (provider === 'cloudflare') {
+      return providers.cloudflare.url || overrideCloudflareUrl || (overridePublicUrl && !/\.ts\.net(?:$|\/|:)/i.test(overridePublicUrl) ? overridePublicUrl : '');
+    }
+    if (provider === 'funnel') {
+      return providers.funnel.url || overrideFunnelUrl || (overridePublicUrl && /\.ts\.net(?:$|\/|:)/i.test(overridePublicUrl) ? overridePublicUrl : '');
+    }
+    return providers.cloudflare.url || providers.funnel.url || overrideCloudflareUrl || overrideFunnelUrl || overridePublicUrl || '';
+  }
+
+  function getActivePublicUrls() {
+    const cfUrl = (providers.cloudflare.active && providers.cloudflare.url) ? providers.cloudflare.url : overrideCloudflareUrl;
+    const tsUrl = (providers.funnel.active && providers.funnel.url) ? providers.funnel.url : overrideFunnelUrl;
+    const list = [];
+    for (const u of [cfUrl, tsUrl, overridePublicUrl]) {
+      if (u && !list.includes(u)) list.push(u);
+    }
+    return { cloudflare: cfUrl || '', funnel: tsUrl || '', list };
+  }
+
+  function matchRequestProvider(req) {
+    const reqHost = String(req?.headers?.host || '').toLowerCase();
+    const matchUrl = (u) => {
+      if (!u || !reqHost) return false;
+      try { return reqHost === new URL(u).host.toLowerCase(); } catch { return false; }
+    };
+    const cfCandidate = (providers.cloudflare.active && providers.cloudflare.url) || overrideCloudflareUrl;
+    const tsCandidate = (providers.funnel.active && providers.funnel.url) || overrideFunnelUrl;
+    if (matchUrl(cfCandidate)) return 'cloudflare';
+    if (matchUrl(tsCandidate)) return 'funnel';
+    if (matchUrl(overridePublicUrl)) {
+      return /\.ts\.net(?:$|\/|:)/i.test(overridePublicUrl) ? 'funnel' : 'cloudflare';
+    }
+    if (req?.headers && (req.headers['cf-ray'] || req.headers['cf-connecting-ip'])) {
+      return 'cloudflare';
+    }
+    return null;
+  }
+
+  function getTunnelError(provider = null) {
+    if (provider && providers[provider]) return providers[provider].error || '';
+    return providers.cloudflare.error || providers.funnel.error || '';
+  }
+
+  function getTunnelErrorSeverity(provider = null) {
+    if (provider && providers[provider]) return providers[provider].severity || '';
+    if (providers.cloudflare.error) return providers.cloudflare.severity || 'error';
+    if (providers.funnel.error) return providers.funnel.severity || 'error';
+    return '';
+  }
+
   return {
-    getPublicUrl: () => publicUrl,
-    getTunnelMode: () => tunnelMode,
+    getPublicUrl,
+    getActivePublicUrls,
+    getActiveProviders,
+    getProviderState,
+    matchRequestProvider,
+    getTunnelMode,
     getCloudflareProtocol: () => cloudflareProtocol,
     setCloudflareProtocol,
-    getTunnelError: () => tunnelError,
-    getTunnelErrorSeverity: () => tunnelErrorSeverity,
+    getTunnelError,
+    getTunnelErrorSeverity,
     setTunnelStatus,
+    setProviderStatus,
     friendlyCloudflareMessage,
     isCloudflareQuicUdpError,
     writePidFile,
     clearPidFile,
+    startProvider,
+    stopProvider,
+    syncProviders,
+    reconnectProvider,
     startTunnel,
     stopTunnel,
     setTunnel

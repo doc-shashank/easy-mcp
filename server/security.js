@@ -718,11 +718,15 @@ function isLocalAdminRequest(req, port) {
   return isLoopbackHost(req?.headers?.host, port) && !hasTunnelHeaders(req);
 }
 
-function hostAllowed(req, port, publicUrl) {
+function hostAllowed(req, port, publicUrls) {
   if (isLoopbackHost(req?.headers?.host, port)) return true;
-  if (publicUrl) {
+  const list = Array.isArray(publicUrls) ? publicUrls : (publicUrls ? [publicUrls] : []);
+  const reqHost = String(req?.headers?.host || '').toLowerCase();
+  if (!reqHost) return false;
+  for (const candidate of list) {
+    if (!candidate) continue;
     try {
-      return String(req?.headers?.host || '').toLowerCase() === new URL(publicUrl).host.toLowerCase();
+      if (reqHost === new URL(candidate).host.toLowerCase()) return true;
     } catch {}
   }
   return false;

@@ -97,12 +97,17 @@ function computeDashboardTitle(d, loc){
   return 'Easy MCP' + (port ? ' [' + port + ']' : '');
 }
 
-const VALID_WORKSPACE_TABS = new Set(['tool-calls', 'security', 'profiles']);
+const VALID_WORKSPACE_TABS = new Set(['mcp', 'tool-calls', 'security', 'profiles']);
 let selectedWorkspaceId = 'default';
-let currentView = 'landing'; // 'landing' | 'setup' | 'workspace'
-let currentWorkspaceTab = 'tool-calls'; // 'tool-calls' | 'security' | 'profiles'
-let setupTunnelMode = 'cloudflare';
-let setupIncludeToken = false;
+let currentView = 'landing'; // 'landing' | 'workspace'
+let currentWorkspaceTab = 'mcp'; // 'mcp' | 'tool-calls' | 'security' | 'profiles'
+let isNewWorkspaceDraft = false;
+let draftWsName = '';
+let draftWsPath = '';
+let draftWsTunnelMode = 'cloudflare';
+let draftWsIncludeToken = false;
+let draftWsExtraRoots = [];
+let releaseNotesCache = null;
 
 if (typeof window !== 'undefined') {
   try {
@@ -132,7 +137,7 @@ function syncUrlParams(wsId, tab){
   if (typeof window === 'undefined' || !window.history || typeof window.history.replaceState !== 'function') return;
   try {
     const u = new URL(window.location.href);
-    if (wsId) {
+    if (wsId && !isNewWorkspaceDraft) {
       u.searchParams.set('ws', wsId);
       if (tab && VALID_WORKSPACE_TABS.has(tab)) u.searchParams.set('tab', tab);
       else u.searchParams.delete('tab');
@@ -150,7 +155,7 @@ function persistSelectedWorkspace(wsId){
   try {
     if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('easyMcpWorkspaceId', selectedWorkspaceId);
   } catch (e) {}
-  if (currentView === 'workspace') {
+  if (currentView === 'workspace' && !isNewWorkspaceDraft) {
     syncUrlParams(selectedWorkspaceId, currentWorkspaceTab);
   }
 }
@@ -159,23 +164,25 @@ function applyViewStateToDom(){
   if (typeof document === 'undefined' || !document.body) return;
   document.body.dataset.view = currentView;
   const landingEl = document.getElementById('landingView');
-  const setupEl = document.getElementById('setupView');
   const wsEl = document.getElementById('workspaceView');
   if (landingEl) landingEl.setAttribute('aria-hidden', currentView === 'landing' ? 'false' : 'true');
-  if (setupEl) setupEl.setAttribute('aria-hidden', currentView === 'setup' ? 'false' : 'true');
   if (wsEl) wsEl.setAttribute('aria-hidden', currentView === 'workspace' ? 'false' : 'true');
 
   const tabMap = [
+    ['mcp', 'navMcp', 'pageMcp'],
     ['tool-calls', 'navToolCalls', 'pageToolCalls'],
     ['security', 'navSecurity', 'pageSecurity'],
     ['profiles', 'navProfiles', 'pageProfiles']
   ];
   for (const [key, navId, pageId] of tabMap) {
     const active = currentWorkspaceTab === key;
+    const locked = isNewWorkspaceDraft && key !== 'mcp';
     const navBtn = document.getElementById(navId);
     if (navBtn) {
       navBtn.classList.toggle('active', active);
       navBtn.setAttribute('aria-selected', active ? 'true' : 'false');
+      navBtn.disabled = locked;
+      navBtn.title = locked ? 'Create this workspace first to access this section' : '';
     }
     const pageEl = document.getElementById(pageId);
     if (pageEl) {
@@ -183,9 +190,78 @@ function applyViewStateToDom(){
       pageEl.hidden = !active;
     }
   }
+  renderMcpDraftState();
+}
+
+function renderMcpDraftState(){
+  if (typeof document === 'undefined') return;
+  const draftBanner = document.getElementById('newWsDraftBanner');
+  const epCard = document.getElementById('mcpEndpointCard');
+  const wsHeaderActions = document.getElementById('wsHeaderActions');
+  const activeFolderSep = document.getElementById('activeFolderSep');
+  const activeFolderName = document.getElementById('activeFolderName');
+  const serverDiv = document.getElementById('mcpServerDivider');
+  const serverRow = document.getElementById('mcpServerControlsRow');
+  const draftFoot = document.getElementById('newWsDraftFoot');
+
+  if (draftBanner) draftBanner.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
+  if (epCard) epCard.style.display = isNewWorkspaceDraft ? 'none' : '';
+  if (wsHeaderActions) wsHeaderActions.style.display = isNewWorkspaceDraft ? 'none' : 'flex';
+  if (activeFolderSep) activeFolderSep.style.display = isNewWorkspaceDraft ? 'none' : '';
+  if (activeFolderName) activeFolderName.style.display = isNewWorkspaceDraft ? 'none' : '';
+  if (serverDiv) serverDiv.style.display = isNewWorkspaceDraft ? 'none' : '';
+  if (serverRow) serverRow.style.display = isNewWorkspaceDraft ? 'none' : 'flex';
+  if (draftFoot) draftFoot.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
+
+  if (isNewWorkspaceDraft) {
+    const warnIds = ['missingRootWarn', 'tunnelUnconfiguredWarn', 'jailWarn', 'shellWarn', 'secretsWarn'];
+    for (const wid of warnIds) {
+      const el = document.getElementById(wid);
+      if (el) el.style.display = 'none';
+    }
+    const statusLine = document.getElementById('statusLine');
+    if (statusLine) statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
+    const nameInp = document.getElementById('newWsName');
+    if (nameInp && document.activeElement !== nameInp) nameInp.value = draftWsName;
+    const pathInp = document.getElementById('projectPath');
+    if (pathInp && document.activeElement !== pathInp) pathInp.value = draftWsPath;
+    const lmUrl = document.getElementById('linkModeUrlOnly');
+    const lmTok = document.getElementById('linkModeWithToken');
+    if (lmUrl && lmTok) {
+      lmUrl.classList.toggle('active', !draftWsIncludeToken);
+      lmTok.classList.toggle('active', !!draftWsIncludeToken);
+    }
+    const tc = document.getElementById('tunCloudflare');
+    const tf = document.getElementById('tunFunnel');
+    const tn = document.getElementById('tunNone');
+    if (tc) tc.classList.toggle('active', draftWsTunnelMode === 'cloudflare');
+    if (tf) tf.classList.toggle('active', draftWsTunnelMode === 'funnel');
+    if (tn) tn.classList.toggle('active', draftWsTunnelMode === 'none');
+    const te = document.getElementById('tunError');
+    if (te) te.textContent = '';
+    const rb = document.getElementById('tunReconnectBtn');
+    if (rb) rb.style.display = 'none';
+    if (typeof renderExtraRoots === 'function') {
+      prevExtraRootsKey = '';
+      renderExtraRoots({ extraRoots: draftWsExtraRoots });
+    }
+  }
+}
+
+function syncDraftWsName(val){
+  if (!isNewWorkspaceDraft) return;
+  draftWsName = String(val || '');
+  const statusLine = document.getElementById('statusLine');
+  if (statusLine) statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
+}
+
+function syncDraftWsPath(val){
+  if (!isNewWorkspaceDraft) return;
+  draftWsPath = String(val || '');
 }
 
 function showLandingView(){
+  isNewWorkspaceDraft = false;
   currentView = 'landing';
   syncUrlParams('', '');
   applyViewStateToDom();
@@ -195,74 +271,97 @@ function showLandingView(){
   }
 }
 
-function renderSetupFormHints(){
-  const tc = document.getElementById('setupTunCloudflare');
-  const tf = document.getElementById('setupTunFunnel');
-  const tn = document.getElementById('setupTunNone');
-  if (tc) tc.classList.toggle('active', setupTunnelMode === 'cloudflare');
-  if (tf) tf.classList.toggle('active', setupTunnelMode === 'funnel');
-  if (tn) tn.classList.toggle('active', setupTunnelMode === 'none');
-
-  const lo = document.getElementById('setupLinkOAuth');
-  const lt = document.getElementById('setupLinkToken');
-  if (lo) lo.classList.toggle('active', !setupIncludeToken);
-  if (lt) lt.classList.toggle('active', !!setupIncludeToken);
-
-  const tunHint = document.getElementById('setupTunnelHint');
-  if (tunHint) {
-    const serverTun = (typeof lastDashboard !== 'undefined' && lastDashboard && lastDashboard.tunnelMode) || 'none';
-    const switchingServer = (setupTunnelMode === 'cloudflare' || setupTunnelMode === 'funnel') && serverTun !== 'none' && serverTun !== setupTunnelMode;
-    tunHint.classList.toggle('is-warn', switchingServer);
-    if (switchingServer) {
-      const fromLbl = serverTun === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
-      const toLbl = setupTunnelMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
-      tunHint.textContent = 'Note: The server is currently running ' + fromLbl + '. Choosing ' + toLbl + ' will switch the active server tunnel to ' + toLbl + '.';
-    } else if (setupTunnelMode === 'cloudflare') {
-      tunHint.textContent = 'Exposes this workspace over a quick Cloudflare HTTPS tunnel.';
-    } else if (setupTunnelMode === 'funnel') {
-      tunHint.textContent = 'Exposes this workspace over your persistent Tailscale Funnel URL.';
-    } else {
-      tunHint.textContent = 'Keeps this workspace local-only on 127.0.0.1 until you enable a tunnel later.';
-    }
-  }
-  const linkHint = document.getElementById('setupLinkHint');
-  if (linkHint) {
-    linkHint.textContent = setupIncludeToken
-      ? 'Appends this workspace\'s token to the MCP URL for instant access without OAuth.'
-      : 'AI clients authenticate with Yes/No OAuth 2.1 approval on this dashboard.';
-  }
-}
-
-function setSetupTunnel(mode){
-  if (!['cloudflare', 'funnel', 'none'].includes(mode)) return;
-  setupTunnelMode = mode;
-  renderSetupFormHints();
-}
-
-function setSetupLinkMode(includeToken){
-  setupIncludeToken = !!includeToken;
-  renderSetupFormHints();
-}
-
-function showSetupView(){
-  const nameInp = document.getElementById('setupWsName');
-  const pathInp = document.getElementById('setupWsPath');
-  const msgEl = document.getElementById('setupFormMsg');
-  if (nameInp) nameInp.value = '';
-  if (pathInp) pathInp.value = '';
+function openNewWorkspaceDashboard(){
+  isNewWorkspaceDraft = true;
+  draftWsName = '';
+  draftWsPath = '';
+  draftWsExtraRoots = [];
+  const activeTuns = (typeof lastDashboard !== 'undefined' && lastDashboard && Array.isArray(lastDashboard.activeTunnels)) ? lastDashboard.activeTunnels : [];
+  draftWsTunnelMode = activeTuns.includes('funnel') && !activeTuns.includes('cloudflare') ? 'funnel' : 'cloudflare';
+  draftWsIncludeToken = false;
+  currentView = 'workspace';
+  currentWorkspaceTab = 'mcp';
+  const msgEl = document.getElementById('newWsFormMsg');
   if (msgEl) msgEl.textContent = '';
-  const serverTun = (typeof lastDashboard !== 'undefined' && lastDashboard && lastDashboard.tunnelMode) || 'cloudflare';
-  setupTunnelMode = (serverTun === 'cloudflare' || serverTun === 'funnel') ? serverTun : 'cloudflare';
-  setupIncludeToken = false;
-  renderSetupFormHints();
-  currentView = 'setup';
+  const folderMsg = document.getElementById('msg');
+  if (folderMsg) folderMsg.textContent = '';
+  syncUrlParams('', '');
   applyViewStateToDom();
-  if (nameInp) setTimeout(() => nameInp.focus(), 180);
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  const nameInp = document.getElementById('newWsName');
+  if (nameInp) setTimeout(() => nameInp.focus(), 140);
+}
+
+function cancelNewWorkspaceDraft(){
+  isNewWorkspaceDraft = false;
+  draftWsName = '';
+  draftWsPath = '';
+  draftWsExtraRoots = [];
+  showLandingView();
+}
+
+async function submitNewWorkspaceDraft(btn){
+  const nameInp = document.getElementById('newWsName');
+  const pathInp = document.getElementById('projectPath');
+  const msgEl = document.getElementById('newWsFormMsg');
+  const name = (nameInp ? nameInp.value : draftWsName).trim();
+  const wsPath = (pathInp ? pathInp.value : draftWsPath).trim();
+  if (!name) {
+    if (msgEl) msgEl.textContent = 'Workspace name is required.';
+    if (nameInp) nameInp.focus();
+    return;
+  }
+  if (!wsPath) {
+    if (msgEl) msgEl.textContent = 'Project folder path is required.';
+    if (pathInp) pathInp.focus();
+    return;
+  }
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/workspaces/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({
+        name,
+        path: wsPath,
+        extraRoots: draftWsExtraRoots.map(r => ({ alias: r.alias, path: r.path, readOnly: !!r.readOnly })),
+        tunnelMode: draftWsTunnelMode,
+        includeTokenInLink: !!draftWsIncludeToken
+      })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      if (msgEl) msgEl.textContent = d.error || 'Failed to create workspace.';
+      return;
+    }
+    if (d.tunnelWarning && typeof showToast === 'function') {
+      showToast('Workspace created, tunnel notice: ' + d.tunnelWarning, 'warn');
+    } else if (typeof showToast === 'function') {
+      showToast('Workspace "' + name + '" ready.', 'ok');
+    }
+    const newId = (d.workspace && d.workspace.id) || 'default';
+    isNewWorkspaceDraft = false;
+    draftWsName = '';
+    draftWsPath = '';
+    draftWsExtraRoots = [];
+    if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
+    if (typeof prevExtraRootsKey !== 'undefined') prevExtraRootsKey = '';
+    enterWorkspaceView(newId, 'mcp');
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  }
 }
 
 function enterWorkspaceView(wsId, tab){
+  isNewWorkspaceDraft = false;
   const nextId = String(wsId || 'default').trim() || 'default';
-  const nextTab = VALID_WORKSPACE_TABS.has(tab) ? tab : 'tool-calls';
+  const nextTab = VALID_WORKSPACE_TABS.has(tab) ? tab : 'mcp';
   const wsChanged = nextId !== selectedWorkspaceId;
   selectedWorkspaceId = nextId;
   currentView = 'workspace';
@@ -288,8 +387,9 @@ function enterWorkspaceView(wsId, tab){
 
 function setWorkspaceTab(tab){
   if (!VALID_WORKSPACE_TABS.has(tab)) return;
+  if (isNewWorkspaceDraft && tab !== 'mcp') return;
   currentWorkspaceTab = tab;
-  if (currentView === 'workspace') {
+  if (currentView === 'workspace' && !isNewWorkspaceDraft) {
     syncUrlParams(selectedWorkspaceId, tab);
   }
   applyViewStateToDom();
@@ -313,86 +413,76 @@ function setWorkspaceTab(tab){
   }
 }
 
-async function browseSetupFolder(btn){
-  const orig = btn ? btn.innerHTML : '';
-  const msgEl = document.getElementById('setupFormMsg');
-  if (btn) { btn.disabled = true; btn.textContent = 'Browsing…'; }
-  if (msgEl) msgEl.textContent = '';
+function formatReleaseNotesInline(raw){
+  let s = esc(raw);
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return s;
+}
+
+function renderReleaseNotesMarkdown(md){
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let inList = false;
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      closeList();
+      continue;
+    }
+    const h3 = line.match(/^###\s+(.+)$/);
+    if (h3) { closeList(); out.push('<h3>' + formatReleaseNotesInline(h3[1]) + '</h3>'); continue; }
+    const h2 = line.match(/^##\s+(.+)$/);
+    if (h2) { closeList(); out.push('<h2>' + formatReleaseNotesInline(h2[1]) + '</h2>'); continue; }
+    const h1 = line.match(/^#\s+(.+)$/);
+    if (h1) { closeList(); out.push('<h1>' + formatReleaseNotesInline(h1[1]) + '</h1>'); continue; }
+    const li = line.match(/^[-*]\s+(.+)$/);
+    if (li) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push('<li>' + formatReleaseNotesInline(li[1]) + '</li>');
+      continue;
+    }
+    closeList();
+    out.push('<p>' + formatReleaseNotesInline(line) + '</p>');
+  }
+  closeList();
+  return out.join('');
+}
+
+async function openReleaseNotesModal(){
+  const ov = document.getElementById('releaseNotesOverlay');
+  const titleEl = document.getElementById('releaseNotesTitle');
+  const bodyEl = document.getElementById('releaseNotesBody');
+  const ghLink = document.getElementById('releaseNotesGithubLink');
+  if (!ov) return;
+  ov.style.display = 'flex';
+  syncBodyScrollLock();
+  if (releaseNotesCache) {
+    if (titleEl && releaseNotesCache.version) titleEl.textContent = 'New in v' + releaseNotesCache.version;
+    if (ghLink && releaseNotesCache.releaseUrl) ghLink.href = releaseNotesCache.releaseUrl;
+    if (bodyEl) bodyEl.innerHTML = renderReleaseNotesMarkdown(releaseNotesCache.markdown);
+    return;
+  }
+  if (bodyEl) bodyEl.innerHTML = '<div class="muted" style="font-size:12.5px;">Loading release notes…</div>';
   try {
-    const res = await fetch('/api/pick-folder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'pick-only' })
-    });
+    const res = await fetch('/api/release-notes', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const d = await res.json();
-    if (d && d.status === 'cancelled') return;
-    if (d && d.status === 'busy') {
-      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
-      return;
-    }
-    if (!res.ok || !d.success || !d.path) {
-      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker. Paste the folder path directly.';
-      return;
-    }
-    const pathInp = document.getElementById('setupWsPath');
-    if (pathInp) pathInp.value = d.path;
-    const nameInp = document.getElementById('setupWsName');
-    if (nameInp && !nameInp.value.trim()) nameInp.value = folderNameOf(d.path);
+    releaseNotesCache = d;
+    if (titleEl && d.version) titleEl.textContent = 'New in v' + d.version;
+    if (ghLink && d.releaseUrl) ghLink.href = d.releaseUrl;
+    if (bodyEl) bodyEl.innerHTML = renderReleaseNotesMarkdown(d.markdown || '');
   } catch (e) {
-    if (msgEl) msgEl.textContent = 'Folder picker failed: ' + e.message;
-  } finally {
-    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+    if (bodyEl) bodyEl.innerHTML = '<div class="muted" style="font-size:12.5px;">Could not load release notes (' + esc(e.message) + ').</div>';
   }
 }
 
-async function submitWorkspaceSetup(btn){
-  const nameInp = document.getElementById('setupWsName');
-  const pathInp = document.getElementById('setupWsPath');
-  const msgEl = document.getElementById('setupFormMsg');
-  const name = (nameInp ? nameInp.value : '').trim();
-  const wsPath = (pathInp ? pathInp.value : '').trim();
-  if (!name) {
-    if (msgEl) msgEl.textContent = 'Workspace name is required.';
-    if (nameInp) nameInp.focus();
-    return;
-  }
-  if (!wsPath) {
-    if (msgEl) msgEl.textContent = 'Project folder path is required.';
-    if (pathInp) pathInp.focus();
-    return;
-  }
-  const orig = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
-  if (msgEl) msgEl.textContent = '';
-  try {
-    const res = await fetch('/api/workspaces/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({
-        name,
-        path: wsPath,
-        tunnelMode: setupTunnelMode,
-        includeTokenInLink: !!setupIncludeToken
-      })
-    });
-    const d = await res.json();
-    if (!res.ok || !d.success) {
-      if (msgEl) msgEl.textContent = d.error || 'Failed to save workspace setup.';
-      return;
-    }
-    if (d.tunnelWarning && typeof showToast === 'function') {
-      showToast('Workspace created, tunnel notice: ' + d.tunnelWarning, 'warn');
-    } else if (typeof showToast === 'function') {
-      showToast('Workspace "' + name + '" ready.', 'ok');
-    }
-    const newId = (d.workspace && d.workspace.id) || 'default';
-    if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
-    enterWorkspaceView(newId, 'tool-calls');
-  } catch (e) {
-    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
-  } finally {
-    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
-  }
+function closeReleaseNotesModal(){
+  const ov = document.getElementById('releaseNotesOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
 }
 
 function sanitizeMountAlias(name){
@@ -1487,7 +1577,7 @@ async function revertCall(id){
 }
 function syncBodyScrollLock(){
   const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #oauthDrawer.open, #presetsDrawer.open');
-  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'mountRootOverlay'].some(id => {
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'mountRootOverlay', 'releaseNotesOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
   });
@@ -2061,7 +2151,7 @@ function syncScrollFades(targetEl){
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      hideToolHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeRotateModal(); closeWorkspaceModal(); closeMountRootModal();
+      hideToolHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeRotateModal(); closeWorkspaceModal(); closeMountRootModal(); closeReleaseNotesModal();
     }
   });
   document.addEventListener('mouseover', (e) => {
@@ -2147,6 +2237,11 @@ function copyEl(id, btn){
 }
 
 async function setLinkMode(includeToken){
+  if (isNewWorkspaceDraft) {
+    draftWsIncludeToken = !!includeToken;
+    renderMcpDraftState();
+    return;
+  }
   await saveSetting('includeTokenInLink', !!includeToken);
 }
 
@@ -2714,26 +2809,6 @@ function renderProfilesDrawer(d, opts){
   const cntEl = document.getElementById('profilesMetaCount');
   if (cntEl) cntEl.textContent = list.length + ' profile' + (list.length === 1 ? '' : 's');
 
-  const banner = document.getElementById('profilesActiveBanner');
-  if (banner && activeProf) {
-    const bannerPills =
-      (activeProf.builtIn
-        ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' +
-          (activeProf.modified ? '<span class="pill info">Modified</span>' : '')
-        : '<span class="pill custom">Custom</span>') +
-      '<span class="pill ok">Active</span>';
-    banner.innerHTML =
-      '<div class="profile-banner-top">' +
-        '<div class="profile-banner-name">' +
-          '<span>' + esc(activeProf.name) + '</span>' +
-        '</div>' +
-        '<span class="mono muted">' + esc(d.toolsCount ?? 0) + ' tools exposed</span>' +
-      '</div>' +
-      '<div class="profile-banner-meta">' +
-        bannerPills +
-      '</div>';
-  }
-
   const autoCb = document.getElementById('profilesAutoSwitchCb');
   if (autoCb) autoCb.checked = !!st.autoSwitchByProject;
 
@@ -2768,10 +2843,10 @@ function renderProfilesDrawer(d, opts){
       return '<div class="profile-card' + (isCliSandbox ? ' is-cli-sandbox' : '') + (isActive ? ' active' : '') + (isSelected ? ' selected' : '') + '">' +
         '<div class="profile-card-head">' +
           '<div class="profile-card-title" title="' + esc(p.name) + '"><span>' + esc(p.name) + '</span></div>' +
-          '<div class="profile-card-actions">' + actions + '</div>' +
         '</div>' +
         (pills ? '<div class="profile-card-pills">' + pills + '</div>' : '') +
         (p.description ? '<div class="profile-card-desc">' + esc(p.description) + '</div>' : '') +
+        '<div class="profile-card-actions">' + actions + '</div>' +
         '</div>';
     }).join('');
   }
@@ -4192,7 +4267,14 @@ async function decideOAuth(decision, btn){
   }
 }
 
-async function setTunnel(mode){
+async function setTunnel(mode, opts){
+  if (isNewWorkspaceDraft) {
+    if (['cloudflare', 'funnel', 'none'].includes(mode)) {
+      draftWsTunnelMode = mode;
+      renderMcpDraftState();
+    }
+    return;
+  }
   const urlEl = document.getElementById('mcpUrl');
   if (urlEl) urlEl.value = mode === 'none' ? '(switching to local-only...)' : '(switching tunnel...)';
   const te = document.getElementById('tunError');
@@ -4202,7 +4284,7 @@ async function setTunnel(mode){
   await fetch('/api/set-tunnel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-    body: JSON.stringify({ mode, workspaceId: selectedWorkspaceId })
+    body: JSON.stringify({ mode, reconnect: !!(opts && opts.reconnect), workspaceId: selectedWorkspaceId })
   });
   tick();
 }
@@ -4272,6 +4354,16 @@ async function waitForRestart(){
 async function setProject(pathOverride){
   const p = pathOverride || document.getElementById('projectPath').value.trim();
   if (!p) return;
+  if (isNewWorkspaceDraft) {
+    draftWsPath = p;
+    if (!draftWsName.trim()) {
+      draftWsName = folderNameOf(p);
+      const nameInp = document.getElementById('newWsName');
+      if (nameInp) nameInp.value = draftWsName;
+    }
+    renderMcpDraftState();
+    return;
+  }
   const res = await fetch('/api/set-project', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
@@ -4294,11 +4386,22 @@ async function pickFolder(btn){
     const res = await fetch('/api/pick-folder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'primary' })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: isNewWorkspaceDraft ? 'pick-only' : 'primary' })
     });
     const d = await res.json();
     if (d.success) {
       document.getElementById('msg').textContent = '';
+      if (isNewWorkspaceDraft && d.path) {
+        draftWsPath = d.path;
+        const pathInp = document.getElementById('projectPath');
+        if (pathInp) pathInp.value = d.path;
+        if (!draftWsName.trim()) {
+          draftWsName = folderNameOf(d.path);
+          const nameInp = document.getElementById('newWsName');
+          if (nameInp) nameInp.value = draftWsName;
+        }
+        renderMcpDraftState();
+      }
     } else if (d.status === 'cancelled') {
       document.getElementById('msg').textContent = '';
     } else if (d.status === 'busy') {
@@ -4312,7 +4415,7 @@ async function pickFolder(btn){
   clearTimeout(hintTimer);
   btn.disabled = false;
   btn.innerHTML = orig;
-  tick();
+  if (!isNewWorkspaceDraft) tick();
 }
 
 async function saveSetting(key, value){
@@ -4513,7 +4616,7 @@ function renderLandingWorkspaces(d){
       const liveCnt = Number(ws.inFlightCalls) || 0;
       const subBits = [];
       if (baseFolder && baseFolder.toLowerCase() !== String(displayName).toLowerCase()) subBits.push(baseFolder);
-      if (extraCnt > 0) subBits.push('+' + extraCnt + ' mount' + (extraCnt === 1 ? '' : 's'));
+      if (extraCnt > 0) subBits.push('+' + extraCnt + ' folder' + (extraCnt === 1 ? '' : 's'));
       const subText = subBits.join(' · ');
 
       const tunMode = ws.tunnelMode || 'none';
@@ -4635,7 +4738,7 @@ function renderExtraRoots(d){
   if (key === prevExtraRootsKey) return;
   prevExtraRootsKey = key;
   if (!roots.length) {
-    listEl.innerHTML = '<div class="extra-roots-empty">Mount unrelated folders accessible via <code>@alias/path</code> without disabling Folder Jail.</div>';
+    listEl.innerHTML = '<div class="extra-roots-empty">Add unrelated folders accessible via <code>@alias/path</code> without disabling Folder Jail.</div>';
     return;
   }
   listEl.innerHTML = roots.map(r => {
@@ -4645,7 +4748,7 @@ function renderExtraRoots(d){
       '<span class="extra-root-path" title="' + esc(r.path) + '">' + esc(r.path) + '</span>' +
       (r.missing ? '<span class="pill err" style="flex-shrink:0;">Missing</span>' : '') +
       '<button type="button" class="extra-root-mode-btn ' + (isRo ? 'is-ro' : 'is-rw') + '" data-root-toggle="' + esc(r.alias) + '" data-root-ro="' + (isRo ? '1' : '0') + '" title="Click to toggle Read-Only / Read-Write">' + (isRo ? 'RO' : 'RW') + '</button>' +
-      '<button type="button" class="recent-del" data-root-remove="' + esc(r.alias) + '" title="Unmount @' + esc(r.alias) + '" aria-label="Unmount @' + esc(r.alias) + '">×</button>' +
+      '<button type="button" class="recent-del" data-root-remove="' + esc(r.alias) + '" title="Remove @' + esc(r.alias) + '" aria-label="Remove @' + esc(r.alias) + '">×</button>' +
       '</div>';
   }).join('');
 }
@@ -4660,7 +4763,7 @@ function openMountRootModal(){
   if (aliasInp) { aliasInp.value = ''; aliasInp.dataset.userEdited = ''; }
   if (roCb) roCb.checked = true;
   if (msgEl) msgEl.textContent = '';
-  if (subBtn) { subBtn.textContent = 'Mount Folder'; subBtn.disabled = false; }
+  if (subBtn) { subBtn.textContent = 'Add Folder'; subBtn.disabled = false; }
   const ov = document.getElementById('mountRootOverlay');
   if (ov) ov.style.display = 'flex';
   syncBodyScrollLock();
@@ -4731,7 +4834,24 @@ async function submitMountRootModal(btn){
     if (msgEl) msgEl.textContent = 'Alias is required (e.g. specs, docs).';
     return;
   }
-  if (btn) { btn.disabled = true; btn.textContent = 'Mounting…'; }
+  if (isNewWorkspaceDraft) {
+    const cleanAlias = sanitizeMountAlias(alias);
+    if (!cleanAlias) {
+      if (msgEl) msgEl.textContent = 'Alias must use letters, digits, _ or -.';
+      return;
+    }
+    if (draftWsExtraRoots.some(r => r.alias.toLowerCase() === cleanAlias.toLowerCase())) {
+      if (msgEl) msgEl.textContent = 'Alias "@' + cleanAlias + '" is already added.';
+      return;
+    }
+    draftWsExtraRoots.push({ alias: cleanAlias, path: folderPath, readOnly: roCb ? !!roCb.checked : true, missing: false });
+    closeMountRootModal();
+    prevExtraRootsKey = '';
+    renderExtraRoots({ extraRoots: draftWsExtraRoots });
+    showToast('Staged @' + cleanAlias + ' for new workspace.', 'ok');
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
   if (msgEl) msgEl.textContent = '';
   try {
     const res = await fetch('/api/workspaces/roots/add', {
@@ -4746,22 +4866,31 @@ async function submitMountRootModal(btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
-      if (msgEl) msgEl.textContent = d.error || 'Failed to mount folder.';
+      if (msgEl) msgEl.textContent = d.error || 'Failed to add folder.';
       return;
     }
     closeMountRootModal();
     prevExtraRootsKey = '';
     prevWorkspacesKey = '';
-    showToast('Mounted @' + alias + '.', 'ok');
+    showToast('Added @' + alias + '.', 'ok');
     tick();
   } catch (e) {
     if (msgEl) msgEl.textContent = 'Error: ' + e.message;
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Mount Folder'; }
+    if (btn) { btn.disabled = false; btn.textContent = 'Add Folder'; }
   }
 }
 
 async function toggleExtraRootMode(alias, currentReadOnly, btn){
+  if (isNewWorkspaceDraft) {
+    const item = draftWsExtraRoots.find(r => r.alias === alias);
+    if (item) {
+      item.readOnly = !currentReadOnly;
+      prevExtraRootsKey = '';
+      renderExtraRoots({ extraRoots: draftWsExtraRoots });
+    }
+    return;
+  }
   if (btn) btn.disabled = true;
   try {
     const res = await fetch('/api/workspaces/roots/update', {
@@ -4784,7 +4913,13 @@ async function toggleExtraRootMode(alias, currentReadOnly, btn){
 }
 
 async function removeExtraRoot(alias, btn){
-  if (!confirm('Unmount @' + alias + ' from this workspace? Files on disk are NOT deleted.')) return;
+  if (isNewWorkspaceDraft) {
+    draftWsExtraRoots = draftWsExtraRoots.filter(r => r.alias !== alias);
+    prevExtraRootsKey = '';
+    renderExtraRoots({ extraRoots: draftWsExtraRoots });
+    return;
+  }
+  if (!confirm('Remove @' + alias + ' from this workspace? Files on disk are NOT deleted.')) return;
   if (btn) btn.disabled = true;
   try {
     const res = await fetch('/api/workspaces/roots/remove', {
@@ -4794,15 +4929,15 @@ async function removeExtraRoot(alias, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
-      showToast('Unmount failed: ' + (d.error || 'Unknown error'), 'err');
+      showToast('Remove failed: ' + (d.error || 'Unknown error'), 'err');
       return;
     }
     prevExtraRootsKey = '';
     prevWorkspacesKey = '';
-    showToast('Unmounted @' + alias + '.', 'ok');
+    showToast('Removed @' + alias + '.', 'ok');
     tick();
   } catch (e) {
-    showToast('Unmount failed: ' + e.message, 'err');
+    showToast('Remove failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -4827,14 +4962,23 @@ if (typeof document !== 'undefined') {
   if (landingWsEl) {
     landingWsEl.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-ws-id]');
-      if (btn) enterWorkspaceView(btn.dataset.wsId, 'tool-calls');
+      if (btn) enterWorkspaceView(btn.dataset.wsId, 'mcp');
     });
+  }
+  const profilesListEl = document.getElementById('profilesList');
+  if (profilesListEl) {
+    profilesListEl.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && profilesListEl.scrollWidth > profilesListEl.clientWidth) {
+        profilesListEl.scrollLeft += e.deltaY;
+        e.preventDefault();
+      }
+    }, { passive: false });
   }
   const wsBadgeEl = document.getElementById('oauthApprovalWorkspaceBadge');
   if (wsBadgeEl) {
     wsBadgeEl.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-switch-ws]');
-      if (btn) enterWorkspaceView(btn.dataset.switchWs, 'tool-calls');
+      if (btn) enterWorkspaceView(btn.dataset.switchWs, 'mcp');
     });
   }
   const extraRootsEl = document.getElementById('extraRootsList');
@@ -6026,13 +6170,30 @@ async function tick(){
 
     lastDashboard = d;
 
-    // Landing workspace list & missing root / tunnel banners
+    // Sync version labels across landing meta bar & topbar
+    if (d.version) {
+      const verLabel = 'v' + d.version;
+      const lv = document.getElementById('landingVersionText');
+      if (lv) lv.textContent = verLabel;
+      const lw = document.getElementById('landingWhatsNewVersion');
+      if (lw) lw.textContent = verLabel;
+      const tv = document.getElementById('topbarVersionBtn');
+      if (tv) tv.textContent = verLabel;
+    }
+
+    // Landing workspace list
     renderLandingWorkspaces(d);
-    if (currentView === 'setup') renderSetupFormHints();
+
+    // If user is currently in New Workspace Draft Mode, preserve draft form inputs & hide live banners
+    if (isNewWorkspaceDraft) {
+      renderMcpDraftState();
+      return;
+    }
+
     const missingWarnEl = document.getElementById('missingRootWarn');
     if (missingWarnEl) missingWarnEl.style.display = d.rootMissing ? 'flex' : 'none';
 
-    const wsTunMode = d.workspaceTunnelMode || d.tunnelMode || 'none';
+    const wsTunMode = d.workspaceTunnelMode || 'none';
     const tunWarnEl = document.getElementById('tunnelUnconfiguredWarn');
     if (tunWarnEl) {
       const tunWarnTxt = document.getElementById('tunnelUnconfiguredText');
@@ -6042,19 +6203,24 @@ async function tick(){
         if (tunWarnTxt) tunWarnTxt.innerHTML = '<strong>LOCAL-ONLY WORKSPACE:</strong> No public tunnel is configured for this workspace yet. Web AI clients cannot reach it until you enable Cloudflare or Tailscale Funnel.';
         if (tunWarnBtn) {
           tunWarnBtn.textContent = 'Configure Tunnel';
-          tunWarnBtn.onclick = () => setWorkspaceTab('security');
-        }
-      } else if (!d.tunnelExposed && d.tunnelMode && d.tunnelMode !== 'none' && d.tunnelMode !== wsTunMode) {
-        const wantLbl = wsTunMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
-        const curLbl = d.tunnelMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare';
-        tunWarnEl.style.display = 'flex';
-        if (tunWarnTxt) tunWarnTxt.innerHTML = '<strong>TUNNEL PAUSED FOR THIS WORKSPACE:</strong> Configured for <strong>' + esc(wantLbl) + '</strong>, while the active server tunnel is running <strong>' + esc(curLbl) + '</strong>.';
-        if (tunWarnBtn) {
-          tunWarnBtn.textContent = 'Switch to ' + wantLbl;
-          tunWarnBtn.onclick = () => setTunnel(wsTunMode);
+          tunWarnBtn.onclick = () => setWorkspaceTab('mcp');
         }
       } else {
         tunWarnEl.style.display = 'none';
+      }
+    }
+
+    const mcpTunBadge = document.getElementById('mcpTunnelBadge');
+    if (mcpTunBadge) {
+      const activeList = Array.isArray(d.activeTunnels) ? d.activeTunnels : [];
+      if (activeList.includes('cloudflare') && activeList.includes('funnel')) {
+        mcpTunBadge.textContent = 'Cloudflare + Tailscale active';
+      } else if (activeList.includes('cloudflare')) {
+        mcpTunBadge.textContent = 'Cloudflare active';
+      } else if (activeList.includes('funnel')) {
+        mcpTunBadge.textContent = 'Tailscale active';
+      } else {
+        mcpTunBadge.textContent = 'Local only';
       }
     }
 
@@ -6088,10 +6254,12 @@ async function tick(){
       const pill = document.getElementById('topbarWsBadge');
       if (pill) pill.title = 'v' + (d.version || '?') + ' · ' + d.project;
     }
+    const mcpDot = document.getElementById('navMcpWarnDot');
+    if (mcpDot) mcpDot.style.display = (d.rootMissing || wsTunMode === 'none' || !!(wsTunMode !== 'none' && d.tunnelError)) ? 'inline-block' : 'none';
     const callsDot = document.getElementById('navCallsLiveDot');
     if (callsDot) callsDot.style.display = (Array.isArray(d.inFlightCalls) && d.inFlightCalls.length > 0) ? 'inline-block' : 'none';
     const secDot = document.getElementById('navSecurityWarnDot');
-    if (secDot) secDot.style.display = (d.rootMissing || d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
+    if (secDot) secDot.style.display = (d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
 
     const activeFolder = document.getElementById('activeFolderName');
     if (activeFolder) {
@@ -6170,8 +6338,6 @@ async function tick(){
     let displayedEndpoint = '';
     if (wsTunMode === 'none') {
       displayedEndpoint = (d.includeTokenInLink ? d.localMcpUrl : d.localMcpBaseUrl) || '(local-only)';
-    } else if (!d.tunnelExposed && d.tunnelMode && d.tunnelMode !== 'none' && d.tunnelMode !== wsTunMode) {
-      displayedEndpoint = '(tunnel paused — server on ' + (d.tunnelMode === 'funnel' ? 'Tailscale' : 'Cloudflare') + ')';
     } else {
       displayedEndpoint = (d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl) || '(tunnel starting...)';
     }
@@ -6193,7 +6359,7 @@ async function tick(){
       te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
     }
     const rb = document.getElementById('tunReconnectBtn');
-    if (rb) rb.style.display = (wsTunMode === 'cloudflare' && d.tunnelMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
+    if (rb) rb.style.display = (wsTunMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
 
     const pp = document.getElementById('projectPath');
     if (pp && document.activeElement !== pp) pp.value = d.project;
@@ -6494,6 +6660,7 @@ if (typeof module !== 'undefined' && module.exports) {
     filterRecentCalls,
     parsePresetCommand,
     computeDashboardTitle,
-    sanitizeMountAlias
+    sanitizeMountAlias,
+    renderReleaseNotesMarkdown
   };
 }

@@ -6,10 +6,12 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const net = require('net');
+const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const { createWorkspaceManager, DEFAULT_WORKSPACE_ID } = require('../server/workspaces');
+const { hostAllowed } = require('../server/security');
 const { computeDashboardTitle, sanitizeMountAlias } = require('../dashboard/app');
 
 function getFreePort() {
@@ -928,4 +930,176 @@ test('live per-workspace tunnel exposure blocks tunneled requests to local-only 
     body: JSON.stringify({ client_name: 'Remote Probe', redirect_uris: ['https://client.example.com/cb'] })
   });
   assert.equal(tunOAuth.status, 403);
+});
+
+function rawHttpRequest({ port, method = 'GET', path: reqPath = '/', headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (body !== null) req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    req.end();
+  });
+}
+
+test('dual Cloudflare + Tailscale Funnel workspaces run concurrently with host-matched routing and OAuth discovery', async (t) => {
+  // Unit check: hostAllowed accepts both single URL string and array of dual URLs
+  assert.equal(hostAllowed({ headers: { host: 'cf-demo.trycloudflare.com' } }, 9494, ['https://cf-demo.trycloudflare.com', 'https://box.tailnet.ts.net']), true);
+  assert.equal(hostAllowed({ headers: { host: 'box.tailnet.ts.net' } }, 9494, ['https://cf-demo.trycloudflare.com', 'https://box.tailnet.ts.net']), true);
+  assert.equal(hostAllowed({ headers: { host: 'evil.example.com' } }, 9494, ['https://cf-demo.trycloudflare.com', 'https://box.tailnet.ts.net']), false);
+
+  const homeDir = makeTempDir(t, 'emcp-dual-home-');
+  const dirCf = makeTempDir(t, 'emcp-dual-cf-');
+  const dirTs = makeTempDir(t, 'emcp-dual-ts-');
+  const dirLocal = makeTempDir(t, 'emcp-dual-local-');
+
+  const port = await getFreePort();
+  const masterToken = 'dual_tunnel_master_token_123456';
+  const serverEntry = path.resolve(__dirname, '..', 'server', 'index.js');
+  const cfOrigin = 'https://cf-demo.trycloudflare.com';
+  const tsOrigin = 'https://box.tailnet.ts.net';
+
+  const child = spawn(process.execPath, [serverEntry, dirCf, '--port', String(port)], {
+    env: {
+      ...process.env,
+      EASY_MCP_HOME: homeDir,
+      EASY_MCP_PORT: String(port),
+      EASY_MCP_TOKEN: masterToken,
+      EASY_MCP_TOKEN_EXPLICIT: '1',
+      EASY_MCP_TUNNEL: 'cloudflare',
+      EASY_MCP_CLOUDFLARE_URL: cfOrigin,
+      EASY_MCP_FUNNEL_URL: tsOrigin
+    },
+    stdio: 'ignore'
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      try { child.kill(); } catch {}
+      await Promise.race([exited, new Promise(r => setTimeout(r, 3000))]);
+    }
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  await waitForServer(baseUrl);
+  const dashHtml = await (await fetch(`${baseUrl}/dashboard`)).text();
+  const adminSecret = dashHtml.match(/<meta name="easy-mcp-admin" content="([^"]+)">/)?.[1];
+  assert.ok(adminSecret);
+
+  // Create Tailscale Funnel workspace & Local-only workspace alongside default Cloudflare workspace
+  const createdTs = await adminJson(baseUrl, adminSecret, '/api/workspaces/create', {
+    method: 'POST',
+    body: { name: 'Tailscale App', path: dirTs, tunnelMode: 'funnel', includeTokenInLink: false }
+  });
+  assert.equal(createdTs.status, 200);
+  const tsWsId = createdTs.data.workspace.id;
+  const tsWsTok = createdTs.data.workspace.workspaceToken;
+
+  const createdLocal = await adminJson(baseUrl, adminSecret, '/api/workspaces/create', {
+    method: 'POST',
+    body: { name: 'Local Secret', path: dirLocal, tunnelMode: 'none', includeTokenInLink: false }
+  });
+  assert.equal(createdLocal.status, 200);
+  const localWsId = createdLocal.data.workspace.id;
+  const localWsTok = createdLocal.data.workspace.workspaceToken;
+
+  // Both Cloudflare and Tailscale workspaces report exposed simultaneously with distinct public origins
+  const dashCf = await adminJson(baseUrl, adminSecret, '/api/dashboard?ws=default');
+  assert.equal(dashCf.data.tunnelMode, 'both');
+  assert.deepEqual(dashCf.data.activeTunnels.sort(), ['cloudflare', 'funnel']);
+  assert.equal(dashCf.data.tunnelExposed, true);
+  assert.equal(dashCf.data.mcpBaseUrl, `${cfOrigin}/mcp`);
+
+  const dashTs = await adminJson(baseUrl, adminSecret, `/api/dashboard?ws=${tsWsId}`);
+  assert.equal(dashTs.data.tunnelMode, 'both');
+  assert.equal(dashTs.data.tunnelExposed, true);
+  assert.equal(dashTs.data.mcpBaseUrl, `${tsOrigin}/w/${tsWsId}/mcp`);
+
+  const dashLocal = await adminJson(baseUrl, adminSecret, `/api/dashboard?ws=${localWsId}`);
+  assert.equal(dashLocal.data.tunnelExposed, false);
+  assert.equal(dashLocal.data.mcpBaseUrl, null);
+
+  // Host-matched routing: Cloudflare host reaches Cloudflare workspace ONLY
+  const cfToDefault = await rawHttpRequest({
+    port, method: 'POST', path: '/mcp',
+    headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${masterToken}` },
+    body: { jsonrpc: '2.0', id: 1, method: 'ping', params: {} }
+  });
+  assert.equal(cfToDefault.status, 200);
+
+  const cfToTs = await rawHttpRequest({
+    port, method: 'POST', path: `/w/${tsWsId}/mcp`,
+    headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${tsWsTok}` },
+    body: { jsonrpc: '2.0', id: 2, method: 'ping', params: {} }
+  });
+  assert.equal(cfToTs.status, 403);
+
+  const cfToLocal = await rawHttpRequest({
+    port, method: 'POST', path: `/w/${localWsId}/mcp`,
+    headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${localWsTok}` },
+    body: { jsonrpc: '2.0', id: 3, method: 'ping', params: {} }
+  });
+  assert.equal(cfToLocal.status, 403);
+
+  // Host-matched routing: Tailscale host reaches Tailscale workspace ONLY
+  const tsToTs = await rawHttpRequest({
+    port, method: 'POST', path: `/w/${tsWsId}/mcp`,
+    headers: { Host: 'box.tailnet.ts.net', 'Content-Type': 'application/json', Authorization: `Bearer ${tsWsTok}` },
+    body: { jsonrpc: '2.0', id: 4, method: 'ping', params: {} }
+  });
+  assert.equal(tsToTs.status, 200);
+
+  const tsToDefault = await rawHttpRequest({
+    port, method: 'POST', path: '/mcp',
+    headers: { Host: 'box.tailnet.ts.net', 'Content-Type': 'application/json', Authorization: `Bearer ${masterToken}` },
+    body: { jsonrpc: '2.0', id: 5, method: 'ping', params: {} }
+  });
+  assert.equal(tsToDefault.status, 403);
+
+  const tsToLocal = await rawHttpRequest({
+    port, method: 'POST', path: `/w/${localWsId}/mcp`,
+    headers: { Host: 'box.tailnet.ts.net', 'Content-Type': 'application/json', Authorization: `Bearer ${localWsTok}` },
+    body: { jsonrpc: '2.0', id: 6, method: 'ping', params: {} }
+  });
+  assert.equal(tsToLocal.status, 403);
+
+  // Unknown host is rejected with 403
+  const evilHost = await rawHttpRequest({
+    port, method: 'GET', path: '/.well-known/oauth-protected-resource',
+    headers: { Host: 'evil.example.com' }
+  });
+  assert.equal(evilHost.status, 403);
+
+  // OAuth discovery reflects the matched tunnel origin per host
+  const cfPr = await rawHttpRequest({
+    port, method: 'GET', path: '/.well-known/oauth-protected-resource',
+    headers: { Host: 'cf-demo.trycloudflare.com' }
+  });
+  assert.equal(cfPr.status, 200);
+  assert.equal(cfPr.json.resource, `${cfOrigin}/mcp`);
+  assert.deepEqual(cfPr.json.authorization_servers, [cfOrigin]);
+
+  const tsPr = await rawHttpRequest({
+    port, method: 'GET', path: `/.well-known/oauth-protected-resource/w/${tsWsId}/mcp`,
+    headers: { Host: 'box.tailnet.ts.net' }
+  });
+  assert.equal(tsPr.status, 200);
+  assert.equal(tsPr.json.resource, `${tsOrigin}/w/${tsWsId}/mcp`);
+  assert.deepEqual(tsPr.json.authorization_servers, [`${tsOrigin}/w/${tsWsId}`]);
+
+  const tsAuthMeta = await rawHttpRequest({
+    port, method: 'GET', path: `/w/${tsWsId}/.well-known/oauth-authorization-server`,
+    headers: { Host: 'box.tailnet.ts.net' }
+  });
+  assert.equal(tsAuthMeta.status, 200);
+  assert.equal(tsAuthMeta.json.issuer, `${tsOrigin}/w/${tsWsId}`);
+  assert.equal(tsAuthMeta.json.authorization_endpoint, `${tsOrigin}/w/${tsWsId}/oauth/authorize`);
 });
