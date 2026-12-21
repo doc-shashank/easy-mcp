@@ -706,8 +706,16 @@ function createProfileManager({
 
   loadState();
 
+  function resolveProfile(id) {
+    const key = typeof id === 'string' ? id.trim().toLowerCase() : '';
+    if (key && Object.prototype.hasOwnProperty.call(state.profiles, key)) {
+      return state.profiles[key];
+    }
+    return state.profiles[DEFAULT_PROFILE_ID] || cloneBuiltIn(DEFAULT_PROFILE_ID);
+  }
+
   function getActiveProfile() {
-    return state.profiles[state.activeProfileId] || state.profiles[DEFAULT_PROFILE_ID] || cloneBuiltIn(DEFAULT_PROFILE_ID);
+    return resolveProfile(state.activeProfileId);
   }
 
   function getProfile(id) {
@@ -766,8 +774,10 @@ function createProfileManager({
     return null;
   }
 
-  function getSummary(projectRoot, { replRunningCount = 0 } = {}) {
-    const active = getActiveProfile();
+  function getSummary(projectRoot, { replRunningCount = 0, activeProfileId = null } = {}) {
+    const active = (activeProfileId !== null && activeProfileId !== undefined && String(activeProfileId).trim() !== '')
+      ? resolveProfile(activeProfileId)
+      : getActiveProfile();
     return {
       activeProfileId: active.id,
       activeProfileName: active.name,
@@ -924,6 +934,7 @@ function createProfileManager({
   return {
     profilesFile,
     getState,
+    resolveProfile,
     getActiveProfile,
     getProfile,
     getSummary,

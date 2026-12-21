@@ -56,7 +56,6 @@ const {
   ScopeError,
   safeEqual,
   realpathOrAncestor,
-  createPathGuard,
   getClientRateKey,
   createRateLimiter,
   isLoopbackHost,
@@ -65,18 +64,16 @@ const {
   parsePresetCommand,
   validatePresetEntry
 } = require('./security');
-const { createSnapshotStore } = require('./snapshots');
 const { createTunnelManager } = require('./tunnel');
 const { pickFolderNative, pickFileNative } = require('./folder-picker');
-const { createOAuthManager, scopeAllowsRead } = require('./oauth');
+const { createOAuthManager, scopeAllowsRead, isOAuthPublicPath } = require('./oauth');
 const { createProfileManager } = require('./profiles');
+const { createWorkspaceManager } = require('./workspaces');
 const {
   READ_ONLY_TOOLS,
   TOOL_CATEGORIES,
   FRIENDLY_TOOL_NAMES,
-  stripAnsi,
-  formatCallSummary,
-  createToolRegistry
+  stripAnsi
 } = require('./tools');
 
 let VERSION = '0.0.0';
@@ -184,7 +181,8 @@ function pushServerLog(level, source, text, extra = {}) {
     level: level || 'info',
     source: source || 'server',
     text: clean.slice(0, 2000),
-    ...(extra.callId ? { callId: extra.callId } : {})
+    ...(extra.callId ? { callId: extra.callId } : {}),
+    ...(extra.workspaceId ? { workspaceId: extra.workspaceId } : {})
   });
   if (serverLogs.length > MAX_SERVER_LOGS) serverLogs.splice(0, serverLogs.length - MAX_SERVER_LOGS);
   scheduleDashboardPush('logs');
@@ -361,8 +359,13 @@ const MAX_GLOBAL_PRESETS = 100;
 const MAX_PROJECT_PRESETS = 100;
 const MAX_PRESET_PROJECTS = 200;
 
-function presetProjectKey(dir = projectRoot) {
-  const canon = realpathOrAncestor(path.resolve(String(dir || projectRoot)));
+function defaultProjectRootPath() {
+  return workspaceManager ? workspaceManager.getDefaultWorkspace().projectRoot : projectRoot;
+}
+
+function presetProjectKey(dir) {
+  const root = dir || defaultProjectRootPath();
+  const canon = realpathOrAncestor(path.resolve(String(root)));
   return process.platform === 'win32' ? canon.toLowerCase() : canon;
 }
 
@@ -381,10 +384,11 @@ function normalizePresetMap(raw, limit = 100) {
   return out;
 }
 
-function loadPresetsDetailed(dir = projectRoot) {
+function loadPresetsDetailed(dir) {
+  const targetDir = dir || defaultProjectRootPath();
   const cfg = loadConfig();
   const globalPresets = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
-  const projectKey = presetProjectKey(dir);
+  const projectKey = presetProjectKey(targetDir);
   const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
     ? cfg.projectPresets
     : {};
@@ -399,14 +403,30 @@ function loadPresetsDetailed(dir = projectRoot) {
   return { globalPresets, projectPresets, effectivePresets, projectKey };
 }
 
-function loadPresets() {
-  return loadPresetsDetailed().effectivePresets;
+function loadPresets(dir) {
+  return loadPresetsDetailed(dir).effectivePresets;
 }
 
-function saveScopedPreset({ scope, name, originalName, argv }) {
+function broadcastPresetsChanged(scope, key, targetWs) {
+  if (scope === 'global') {
+    for (const w of workspaceManager.listWorkspaces()) w.broadcastToolsListChanged();
+    return;
+  }
+  let matched = false;
+  for (const w of workspaceManager.listWorkspaces()) {
+    if (presetProjectKey(w.projectRoot) === key) {
+      w.broadcastToolsListChanged();
+      matched = true;
+    }
+  }
+  if (!matched && targetWs) targetWs.broadcastToolsListChanged();
+}
+
+function saveScopedPreset({ scope, name, originalName, argv, ws }) {
   if (scope !== 'global' && scope !== 'project') {
     throw new HttpError(400, 'scope must be "project" or "global"');
   }
+  const targetWs = ws || workspaceManager.getDefaultWorkspace();
   let clean;
   try {
     clean = validatePresetEntry(name, argv);
@@ -415,6 +435,7 @@ function saveScopedPreset({ scope, name, originalName, argv }) {
   }
   const cfg = loadConfig();
   const orig = typeof originalName === 'string' ? originalName.trim() : '';
+  const key = presetProjectKey(targetWs.projectRoot);
 
   if (scope === 'global') {
     const next = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
@@ -425,7 +446,6 @@ function saveScopedPreset({ scope, name, originalName, argv }) {
     next[clean.name] = clean.argv;
     saveConfig({ presets: next });
   } else {
-    const key = presetProjectKey(projectRoot);
     const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
       ? { ...cfg.projectPresets }
       : {};
@@ -450,18 +470,20 @@ function saveScopedPreset({ scope, name, originalName, argv }) {
     cur[clean.name] = clean.argv;
     saveConfig({ projectPresets: rawAllProj });
   }
-  broadcastToolsListChanged();
-  pushServerLog('info', 'server', `Preset saved (${scope}): ${clean.name} -> ${clean.argv.join(' ')}`);
-  return { ...loadPresetsDetailed(), saved: clean };
+  broadcastPresetsChanged(scope, key, targetWs);
+  pushServerLog('info', 'server', `Preset saved (${scope}): ${clean.name} -> ${clean.argv.join(' ')}`, { workspaceId: targetWs.id });
+  return { ...loadPresetsDetailed(targetWs.projectRoot), saved: clean };
 }
 
-function deleteScopedPreset({ scope, name }) {
+function deleteScopedPreset({ scope, name, ws }) {
   if (scope !== 'global' && scope !== 'project') {
     throw new HttpError(400, 'scope must be "project" or "global"');
   }
+  const targetWs = ws || workspaceManager.getDefaultWorkspace();
   const targetName = String(name || '').trim();
   if (!targetName) throw new HttpError(400, 'Preset name is required');
   const cfg = loadConfig();
+  const key = presetProjectKey(targetWs.projectRoot);
   let removed = false;
 
   if (scope === 'global') {
@@ -472,7 +494,6 @@ function deleteScopedPreset({ scope, name }) {
       saveConfig({ presets: next });
     }
   } else {
-    const key = presetProjectKey(projectRoot);
     const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
       ? { ...cfg.projectPresets }
       : {};
@@ -495,9 +516,9 @@ function deleteScopedPreset({ scope, name }) {
     }
   }
   if (!removed) throw new HttpError(404, `Preset "${targetName}" not found in ${scope} scope`);
-  broadcastToolsListChanged();
-  pushServerLog('info', 'server', `Preset deleted (${scope}): ${targetName}`);
-  return loadPresetsDetailed();
+  broadcastPresetsChanged(scope, key, targetWs);
+  pushServerLog('info', 'server', `Preset deleted (${scope}): ${targetName}`, { workspaceId: targetWs.id });
+  return loadPresetsDetailed(targetWs.projectRoot);
 }
 
 async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
@@ -607,52 +628,85 @@ function saveRecents() {
 }
 const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 12);
 
+let callSeq = 0;
+let oauth = null;
+let workspaceManager = null;
+
+function onRecentProjectAdded(abs) {
+  const i = recentProjects.indexOf(abs);
+  if (i >= 0) recentProjects.splice(i, 1);
+  recentProjects.unshift(abs);
+  if (recentProjects.length > 12) recentProjects.length = 12;
+  saveRecents();
+}
+
+function onFolderChanged(ws, prevRoot, nextRoot) {
+  if (ws && ws.revokeOnFolderSwitch && prevRoot !== nextRoot && oauth) {
+    const rev = oauth.revokeWorkspaceOAuthState(ws.id);
+    pushServerLog('info', 'server', `Workspace "${ws.name}": folder changed — revoked OAuth state (${rev.revokedClients} clients, ${rev.revokedTokens} tokens)`, { workspaceId: ws.id });
+  }
+}
+
+function notifyWorkspacesOfProfileChange(profileId, { prevProfile = null, nextProfile = null, mode = 'updated' } = {}) {
+  const targetId = String(profileId || '').trim().toLowerCase();
+  for (const w of workspaceManager.listWorkspaces()) {
+    const wProfId = String(w.profileId || 'default').trim().toLowerCase();
+    if (mode === 'deleted') {
+      if (wProfId === targetId) {
+        w.profileId = 'default';
+        w.stopActiveReplSessions('profile-deleted');
+        w.broadcastToolsListChanged();
+      }
+    } else if (mode === 'reset') {
+      if (wProfId === targetId) {
+        w.stopActiveReplSessions('profile-reset');
+        w.broadcastToolsListChanged();
+      }
+    } else if (wProfId === targetId) {
+      if (w.toolRegistry && w.toolRegistry.cliRunner) {
+        w.toolRegistry.cliRunner.stopAffectedReplSessions(targetId, prevProfile, nextProfile, 'profile-updated');
+      }
+      w.broadcastToolsListChanged();
+    }
+  }
+  if (mode === 'deleted') {
+    workspaceManager.save();
+  }
+  scheduleDashboardPush('profiles');
+}
+
 const profileManager = createProfileManager({
   easyMcpHome,
   projectKeyOf: presetProjectKey,
   onLog: (level, text) => pushServerLog(level || 'info', 'server', text)
 });
 
-function stopActiveReplSessions(reason = '') {
-  if (typeof toolRegistry !== 'undefined' && toolRegistry && toolRegistry.cliRunner) {
-    toolRegistry.cliRunner.stopAllReplSessions(reason || 'reset');
-  }
-}
-
-async function setProjectAsync(p) {
-  const abs = path.resolve(String(p));
-  let st;
-  try { st = await fs.promises.stat(abs); } catch { st = null; }
-  if (!st || !st.isDirectory()) throw new Error(`Not a folder: ${p}`);
-  const changed = abs !== projectRoot;
-  projectRoot = abs;
-  const i = recentProjects.indexOf(abs);
-  if (i >= 0) recentProjects.splice(i, 1);
-  recentProjects.unshift(abs);
-  if (recentProjects.length > 12) recentProjects.length = 12;
-  saveRecents();
-  if (changed) {
-    stopActiveReplSessions('project-changed');
-    if (toolRegistry && typeof toolRegistry.clearCommandDedupCache === 'function') {
-      toolRegistry.clearCommandDedupCache();
-    }
-    const switched = profileManager.handleProjectChanged(projectRoot);
-    if (switched.switched) {
-      pushServerLog('info', 'server', `Auto-switched profile to "${switched.profile.name}" for active folder ${projectRoot}`);
-    }
-    broadcastToolsListChanged();
-    broadcastResourcesListChanged();
-  }
-  scheduleDashboardPush('project');
-  return projectRoot;
-}
+workspaceManager = createWorkspaceManager({
+  easyMcpHome,
+  initialProjectRoot: projectRoot,
+  initialReadOnly: READ_ONLY,
+  initialDisableShell: DISABLE_SHELL,
+  initialSkipJail: SKIP_JAIL,
+  initialProtectSecrets: PROTECT_SECRETS,
+  initialDisabledTools: disabledTools,
+  profileManager,
+  loadPresetsDetailedForRoot: loadPresetsDetailed,
+  onRecentProjectAdded,
+  registerRedactSecret,
+  redactLogSecrets,
+  pushServerLog,
+  scheduleDashboardPush,
+  onFolderChanged,
+  nextCallId: () => ++callSeq
+});
 
 function removeRecentProject(p) {
   const target = String(p || '');
   if (!target) throw new Error('Missing workspace path');
   const abs = path.resolve(target);
-  if (abs === projectRoot || target === projectRoot) {
-    throw new Error('Cannot remove the currently active workspace');
+  const activeWs = workspaceManager.listWorkspaces().find(w => w.projectRoot === abs || w.projectRoot === target);
+  if (activeWs) {
+    throw new Error(`Cannot remove a folder currently active in workspace "${activeWs.name}"`);
   }
   const before = recentProjects.length;
   for (let i = recentProjects.length - 1; i >= 0; i--) {
@@ -667,95 +721,17 @@ function removeRecentProject(p) {
 }
 
 // ---------------------------------------------------------------------------
-// Activity stats, sessions, security guard, snapshots, tools, tunnel, OAuth
+// Transport limits, errors, tunnel & OAuth
 // ---------------------------------------------------------------------------
-let startedAt = Date.now();
-let totalCalls = 0;
-let totalErrors = 0;
-let callSeq = 0;
-const recentCalls = [];
-const inFlightCalls = new Map();
 const transportErrors = [];
-
-const SESSION_IDLE_MS = 45 * 60 * 1000;
-const SESSION_PROBE_IDLE_MS = 15 * 60 * 1000;
-const MAX_MCP_SESSIONS = 50;
 const MAX_SSE_SESSIONS = 50;
 const MAX_RPC_BATCH = 25;
-
-const sseSessions = new Map();
-// sessionId -> { token, kind, clientId, scope, scopes } (bound to the originating auth context)
-const sseSessionTokens = new Map();
-const mcpSessions = new Map();
-const sseSessionMeta = new Map();
-const sessionEvents = [];
-
-function logSessionEvent(kind, action, id) {
-  sessionEvents.unshift({ ts: new Date().toISOString(), kind, action, id: String(id).slice(0, 8) });
-  if (sessionEvents.length > 60) sessionEvents.length = 60;
-  scheduleDashboardPush('sessions');
-}
-function noteSessionActivity(sessionId) {
-  if (!sessionId) return;
-  const m = mcpSessions.get(sessionId) || sseSessionMeta.get(sessionId);
-  if (m) { m.lastActivity = Date.now(); m.calls = (m.calls || 0) + 1; }
-}
-function pruneIdleSessions() {
-  const now = Date.now();
-  for (const [id, m] of mcpSessions) {
-    const idleLimit = (m.calls || 0) > 0 ? SESSION_IDLE_MS : SESSION_PROBE_IDLE_MS;
-    if (now - (m.lastActivity || m.createdAt) > idleLimit) {
-      mcpSessions.delete(id);
-      logSessionEvent('streamable-http', 'expired', id);
-    }
-  }
-  if (mcpSessions.size > MAX_MCP_SESSIONS) {
-    const oldest = [...mcpSessions.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
-    for (const [id] of oldest.slice(0, mcpSessions.size - MAX_MCP_SESSIONS)) {
-      mcpSessions.delete(id);
-      logSessionEvent('streamable-http', 'evicted', id);
-    }
-  }
-}
-function closeSseSession(sessionId, action = 'closed') {
-  const sseRes = sseSessions.get(sessionId);
-  const meta = sseSessionMeta.get(sessionId);
-  const hadAny = sseSessions.delete(sessionId) | sseSessionTokens.delete(sessionId) | sseSessionMeta.delete(sessionId);
-  if (sseRes) {
-    try { if (!sseRes.writableEnded && !sseRes.destroyed) sseRes.end(); } catch {}
-  }
-  if (hadAny) logSessionEvent(meta?.kind || 'sse', action, sessionId);
-  return !!hadAny;
-}
-function clearTrackedSessions() {
-  const count = mcpSessions.size + sseSessions.size;
-  for (const res of sseSessions.values()) { try { res.end(); } catch {} }
-  sseSessions.clear();
-  sseSessionTokens.clear();
-  mcpSessions.clear();
-  sseSessionMeta.clear();
-  sessionEvents.length = 0;
-  return count;
-}
-function broadcastToolsListChanged() {
-  const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
-  for (const res of sseSessions.values()) {
-    try { res.write(payload); } catch {}
-  }
-  scheduleDashboardPush('tools');
-}
-function broadcastResourcesListChanged() {
-  const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })}\n\n`;
-  for (const res of sseSessions.values()) {
-    try { res.write(payload); } catch {}
-  }
-}
 
 function recordTransportError(req, status, message, extra = {}) {
   let cleanPath = '';
   try {
     const rawUrl = String(req?.url || '');
-    cleanPath = rawUrl.split('?')[0].replace(/^(\/mcp)\/[^/]+$/, '$1/<token>');
+    cleanPath = rawUrl.split('?')[0].replace(/^((?:\/w\/[^/]+)?\/mcp)\/[^/]+$/, '$1/<token>');
   } catch {}
   transportErrors.unshift({
     ts: new Date().toISOString(),
@@ -770,99 +746,6 @@ function recordTransportError(req, status, message, extra = {}) {
   if (transportErrors.length > 60) transportErrors.length = 60;
   pushServerLog('error', 'http', `${String(req?.method || 'REQ')} ${cleanPath || '/'} -> HTTP ${Number(status) || 0}: ${String(message || 'Transport error').slice(0, 240)}`);
 }
-
-const RESULT_PREVIEW_TOOLS = new Set([
-  'execute_command', 'run_preset', 'background_job',
-  'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
-  'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
-  'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
-  'node_script', 'node_test', 'node_typecheck',
-  'python_test', 'python_lint', 'python_typecheck',
-  'available_paths', 'execute',
-  'batch', 'read_batch'
-]);
-
-function recordCall(tool, ok, ms, extra = {}) {
-  totalCalls++;
-  if (!ok) totalErrors++;
-  let argsStr = '';
-  try { argsStr = JSON.stringify(extra.args ?? {}); } catch { argsStr = String(extra.args); }
-  const fullArgs = argsStr.slice(0, 20000);
-  const fullError = extra.error ? String(extra.error).slice(0, 20000) : '';
-  const fullResult = (ok && RESULT_PREVIEW_TOOLS.has(tool) && extra.result != null)
-    ? redactLogSecrets(String(extra.result)).slice(0, 20000)
-    : '';
-  const summary = extra.summary || formatCallSummary(tool, extra.args, extra.meta);
-  const callId = extra.id || ++callSeq;
-  recentCalls.unshift({
-    id: callId,
-    ts: extra.ts || new Date().toISOString(),
-    tool,
-    ok,
-    ms,
-    summary: String(summary || '').slice(0, 300),
-    meta: extra.meta || null,
-    args: fullArgs.slice(0, 400),
-    error: fullError.slice(0, 600),
-    argsFull: fullArgs,
-    errorFull: fullError,
-    resultFull: fullResult,
-    sessionId: extra.sessionId ? String(extra.sessionId).slice(0, 8) : '',
-    source: extra.source || 'MCP',
-    ua: String(extra.userAgent || '').slice(0, 200)
-  });
-  if (recentCalls.length > 150) recentCalls.length = 150;
-  const logText = ok
-    ? `$ ${tool} — ${String(summary || tool).slice(0, 220)} (${ms} ms)`
-    : `$ ${tool} — FAILED (${ms} ms): ${fullError.split(/\r?\n/)[0].slice(0, 240)}`;
-  pushServerLog(ok ? 'ok' : 'error', 'tool', logText, { callId });
-  noteSessionActivity(extra.sessionId);
-}
-
-const pathGuard = createPathGuard({
-  getProjectRoot: () => projectRoot,
-  isSkipJail: () => SKIP_JAIL,
-  isDisableShell: () => DISABLE_SHELL,
-  isProtectSecrets: () => PROTECT_SECRETS
-});
-
-const snapshots = createSnapshotStore({
-  pathGuard,
-  getProjectRoot: () => projectRoot,
-  pushServerLog
-});
-
-const toolRegistry = createToolRegistry({
-  pathGuard,
-  snapshots,
-  getProjectRoot: () => projectRoot,
-  setProjectAsync,
-  isReadOnly: () => READ_ONLY,
-  isDisableShell: () => DISABLE_SHELL,
-  isSkipJail: () => SKIP_JAIL,
-  isProtectSecrets: () => PROTECT_SECRETS,
-  getDisabledTools: () => disabledTools,
-  getActiveProfile: () => profileManager.getActiveProfile(),
-  loadPresets,
-  redactSecrets: redactLogSecrets,
-  onLog: (level, text) => pushServerLog(level || 'info', 'server', text),
-  nextCallId: () => ++callSeq,
-  onJobsChanged: () => { scheduleDashboardPush('jobs'); },
-  onJobActivity: () => scheduleDashboardPush('jobs'),
-  onReplStateChanged: () => scheduleDashboardPush('repl'),
-  onCallStarted: (entry) => {
-    inFlightCalls.set(entry.id, entry);
-    scheduleDashboardPush('calls');
-  },
-  onBatchProgress: () => scheduleDashboardPush('batch'),
-  onCallCompleted: (name, ok, ms, extra) => {
-    inFlightCalls.delete(extra.id);
-    recordCall(name, ok, ms, extra);
-    scheduleDashboardPush('calls');
-  }
-});
-
-let oauth = null;
 
 function rotateMasterToken({ revokeOAuthAndSessions = true, saveToActiveKey = true, ephemeral = false } = {}) {
   const fresh = crypto.randomBytes(24).toString('hex');
@@ -890,8 +773,8 @@ function rotateMasterToken({ revokeOAuthAndSessions = true, saveToActiveKey = tr
   let revokedClients = 0;
   let revokedTokens = 0;
   if (revokeOAuthAndSessions) {
-    closedSessions = clearTrackedSessions();
-    if (oauth) ({ revokedClients, revokedTokens } = oauth.revokeAllOAuthState());
+    closedSessions = workspaceManager.getDefaultWorkspace().clearTrackedSessions();
+    if (oauth) ({ revokedClients, revokedTokens } = oauth.revokeWorkspaceOAuthState('default'));
   }
   console.log(`Security: master token rotated (${ephemeral ? 'ephemeral' : 'persistent'}; closed ${closedSessions} session(s), revoked ${revokedClients} OAuth client(s) / ${revokedTokens} token(s))`);
   return { closedSessions, revokedClients, revokedTokens };
@@ -903,8 +786,8 @@ const tunnel = createTunnelManager({
   port: PORT,
   loadConfig,
   saveConfig,
-  getProjectRoot: () => projectRoot,
-  realpathOrAncestor: pathGuard.realpathOrAncestor,
+  getProjectRoot: () => workspaceManager.getDefaultWorkspace().projectRoot,
+  realpathOrAncestor,
   getToken: () => TOKEN,
   getTokenSource: () => tokenSource,
   getTokenExplicitOverride: () => TOKEN_EXPLICIT_OVERRIDE,
@@ -989,7 +872,15 @@ oauth = createOAuthManager({
   version: VERSION,
   port: PORT,
   getPort: () => boundPort,
-  getMasterToken: () => TOKEN,
+  getMasterToken: (wsId = 'default') => {
+    const w = workspaceManager.getWorkspace(wsId);
+    return (!w || w.isDefault) ? TOKEN : (w.instantToken || '');
+  },
+  hasWorkspace: (wsId) => workspaceManager.hasWorkspace(wsId),
+  getWorkspaceInfo: (wsId) => {
+    const w = workspaceManager.getWorkspace(wsId);
+    return w ? { id: w.id, name: w.name, projectRoot: w.projectRoot } : null;
+  },
   getPublicUrl: () => tunnel.getPublicUrl(),
   sendJson,
   readBody,
@@ -999,18 +890,40 @@ oauth = createOAuthManager({
 
 const bearerFailLimiter = createRateLimiter({ windowMs: 60000, maxPerKey: 20, maxGlobal: 60 });
 
-const PUBLIC_PATHS = new Set([
-  '/.well-known/oauth-authorization-server',
-  '/.well-known/openid-configuration',
-  '/.well-known/oauth-protected-resource',
-  '/oauth/register',
-  '/oauth/authorize',
-  '/oauth/authorize/status',
-  '/oauth/authorize/complete',
-  '/oauth/token'
-]);
 function isPublicPath(p) {
-  return PUBLIC_PATHS.has(p) || p.startsWith('/.well-known/oauth-protected-resource/');
+  return isOAuthPublicPath(p);
+}
+
+const WS_TRANSPORT_RE = /^\/w\/(ws_[a-f0-9]{6,12})(\/(mcp|sse|messages|call)(?:\/([^/]+))?)$/;
+const ROOT_MCP_TOKEN_RE = /^\/mcp\/([^/]+)$/;
+const WS_PATH_PREFIX_RE = /^\/w\/([^/]+)(?:\/|$)/;
+
+function parseTransportRoute(pathname) {
+  if (typeof pathname !== 'string') return null;
+  const wsMatch = WS_TRANSPORT_RE.exec(pathname);
+  if (wsMatch) {
+    const wsId = wsMatch[1];
+    const canonicalPath = '/' + wsMatch[3];
+    const rawToken = wsMatch[4];
+    if (rawToken !== undefined && canonicalPath !== '/mcp') return null;
+    return {
+      wsId,
+      canonicalPath,
+      pathToken: rawToken ? decodeURIComponent(rawToken) : ''
+    };
+  }
+  const rootTok = ROOT_MCP_TOKEN_RE.exec(pathname);
+  if (rootTok) {
+    return {
+      wsId: 'default',
+      canonicalPath: '/mcp',
+      pathToken: decodeURIComponent(rootTok[1])
+    };
+  }
+  if (pathname === '/mcp' || pathname === '/sse' || pathname === '/messages' || pathname === '/call') {
+    return { wsId: 'default', canonicalPath: pathname, pathToken: '' };
+  }
+  return null;
 }
 
 function bearerOf(req, url) {
@@ -1020,60 +933,66 @@ function bearerOf(req, url) {
 }
 
 const ALL_MASTER_SCOPES = new Set(['mcp', 'mcp:read', 'mcp:write', 'mcp:shell']);
-function authorized(req, url) {
-  if (!TOKEN) return null; // fail closed
+function authorized(req, url, ws) {
+  if (!ws) return null;
+  const expectedToken = ws.isDefault ? TOKEN : (ws.instantToken || '');
+  if (!expectedToken) return null; // fail closed
   const given = bearerOf(req, url);
   if (!given) return null;
-  if (safeEqual(given, TOKEN)) {
-    return { ok: true, kind: 'master', clientId: null, scope: 'mcp', scopes: ALL_MASTER_SCOPES };
+  if (safeEqual(given, expectedToken)) {
+    return {
+      ok: true,
+      kind: ws.isDefault ? 'master' : 'workspace',
+      clientId: null,
+      scope: 'mcp',
+      scopes: ALL_MASTER_SCOPES,
+      workspaceId: ws.id
+    };
   }
   const sid = url.searchParams.get('sessionId');
-  const sseAuth = sid ? sseSessionTokens.get(sid) : null;
+  const sseAuth = sid ? ws.sseSessionTokens.get(sid) : null;
   if (sseAuth && safeEqual(given, sseAuth.token)) {
     return {
       ok: true,
       kind: sseAuth.kind || 'sse',
       clientId: sseAuth.clientId || null,
       scope: sseAuth.scope,
-      scopes: sseAuth.scopes
+      scopes: sseAuth.scopes,
+      workspaceId: ws.id
     };
   }
-  return oauth.verifyOAuthBearer(given);
+  return oauth.verifyOAuthBearer(given, ws.id);
 }
 
 // ---------------------------------------------------------------------------
 // Dashboard restart helpers
 // ---------------------------------------------------------------------------
-function softRestart() {
-  stopActiveReplSessions('soft-restart');
-  toolRegistry.resetJobs();
-  clearTrackedSessions();
-  recentCalls.length = 0;
-  snapshots.clearSnapshots();
-  transportErrors.length = 0;
-  serverLogs.length = 0;
-  logSeq = 0;
-  totalCalls = 0;
-  totalErrors = 0;
-  startedAt = Date.now();
-  console.log('Dashboard: quick restart (sessions, history and jobs cleared)');
+function softRestart(ws) {
+  const target = ws || workspaceManager.getDefaultWorkspace();
+  target.softRestart();
+  if (target.isDefault) {
+    transportErrors.length = 0;
+    serverLogs.length = 0;
+    logSeq = 0;
+  }
   scheduleDashboardPush('restart');
 }
 
 function scheduleFullRestart() {
+  const defaultWs = workspaceManager.getDefaultWorkspace();
   const launcher = path.join(__dirname, '..', 'easy-mcp.js');
   const tMode = tunnel.getTunnelMode();
   const cmd = fs.existsSync(launcher)
     ? [
         process.execPath,
         launcher,
-        projectRoot,
+        defaultWs.projectRoot,
         '--port', String(boundPort || PORT),
         '--no-open',
-        ...(READ_ONLY ? ['--read-only'] : []),
-        ...(!DISABLE_SHELL ? ['--enable-shell'] : []),
-        ...(!PROTECT_SECRETS ? ['--allow-secrets'] : []),
-        ...(SKIP_JAIL ? ['--dangerously-skip-jail'] : []),
+        ...(defaultWs.readOnly ? ['--read-only'] : []),
+        ...(!defaultWs.disableShell ? ['--enable-shell'] : []),
+        ...(!defaultWs.protectSecrets ? ['--allow-secrets'] : []),
+        ...(defaultWs.skipJail ? ['--dangerously-skip-jail'] : []),
         ...(tMode === 'none' ? ['--no-tunnel'] : [])
       ]
     : [process.execPath, path.join(__dirname, 'index.js'), ...process.argv.slice(2)];
@@ -1104,7 +1023,7 @@ function scheduleFullRestart() {
     console.error('Could not schedule restart:', err.message);
   }
   console.log('Dashboard: full restart requested — process will exit');
-  stopActiveReplSessions('full-restart');
+  workspaceManager.stopAll();
   closeAllDashboardSse();
   setTimeout(() => {
     try { tunnel.stopTunnel(); } catch {}
@@ -1121,20 +1040,34 @@ function scheduleFullRestart() {
 // ---------------------------------------------------------------------------
 // Dashboard state & MCP JSON-RPC
 // ---------------------------------------------------------------------------
-function dashboardData() {
-  pruneIdleSessions();
-  const { approvedClients, pendingApprovals, oauthActiveAccessTokens, oauthActiveRefreshTokens } = oauth.getDashboardOAuthState();
-  const exposedTools = toolRegistry.toolList();
+function dashboardData(wsId = 'default') {
+  const ws = workspaceManager.getWorkspace(wsId) || workspaceManager.getDefaultWorkspace();
+  ws.pruneIdleSessions();
+  try {
+    ws.rootMissing = !fs.statSync(ws.projectRoot).isDirectory();
+  } catch {
+    ws.rootMissing = true;
+  }
+  const oauthState = oauth.getDashboardOAuthState(ws.id);
+  const {
+    approvedClients,
+    pendingApprovals,
+    allPendingApprovals,
+    pendingCountsByWorkspace,
+    oauthActiveAccessTokens,
+    oauthActiveRefreshTokens
+  } = oauthState;
+  const exposedTools = ws.toolRegistry.toolList();
   const exposedNames = new Set(exposedTools.map(t => t.name));
   const sessions = [
-    ...[...mcpSessions.entries()].map(([id, m]) => ({
+    ...[...ws.mcpSessions.entries()].map(([id, m]) => ({
       kind: 'streamable-http', id: id.slice(0, 8),
       createdAt: new Date(m.createdAt).toISOString(),
       lastActivity: new Date(m.lastActivity || m.createdAt).toISOString(),
       calls: m.calls || 0,
       _ts: m.lastActivity || m.createdAt
     })),
-    ...[...sseSessionMeta.entries()].map(([id, m]) => ({
+    ...[...ws.sseSessionMeta.entries()].map(([id, m]) => ({
       kind: m.kind, id: id.slice(0, 8),
       createdAt: new Date(m.createdAt).toISOString(),
       lastActivity: new Date(m.lastActivity || m.createdAt).toISOString(),
@@ -1147,20 +1080,40 @@ function dashboardData() {
   const publicUrl = tunnel.getPublicUrl();
   const tunnelError = tunnel.getTunnelError();
   const tunnelErrorSeverity = tunnel.getTunnelErrorSeverity();
-  const presetsInfo = loadPresetsDetailed();
-  const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
-  const profilesSummary = profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length });
-  const profilesState = profileManager.getState();
+  const presetsInfo = loadPresetsDetailed(ws.projectRoot);
+  const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
+  const profilesSummary = profileManager.getSummary(ws.projectRoot, {
+    replRunningCount: replSessions.length,
+    activeProfileId: ws.profileId
+  });
+  const profilesState = {
+    ...profileManager.getState(),
+    activeProfileId: ws.profileId
+  };
+  const mcpPath = ws.isDefault ? '/mcp' : `/w/${ws.id}/mcp`;
+  const activeTok = ws.isDefault ? TOKEN : ws.instantToken;
 
   return {
     status: 'online',
     version: VERSION,
-    project: projectRoot,
+    workspaceId: ws.id,
+    workspaceName: ws.name,
+    isDefaultWorkspace: ws.isDefault,
+    rootMissing: !!ws.rootMissing,
+    revokeOnFolderSwitch: !!ws.revokeOnFolderSwitch,
+    extraRoots: ws.getExtraRootsWithStatus(),
+    workspaceToken: ws.isDefault ? null : ws.instantToken,
+    localPort: boundPort || PORT,
+    workspaces: workspaceManager.listSummaries().map(s => ({
+      ...s,
+      pendingOAuthCount: (pendingCountsByWorkspace && pendingCountsByWorkspace[s.id]) || 0
+    })),
+    project: ws.projectRoot,
     recentProjects,
-    readOnly: READ_ONLY,
-    disableShell: DISABLE_SHELL,
-    skipJail: SKIP_JAIL,
-    protectSecrets: PROTECT_SECRETS,
+    readOnly: ws.readOnly,
+    disableShell: ws.disableShell,
+    skipJail: ws.skipJail,
+    protectSecrets: ws.protectSecrets,
     profilesSummary,
     profilesState,
     replSessions,
@@ -1171,12 +1124,12 @@ function dashboardData() {
     toolsCount: exposedTools.length,
     toolLabels: FRIENDLY_TOOL_NAMES,
     toolCategories: TOOL_CATEGORIES,
-    allTools: toolRegistry.TOOLS.map(t => {
-      const vis = toolRegistry.getToolVisibility(t);
+    allTools: ws.toolRegistry.TOOLS.map(t => {
+      const vis = ws.toolRegistry.getToolVisibility(t);
       return {
         name: t.name,
         category: t.category || 'Other',
-        summary: toolRegistry.toolSummaryOf(t),
+        summary: ws.toolRegistry.toolSummaryOf(t),
         description: t.description,
         write: !!t.write,
         shell: !!(t.shell || t.name === 'background_job'),
@@ -1185,18 +1138,18 @@ function dashboardData() {
         profileBlocked: !!vis.profileBlocked,
         profileBlockReason: vis.profileBlockReason || null,
         policyHidden: !!vis.policyHidden,
-        params: toolRegistry.toolParamsOf(t),
-        disabled: disabledTools.has(t.name),
+        params: ws.toolRegistry.toolParamsOf(t),
+        disabled: ws.disabledTools.has(t.name),
         hidden: !exposedNames.has(t.name)
       };
     }),
     activeSessions: sessions.length,
     sessions,
-    sessionEvents: sessionEvents.slice(0, 30),
-    startedAt: new Date(startedAt).toISOString(),
-    totalCalls,
-    totalErrors,
-    inFlightCalls: [...inFlightCalls.values()].sort((a, b) => b.id - a.id).map(c => ({
+    sessionEvents: ws.sessionEvents.slice(0, 30),
+    startedAt: new Date(ws.startedAt).toISOString(),
+    totalCalls: ws.totalCalls,
+    totalErrors: ws.totalErrors,
+    inFlightCalls: [...ws.inFlightCalls.values()].sort((a, b) => b.id - a.id).map(c => ({
       id: c.id,
       ts: c.ts,
       tool: c.tool,
@@ -1208,7 +1161,7 @@ function dashboardData() {
       ...(Array.isArray(c.liveSteps) ? { liveSteps: c.liveSteps } : {})
     })),
     transportErrors: transportErrors.slice(0, 40),
-    jobs: [...toolRegistry.jobs.values()].map(j => ({
+    jobs: [...ws.toolRegistry.jobs.values()].map(j => ({
       id: j.id,
       command: j.command,
       pid: j.pid ?? null,
@@ -1221,8 +1174,8 @@ function dashboardData() {
     cloudflareProtocol: tunnel.getCloudflareProtocol(),
     tunnelError: tunnelError || null,
     tunnelErrorSeverity: tunnelError ? (tunnelErrorSeverity || 'error') : null,
-    mcpBaseUrl: publicUrl ? `${publicUrl}/mcp` : null,
-    mcpUrl: publicUrl ? `${publicUrl}/mcp${TOKEN ? '/' + TOKEN : ''}` : null,
+    mcpBaseUrl: publicUrl ? `${publicUrl}${mcpPath}` : null,
+    mcpUrl: publicUrl ? `${publicUrl}${mcpPath}${activeTok ? '/' + activeTok : ''}` : null,
     includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
     cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
     tokenSource,
@@ -1238,6 +1191,7 @@ function dashboardData() {
       isRuntimeActive: safeEqual(k.token, TOKEN)
     })),
     pendingOAuthRequests: pendingApprovals,
+    allPendingOAuthRequests: allPendingApprovals,
     oauthApprovedClients: approvedClients.length,
     oauthClients: approvedClients,
     oauthActiveAccessTokens,
@@ -1245,8 +1199,8 @@ function dashboardData() {
     oauthActiveTokens: oauthActiveAccessTokens + oauthActiveRefreshTokens,
     masterToken: TOKEN,
     serverLogs: serverLogs.slice(-250),
-    recentCalls: recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {
-      const snap = snapshots.getSnapshotMeta(summary.id);
+    recentCalls: ws.recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {
+      const snap = ws.snapshots.getSnapshotMeta(summary.id);
       const compactMeta = ((summary.tool === 'batch' || summary.tool === 'read_batch') && summary.meta && typeof summary.meta === 'object')
         ? { ...summary.meta, steps: undefined }
         : summary.meta;
@@ -1264,26 +1218,9 @@ function dashboardData() {
 }
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
-
 const RPC_DEDUP_TTL_MS = 60000;
-const RPC_DEDUP_MAX = 200;
-const recentRpcCalls = new Map();
 
-function pruneRecentRpcCalls() {
-  const now = Date.now();
-  for (const [k, entry] of recentRpcCalls.entries()) {
-    if (!entry.inFlight && now - entry.ts > RPC_DEDUP_TTL_MS) {
-      recentRpcCalls.delete(k);
-    }
-  }
-  while (recentRpcCalls.size > RPC_DEDUP_MAX) {
-    const oldestKey = recentRpcCalls.keys().next().value;
-    if (oldestKey === undefined) break;
-    recentRpcCalls.delete(oldestKey);
-  }
-}
-
-async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = null, rpcOpts = {}) {
+async function handleRpc(ws, msg, sessionId, source, userAgent, authCtx, signal = null, rpcOpts = {}) {
   const { id, method, params } = msg || {};
   const reply = (result) => ({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -1296,8 +1233,8 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (typeof pv !== 'string' || !SUPPORTED_PROTOCOL_VERSIONS.has(pv)) {
         return fail(-32602, `Unsupported protocolVersion ${JSON.stringify(pv)}. Supported: ${[...SUPPORTED_PROTOCOL_VERSIONS].join(', ')}`);
       }
-      const presetNames = Object.keys(loadPresets());
-      const { profile: activeProfile, effReadOnly, effDisableShell } = toolRegistry.getEffectivePolicy();
+      const presetNames = Object.keys(loadPresetsDetailed(ws.projectRoot).effectivePresets);
+      const { profile: activeProfile, effReadOnly, effDisableShell } = ws.toolRegistry.getEffectivePolicy();
       const policyNotes = [`Active profile: ${activeProfile.name}`];
       if (activeProfile.kind === 'csharp') {
         policyNotes.push('Use structured dotnet_build, dotnet_test, dotnet_format, and dotnet_project tools for .NET workflows');
@@ -1311,7 +1248,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         policyNotes.push('Restricted CLI Sandbox profile is active; call available_paths to inspect configured CLI executables and use execute to run them instead of arbitrary shell');
       }
       if (effReadOnly) {
-        policyNotes.push(activeProfile.readOnlyOverride === 'force_read_only' && !READ_ONLY
+        policyNotes.push(activeProfile.readOnlyOverride === 'force_read_only' && !ws.readOnly
           ? `Read-Only mode is enforced by profile "${activeProfile.name}" (file writes and command execution are disabled)`
           : 'Read-Only mode is ON (file writes and command execution are disabled)');
       }
@@ -1332,7 +1269,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
           policyNotes.push('Arbitrary shell is OFF (ask the user to enable Shell in the Easy MCP dashboard if command execution is needed)');
         }
       }
-      const exposedTools = toolRegistry.toolList(authCtx);
+      const exposedTools = ws.toolRegistry.toolList(authCtx);
       const hasReadBatch = exposedTools.some(t => t.name === 'read_batch');
       const hasBatch = exposedTools.some(t => t.name === 'batch');
       const protocolRules = [
@@ -1344,11 +1281,17 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         'Long-running commands automatically detach to background_job (default 10s, max 25s, cannot be disabled); never re-run a detached command — poll background_job(action: "status", id) until finished, and use background_job(action: "start") directly for dev servers or watchers',
         'On Windows, pass shell: "powershell" to execute_command when using pipes, regexes, or complex quoting'
       ].filter(Boolean);
+      const liveExtraRoots = ws.extraRoots.filter(r => !r.missing);
+      const extraRootsNote = liveExtraRoots.length > 0
+        ? `Mounted extra folders: ${liveExtraRoots.map(r => `@${r.alias}${r.readOnly ? ' [read-only]' : ''}`).join(', ')} — access via "@alias/path"`
+        : null;
       const instructions = [
-        `Active project workspace: ${projectRoot}`,
+        ws.isDefault ? null : `Workspace: ${ws.name}`,
+        `Active project workspace: ${ws.projectRoot}`,
+        extraRootsNote,
         ...policyNotes,
         ...protocolRules
-      ].join('. ') + '.';
+      ].filter(Boolean).join('. ') + '.';
       return reply({
         protocolVersion: pv,
         capabilities: {
@@ -1377,7 +1320,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
           return fail(-32602, 'Invalid cursor');
         }
       }
-      return reply({ tools: toolRegistry.toolList(authCtx) });
+      return reply({ tools: ws.toolRegistry.toolList(authCtx) });
     }
     case 'tools/call': {
       if (!params || typeof params !== 'object' || Array.isArray(params)) {
@@ -1389,7 +1332,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (params.arguments !== undefined && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
         return fail(-32602, 'Invalid params: arguments must be an object');
       }
-      pruneRecentRpcCalls();
+      ws.pruneRecentRpcCalls();
       let callSig = '';
       try {
         callSig = crypto.createHash('sha256')
@@ -1402,15 +1345,15 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         ? `${authKey}:${typeof id}:${String(id)}:${callSig}`
         : '';
       if (rpcKey) {
-        const existing = recentRpcCalls.get(rpcKey);
+        const existing = ws.recentRpcCalls.get(rpcKey);
         if (existing) {
           if (existing.inFlight) {
-            pushServerLog('warn', 'server', `Coalesced in-flight duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`);
+            pushServerLog('warn', 'server', `Coalesced in-flight duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`, { workspaceId: ws.id });
             const coalescedResult = await existing.promise;
             return reply(coalescedResult);
           }
           if (sessionId && (Date.now() - existing.ts <= RPC_DEDUP_TTL_MS)) {
-            pushServerLog('warn', 'server', `Coalesced duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`);
+            pushServerLog('warn', 'server', `Coalesced duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`, { workspaceId: ws.id });
             return reply(existing.result);
           }
         }
@@ -1424,7 +1367,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         : null;
       const execPromise = (async () => {
         try {
-          const res = await toolRegistry.callToolDetailed(params.name, params.arguments, sessionId, source, userAgent, authCtx, { signal });
+          const res = await ws.toolRegistry.callToolDetailed(params.name, params.arguments, sessionId, source, userAgent, authCtx, { signal });
           return { content: [{ type: 'text', text: res.text }], isError: !!res.isError };
         } catch (err) {
           return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
@@ -1435,13 +1378,13 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         }
       })();
       if (rpcKey) {
-        recentRpcCalls.set(rpcKey, { inFlight: true, promise: execPromise, ts: Date.now() });
-        pruneRecentRpcCalls();
+        ws.recentRpcCalls.set(rpcKey, { inFlight: true, promise: execPromise, ts: Date.now() });
+        ws.pruneRecentRpcCalls();
       }
       const rpcResult = await execPromise;
       if (rpcKey) {
-        recentRpcCalls.set(rpcKey, { inFlight: false, result: rpcResult, ts: Date.now() });
-        pruneRecentRpcCalls();
+        ws.recentRpcCalls.set(rpcKey, { inFlight: false, result: rpcResult, ts: Date.now() });
+        ws.pruneRecentRpcCalls();
       }
       return reply(rpcResult);
     }
@@ -1449,7 +1392,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
         return fail(-32003, 'Insufficient OAuth scope for prompts/list (requires "mcp:read")');
       }
-      return reply({ prompts: toolRegistry.listPrompts() });
+      return reply({ prompts: ws.toolRegistry.listPrompts() });
     }
     case 'prompts/get': {
       if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
@@ -1459,7 +1402,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         return fail(-32602, 'Invalid params: expected object with non-empty name');
       }
       try {
-        const res = await toolRegistry.getPrompt(params.name, params.arguments);
+        const res = await ws.toolRegistry.getPrompt(params.name, params.arguments);
         return reply(res);
       } catch (err) {
         return fail(-32602, err.message);
@@ -1469,13 +1412,13 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
       if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
         return fail(-32003, 'Insufficient OAuth scope for resources/list (requires "mcp:read")');
       }
-      return reply({ resources: await toolRegistry.listResources() });
+      return reply({ resources: await ws.toolRegistry.listResources() });
     }
     case 'resources/templates/list': {
       if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
         return fail(-32003, 'Insufficient OAuth scope for resources/templates/list (requires "mcp:read")');
       }
-      return reply({ resourceTemplates: toolRegistry.listResourceTemplates() });
+      return reply({ resourceTemplates: ws.toolRegistry.listResourceTemplates() });
     }
     case 'resources/read': {
       if (authCtx && authCtx.scopes && !scopeAllowsRead(authCtx.scopes)) {
@@ -1485,7 +1428,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
         return fail(-32602, 'Invalid params: expected object with non-empty uri');
       }
       try {
-        const res = await toolRegistry.readResource(params.uri);
+        const res = await ws.toolRegistry.readResource(params.uri);
         return reply(res);
       } catch (err) {
         return fail(-32002, err.message);
@@ -1496,7 +1439,7 @@ async function handleRpc(msg, sessionId, source, userAgent, authCtx, signal = nu
   }
 }
 
-function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, endpointOf, authCtx, existingSessionId = '' }) {
+function openSseStream(ws, req, res, { kind, idBytes, padProxy, pingMs, pingEvent, endpointOf, authCtx, existingSessionId = '' }) {
   if (req.socket) {
     req.socket.setTimeout(0);
     req.socket.setKeepAlive(true, 10000);
@@ -1514,31 +1457,31 @@ function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, e
 
   const sseId = existingSessionId || crypto.randomBytes(idBytes).toString('hex');
   const sseToken = crypto.randomBytes(16).toString('hex');
-  if (sseSessions.has(sseId)) {
-    closeSseSession(sseId, 'replaced');
+  if (ws.sseSessions.has(sseId)) {
+    ws.closeSseSession(sseId, 'replaced');
   }
-  if (sseSessions.size >= MAX_SSE_SESSIONS) {
-    const oldest = [...sseSessionMeta.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
-    for (const [oldId] of oldest.slice(0, sseSessions.size - MAX_SSE_SESSIONS + 1)) {
-      const oldRes = sseSessions.get(oldId);
-      const oldKind = sseSessionMeta.get(oldId)?.kind || 'sse';
-      sseSessions.delete(oldId);
-      sseSessionTokens.delete(oldId);
-      sseSessionMeta.delete(oldId);
+  if (ws.sseSessions.size >= MAX_SSE_SESSIONS) {
+    const oldest = [...ws.sseSessionMeta.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
+    for (const [oldId] of oldest.slice(0, ws.sseSessions.size - MAX_SSE_SESSIONS + 1)) {
+      const oldRes = ws.sseSessions.get(oldId);
+      const oldKind = ws.sseSessionMeta.get(oldId)?.kind || 'sse';
+      ws.sseSessions.delete(oldId);
+      ws.sseSessionTokens.delete(oldId);
+      ws.sseSessionMeta.delete(oldId);
       try { oldRes?.end(); } catch {}
-      logSessionEvent(oldKind, 'evicted', oldId);
+      ws.logSessionEvent(oldKind, 'evicted', oldId);
     }
   }
-  sseSessions.set(sseId, res);
-  sseSessionTokens.set(sseId, {
+  ws.sseSessions.set(sseId, res);
+  ws.sseSessionTokens.set(sseId, {
     token: sseToken,
-    kind: authCtx?.kind || 'master',
+    kind: authCtx?.kind || (ws.isDefault ? 'master' : 'workspace'),
     clientId: authCtx?.clientId || null,
     scope: authCtx?.scope || 'mcp',
     scopes: authCtx?.scopes || ALL_MASTER_SCOPES
   });
-  sseSessionMeta.set(sseId, { kind, createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
-  logSessionEvent(kind, 'opened', sseId);
+  ws.sseSessionMeta.set(sseId, { kind, createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
+  ws.logSessionEvent(kind, 'opened', sseId);
 
   let closed = false;
   let ping = null;
@@ -1546,10 +1489,10 @@ function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, e
     if (closed) return;
     closed = true;
     if (ping) clearInterval(ping);
-    if (sseSessions.get(sseId) === res) {
-      sseSessions.delete(sseId);
-      sseSessionTokens.delete(sseId);
-      if (sseSessionMeta.delete(sseId)) logSessionEvent(kind, 'closed', sseId);
+    if (ws.sseSessions.get(sseId) === res) {
+      ws.sseSessions.delete(sseId);
+      ws.sseSessionTokens.delete(sseId);
+      if (ws.sseSessionMeta.delete(sseId)) ws.logSessionEvent(kind, 'closed', sseId);
     }
   };
 
@@ -1579,19 +1522,30 @@ function openSseStream(req, res, { kind, idBytes, padProxy, pingMs, pingEvent, e
 // ---------------------------------------------------------------------------
 // HTTP server
 // ---------------------------------------------------------------------------
+function resolveAdminWorkspace(url, body = null) {
+  const rawId = (body && typeof body.workspaceId === 'string' && body.workspaceId.trim())
+    || url.searchParams.get('ws')
+    || 'default';
+  const ws = workspaceManager.getWorkspace(rawId);
+  if (!ws) throw new HttpError(404, `Unknown workspace: ${rawId}`);
+  return ws;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     let url;
     try {
       url = new URL(req.url, 'http://127.0.0.1');
-      const pathTokenMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
-      if (pathTokenMatch) {
-        req._pathToken = decodeURIComponent(pathTokenMatch[1]);
-        url.pathname = '/mcp';
-      }
     } catch {
       throw new HttpError(400, 'Malformed request URL');
     }
+
+    const transportRoute = parseTransportRoute(url.pathname);
+    if (transportRoute && transportRoute.pathToken) {
+      req._pathToken = transportRoute.pathToken;
+    }
+    const canonicalPath = transportRoute ? transportRoute.canonicalPath : url.pathname;
+    const activeWs = transportRoute ? workspaceManager.getWorkspace(transportRoute.wsId) : null;
 
     const publicUrl = tunnel.getPublicUrl();
     const listenPort = server.address()?.port || PORT;
@@ -1604,7 +1558,9 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
 
-    const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/');
+    const corsPath = (transportRoute && (canonicalPath === '/mcp' || canonicalPath === '/sse' || canonicalPath === '/messages'))
+      || url.pathname.startsWith('/.well-known/')
+      || /^\/w\/[^/]+\/\.well-known\//.test(url.pathname);
     if (corsPath) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
@@ -1629,8 +1585,15 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
     } else if (!isPublicPath(url.pathname)) {
+      if (transportRoute && !activeWs) {
+        return sendJson(res, 404, { error: 'Workspace not found' });
+      }
+      if (!transportRoute && WS_PATH_PREFIX_RE.test(url.pathname)) {
+        return sendJson(res, 404, { error: 'Workspace not found' });
+      }
+      const authTargetWs = activeWs || workspaceManager.getDefaultWorkspace();
       const rateKey = getClientRateKey(req);
-      const isProtectedTransport = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname === '/call';
+      const isProtectedTransport = !!transportRoute;
       const preCheck = bearerFailLimiter.check(rateKey);
       if (!preCheck.allowed) {
         if (isProtectedTransport) recordTransportError(req, 429, 'Rate limit exceeded (too many authentication failures)');
@@ -1638,7 +1601,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 429, { error: 'rate_limited', error_description: 'Too many authentication failures, try again in a minute' });
       }
 
-      const authCtx = authorized(req, url);
+      const authCtx = authorized(req, url, authTargetWs);
       if (!authCtx) {
         const failRes = bearerFailLimiter.record(rateKey);
         if (!failRes.allowed) {
@@ -1649,20 +1612,21 @@ const server = http.createServer(async (req, res) => {
         const given = bearerOf(req, url);
         const hasToken = !!given;
         if (isProtectedTransport) {
-          if (url.pathname === '/mcp' && !hasToken && ['GET', 'HEAD', 'POST'].includes(req.method)) {
-            pushServerLog('info', 'http', `${req.method} /mcp -> HTTP 401 (OAuth discovery / client probe)`);
-            logSessionEvent('mcp', 'oauth-probe', rateKey);
-          } else if (hasToken && oauth.isExpiredOAuthToken(given)) {
-            const cleanPath = String(url.pathname || '/').replace(/^(\/mcp)\/[^/]+$/, '$1/<token>');
-            pushServerLog('warn', 'http', `${req.method} ${cleanPath} -> HTTP 401 (Expired OAuth access token — awaiting refresh)`);
-            logSessionEvent('oauth', 'token-expired', rateKey);
+          const cleanPath = String(url.pathname || '/').replace(/^((?:\/w\/[^/]+)?\/mcp)\/[^/]+$/, '$1/<token>');
+          if (canonicalPath === '/mcp' && !hasToken && ['GET', 'HEAD', 'POST'].includes(req.method)) {
+            pushServerLog('info', 'http', `${req.method} ${cleanPath} -> HTTP 401 (OAuth discovery / client probe)`, { workspaceId: authTargetWs.id });
+            authTargetWs.logSessionEvent('mcp', 'oauth-probe', rateKey);
+          } else if (hasToken && oauth.isExpiredOAuthToken(given, authTargetWs.id)) {
+            pushServerLog('warn', 'http', `${req.method} ${cleanPath} -> HTTP 401 (Expired OAuth access token — awaiting refresh)`, { workspaceId: authTargetWs.id });
+            authTargetWs.logSessionEvent('oauth', 'token-expired', rateKey);
           } else {
             recordTransportError(req, 401, hasToken ? 'Unauthorized (invalid or expired token)' : 'Unauthorized (missing bearer token)');
           }
         }
-        if (url.pathname === '/mcp') {
+        if (canonicalPath === '/mcp') {
           const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + listenPort}`;
-          res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`);
+          const prSuffix = authTargetWs.isDefault ? '' : `/w/${authTargetWs.id}/mcp`;
+          res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource${prSuffix}"`);
         }
         if (req.method === 'HEAD') {
           res.writeHead(401);
@@ -1744,48 +1708,61 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/dashboard') {
-      return sendJson(res, 200, dashboardData());
+      const ws = resolveAdminWorkspace(url);
+      return sendJson(res, 200, dashboardData(ws.id));
     }
     if (req.method === 'GET' && url.pathname === '/api/call-details') {
       const id = Number(url.searchParams.get('id'));
-      const live = inFlightCalls.get(id);
-      if (live) {
-        return sendJson(res, 200, {
-          running: true,
-          id: live.id,
-          ts: live.ts,
-          tool: live.tool,
-          summary: live.summary,
-          elapsedMs: Date.now() - live.startedAt,
-          sessionId: live.sessionId,
-          source: live.source,
-          ua: live.ua,
-          args: live.argsFull || live.args || '{}',
-          output: redactLogSecrets(stripAnsi(live.liveLog || '')),
-          detachedJobId: live.detachedJobId || null
-        });
+      const rawWs = url.searchParams.get('ws') || '';
+      const primaryWs = (rawWs && workspaceManager.getWorkspace(rawWs)) || workspaceManager.getDefaultWorkspace();
+      const searchOrder = [primaryWs, ...workspaceManager.listWorkspaces().filter(w => w.id !== primaryWs.id)];
+      for (const w of searchOrder) {
+        const live = w.inFlightCalls.get(id);
+        if (live) {
+          return sendJson(res, 200, {
+            running: true,
+            workspaceId: w.id,
+            id: live.id,
+            ts: live.ts,
+            tool: live.tool,
+            summary: live.summary,
+            elapsedMs: Date.now() - live.startedAt,
+            sessionId: live.sessionId,
+            source: live.source,
+            ua: live.ua,
+            args: live.argsFull || live.args || '{}',
+            output: redactLogSecrets(stripAnsi(live.liveLog || '')),
+            detachedJobId: live.detachedJobId || null
+          });
+        }
       }
-      const c = recentCalls.find(x => x.id === id);
-      if (!c) return sendJson(res, 404, { error: 'Call not found' });
-      const snap = snapshots.getSnapshotMeta(c.id);
-      return sendJson(res, 200, {
-        running: false,
-        id: c.id, ts: c.ts, tool: c.tool, ok: c.ok, ms: c.ms,
-        summary: c.summary, meta: c.meta,
-        sessionId: c.sessionId, source: c.source, ua: c.ua,
-        args: c.argsFull, error: c.errorFull, result: c.resultFull || '',
-        ...snap
-      });
+      for (const w of searchOrder) {
+        const c = w.recentCalls.find(x => x.id === id);
+        if (c) {
+          const snap = w.snapshots.getSnapshotMeta(c.id);
+          return sendJson(res, 200, {
+            running: false,
+            workspaceId: w.id,
+            id: c.id, ts: c.ts, tool: c.tool, ok: c.ok, ms: c.ms,
+            summary: c.summary, meta: c.meta,
+            sessionId: c.sessionId, source: c.source, ua: c.ua,
+            args: c.argsFull, error: c.errorFull, result: c.resultFull || '',
+            ...snap
+          });
+        }
+      }
+      return sendJson(res, 404, { error: 'Call not found' });
     }
     if (req.method === 'POST' && url.pathname === '/api/revert-call') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       const id = Number(body.id);
       if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { success: false, error: 'Valid numeric call id is required' });
       try {
         const opts = Array.isArray(body.entryIndices) ? { entryIndices: body.entryIndices } : {};
-        const result = await snapshots.revertCallSnapshotAsync(id, !!body.force, opts);
-        if (toolRegistry && typeof toolRegistry.clearCommandDedupCache === 'function') {
-          toolRegistry.clearCommandDedupCache();
+        const result = await ws.snapshots.revertCallSnapshotAsync(id, !!body.force, opts);
+        if (ws.toolRegistry && typeof ws.toolRegistry.clearCommandDedupCache === 'function') {
+          ws.toolRegistry.clearCommandDedupCache();
         }
         scheduleDashboardPush('revert');
         return sendJson(res, 200, { success: true, ...result });
@@ -1795,20 +1772,27 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/restart') {
-      const { mode } = await readJsonBody(req);
+      const body = await readJsonBody(req);
+      const { mode } = body;
       if (mode !== 'soft' && mode !== 'hard') return sendJson(res, 400, { success: false, error: 'mode must be soft or hard' });
       if (mode === 'soft') {
-        softRestart();
-        return sendJson(res, 200, { success: true, mode: 'soft', reload: true });
+        const ws = resolveAdminWorkspace(url, body);
+        softRestart(ws);
+        return sendJson(res, 200, { success: true, mode: 'soft', workspaceId: ws.id, reload: true });
       }
       sendJson(res, 200, { success: true, mode: 'hard', reload: true, tunnelUrlChanges: tunnel.getTunnelMode() !== 'none' });
       scheduleFullRestart();
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/set-project') {
-      const { path: p } = await readJsonBody(req);
-      try { await setProjectAsync(p); return sendJson(res, 200, { success: true, project: projectRoot }); }
-      catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
+      const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
+      try {
+        await ws.setProjectAsync(body.path);
+        return sendJson(res, 200, { success: true, project: ws.projectRoot, workspaceId: ws.id });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, error: err.message });
+      }
     }
     if (req.method === 'POST' && url.pathname === '/api/remove-recent-project') {
       const { path: p } = await readJsonBody(req);
@@ -1819,21 +1803,32 @@ const server = http.createServer(async (req, res) => {
       } catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
     if (req.method === 'POST' && url.pathname === '/api/pick-folder') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch {}
+      const ws = resolveAdminWorkspace(url, body);
       const ac = new AbortController();
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
-      const result = await pickFolderNative(projectRoot, { signal: ac.signal });
+      const result = await pickFolderNative(ws.projectRoot, { signal: ac.signal });
       if (result.status === 'ok') {
-        try { await setProjectAsync(result.path); return sendJson(res, 200, { success: true, status: 'ok', project: projectRoot }); }
-        catch (err) { return sendJson(res, 400, { success: false, status: 'error', error: err.message }); }
+        if (body && body.mode === 'pick-only') {
+          return sendJson(res, 200, { success: true, status: 'ok', path: result.path });
+        }
+        try {
+          await ws.setProjectAsync(result.path);
+          return sendJson(res, 200, { success: true, status: 'ok', project: ws.projectRoot, workspaceId: ws.id });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, status: 'error', error: err.message });
+        }
       }
       return sendJson(res, 200, { success: false, status: result.status, error: result.error || null });
     }
     if (req.method === 'POST' && url.pathname === '/api/pick-file') {
       let body = {};
       try { body = await readJsonBody(req); } catch {}
+      const ws = resolveAdminWorkspace(url, body);
       const initDir = (body && typeof body.initialDir === 'string' && body.initialDir.trim())
         ? body.initialDir.trim()
-        : projectRoot;
+        : ws.projectRoot;
       const ac = new AbortController();
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
       const result = await pickFileNative(initDir, { signal: ac.signal });
@@ -1858,11 +1853,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const body = await readJsonBody(req);
-      let toolsChanged = false;
-      if (typeof body.readOnly === 'boolean') { READ_ONLY = body.readOnly; toolsChanged = true; }
-      if (typeof body.disableShell === 'boolean') { DISABLE_SHELL = body.disableShell; toolsChanged = true; }
-      if (typeof body.skipJail === 'boolean') { SKIP_JAIL = body.skipJail; toolsChanged = true; }
-      if (typeof body.protectSecrets === 'boolean') { PROTECT_SECRETS = body.protectSecrets; }
+      const ws = resolveAdminWorkspace(url, body);
+      const wsPatch = {};
+      if (typeof body.readOnly === 'boolean') wsPatch.readOnly = body.readOnly;
+      if (typeof body.disableShell === 'boolean') wsPatch.disableShell = body.disableShell;
+      if (typeof body.skipJail === 'boolean') wsPatch.skipJail = body.skipJail;
+      if (typeof body.protectSecrets === 'boolean') wsPatch.protectSecrets = body.protectSecrets;
+      if (typeof body.revokeOnFolderSwitch === 'boolean') wsPatch.revokeOnFolderSwitch = body.revokeOnFolderSwitch;
       if (typeof body.includeTokenInLink === 'boolean') {
         INCLUDE_TOKEN_IN_LINK = body.includeTokenInLink;
         saveConfig({ includeTokenInLink: INCLUDE_TOKEN_IN_LINK });
@@ -1879,37 +1876,47 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (Array.isArray(body.disabledTools)) {
-        const validNames = new Set(toolRegistry.TOOLS.map(t => t.name));
-        disabledTools.clear();
-        for (const n of body.disabledTools) {
-          if (typeof n === 'string' && validNames.has(n)) disabledTools.add(n);
+        const validNames = new Set(ws.toolRegistry.TOOLS.map(t => t.name));
+        const filtered = body.disabledTools.filter(n => typeof n === 'string' && validNames.has(n));
+        wsPatch.disabledTools = filtered;
+        if (ws.isDefault) {
+          disabledTools.clear();
+          for (const n of filtered) disabledTools.add(n);
+          saveDisabledTools();
         }
-        saveDisabledTools();
-        toolsChanged = true;
       }
-      if (toolsChanged) broadcastToolsListChanged();
+      ws.updateSettings(wsPatch);
+      if (ws.isDefault) {
+        READ_ONLY = ws.readOnly;
+        DISABLE_SHELL = ws.disableShell;
+        SKIP_JAIL = ws.skipJail;
+        PROTECT_SECRETS = ws.protectSecrets;
+      }
       scheduleDashboardPush('settings');
       return sendJson(res, 200, {
         success: true,
-        readOnly: READ_ONLY,
-        disableShell: DISABLE_SHELL,
-        skipJail: SKIP_JAIL,
-        protectSecrets: PROTECT_SECRETS,
+        workspaceId: ws.id,
+        readOnly: ws.readOnly,
+        disableShell: ws.disableShell,
+        skipJail: ws.skipJail,
+        protectSecrets: ws.protectSecrets,
+        revokeOnFolderSwitch: ws.revokeOnFolderSwitch,
         includeTokenInLink: INCLUDE_TOKEN_IN_LINK,
         cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
         cloudflareProtocol: tunnel.getCloudflareProtocol(),
-        disabledTools: [...disabledTools]
+        disabledTools: [...ws.disabledTools]
       });
     }
     if (req.method === 'POST' && url.pathname === '/api/tools') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       const enabled = !!body.enabled;
-      const validMap = new Map(toolRegistry.TOOLS.map(t => [t.name, t]));
+      const validMap = new Map(ws.toolRegistry.TOOLS.map(t => [t.name, t]));
       let changed = false;
       if (typeof body.name === 'string') {
         const toolObj = validMap.get(body.name);
         if (!toolObj) return sendJson(res, 400, { success: false, error: `Unknown tool: ${body.name}` });
-        const vis = toolRegistry.getToolVisibility(toolObj);
+        const vis = ws.toolRegistry.getToolVisibility(toolObj);
         if (vis.profileBlocked || vis.policyHidden) {
           return sendJson(res, 400, {
             success: false,
@@ -1918,54 +1925,63 @@ const server = http.createServer(async (req, res) => {
               : `Tool "${body.name}" is hidden by current dashboard settings and cannot be toggled.`
           });
         }
-        if (enabled) changed = disabledTools.delete(body.name);
-        else if (!disabledTools.has(body.name)) { disabledTools.add(body.name); changed = true; }
+        if (enabled) changed = ws.disabledTools.delete(body.name);
+        else if (!ws.disabledTools.has(body.name)) { ws.disabledTools.add(body.name); changed = true; }
       } else if (typeof body.category === 'string') {
-        for (const t of toolRegistry.TOOLS) {
+        for (const t of ws.toolRegistry.TOOLS) {
           if ((t.category || 'Other') !== body.category) continue;
-          const vis = toolRegistry.getToolVisibility(t);
+          const vis = ws.toolRegistry.getToolVisibility(t);
           if (vis.profileBlocked || vis.policyHidden) continue;
-          if (enabled) { if (disabledTools.delete(t.name)) changed = true; }
-          else { if (!disabledTools.has(t.name)) { disabledTools.add(t.name); changed = true; } }
+          if (enabled) { if (ws.disabledTools.delete(t.name)) changed = true; }
+          else { if (!ws.disabledTools.has(t.name)) { ws.disabledTools.add(t.name); changed = true; } }
         }
       } else if (Array.isArray(body.names)) {
         for (const n of body.names) {
           const toolObj = validMap.get(n);
           if (!toolObj) continue;
-          const vis = toolRegistry.getToolVisibility(toolObj);
+          const vis = ws.toolRegistry.getToolVisibility(toolObj);
           if (vis.profileBlocked || vis.policyHidden) continue;
-          if (enabled) { if (disabledTools.delete(n)) changed = true; }
-          else { if (!disabledTools.has(n)) { disabledTools.add(n); changed = true; } }
+          if (enabled) { if (ws.disabledTools.delete(n)) changed = true; }
+          else { if (!ws.disabledTools.has(n)) { ws.disabledTools.add(n); changed = true; } }
         }
       } else {
         return sendJson(res, 400, { success: false, error: 'Provide name, category, or names with enabled boolean' });
       }
       if (changed) {
-        saveDisabledTools();
-        broadcastToolsListChanged();
+        workspaceManager.save();
+        if (ws.isDefault) {
+          disabledTools.clear();
+          for (const n of ws.disabledTools) disabledTools.add(n);
+          saveDisabledTools();
+        }
+        ws.broadcastToolsListChanged();
         scheduleDashboardPush('tools');
       }
-      return sendJson(res, 200, { success: true, disabledTools: [...disabledTools], toolsCount: toolRegistry.toolList().length });
+      return sendJson(res, 200, { success: true, workspaceId: ws.id, disabledTools: [...ws.disabledTools], toolsCount: ws.toolRegistry.toolList().length });
     }
     if (req.method === 'GET' && url.pathname === '/api/job-logs') {
+      const ws = resolveAdminWorkspace(url);
       const id = url.searchParams.get('id') || '';
-      const info = toolRegistry.getJobLog(id);
+      const info = ws.toolRegistry.getJobLog(id);
       if (!info) return sendJson(res, 404, { success: false, error: 'Job not found' });
       return sendJson(res, 200, { success: true, ...info });
     }
     if (req.method === 'GET' && url.pathname === '/api/presets/suggestions') {
-      const suggestions = await detectPresetSuggestionsAsync(projectRoot);
+      const ws = resolveAdminWorkspace(url);
+      const suggestions = await detectPresetSuggestionsAsync(ws.projectRoot);
       return sendJson(res, 200, { success: true, suggestions });
     }
     if (req.method === 'POST' && url.pathname === '/api/presets/save') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
         const argv = Array.isArray(body.argv) ? body.argv : parsePresetCommand(body.command);
         const result = saveScopedPreset({
           scope: body.scope || 'project',
           name: body.name,
           originalName: body.originalName,
-          argv
+          argv,
+          ws
         });
         return sendJson(res, 200, {
           success: true,
@@ -1981,8 +1997,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/presets/delete') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
-        const result = deleteScopedPreset({ scope: body.scope || 'project', name: body.name });
+        const result = deleteScopedPreset({ scope: body.scope || 'project', name: body.name, ws });
         return sendJson(res, 200, {
           success: true,
           globalPresets: result.globalPresets,
@@ -1996,8 +2013,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/presets/test') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
-        const info = loadPresetsDetailed();
+        const info = loadPresetsDetailed(ws.projectRoot);
         const name = String(body.name || '').trim();
         let argv = null;
         if (body.scope === 'global') argv = info.globalPresets[name];
@@ -2005,7 +2023,7 @@ const server = http.createServer(async (req, res) => {
         else if (name) argv = info.effectivePresets[name];
         if (!argv) return sendJson(res, 404, { success: false, error: `Unknown preset: ${name || '(empty)'}` });
         const t0 = Date.now();
-        const r = await toolRegistry.runPresetDirect(argv, 30000);
+        const r = await ws.toolRegistry.runPresetDirect(argv, 30000);
         const ms = Date.now() - t0;
         const cleanOut = redactLogSecrets(String(r.output || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, ''));
         return sendJson(res, 200, {
@@ -2021,44 +2039,59 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && url.pathname === '/api/profiles') {
-      const pState = profileManager.getState();
-      const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+      const ws = resolveAdminWorkspace(url);
+      const pState = { ...profileManager.getState(), activeProfileId: ws.profileId };
+      const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
       const cliPathStatuses = {};
       for (const prof of Object.values(pState.profiles || {})) {
         if (prof.kind !== 'cli_restricted' || !Array.isArray(prof.cliTools)) continue;
         for (const entry of prof.cliTools) {
           const k = `${prof.id}::${String(entry.identifier || '').toLowerCase()}`;
-          cliPathStatuses[k] = await toolRegistry.cliRunner.checkEntryStatus(entry);
+          cliPathStatuses[k] = await ws.toolRegistry.cliRunner.checkEntryStatus(entry);
         }
       }
       return sendJson(res, 200, {
         success: true,
         ...pState,
-        summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+        summary: profileManager.getSummary(ws.projectRoot, { replRunningCount: replSessions.length, activeProfileId: ws.profileId }),
         replSessions,
         cliPathStatuses
       });
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/activate') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
-        const result = profileManager.activateProfile(body.id, {
-          pinToProject: !!body.pinToProject,
-          projectRoot
-        });
-        if (result.changed) {
-          stopActiveReplSessions('profile-switch');
-          broadcastToolsListChanged();
-          pushServerLog('info', 'server', `Switched active profile to "${result.profile.name}" (${result.profile.id})`);
+        const prevProfile = ws.getActiveProfile();
+        const previousId = prevProfile ? prevProfile.id : ws.profileId;
+        const targetId = String(body.id || '').trim().toLowerCase();
+        const profile = ws.setProfileId(targetId);
+        if (ws.isDefault) {
+          profileManager.activateProfile(targetId, {
+            pinToProject: !!body.pinToProject,
+            projectRoot: ws.projectRoot
+          });
+        } else if (body.pinToProject) {
+          profileManager.setProjectBinding({
+            pinCurrentProject: true,
+            projectRoot: ws.projectRoot,
+            profileId: targetId
+          });
         }
-        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+        const changed = previousId !== profile.id;
+        if (changed) {
+          pushServerLog('info', 'server', `Workspace "${ws.name}": switched active profile to "${profile.name}" (${profile.id})`, { workspaceId: ws.id });
+        }
+        const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
-          ...result,
-          state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          changed,
+          previousId,
+          profile,
+          state: { ...profileManager.getState(), activeProfileId: ws.profileId },
+          summary: profileManager.getSummary(ws.projectRoot, { replRunningCount: replSessions.length, activeProfileId: ws.profileId }),
           replSessions,
-          toolsCount: toolRegistry.toolList().length
+          toolsCount: ws.toolRegistry.toolList().length
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2067,20 +2100,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/save') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
         const prevProfile = body?.profile?.id ? profileManager.getProfile(body.profile.id) : null;
         const result = profileManager.saveProfile(body.profile);
-        if (result.isActive) {
-          if (typeof toolRegistry !== 'undefined' && toolRegistry && toolRegistry.cliRunner) {
-            toolRegistry.cliRunner.stopAffectedReplSessions(result.profile.id, prevProfile, result.profile, 'profile-updated');
-          }
-          broadcastToolsListChanged();
-        }
+        notifyWorkspacesOfProfileChange(result.profile.id, { prevProfile, nextProfile: result.profile, mode: 'updated' });
         const warnings = [];
         const cliPathStatuses = {};
         if (result.profile.kind === 'cli_restricted' && Array.isArray(result.profile.cliTools)) {
           for (const entry of result.profile.cliTools) {
-            const st = await toolRegistry.cliRunner.checkEntryStatus(entry);
+            const st = await ws.toolRegistry.cliRunner.checkEntryStatus(entry);
             cliPathStatuses[`${result.profile.id}::${entry.identifier.toLowerCase()}`] = st;
             if (st !== 'ready') {
               warnings.push(`Executable for "${entry.identifier}" not found on disk: ${entry.executablePath}`);
@@ -2088,16 +2117,16 @@ const server = http.createServer(async (req, res) => {
           }
         }
         pushServerLog('info', 'server', `${result.created ? 'Created' : 'Updated'} profile "${result.profile.name}" (${result.profile.id})`);
-        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+        const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
           warnings,
           cliPathStatuses,
-          state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          state: { ...profileManager.getState(), activeProfileId: ws.profileId },
+          summary: profileManager.getSummary(ws.projectRoot, { replRunningCount: replSessions.length, activeProfileId: ws.profileId }),
           replSessions,
-          toolsCount: toolRegistry.toolList().length
+          toolsCount: ws.toolRegistry.toolList().length
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2106,21 +2135,19 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/delete') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
         const result = profileManager.deleteProfile(body.id);
-        if (result.fellBackToDefault) {
-          stopActiveReplSessions('profile-deleted');
-          broadcastToolsListChanged();
-        }
+        notifyWorkspacesOfProfileChange(result.deletedId, { mode: 'deleted' });
         pushServerLog('info', 'server', `Deleted profile "${result.deletedId}"${result.fellBackToDefault ? ' (reverted active profile to Default)' : ''}`);
-        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+        const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
-          state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          state: { ...profileManager.getState(), activeProfileId: ws.profileId },
+          summary: profileManager.getSummary(ws.projectRoot, { replRunningCount: replSessions.length, activeProfileId: ws.profileId }),
           replSessions,
-          toolsCount: toolRegistry.toolList().length
+          toolsCount: ws.toolRegistry.toolList().length
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2129,21 +2156,19 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/reset') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
         const result = profileManager.resetBuiltInProfile(body.id);
-        if (result.isActive) {
-          stopActiveReplSessions('profile-reset');
-          broadcastToolsListChanged();
-        }
+        notifyWorkspacesOfProfileChange(result.profile.id, { mode: 'reset' });
         pushServerLog('info', 'server', `Reset built-in profile "${result.profile.name}" to factory defaults`);
-        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+        const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
         return sendJson(res, 200, {
           success: true,
           ...result,
-          state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length }),
+          state: { ...profileManager.getState(), activeProfileId: ws.profileId },
+          summary: profileManager.getSummary(ws.projectRoot, { replRunningCount: replSessions.length, activeProfileId: ws.profileId }),
           replSessions,
-          toolsCount: toolRegistry.toolList().length
+          toolsCount: ws.toolRegistry.toolList().length
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2152,21 +2177,22 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/project-binding') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
         const result = profileManager.setProjectBinding({
           autoSwitchByProject: typeof body.autoSwitchByProject === 'boolean' ? body.autoSwitchByProject : undefined,
           pinCurrentProject: !!body.pinCurrentProject,
           unpinCurrentProject: !!body.unpinCurrentProject,
-          profileId: body.profileId,
-          projectRoot
+          profileId: body.profileId || ws.profileId,
+          projectRoot: ws.projectRoot
         });
-        const replSessions = toolRegistry.cliRunner ? toolRegistry.cliRunner.listReplSessions() : [];
+        const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
         scheduleDashboardPush('profiles');
         return sendJson(res, 200, {
           success: true,
           ...result,
-          state: profileManager.getState(),
-          summary: profileManager.getSummary(projectRoot, { replRunningCount: replSessions.length })
+          state: { ...profileManager.getState(), activeProfileId: ws.profileId },
+          summary: profileManager.getSummary(ws.projectRoot, { replRunningCount: replSessions.length, activeProfileId: ws.profileId })
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2174,26 +2200,28 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && url.pathname === '/api/cli/repl-logs') {
+      const ws = resolveAdminWorkspace(url);
       const key = url.searchParams.get('key') || '';
-      const info = toolRegistry.cliRunner && typeof toolRegistry.cliRunner.getReplLogs === 'function'
-        ? toolRegistry.cliRunner.getReplLogs(key)
+      const info = ws.toolRegistry.cliRunner && typeof ws.toolRegistry.cliRunner.getReplLogs === 'function'
+        ? ws.toolRegistry.cliRunner.getReplLogs(key)
         : null;
       if (!info) return sendJson(res, 404, { success: false, error: 'REPL session not found or already closed' });
       return sendJson(res, 200, { success: true, ...info });
     }
     if (req.method === 'POST' && url.pathname === '/api/cli/repl-stop') {
       const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
       try {
         let stopped = 0;
         if (body && body.all) {
-          stopped = toolRegistry.cliRunner.stopAllReplSessions('dashboard-stop-all');
+          stopped = ws.toolRegistry.cliRunner.stopAllReplSessions('dashboard-stop-all');
         } else if (body && typeof body.key === 'string' && body.key.trim()) {
-          const r = await toolRegistry.cliRunner.closeReplSession(body.key.trim(), { reason: 'dashboard-stop', graceful: true });
+          const r = await ws.toolRegistry.cliRunner.closeReplSession(body.key.trim(), { reason: 'dashboard-stop', graceful: true });
           stopped = r.closed ? 1 : 0;
         } else if (body && typeof body.identifier === 'string' && body.identifier.trim()) {
-          const pid = String(body.profileId || profileManager.getActiveProfile().id || 'default').toLowerCase();
+          const pid = String(body.profileId || ws.getActiveProfile().id || 'default').toLowerCase();
           const k = `${pid}::${body.identifier.trim().toLowerCase()}`;
-          const r = await toolRegistry.cliRunner.closeReplSession(k, { reason: 'dashboard-stop', graceful: true });
+          const r = await ws.toolRegistry.cliRunner.closeReplSession(k, { reason: 'dashboard-stop', graceful: true });
           stopped = r.closed ? 1 : 0;
         } else {
           throw new Error('Provide key, identifier, or all: true');
@@ -2202,7 +2230,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           success: true,
           stopped,
-          replSessions: toolRegistry.cliRunner.listReplSessions()
+          replSessions: ws.toolRegistry.cliRunner.listReplSessions()
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
@@ -2210,17 +2238,20 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/stop-job') {
-      const { id } = await readJsonBody(req);
-      const job = toolRegistry.jobs.get(id);
+      const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
+      const job = ws.toolRegistry.jobs.get(body.id);
       if (!job) return sendJson(res, 404, { success: false, error: 'Unknown job' });
       job.status = 'stopped';
-      toolRegistry.killJob(job);
-      toolRegistry.pruneFinishedJobs();
+      ws.toolRegistry.killJob(job);
+      ws.toolRegistry.pruneFinishedJobs();
       scheduleDashboardPush('jobs');
       return sendJson(res, 200, { success: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/clear-sessions') {
-      const cleared = clearTrackedSessions();
+      const body = await readJsonBody(req);
+      const ws = resolveAdminWorkspace(url, body);
+      const cleared = ws.clearTrackedSessions();
       scheduleDashboardPush('sessions');
       return sendJson(res, 200, { success: true, cleared });
     }
@@ -2237,9 +2268,126 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, cleared });
     }
     if (req.method === 'POST' && url.pathname === '/api/revoke-oauth') {
-      const { revokedClients, revokedTokens } = oauth.revokeAllOAuthState();
-      console.log(`Dashboard: revoked OAuth state (${revokedClients} clients, ${revokedTokens} tokens)`);
-      return sendJson(res, 200, { success: true, revokedClients, revokedTokens });
+      const body = await readJsonBody(req);
+      if (body && body.allWorkspaces === true) {
+        const { revokedClients, revokedTokens } = oauth.revokeAllOAuthState();
+        console.log(`Dashboard: revoked OAuth state across all workspaces (${revokedClients} clients, ${revokedTokens} tokens)`);
+        return sendJson(res, 200, { success: true, allWorkspaces: true, revokedClients, revokedTokens });
+      }
+      const ws = resolveAdminWorkspace(url, body);
+      const { revokedClients, revokedTokens } = oauth.revokeWorkspaceOAuthState(ws.id);
+      console.log(`Dashboard: revoked OAuth state for workspace "${ws.name}" (${revokedClients} clients, ${revokedTokens} tokens)`);
+      return sendJson(res, 200, { success: true, workspaceId: ws.id, revokedClients, revokedTokens });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/create') {
+      const body = await readJsonBody(req);
+      try {
+        const created = workspaceManager.createWorkspace({
+          name: body.name,
+          primaryRoot: body.path || body.primaryRoot,
+          profileId: body.profileId,
+          readOnly: body.readOnly,
+          protectSecrets: body.protectSecrets,
+          revokeOnFolderSwitch: body.revokeOnFolderSwitch,
+          extraRoots: Array.isArray(body.extraRoots) ? body.extraRoots : []
+        });
+        return sendJson(res, 200, {
+          success: true,
+          workspace: {
+            id: created.id,
+            name: created.name,
+            isDefault: created.isDefault,
+            primaryRoot: created.projectRoot,
+            extraRoots: created.getExtraRootsWithStatus(),
+            profileId: created.profileId,
+            readOnly: created.readOnly,
+            disableShell: created.disableShell,
+            skipJail: created.skipJail,
+            protectSecrets: created.protectSecrets,
+            revokeOnFolderSwitch: created.revokeOnFolderSwitch,
+            workspaceToken: created.instantToken
+          }
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/rename') {
+      const body = await readJsonBody(req);
+      try {
+        const ws = workspaceManager.renameWorkspace(body.workspaceId, body.name);
+        return sendJson(res, 200, { success: true, workspaceId: ws.id, name: ws.name });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/delete') {
+      const body = await readJsonBody(req);
+      try {
+        const targetId = String(body.workspaceId || '').trim();
+        if (!targetId) throw new HttpError(400, 'workspaceId is required');
+        const ws = workspaceManager.getWorkspace(targetId);
+        if (!ws) throw new HttpError(404, `Unknown workspace: ${targetId}`);
+        if (ws.isDefault) throw new HttpError(400, 'Cannot delete the default workspace');
+        oauth.revokeWorkspaceOAuthState(ws.id);
+        workspaceManager.deleteWorkspace(ws.id);
+        return sendJson(res, 200, { success: true, deletedId: ws.id });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/rotate-token') {
+      const body = await readJsonBody(req);
+      try {
+        const result = workspaceManager.rotateWorkspaceToken(body.workspaceId);
+        return sendJson(res, 200, { success: true, ...result });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/roots/add') {
+      const body = await readJsonBody(req);
+      try {
+        const ws = resolveAdminWorkspace(url, body);
+        workspaceManager.addExtraRoot(ws.id, {
+          alias: body.alias,
+          path: body.path,
+          readOnly: body.readOnly
+        });
+        return sendJson(res, 200, { success: true, extraRoots: ws.getExtraRootsWithStatus() });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/roots/update') {
+      const body = await readJsonBody(req);
+      try {
+        const ws = resolveAdminWorkspace(url, body);
+        workspaceManager.updateExtraRoot(ws.id, body.alias, {
+          readOnly: body.readOnly,
+          newAlias: body.newAlias
+        });
+        return sendJson(res, 200, { success: true, extraRoots: ws.getExtraRootsWithStatus() });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/roots/remove') {
+      const body = await readJsonBody(req);
+      try {
+        const ws = resolveAdminWorkspace(url, body);
+        workspaceManager.removeExtraRoot(ws.id, body.alias);
+        return sendJson(res, 200, { success: true, extraRoots: ws.getExtraRootsWithStatus() });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
     }
     if (req.method === 'POST' && url.pathname === '/api/oauth/decide') {
       const { reqId, decision } = await readJsonBody(req);
@@ -2334,14 +2482,14 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, clientId, revokedTokens: revoked.revokedTokens });
     }
 
-    // MCP & direct call routes
-    if (req.method === 'POST' && url.pathname === '/call') {
+    // MCP & direct call routes (scoped to activeWs)
+    if (req.method === 'POST' && canonicalPath === '/call' && activeWs) {
       const { name, arguments: toolArgs } = await readJsonBody(req);
       const reqAbort = new AbortController();
       const onResClose = () => { if (!res.writableEnded) reqAbort.abort(); };
       res.once('close', onResClose);
       try {
-        const resObj = await toolRegistry.callToolDetailed(name, toolArgs, undefined, 'Direct', req.headers['user-agent'] || '', req._auth, { signal: reqAbort.signal });
+        const resObj = await activeWs.toolRegistry.callToolDetailed(name, toolArgs, undefined, 'Direct', req.headers['user-agent'] || '', req._auth, { signal: reqAbort.signal });
         if (resObj.isError) {
           return sendJson(res, 400, { success: false, result: resObj.text, error: resObj.error || resObj.text });
         }
@@ -2356,7 +2504,7 @@ const server = http.createServer(async (req, res) => {
         res.removeListener('close', onResClose);
       }
     }
-    if (url.pathname === '/mcp' && req.method === 'POST') {
+    if (canonicalPath === '/mcp' && activeWs && req.method === 'POST') {
       const raw = await readBody(req);
       let parsed;
       try { parsed = JSON.parse(raw || '{}'); } catch {
@@ -2368,12 +2516,12 @@ const server = http.createServer(async (req, res) => {
         recordTransportError(req, 400, `JSON-RPC batch too large (${messages.length} > ${MAX_RPC_BATCH})`, { bytes: Buffer.byteLength(raw || '') });
         return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: `JSON-RPC batch too large (limit ${MAX_RPC_BATCH})` } });
       }
-      pruneIdleSessions();
+      activeWs.pruneIdleSessions();
       const isInit = messages.some(m => m && m.method === 'initialize');
       const headerSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
       let sessionId = '';
       if (!isInit && headerSessionId) {
-        if (!mcpSessions.has(headerSessionId) && !sseSessions.has(headerSessionId)) {
+        if (!activeWs.mcpSessions.has(headerSessionId) && !activeWs.sseSessions.has(headerSessionId)) {
           recordTransportError(req, 404, 'Unknown or expired Mcp-Session-Id');
           return sendJson(res, 404, {
             jsonrpc: '2.0',
@@ -2382,12 +2530,12 @@ const server = http.createServer(async (req, res) => {
           });
         }
         sessionId = headerSessionId;
-        if (mcpSessions.has(sessionId)) mcpSessions.get(sessionId).lastActivity = Date.now();
-        if (sseSessionMeta.has(sessionId)) sseSessionMeta.get(sessionId).lastActivity = Date.now();
+        if (activeWs.mcpSessions.has(sessionId)) activeWs.mcpSessions.get(sessionId).lastActivity = Date.now();
+        if (activeWs.sseSessionMeta.has(sessionId)) activeWs.sseSessionMeta.get(sessionId).lastActivity = Date.now();
       }
       const querySseId = url.searchParams.get('sessionId');
       const sseId = querySseId || sessionId;
-      if (sseId && sseSessionMeta.has(sseId)) sseSessionMeta.get(sseId).lastActivity = Date.now();
+      if (sseId && activeWs.sseSessionMeta.has(sseId)) activeWs.sseSessionMeta.get(sseId).lastActivity = Date.now();
       const source = querySseId ? 'SSE' : 'MCP';
       const ua = req.headers['user-agent'] || '';
 
@@ -2430,7 +2578,7 @@ const server = http.createServer(async (req, res) => {
       };
       const emitSseNotification = (obj) => {
         const frame = `event: message\ndata: ${JSON.stringify(obj)}\n\n`;
-        const legacySseRes = querySseId && sseSessions.get(querySseId);
+        const legacySseRes = querySseId && activeWs.sseSessions.get(querySseId);
         if (legacySseRes) {
           try { legacySseRes.write(frame); } catch {}
         }
@@ -2439,7 +2587,7 @@ const server = http.createServer(async (req, res) => {
         }
       };
       const startProgress = (progressToken, toolName) => {
-        const hasLegacySse = !!(querySseId && sseSessions.get(querySseId));
+        const hasLegacySse = !!(querySseId && activeWs.sseSessions.get(querySseId));
         if (!canStreamSse && !hasLegacySse) return null;
         if (canStreamSse) upgradeToSse();
         let tick = 0;
@@ -2449,7 +2597,7 @@ const server = http.createServer(async (req, res) => {
           params: { progressToken, progress: tick, message: `Received tools/call: ${toolName}` }
         });
         const iv = setInterval(() => {
-          const legacySseRes = hasLegacySse ? sseSessions.get(querySseId) : null;
+          const legacySseRes = hasLegacySse ? activeWs.sseSessions.get(querySseId) : null;
           const closed = hasLegacySse
             ? (!legacySseRes || legacySseRes.writableEnded || legacySseRes.destroyed)
             : (res.writableEnded || res.destroyed);
@@ -2492,11 +2640,11 @@ const server = http.createServer(async (req, res) => {
       let outs = [];
       try {
         if (messages.length > 1 && messages.every(isReadOnlyRpcMsg)) {
-          const results = await Promise.all(messages.map(m => handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal, { startProgress })));
+          const results = await Promise.all(messages.map(m => handleRpc(activeWs, m, sseId, source, ua, req._auth, reqAbort.signal, { startProgress })));
           outs = results.filter(Boolean);
         } else {
           for (const m of messages) {
-            const out = await handleRpc(m, sseId, source, ua, req._auth, reqAbort.signal, { startProgress });
+            const out = await handleRpc(activeWs, m, sseId, source, ua, req._auth, reqAbort.signal, { startProgress });
             if (out) outs.push(out);
           }
         }
@@ -2508,15 +2656,15 @@ const server = http.createServer(async (req, res) => {
 
       if (isInit && outs.some(o => o && o.result && !o.error)) {
         sessionId = crypto.randomBytes(16).toString('hex');
-        mcpSessions.set(sessionId, { createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
-        logSessionEvent('streamable-http', 'opened', sessionId);
+        activeWs.mcpSessions.set(sessionId, { createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
+        activeWs.logSessionEvent('streamable-http', 'opened', sessionId);
       }
       if (!outs.length) {
         if (streamedSse) { try { res.end(); } catch {} return; }
         res.writeHead(202); return res.end();
       }
       const payload = Array.isArray(parsed) ? outs : outs[0];
-      const sseRes = querySseId && sseSessions.get(querySseId);
+      const sseRes = querySseId && activeWs.sseSessions.get(querySseId);
       if (sseRes) { try { sseRes.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`); } catch {} }
       if (streamedSse) {
         try {
@@ -2533,29 +2681,32 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, headers);
       return res.end(body);
     }
-    if (url.pathname === '/mcp' && req.method === 'HEAD') {
+    if (canonicalPath === '/mcp' && activeWs && req.method === 'HEAD') {
       res.writeHead(200);
       return res.end();
     }
-    if (url.pathname === '/mcp' && req.method === 'GET') {
+    if (canonicalPath === '/mcp' && activeWs && req.method === 'GET') {
       const accept = req.headers.accept || '';
       if (!accept.includes('text/event-stream')) {
-        const exposed = toolRegistry.toolList(req._auth);
+        const exposed = activeWs.toolRegistry.toolList(req._auth);
         return sendJson(res, 200, {
           status: 'online',
           service: 'Easy MCP',
+          workspaceId: activeWs.id,
+          workspaceName: activeWs.name,
           protocolVersion: '2025-03-26',
           toolsCount: exposed.length,
           tools: exposed.map(t => t.name)
         });
       }
       const headerSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (headerSessionId && !mcpSessions.has(headerSessionId) && !sseSessions.has(headerSessionId)) {
+      if (headerSessionId && !activeWs.mcpSessions.has(headerSessionId) && !activeWs.sseSessions.has(headerSessionId)) {
         recordTransportError(req, 404, 'Unknown or expired Mcp-Session-Id on GET /mcp');
         return sendJson(res, 404, { error: 'Session not found or expired' });
       }
       const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + listenPort}`;
-      openSseStream(req, res, {
+      const wsPrefix = activeWs.isDefault ? '' : `/w/${activeWs.id}`;
+      openSseStream(activeWs, req, res, {
         kind: 'streamable-sse',
         idBytes: 16,
         padProxy: true,
@@ -2563,36 +2714,37 @@ const server = http.createServer(async (req, res) => {
         pingEvent: true,
         authCtx: req._auth,
         existingSessionId: headerSessionId,
-        endpointOf: (id, tok) => `${base}/mcp?sessionId=${id}&token=${tok}`
+        endpointOf: (id, tok) => `${base}${wsPrefix}/mcp?sessionId=${id}&token=${tok}`
       });
       return;
     }
-    if (url.pathname === '/mcp' && req.method === 'DELETE') {
+    if (canonicalPath === '/mcp' && activeWs && req.method === 'DELETE') {
       const sessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (!sessionId || (!mcpSessions.has(sessionId) && !sseSessionMeta.has(sessionId) && !sseSessions.has(sessionId))) {
+      if (!sessionId || (!activeWs.mcpSessions.has(sessionId) && !activeWs.sseSessionMeta.has(sessionId) && !activeWs.sseSessions.has(sessionId))) {
         return sendJson(res, 404, { error: 'Session not found' });
       }
-      const hadMcp = mcpSessions.delete(sessionId);
-      const hadSse = closeSseSession(sessionId, 'closed');
-      if (hadMcp && !hadSse) logSessionEvent('streamable-http', 'closed', sessionId);
+      const hadMcp = activeWs.mcpSessions.delete(sessionId);
+      const hadSse = activeWs.closeSseSession(sessionId, 'closed');
+      if (hadMcp && !hadSse) activeWs.logSessionEvent('streamable-http', 'closed', sessionId);
       res.writeHead(200);
       return res.end();
     }
-    if (req.method === 'GET' && url.pathname === '/sse') {
-      openSseStream(req, res, {
+    if (req.method === 'GET' && canonicalPath === '/sse' && activeWs) {
+      const wsPrefix = activeWs.isDefault ? '' : `/w/${activeWs.id}`;
+      openSseStream(activeWs, req, res, {
         kind: 'legacy-sse',
         idBytes: 8,
         padProxy: false,
         pingMs: 25000,
         pingEvent: false,
         authCtx: req._auth,
-        endpointOf: (id, tok) => `/messages?token=${tok}&sessionId=${id}`
+        endpointOf: (id, tok) => `${wsPrefix}/messages?token=${tok}&sessionId=${id}`
       });
       return;
     }
-    if (req.method === 'POST' && url.pathname === '/messages') {
+    if (req.method === 'POST' && canonicalPath === '/messages' && activeWs) {
       const sessionId = url.searchParams.get('sessionId');
-      const sse = sessionId ? sseSessions.get(sessionId) : null;
+      const sse = sessionId ? activeWs.sseSessions.get(sessionId) : null;
       if (!sessionId || !sse) {
         return sendJson(res, 404, { error: 'Session not found' });
       }
@@ -2602,7 +2754,7 @@ const server = http.createServer(async (req, res) => {
       res.once('close', onResClose);
       let out;
       try {
-        out = await handleRpc(msg, sessionId, 'Legacy SSE', req.headers['user-agent'] || '', req._auth, reqAbort.signal);
+        out = await handleRpc(activeWs, msg, sessionId, 'Legacy SSE', req.headers['user-agent'] || '', req._auth, reqAbort.signal);
       } finally {
         res.removeListener('close', onResClose);
       }
@@ -2616,7 +2768,7 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     const code = err instanceof HttpError ? err.statusCode : 500;
     const rawUrl = String(req?.url || '');
-    if (/^\/(mcp|sse|messages|call)(\/|\?|$)/.test(rawUrl)) {
+    if (/^(?:\/w\/[^/]+)?\/(mcp|sse|messages|call)(\/|\?|$)/.test(rawUrl)) {
       recordTransportError(req, code, err.message);
     }
     if (res.headersSent) {
@@ -2642,8 +2794,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 const cleanupTimer = setInterval(() => {
-  pruneIdleSessions();
-  pruneRecentRpcCalls();
+  workspaceManager.pruneAllIdleSessions();
   oauth.pruneOAuthTokens();
   oauth.prunePendingOAuthRequests();
   oauth.pruneRateLimiters();
@@ -2658,10 +2809,8 @@ function shutdown(signal) {
   clearInterval(cleanupTimer);
   try { tunnel.stopTunnel(); } catch {}
   tunnel.clearPidFile();
-  stopActiveReplSessions('shutdown');
+  workspaceManager.stopAll();
   closeAllDashboardSse();
-  toolRegistry.stopAllJobs();
-  clearTrackedSessions();
   oauth.saveOAuthSync();
   try {
     server.close(() => process.exit(0));
@@ -2685,11 +2834,11 @@ server.listen(PORT, '127.0.0.1', () => {
   const actualPort = server.address()?.port || PORT;
   boundPort = actualPort;
   tunnel.writePidFile();
-  console.log(`Easy MCP server on http://127.0.0.1:${actualPort} — project: ${projectRoot}`);
+  console.log(`Easy MCP server on http://127.0.0.1:${actualPort} — project: ${workspaceManager.getDefaultWorkspace().projectRoot}`);
   tunnel.startTunnel(tunnel.getTunnelMode()).catch(err => {
     const mode = tunnel.getTunnelMode();
     tunnel.setTunnelStatus(mode === 'cloudflare' ? tunnel.friendlyCloudflareMessage(err.message) : err.message, 'error');
     console.error(`Tunnel startup failed: ${err.message}`);
   });
-  if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
+  if (workspaceManager.getDefaultWorkspace().skipJail) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
 });

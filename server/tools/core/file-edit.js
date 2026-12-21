@@ -91,10 +91,11 @@ const tools = [
           list = [{ old_text, new_text, replace_all, start_line, end_line, insert_after_line, expected_start, expected_end }];
         }
         const abs = deps.pathGuard.resolveInProject(p);
+        if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(abs);
         deps.pathGuard.assertNotSensitive(abs);
         deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = deps.pathGuard.relOf(abs);
-        const projectRoot = deps.getProjectRoot();
+        const eolRoot = (typeof deps.pathGuard.rootOf === 'function' ? deps.pathGuard.rootOf(abs)?.path : null) || deps.getProjectRoot();
 
         for (let i = 0; i < list.length; i++) {
           const it = list[i] || {};
@@ -147,7 +148,7 @@ const tools = [
           }
 
           if (!/\n/.test(origText) && /\n/.test(text)) {
-            const attrEol = await deps.fs.getRepoGitattributesEolAsync(projectRoot);
+            const attrEol = await deps.fs.getRepoGitattributesEolAsync(eolRoot);
             if (attrEol) text = deps.fs.normalizeEol(text, attrEol);
           }
 
@@ -266,7 +267,6 @@ const tools = [
           throw new Error('Too many edits in edit_files (limit 100)');
         }
         const lineCoordsMode = line_coords === 'sequential' ? 'sequential' : 'original';
-        const projectRoot = deps.getProjectRoot();
         const fileGroups = new Map();
         const normalizedForCache = [];
         for (let i = 0; i < edits.length; i++) {
@@ -285,6 +285,7 @@ const tools = [
             throw new Error(`${prefix}Cannot combine insert_after_line with start_line or end_line.`);
           }
           const abs = deps.pathGuard.resolveInProject(it.path);
+          if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(abs);
           deps.pathGuard.assertNotSensitive(abs);
           deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
           const rel = deps.pathGuard.relOf(abs);
@@ -329,7 +330,8 @@ const tools = [
               const applied = batchRes.applied;
 
               if (!/\n/.test(origText) && /\n/.test(text)) {
-                const attrEol = await deps.fs.getRepoGitattributesEolAsync(projectRoot);
+                const eolRoot = (typeof deps.pathGuard.rootOf === 'function' ? deps.pathGuard.rootOf(abs)?.path : null) || deps.getProjectRoot();
+                const attrEol = await deps.fs.getRepoGitattributesEolAsync(eolRoot);
                 if (attrEol) text = deps.fs.normalizeEol(text, attrEol);
               }
               const prevBuf = Buffer.from(origText, 'utf8');

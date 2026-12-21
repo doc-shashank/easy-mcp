@@ -124,7 +124,12 @@ test('readResource("easymcp://workspace/summary") works without ReferenceError',
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emcp-res-'));
   try {
     fs.writeFileSync(path.join(tmpDir, 'hello.txt'), 'hello\n', 'utf8');
-    const pathGuard = createPathGuard(() => tmpDir, () => true);
+    const pathGuard = createPathGuard({
+      getProjectRoot: () => tmpDir,
+      isSkipJail: () => false,
+      isDisableShell: () => true,
+      isProtectSecrets: () => true
+    });
     const snapshots = createSnapshotStore({ getProjectRoot: () => tmpDir, pathGuard, maxEntries: 10 });
     const registry = toolsMod.createToolRegistry({
       pathGuard,

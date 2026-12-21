@@ -87,6 +87,57 @@ function folderNameOf(p){
   return parts.pop() || String(p || '');
 }
 
+function computeDashboardTitle(d, loc){
+  let label = '';
+  if (d && d.workspaceName && !d.isDefaultWorkspace) label = String(d.workspaceName);
+  else if (d && d.project) label = folderNameOf(d.project);
+  else if (d && d.workspaceName) label = String(d.workspaceName);
+  const port = (d && d.localPort) ? String(d.localPort) : (loc && loc.port ? String(loc.port) : '');
+  if (label) return 'Easy MCP · ' + label + (port ? ' [' + port + ']' : '');
+  return 'Easy MCP' + (port ? ' [' + port + ']' : '');
+}
+
+let selectedWorkspaceId = 'default';
+if (typeof window !== 'undefined') {
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    const fromUrl = (params.get('ws') || '').trim();
+    const fromSession = (typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem('easyMcpWorkspaceId') || '').trim() : '');
+    selectedWorkspaceId = fromUrl || fromSession || 'default';
+  } catch (e) {
+    selectedWorkspaceId = 'default';
+  }
+}
+
+function withWsQuery(url){
+  const sep = String(url).includes('?') ? '&' : '?';
+  return url + sep + 'ws=' + encodeURIComponent(selectedWorkspaceId || 'default');
+}
+
+function persistSelectedWorkspace(wsId){
+  selectedWorkspaceId = wsId || 'default';
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('easyMcpWorkspaceId', selectedWorkspaceId);
+  } catch (e) {}
+  try {
+    if (window.history && typeof window.history.replaceState === 'function') {
+      const u = new URL(window.location.href);
+      u.searchParams.set('ws', selectedWorkspaceId);
+      window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+    }
+  } catch (e) {}
+}
+
+function sanitizeMountAlias(name){
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 40);
+}
+
 function prettyJson(s){
   try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return String(s || ''); }
 }
@@ -1126,7 +1177,7 @@ async function submitRevertModal(force, btn){
   const origLabel = btn ? btn.textContent : '';
   if (btn) btn.textContent = force ? 'Force Reverting…' : 'Reverting…';
   try {
-    const payload = { id: d.id, force: !!force };
+    const payload = { id: d.id, force: !!force, workspaceId: selectedWorkspaceId };
     if (entryIndices) payload.entryIndices = entryIndices;
     const res = await fetch('/api/revert-call', {
       method: 'POST',
@@ -1170,7 +1221,7 @@ async function revertCall(id){
 }
 function syncBodyScrollLock(){
   const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #securityDrawer.open, #oauthDrawer.open, #presetsDrawer.open, #profilesDrawer.open, #profileDetailDrawer.open');
-  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay'].some(id => {
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'mountRootOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
   });
@@ -1196,7 +1247,7 @@ async function openLiveCall(id){
   overlay.style.display = 'block';
   syncBodyScrollLock();
   try {
-    const r = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const r = await fetch(withWsQuery('/api/call-details?id=' + encodeURIComponent(id)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Not found');
     if (d.detachedJobId) return openJobLogs(d.detachedJobId);
@@ -1244,7 +1295,7 @@ async function openLiveCall(id){
       if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
       inFlight = true;
       try {
-        const pr = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+        const pr = await fetch(withWsQuery('/api/call-details?id=' + encodeURIComponent(id)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
         if (!activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
         const pd = await pr.json();
         if (!pr.ok) { stopDrawerPoll(); return; }
@@ -1291,7 +1342,7 @@ async function openCallDetail(id, opts){
   overlay.style.display = 'block';
   syncBodyScrollLock();
   try {
-    const r = await fetch('/api/call-details?id=' + encodeURIComponent(id), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const r = await fetch(withWsQuery('/api/call-details?id=' + encodeURIComponent(id)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Not found');
     if (d.running) return openLiveCall(id);
@@ -1390,7 +1441,7 @@ async function toggleSingleTool(name, enabled){
     await fetch('/api/tools', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ name, enabled })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, name, enabled })
     });
     await tick();
     renderToolList(lastDashboard);
@@ -1403,7 +1454,7 @@ async function toggleToolCategory(category, enabled){
     await fetch('/api/tools', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ category, enabled })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, category, enabled })
     });
     await tick();
     renderToolList(lastDashboard);
@@ -2131,7 +2182,7 @@ async function loadPresetSuggestions(){
   if (!box) return;
   box.innerHTML = '<div class="muted" style="font-size:11.5px;">Scanning project manifests…</div>';
   try {
-    const res = await fetch('/api/presets/suggestions', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const res = await fetch(withWsQuery('/api/presets/suggestions'), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Failed to scan');
     lastPresetSuggestions = Array.isArray(d.suggestions) ? d.suggestions : [];
@@ -2252,7 +2303,7 @@ function defaultCliToolDraft(){
 
 async function refreshProfilesMetaFromApi(){
   try {
-    const res = await fetch('/api/profiles', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const res = await fetch(withWsQuery('/api/profiles'), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     if (!res.ok) return;
     const d = await res.json();
     if (d && d.cliPathStatuses && typeof d.cliPathStatuses === 'object') {
@@ -2942,7 +2993,7 @@ async function browseCliExecutablePath(btn){
     const res = await fetch('/api/pick-file', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify(curPath ? { initialDir: curPath } : {})
+      body: JSON.stringify(curPath ? { workspaceId: selectedWorkspaceId, initialDir: curPath } : { workspaceId: selectedWorkspaceId })
     });
     const d = await res.json();
     if (d && d.status === 'ok' && d.path) {
@@ -2984,7 +3035,7 @@ async function stopCliReplSession(key, btn){
     const res = await fetch('/api/cli/repl-stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ key })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, key })
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Failed to stop REPL');
@@ -3328,7 +3379,7 @@ async function browseProfilePathInput(inputId, btn, label){
     const res = await fetch('/api/pick-file', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify(curPath && /[\\/]/.test(curPath) ? { initialDir: curPath } : {})
+      body: JSON.stringify(curPath && /[\\/]/.test(curPath) ? { workspaceId: selectedWorkspaceId, initialDir: curPath } : { workspaceId: selectedWorkspaceId })
     });
     const d = await res.json();
     if (res.ok && d && d.status === 'cancelled') return;
@@ -3362,7 +3413,7 @@ async function activateProfileById(id, btn){
     const res = await fetch('/api/profiles/activate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ id })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, id })
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Failed to activate profile');
@@ -3563,7 +3614,7 @@ async function toggleProfileAutoSwitch(checked){
     await fetch('/api/profiles/project-binding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ autoSwitchByProject: !!checked })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, autoSwitchByProject: !!checked })
     });
     prevProfilesDrawerKey = '';
     await tick();
@@ -3580,7 +3631,7 @@ async function togglePinCurrentProjectProfile(btn){
     await fetch('/api/profiles/project-binding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify(isPinned ? { unpinCurrentProject: true } : { pinCurrentProject: true })
+      body: JSON.stringify(isPinned ? { workspaceId: selectedWorkspaceId, unpinCurrentProject: true } : { workspaceId: selectedWorkspaceId, pinCurrentProject: true })
     });
     prevProfilesDrawerKey = '';
     await tick();
@@ -3609,6 +3660,7 @@ async function savePresetForm(btn){
   setPresetFormMsg('');
   try {
     const payload = {
+      workspaceId: selectedWorkspaceId,
       scope: presetFormScope,
       name,
       argv,
@@ -3662,7 +3714,7 @@ async function deletePreset(scope, name, btn){
     const res = await fetch('/api/presets/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ scope, name })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, scope, name })
     });
     const d = await res.json();
     if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to delete preset');
@@ -3688,7 +3740,7 @@ async function testPreset(scope, name, btn){
     const res = await fetch('/api/presets/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ scope, name })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, scope, name })
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
@@ -3717,7 +3769,7 @@ async function addSuggestedPreset(idx, btn){
     const res = await fetch('/api/presets/save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ scope: 'project', name: s.name, argv: s.argv })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, scope: 'project', name: s.name, argv: s.argv })
     });
     const d = await res.json();
     if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to add suggestion');
@@ -3833,6 +3885,23 @@ async function copySavedKey(id, btn){
 }
 
 function openRotateModal(){
+  const isNonDefault = !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
+  const titleEl = document.getElementById('rotateModalTitle');
+  const warnEl = document.getElementById('rotateModalWarn');
+  const severRow = document.getElementById('rotSeverRow');
+  const confirmBtn = document.getElementById('rotateModalConfirmBtn');
+  if (isNonDefault) {
+    const wsName = lastDashboard.workspaceName || selectedWorkspaceId;
+    if (titleEl) titleEl.textContent = 'Rotate Workspace Token?';
+    if (warnEl) warnEl.innerHTML = '<strong>Warning:</strong> Rotating immediately replaces the instant token for workspace <strong>' + esc(wsName) + '</strong>. Direct links for this workspace (<code>/w/' + esc(selectedWorkspaceId) + '/mcp/&lt;token&gt;</code>) will stop working. Other workspaces are unaffected.';
+    if (severRow) severRow.style.display = 'none';
+    if (confirmBtn) confirmBtn.textContent = 'Rotate Workspace Token Now';
+  } else {
+    if (titleEl) titleEl.textContent = 'Rotate Master Token?';
+    if (warnEl) warnEl.innerHTML = '<strong>Warning:</strong> Rotating immediately replaces your active Master Token. All existing <strong>Tailscale Funnel</strong> and <strong>Cloudflare</strong> direct token links (<code>/mcp/&lt;token&gt;</code>) will stop working and require updating.';
+    if (severRow) severRow.style.display = 'inline-flex';
+    if (confirmBtn) confirmBtn.textContent = 'Rotate Master Token Now';
+  }
   const cb = document.getElementById('rotSeverAll');
   if (cb) cb.checked = true;
   const msg = document.getElementById('rotateModalMsg');
@@ -3846,13 +3915,18 @@ function closeRotateModal(){
   syncBodyScrollLock();
 }
 async function confirmRotateToken(btn){
+  const isNonDefault = !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
   const sever = !!document.getElementById('rotSeverAll')?.checked;
   if (btn) { btn.disabled = true; btn.textContent = 'Rotating…'; }
   try {
-    const res = await fetch('/api/keys/rotate', {
+    const url = isNonDefault ? '/api/workspaces/rotate-token' : '/api/keys/rotate';
+    const body = isNonDefault
+      ? { workspaceId: selectedWorkspaceId }
+      : { revokeOAuthAndSessions: sever, saveToActiveKey: true };
+    const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ revokeOAuthAndSessions: sever, saveToActiveKey: true })
+      body: JSON.stringify(body)
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
@@ -3861,10 +3935,17 @@ async function confirmRotateToken(btn){
       return;
     }
     closeRotateModal();
-    setKeyFormMsg(sever ? 'Master token rotated; active sessions & OAuth clients severed.' : 'Master token rotated.', true);
+    if (isNonDefault) {
+      showToast('Rotated workspace token.', 'ok');
+    } else {
+      setKeyFormMsg(sever ? 'Master token rotated; active sessions & OAuth clients severed.' : 'Master token rotated.', true);
+    }
     tick();
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Rotate Master Token Now'; }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = isNonDefault ? 'Rotate Workspace Token Now' : 'Rotate Master Token Now';
+    }
   }
 }
 
@@ -3934,9 +4015,12 @@ function formatOAuthCountdown(expiresAtIso, extraQueued){
 
 let prevPendingOAuthKey = '';
 function renderPendingOAuth(d){
-  const list = (d && d.pendingOAuthRequests) || [];
+  const list = (Array.isArray(d && d.allPendingOAuthRequests) && d.allPendingOAuthRequests.length)
+    ? d.allPendingOAuthRequests
+    : ((d && d.pendingOAuthRequests) || []);
   const ov = document.getElementById('oauthApprovalOverlay');
   if (!ov) return;
+  const baseTitle = computeDashboardTitle(d, typeof window !== 'undefined' ? window.location : null);
   const timerEl = document.getElementById('oauthPopTimer');
   if (!list.length) {
     if (ov.style.display !== 'none') ov.style.display = 'none';
@@ -3946,19 +4030,21 @@ function renderPendingOAuth(d){
       timerEl.textContent = '';
     }
     prevPendingOAuthKey = '';
-    if (document.title !== 'Easy MCP') document.title = 'Easy MCP';
+    if (document.title !== baseTitle) document.title = baseTitle;
     syncBodyScrollLock();
     return;
   }
   const req = list[0];
-  document.title = 'Approval Needed (' + req.verifyCode + ') — Easy MCP';
+  document.title = 'Approval Needed (' + req.verifyCode + ') — ' + baseTitle;
   const extraQueued = Math.max(0, list.length - 1);
   if (timerEl) {
     timerEl.dataset.expiresAt = req.expiresAt || '';
     timerEl.dataset.extraQueued = String(extraQueued);
     timerEl.textContent = formatOAuthCountdown(req.expiresAt, extraQueued);
   }
-  const key = req.reqId + '|' + req.verifyCode + '|' + list.length;
+  const reqWsId = req.workspaceId || '';
+  const isOtherWs = !!(reqWsId && reqWsId !== selectedWorkspaceId);
+  const key = req.reqId + '|' + req.verifyCode + '|' + list.length + '|' + reqWsId + '|' + (isOtherWs ? '1' : '0');
   if (key !== prevPendingOAuthKey) {
     prevPendingOAuthKey = key;
     document.getElementById('oauthPopCode').textContent = req.verifyCode || '------';
@@ -3967,18 +4053,36 @@ function renderPendingOAuth(d){
     if (scopeEl) scopeEl.textContent = req.scope || 'mcp';
     document.getElementById('oauthPopHost').textContent = req.redirectHost || '';
     document.getElementById('oauthPopUri').textContent = req.redirectUri || '';
+    const wsBadge = document.getElementById('oauthApprovalWorkspaceBadge');
+    if (wsBadge) {
+      const wsLabel = req.workspaceName || reqWsId || (d && d.workspaceName) || 'Default';
+      const wsRoot = req.workspaceRoot || (d && d.project) || '';
+      if (wsLabel || wsRoot) {
+        wsBadge.style.display = 'flex';
+        wsBadge.classList.toggle('is-other-tab', isOtherWs);
+        wsBadge.innerHTML =
+          '<div class="oauth-ws-meta">' +
+          '<div><strong>Target Workspace:</strong> ' + esc(wsLabel) + (isOtherWs ? ' <em>(different tab)</em>' : '') + '</div>' +
+          (wsRoot ? '<div class="oauth-ws-root" title="' + esc(wsRoot) + '">' + esc(wsRoot) + '</div>' : '') +
+          '</div>' +
+          (isOtherWs ? '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;flex-shrink:0;" data-switch-ws="' + esc(reqWsId) + '">Switch to Tab</button>' : '');
+      } else {
+        wsBadge.style.display = 'none';
+      }
+    }
     const warnEl = document.getElementById('oauthPopLoopback');
     if (warnEl) warnEl.style.display = req.isLoopback ? 'block' : 'none';
     const yesBtn = document.getElementById('oauthPopYes');
     const noBtn = document.getElementById('oauthPopNo');
-    if (yesBtn) { yesBtn.dataset.reqId = req.reqId; yesBtn.disabled = false; yesBtn.textContent = 'Yes — Approve Access'; }
-    if (noBtn) { noBtn.dataset.reqId = req.reqId; noBtn.disabled = false; noBtn.textContent = 'No — Deny'; }
+    if (yesBtn) { yesBtn.dataset.reqId = req.reqId; yesBtn.dataset.wsId = reqWsId; yesBtn.disabled = false; yesBtn.textContent = 'Yes — Approve Access'; }
+    if (noBtn) { noBtn.dataset.reqId = req.reqId; noBtn.dataset.wsId = reqWsId; noBtn.disabled = false; noBtn.textContent = 'No — Deny'; }
   }
   ov.style.display = 'flex';
   syncBodyScrollLock();
 }
 async function decideOAuth(decision, btn){
   const reqId = btn && btn.dataset ? btn.dataset.reqId : '';
+  const workspaceId = (btn && btn.dataset && btn.dataset.wsId) ? btn.dataset.wsId : selectedWorkspaceId;
   if (!reqId) return;
   const yesBtn = document.getElementById('oauthPopYes');
   const noBtn = document.getElementById('oauthPopNo');
@@ -3988,7 +4092,7 @@ async function decideOAuth(decision, btn){
     await fetch('/api/oauth/decide', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ reqId, decision })
+      body: JSON.stringify({ reqId, decision, workspaceId })
     });
     prevPendingOAuthKey = '';
     await tick();
@@ -4024,7 +4128,7 @@ async function restartServer(mode){
     const res = await fetch('/api/restart', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ mode })
+      body: JSON.stringify({ mode, workspaceId: selectedWorkspaceId })
     });
     const d = await res.json();
     if (!d.success) throw new Error(d.error || 'Restart failed');
@@ -4080,7 +4184,7 @@ async function setProject(pathOverride){
   const res = await fetch('/api/set-project', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-    body: JSON.stringify({ path: p })
+    body: JSON.stringify({ path: p, workspaceId: selectedWorkspaceId })
   });
   const d = await res.json();
   document.getElementById('msg').textContent = d.success ? '' : (d.error || 'Failed to update folder');
@@ -4099,7 +4203,7 @@ async function pickFolder(btn){
     const res = await fetch('/api/pick-folder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: '{}'
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'primary' })
     });
     const d = await res.json();
     if (d.success) {
@@ -4122,7 +4226,7 @@ async function pickFolder(btn){
 
 async function saveSetting(key, value){
   try {
-    const body = {};
+    const body = { workspaceId: selectedWorkspaceId };
     body[key] = value;
     await fetch('/api/settings', {
       method: 'POST',
@@ -4188,7 +4292,7 @@ async function stopJob(id){
   await fetch('/api/stop-job', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-    body: JSON.stringify({ id })
+    body: JSON.stringify({ id, workspaceId: selectedWorkspaceId })
   });
   tick();
 }
@@ -4199,7 +4303,7 @@ async function clearSessions(btn){
     await fetch('/api/clear-sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: '{}'
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId })
     });
     tick();
   } finally {
@@ -4208,7 +4312,9 @@ async function clearSessions(btn){
 }
 
 async function copyMasterToken(btn){
-  const tok = lastDashboard && lastDashboard.masterToken;
+  const tok = (lastDashboard && !lastDashboard.isDefaultWorkspace && lastDashboard.workspaceToken)
+    ? lastDashboard.workspaceToken
+    : (lastDashboard && lastDashboard.masterToken);
   if (!tok) return;
   try {
     await navigator.clipboard.writeText(tok);
@@ -4219,13 +4325,18 @@ async function copyMasterToken(btn){
 }
 
 async function revokeOAuth(btn){
-  if (!confirm('Revoke all OAuth clients and access/refresh tokens? Connected OAuth clients will need to re-authorize with your master token.')) return;
+  const isDefault = !lastDashboard || !!lastDashboard.isDefaultWorkspace;
+  const wsName = (lastDashboard && lastDashboard.workspaceName) || selectedWorkspaceId;
+  const msg = isDefault
+    ? 'Revoke all OAuth clients and access/refresh tokens for this workspace only (Default)? Connected OAuth clients will need to re-authorize.'
+    : 'Revoke all OAuth clients and access/refresh tokens for workspace "' + wsName + '" only? Connected OAuth clients will need to re-authorize.';
+  if (!confirm(msg)) return;
   btn.disabled = true;
   try {
     await fetch('/api/revoke-oauth', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: '{}'
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId })
     });
     tick();
   } finally {
@@ -4234,15 +4345,465 @@ async function revokeOAuth(btn){
 }
 
 async function revokeOAuthClient(clientId, btn){
-  if (!confirm('Revoke this OAuth client and its tokens?')) return;
+  if (!confirm('Revoke this OAuth client and its tokens for this workspace?')) return;
   if (btn) btn.disabled = true;
   try {
     await fetch('/api/revoke-oauth-client', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ clientId })
+      body: JSON.stringify({ clientId, workspaceId: selectedWorkspaceId })
     });
     tick();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Workspace Tabs & Extra Mounted Folders (Multi-Root)
+// ---------------------------------------------------------------------------
+let prevWorkspacesKey = '';
+let prevExtraRootsKey = '';
+let workspaceModalMode = 'create';
+
+function resetTransientWorkspaceState(){
+  prevRecentsKey = '';
+  prevCallsKey = '';
+  prevEventsKey = '';
+  prevJobsKey = '';
+  prevReplKey = '';
+  prevOAuthKey = '';
+  prevTransportKey = '';
+  prevSessionsKey = '';
+  prevPresetsKey = '';
+  prevToolListKey = '';
+  prevExtraRootsKey = '';
+  prevCallsFilterState = '';
+  prevPendingOAuthKey = '';
+  callsTableHydrated = false;
+  maxSeenDoneCallId = 0;
+  seenDoneCallIds.clear();
+  liveCallStartMs.clear();
+  const msgEl = document.getElementById('msg');
+  if (msgEl) msgEl.textContent = '';
+  if (typeof closeCallDetail === 'function') {
+    const cd = document.getElementById('callDrawer');
+    if (cd && cd.classList.contains('open')) closeCallDetail();
+  }
+}
+
+function selectWorkspace(wsId){
+  const nextId = String(wsId || 'default').trim() || 'default';
+  if (nextId === selectedWorkspaceId) return;
+  persistSelectedWorkspace(nextId);
+  resetTransientWorkspaceState();
+  prevWorkspacesKey = '';
+  tick();
+  const pDrawer = document.getElementById('presetsDrawer');
+  if (pDrawer && pDrawer.classList.contains('open')) loadPresetSuggestions();
+}
+
+function renderWorkspaceBar(d){
+  const tabsEl = document.getElementById('workspaceTabs');
+  if (!tabsEl) return;
+  const list = Array.isArray(d && d.workspaces) && d.workspaces.length ? d.workspaces : [{
+    id: (d && d.workspaceId) || 'default',
+    name: (d && d.workspaceName) || 'Default',
+    isDefault: !d || d.isDefaultWorkspace !== false,
+    primaryRoot: (d && d.project) || '',
+    rootMissing: !!(d && d.rootMissing),
+    extraRootsCount: Array.isArray(d && d.extraRoots) ? d.extraRoots.length : 0,
+    inFlightCalls: Array.isArray(d && d.inFlightCalls) ? d.inFlightCalls.length : 0,
+    pendingOAuthCount: Array.isArray(d && d.pendingOAuthRequests) ? d.pendingOAuthRequests.length : 0
+  }];
+  const key = selectedWorkspaceId + '|' + JSON.stringify(list.map(w => [
+    w.id, w.name, w.primaryRoot, !!w.rootMissing, w.extraRootsCount || 0, w.inFlightCalls || 0, w.pendingOAuthCount || 0
+  ]));
+  if (key !== prevWorkspacesKey) {
+    prevWorkspacesKey = key;
+    tabsEl.innerHTML = list.map(ws => {
+      const isActive = ws.id === selectedWorkspaceId;
+      const baseFolder = folderNameOf(ws.primaryRoot);
+      const extraCnt = Number(ws.extraRootsCount) || 0;
+      const oauthCnt = Number(ws.pendingOAuthCount) || 0;
+      const liveCnt = Number(ws.inFlightCalls) || 0;
+      return '<button type="button" role="tab" aria-selected="' + (isActive ? 'true' : 'false') + '" ' +
+        'class="ws-tab' + (isActive ? ' active' : '') + '" data-ws-id="' + esc(ws.id) + '" ' +
+        'title="' + esc((ws.name || ws.id) + (ws.primaryRoot ? ' — ' + ws.primaryRoot : '')) + '">' +
+        (liveCnt > 0 ? '<span class="ws-tab-live-dot" title="' + liveCnt + ' call(s) running"></span>' : '') +
+        (ws.rootMissing ? '<span class="ws-tab-missing" title="Primary folder missing">⚠</span>' : '') +
+        '<span class="ws-tab-name">' + esc(ws.name || ws.id) + '</span>' +
+        (baseFolder ? '<span class="ws-tab-folder">' + esc(baseFolder) + '</span>' : '') +
+        (extraCnt > 0 ? '<span class="ws-tab-roots" title="' + extraCnt + ' extra mounted folder(s)">+' + extraCnt + '</span>' : '') +
+        (oauthCnt > 0 ? '<span class="ws-tab-oauth-badge" title="' + oauthCnt + ' pending OAuth approval(s)">' + oauthCnt + '</span>' : '') +
+        '</button>';
+    }).join('');
+  }
+  const delBtn = document.getElementById('wsDeleteBtn');
+  if (delBtn) delBtn.style.display = (d && !d.isDefaultWorkspace) ? 'inline-flex' : 'none';
+}
+
+function openCreateWorkspaceModal(){
+  workspaceModalMode = 'create';
+  const title = document.getElementById('wsModalTitle');
+  const desc = document.getElementById('wsModalDesc');
+  const nameInp = document.getElementById('wsModalName');
+  const pathInp = document.getElementById('wsModalPath');
+  const pathGroup = document.getElementById('wsModalPathGroup');
+  const roGroup = document.getElementById('wsModalReadOnlyGroup');
+  const roCb = document.getElementById('wsModalReadOnly');
+  const msgEl = document.getElementById('wsModalMsg');
+  const subBtn = document.getElementById('wsModalSubmitBtn');
+  if (title) title.textContent = 'New Workspace';
+  if (desc) desc.textContent = 'Create an isolated workspace tab with its own folder, mounted extra roots, policies, MCP endpoint, and token.';
+  if (nameInp) nameInp.value = '';
+  if (pathInp) pathInp.value = '';
+  if (pathGroup) pathGroup.style.display = '';
+  if (roGroup) roGroup.style.display = 'inline-flex';
+  if (roCb) roCb.checked = false;
+  if (msgEl) msgEl.textContent = '';
+  if (subBtn) { subBtn.textContent = 'Create Workspace'; subBtn.disabled = false; }
+  const ov = document.getElementById('workspaceModalOverlay');
+  if (ov) ov.style.display = 'flex';
+  syncBodyScrollLock();
+  if (nameInp) setTimeout(() => nameInp.focus(), 30);
+}
+
+function openRenameWorkspaceModal(){
+  workspaceModalMode = 'rename';
+  const title = document.getElementById('wsModalTitle');
+  const desc = document.getElementById('wsModalDesc');
+  const nameInp = document.getElementById('wsModalName');
+  const pathGroup = document.getElementById('wsModalPathGroup');
+  const roGroup = document.getElementById('wsModalReadOnlyGroup');
+  const msgEl = document.getElementById('wsModalMsg');
+  const subBtn = document.getElementById('wsModalSubmitBtn');
+  if (title) title.textContent = 'Rename Workspace';
+  if (desc) desc.textContent = 'Update the display name for this workspace tab.';
+  if (nameInp) nameInp.value = (lastDashboard && lastDashboard.workspaceName) || '';
+  if (pathGroup) pathGroup.style.display = 'none';
+  if (roGroup) roGroup.style.display = 'none';
+  if (msgEl) msgEl.textContent = '';
+  if (subBtn) { subBtn.textContent = 'Save Name'; subBtn.disabled = false; }
+  const ov = document.getElementById('workspaceModalOverlay');
+  if (ov) ov.style.display = 'flex';
+  syncBodyScrollLock();
+  if (nameInp) setTimeout(() => { nameInp.focus(); nameInp.select(); }, 30);
+}
+
+function closeWorkspaceModal(){
+  const ov = document.getElementById('workspaceModalOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+
+async function browseWorkspaceModalPath(btn){
+  const orig = btn ? btn.textContent : '';
+  const msgEl = document.getElementById('wsModalMsg');
+  if (btn) { btn.disabled = true; btn.textContent = 'Browsing…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/pick-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'pick-only' })
+    });
+    const d = await res.json();
+    if (d && d.status === 'cancelled') return;
+    if (d && d.status === 'busy') {
+      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
+      return;
+    }
+    if (!res.ok || !d.success || !d.path) {
+      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker. Paste the folder path directly.';
+      return;
+    }
+    const pathInp = document.getElementById('wsModalPath');
+    if (pathInp) pathInp.value = d.path;
+    const nameInp = document.getElementById('wsModalName');
+    if (nameInp && !nameInp.value.trim()) nameInp.value = folderNameOf(d.path);
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Folder picker failed: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+async function submitWorkspaceModal(btn){
+  const nameInp = document.getElementById('wsModalName');
+  const pathInp = document.getElementById('wsModalPath');
+  const roCb = document.getElementById('wsModalReadOnly');
+  const msgEl = document.getElementById('wsModalMsg');
+  const name = (nameInp ? nameInp.value : '').trim();
+  if (!name) {
+    if (msgEl) msgEl.textContent = 'Workspace name is required.';
+    return;
+  }
+  if (workspaceModalMode === 'create') {
+    const wsPath = (pathInp ? pathInp.value : '').trim();
+    if (!wsPath) {
+      if (msgEl) msgEl.textContent = 'Primary folder path is required.';
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+    if (msgEl) msgEl.textContent = '';
+    try {
+      const res = await fetch('/api/workspaces/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+        body: JSON.stringify({ name, path: wsPath, readOnly: !!(roCb && roCb.checked) })
+      });
+      const d = await res.json();
+      if (!res.ok || !d.success) {
+        if (msgEl) msgEl.textContent = d.error || 'Failed to create workspace.';
+        return;
+      }
+      closeWorkspaceModal();
+      const newId = d.workspace && d.workspace.id;
+      if (newId) {
+        persistSelectedWorkspace(newId);
+        resetTransientWorkspaceState();
+        prevWorkspacesKey = '';
+      }
+      showToast('Created workspace "' + name + '".', 'ok');
+      tick();
+    } catch (e) {
+      if (msgEl) msgEl.textContent = 'Error: ' + e.message;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Create Workspace'; }
+    }
+  } else {
+    if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+    if (msgEl) msgEl.textContent = '';
+    try {
+      const res = await fetch('/api/workspaces/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+        body: JSON.stringify({ workspaceId: selectedWorkspaceId, name })
+      });
+      const d = await res.json();
+      if (!res.ok || !d.success) {
+        if (msgEl) msgEl.textContent = d.error || 'Failed to rename workspace.';
+        return;
+      }
+      closeWorkspaceModal();
+      prevWorkspacesKey = '';
+      showToast('Renamed workspace to "' + name + '".', 'ok');
+      tick();
+    } catch (e) {
+      if (msgEl) msgEl.textContent = 'Error: ' + e.message;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Save Name'; }
+    }
+  }
+}
+
+async function deleteActiveWorkspace(btn){
+  if (!lastDashboard || lastDashboard.isDefaultWorkspace) return;
+  const wsName = lastDashboard.workspaceName || selectedWorkspaceId;
+  if (!confirm('Delete workspace "' + wsName + '"?\n\nIts MCP endpoint token, OAuth clients, and session history will be removed. Project files on disk are NOT deleted.')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/workspaces/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      showToast('Delete failed: ' + (d.error || 'Unknown error'), 'err');
+      return;
+    }
+    showToast('Deleted workspace "' + wsName + '".', 'ok');
+    persistSelectedWorkspace('default');
+    resetTransientWorkspaceState();
+    prevWorkspacesKey = '';
+    tick();
+  } catch (e) {
+    showToast('Delete failed: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderExtraRoots(d){
+  const listEl = document.getElementById('extraRootsList');
+  const countEl = document.getElementById('extraRootsCount');
+  if (!listEl) return;
+  const roots = Array.isArray(d && d.extraRoots) ? d.extraRoots : [];
+  if (countEl) countEl.textContent = String(roots.length);
+  const key = selectedWorkspaceId + '|' + JSON.stringify(roots.map(r => [r.alias, r.path, !!r.readOnly, !!r.missing]));
+  if (key === prevExtraRootsKey) return;
+  prevExtraRootsKey = key;
+  if (!roots.length) {
+    listEl.innerHTML = '<div class="extra-roots-empty">Mount unrelated folders accessible via <code>@alias/path</code> without disabling Folder Jail.</div>';
+    return;
+  }
+  listEl.innerHTML = roots.map(r => {
+    const isRo = !!r.readOnly;
+    return '<div class="extra-root-row' + (r.missing ? ' is-missing' : '') + '">' +
+      '<span class="root-alias-pill">@' + esc(r.alias) + '</span>' +
+      '<span class="extra-root-path" title="' + esc(r.path) + '">' + esc(r.path) + '</span>' +
+      (r.missing ? '<span class="pill err" style="flex-shrink:0;">Missing</span>' : '') +
+      '<button type="button" class="extra-root-mode-btn ' + (isRo ? 'is-ro' : 'is-rw') + '" data-root-toggle="' + esc(r.alias) + '" data-root-ro="' + (isRo ? '1' : '0') + '" title="Click to toggle Read-Only / Read-Write">' + (isRo ? 'RO' : 'RW') + '</button>' +
+      '<button type="button" class="recent-del" data-root-remove="' + esc(r.alias) + '" title="Unmount @' + esc(r.alias) + '" aria-label="Unmount @' + esc(r.alias) + '">×</button>' +
+      '</div>';
+  }).join('');
+}
+
+function openMountRootModal(){
+  const pathInp = document.getElementById('mountRootPath');
+  const aliasInp = document.getElementById('mountRootAlias');
+  const roCb = document.getElementById('mountRootReadOnly');
+  const msgEl = document.getElementById('mountRootMsg');
+  const subBtn = document.getElementById('mountRootSubmitBtn');
+  if (pathInp) pathInp.value = '';
+  if (aliasInp) { aliasInp.value = ''; aliasInp.dataset.userEdited = ''; }
+  if (roCb) roCb.checked = true;
+  if (msgEl) msgEl.textContent = '';
+  if (subBtn) { subBtn.textContent = 'Mount Folder'; subBtn.disabled = false; }
+  const ov = document.getElementById('mountRootOverlay');
+  if (ov) ov.style.display = 'flex';
+  syncBodyScrollLock();
+  if (pathInp) setTimeout(() => pathInp.focus(), 30);
+}
+
+function closeMountRootModal(){
+  const ov = document.getElementById('mountRootOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+
+function maybeAutoFillMountAlias(){
+  const pathInp = document.getElementById('mountRootPath');
+  const aliasInp = document.getElementById('mountRootAlias');
+  if (!pathInp || !aliasInp || aliasInp.value.trim()) return;
+  const candidate = sanitizeMountAlias(folderNameOf(pathInp.value));
+  if (candidate) aliasInp.value = candidate;
+}
+
+async function browseMountRootPath(btn){
+  const orig = btn ? btn.textContent : '';
+  const msgEl = document.getElementById('mountRootMsg');
+  if (btn) { btn.disabled = true; btn.textContent = 'Browsing…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/pick-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'pick-only' })
+    });
+    const d = await res.json();
+    if (d && d.status === 'cancelled') return;
+    if (d && d.status === 'busy') {
+      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
+      return;
+    }
+    if (!res.ok || !d.success || !d.path) {
+      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker. Paste the folder path directly.';
+      return;
+    }
+    const pathInp = document.getElementById('mountRootPath');
+    const aliasInp = document.getElementById('mountRootAlias');
+    if (pathInp) pathInp.value = d.path;
+    if (aliasInp && !aliasInp.value.trim()) {
+      const candidate = sanitizeMountAlias(folderNameOf(d.path));
+      if (candidate) aliasInp.value = candidate;
+    }
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Folder picker failed: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+async function submitMountRootModal(btn){
+  const pathInp = document.getElementById('mountRootPath');
+  const aliasInp = document.getElementById('mountRootAlias');
+  const roCb = document.getElementById('mountRootReadOnly');
+  const msgEl = document.getElementById('mountRootMsg');
+  const folderPath = (pathInp ? pathInp.value : '').trim();
+  const alias = (aliasInp ? aliasInp.value : '').trim();
+  if (!folderPath) {
+    if (msgEl) msgEl.textContent = 'Folder path is required.';
+    return;
+  }
+  if (!alias) {
+    if (msgEl) msgEl.textContent = 'Alias is required (e.g. specs, docs).';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Mounting…'; }
+  if (msgEl) msgEl.textContent = '';
+  try {
+    const res = await fetch('/api/workspaces/roots/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({
+        workspaceId: selectedWorkspaceId,
+        alias,
+        path: folderPath,
+        readOnly: roCb ? !!roCb.checked : true
+      })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      if (msgEl) msgEl.textContent = d.error || 'Failed to mount folder.';
+      return;
+    }
+    closeMountRootModal();
+    prevExtraRootsKey = '';
+    prevWorkspacesKey = '';
+    showToast('Mounted @' + alias + '.', 'ok');
+    tick();
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Mount Folder'; }
+  }
+}
+
+async function toggleExtraRootMode(alias, currentReadOnly, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/workspaces/roots/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, alias, readOnly: !currentReadOnly })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      showToast('Update failed: ' + (d.error || 'Unknown error'), 'err');
+      return;
+    }
+    prevExtraRootsKey = '';
+    tick();
+  } catch (e) {
+    showToast('Update failed: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function removeExtraRoot(alias, btn){
+  if (!confirm('Unmount @' + alias + ' from this workspace? Files on disk are NOT deleted.')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/workspaces/roots/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, alias })
+    });
+    const d = await res.json();
+    if (!res.ok || !d.success) {
+      showToast('Unmount failed: ' + (d.error || 'Unknown error'), 'err');
+      return;
+    }
+    prevExtraRootsKey = '';
+    prevWorkspacesKey = '';
+    showToast('Unmounted @' + alias + '.', 'ok');
+    tick();
+  } catch (e) {
+    showToast('Unmount failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -4285,6 +4846,29 @@ async function removeRecentProject(p, btn){
   }
 }
 if (typeof document !== 'undefined') {
+  const wsTabsEl = document.getElementById('workspaceTabs');
+  if (wsTabsEl) {
+    wsTabsEl.addEventListener('click', (e) => {
+      const tab = e.target.closest('button[data-ws-id]');
+      if (tab) selectWorkspace(tab.dataset.wsId);
+    });
+  }
+  const wsBadgeEl = document.getElementById('oauthApprovalWorkspaceBadge');
+  if (wsBadgeEl) {
+    wsBadgeEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-switch-ws]');
+      if (btn) selectWorkspace(btn.dataset.switchWs);
+    });
+  }
+  const extraRootsEl = document.getElementById('extraRootsList');
+  if (extraRootsEl) {
+    extraRootsEl.addEventListener('click', (e) => {
+      const tog = e.target.closest('button[data-root-toggle]');
+      if (tog) return toggleExtraRootMode(tog.dataset.rootToggle, tog.dataset.rootRo === '1', tog);
+      const rem = e.target.closest('button[data-root-remove]');
+      if (rem) return removeExtraRoot(rem.dataset.rootRemove, rem);
+    });
+  }
   document.getElementById('recent').addEventListener('click', (e) => {
     const rem = e.target.closest('button[data-remove-recent]');
     if (rem) return removeRecentProject(rem.dataset.removeRecent, rem);
@@ -4764,7 +5348,7 @@ async function openJobLogs(jobId){
     (d.status === 'running' ? spinnerIconSvg() : '') +
     '<span>' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>';
   try {
-    const r = await fetch('/api/job-logs?id=' + encodeURIComponent(jobId), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const r = await fetch(withWsQuery('/api/job-logs?id=' + encodeURIComponent(jobId)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
     if (!r.ok || !d.success) throw new Error(d.error || 'Job not found');
     const pillCls = jobPillClass(d);
@@ -4799,7 +5383,7 @@ async function openJobLogs(jobId){
         if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
         inFlight = true;
         try {
-          const pr = await fetch('/api/job-logs?id=' + encodeURIComponent(jobId), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+          const pr = await fetch(withWsQuery('/api/job-logs?id=' + encodeURIComponent(jobId)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
           if (!activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
           const pd = await pr.json();
           if (!pr.ok || !pd.success) { stopDrawerPoll(); return; }
@@ -4861,7 +5445,7 @@ async function openReplLogs(key){
     (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
     (d.lastActivityAt ? '<span>·</span><span>Active <span data-time-ago="' + esc(d.lastActivityAt) + '">' + esc(timeAgo(d.lastActivityAt)) + '</span></span>' : '');
   try {
-    const r = await fetch('/api/cli/repl-logs?key=' + encodeURIComponent(key), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const r = await fetch(withWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     const d = await r.json();
     if (!r.ok || !d.success) throw new Error(d.error || 'REPL session not found');
     const st = replStateBadge(d);
@@ -4908,7 +5492,7 @@ async function openReplLogs(key){
         if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
         inFlight = true;
         try {
-          const pr = await fetch('/api/cli/repl-logs?key=' + encodeURIComponent(key), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+          const pr = await fetch(withWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key)), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
           if (!activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
           if (pr.status === 404) {
             const stEl = document.getElementById('replDrawerStatus');
@@ -5441,19 +6025,52 @@ async function tick(){
   if (tickInFlight) { tickQueued = true; return; }
   tickInFlight = true;
   try {
-    const res = await fetch('/api/dashboard', { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
+    const res = await fetch(withWsQuery('/api/dashboard'), { headers: { 'X-Easy-Mcp-Admin': ADMIN } });
     if (res.status === 401) {
       if (await handleAuthSecretRotated()) return;
       throw new Error('Unauthorized');
     }
     const d = await res.json();
+
+    // If selected workspace was deleted (e.g. from another browser tab), fall back gracefully
+    if (Array.isArray(d.workspaces) && d.workspaces.length && selectedWorkspaceId !== 'default') {
+      const stillExists = d.workspaces.some(w => w.id === selectedWorkspaceId);
+      if (!stillExists) {
+        persistSelectedWorkspace('default');
+        resetTransientWorkspaceState();
+        prevWorkspacesKey = '';
+        tickQueued = true;
+        return;
+      }
+    }
+
     lastDashboard = d;
+
+    // Workspace tab strip & missing root banner
+    renderWorkspaceBar(d);
+    const missingWarnEl = document.getElementById('missingRootWarn');
+    if (missingWarnEl) missingWarnEl.style.display = d.rootMissing ? 'flex' : 'none';
+
+    // Workspace endpoint badge on Card 1
+    const wsEpBadge = document.getElementById('wsEndpointBadge');
+    if (wsEpBadge) {
+      if (!d.isDefaultWorkspace) {
+        const epName = d.workspaceName || d.workspaceId || selectedWorkspaceId;
+        const epId = d.workspaceId || selectedWorkspaceId;
+        wsEpBadge.textContent = 'Workspace: ' + epName + ' · /w/' + epId + '/mcp';
+        wsEpBadge.style.display = 'inline-flex';
+      } else {
+        wsEpBadge.style.display = 'none';
+      }
+    }
 
     // Status line in badge
     const folder = folderNameOf(d.project);
     const effReadOnly = !!d.readOnly || !!d.profilesSummary?.activeProfileReadOnly;
     const effDisableShell = !!d.disableShell || !!d.profilesSummary?.activeProfileShellDisabled;
-    const badgeParts = ['ONLINE', 'v' + (d.version || '?'), folder];
+    const badgeParts = ['ONLINE', 'v' + (d.version || '?')];
+    if (!d.isDefaultWorkspace && d.workspaceName) badgeParts.push(d.workspaceName);
+    badgeParts.push(folder);
     if (effReadOnly) badgeParts.push('READ-ONLY');
     if (effDisableShell) badgeParts.push('SHELL OFF');
     if (d.protectSecrets === false) badgeParts.push('SECRETS UNGUARDED');
@@ -5479,6 +6096,13 @@ async function tick(){
     const tps = document.getElementById('togProtectSecrets');
     if (tps) tps.checked = d.protectSecrets !== false;
     document.getElementById('togSkipJail').checked = d.skipJail;
+    const trof = document.getElementById('togRevokeOnFolderSwitch');
+    if (trof) trof.checked = !!d.revokeOnFolderSwitch;
+    const copyTokBtn = document.getElementById('copyTokenBtn');
+    if (copyTokBtn && copyTokBtn.textContent !== 'Copied!') {
+      copyTokBtn.textContent = (!d.isDefaultWorkspace) ? 'Copy Workspace Token' : 'Copy Master Token';
+    }
+    renderExtraRoots(d);
     const psEl = document.getElementById('presetsSummary');
     if (psEl) {
       const gCnt = Object.keys(d.globalPresets || {}).length;
@@ -5866,6 +6490,7 @@ if (typeof module !== 'undefined' && module.exports) {
     renderStructuredArgs,
     renderToolResult,
     filterRecentCalls,
-    parsePresetCommand
+    parsePresetCommand,
+    computeDashboardTitle
   };
 }

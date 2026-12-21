@@ -7,6 +7,16 @@ const { countLineDiff } = require('../shared/edit-engine');
 const { pathExists, readTextFileAsync } = require('../shared/fs-helpers');
 const { formatBytesShort } = require('../shared/output');
 
+function isWorkspaceRootPath(pathGuard, abs, getProjectRoot) {
+  return typeof pathGuard.isWorkspaceRoot === 'function'
+    ? pathGuard.isWorkspaceRoot(abs)
+    : (pathGuard.realpathOrAncestor(abs) === pathGuard.realpathOrAncestor(getProjectRoot()));
+}
+
+function getOwningEolRoot(pathGuard, abs, getProjectRoot) {
+  return (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(abs)?.path : null) || getProjectRoot();
+}
+
 const tools = [
     {
       name: 'write_file',
@@ -37,10 +47,11 @@ const tools = [
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
         if (typeof content !== 'string') throw new Error('content must be a string');
         const abs = deps.pathGuard.resolveInProject(p);
+        if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(abs);
         deps.pathGuard.assertNotSensitive(abs);
         deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = deps.pathGuard.relOf(abs);
-        const projectRoot = deps.getProjectRoot();
+        const eolRoot = getOwningEolRoot(deps.pathGuard, abs, deps.getProjectRoot);
         return await deps.fs.withFileLock(abs, async () => {
           const existed = await pathExists(abs);
           let prevBuf = null;
@@ -57,7 +68,7 @@ const tools = [
             }
           }
           try {
-            const targetEol = await deps.fs.detectPreferredEolAsync(prevBuf, projectRoot);
+            const targetEol = await deps.fs.detectPreferredEolAsync(prevBuf, eolRoot);
             const finalContent = deps.fs.normalizeEol(content, targetEol);
             await fs.promises.mkdir(path.dirname(abs), { recursive: true });
             const newBuf = Buffer.from(finalContent, 'utf8');
@@ -131,6 +142,7 @@ const tools = [
             throw new Error('Each entry in files must have a non-empty string path and string content');
           }
           const abs = deps.pathGuard.resolveInProject(f.path);
+          if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(abs);
           deps.pathGuard.assertNotSensitive(abs);
           deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
           const rel = deps.pathGuard.relOf(abs);
@@ -141,7 +153,6 @@ const tools = [
           seenAbs.add(normKey);
           preChecked.push({ abs, rel, content: f.content });
         }
-        const projectRoot = deps.getProjectRoot();
         return await deps.fs.withFileLock(preChecked.map(x => x.abs), async () => {
           const validated = [];
           let snapReason = '';
@@ -167,7 +178,8 @@ const tools = [
             } catch (err) {
               if (err && err.code !== 'ENOENT') throw deps.fs.wrapFsErr(err, rel);
             }
-            const targetEol = await deps.fs.detectPreferredEolAsync(prevBuf, projectRoot);
+            const eolRoot = getOwningEolRoot(deps.pathGuard, abs, deps.getProjectRoot);
+            const targetEol = await deps.fs.detectPreferredEolAsync(prevBuf, eolRoot);
             const finalContent = deps.fs.normalizeEol(content, targetEol);
             validated.push({ abs, rel, content: finalContent, existed, prevBuf, rollbackBuf });
           }
@@ -237,6 +249,7 @@ const tools = [
       async run({ path: p }, ctx, deps) {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
         const abs = deps.pathGuard.resolveInProject(p);
+        if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(abs);
         deps.pathGuard.assertNotSensitive(abs);
         deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = deps.pathGuard.relOf(abs);
@@ -247,8 +260,8 @@ const tools = [
           throw deps.fs.wrapFsErr(err, rel);
         }
         if (st.isDirectory()) throw new Error('delete_file only deletes files, not folders');
-        if (deps.pathGuard.realpathOrAncestor(abs) === deps.pathGuard.realpathOrAncestor(deps.getProjectRoot())) {
-          throw new Error('Cannot delete the project folder itself');
+        if (isWorkspaceRootPath(deps.pathGuard, abs, deps.getProjectRoot)) {
+          throw new Error(rel === '.' ? 'Cannot delete the project folder itself' : 'Cannot delete a mounted root folder');
         }
         let prevBuf = null;
         let snapReason = '';
@@ -309,6 +322,10 @@ const tools = [
         if (!String(from).trim() || !String(to).trim()) throw new Error('Both from and to must be non-empty paths');
         const src = deps.pathGuard.resolveInProject(from);
         const dst = deps.pathGuard.resolveInProject(to);
+        if (typeof deps.pathGuard.assertWritable === 'function') {
+          deps.pathGuard.assertWritable(src);
+          deps.pathGuard.assertWritable(dst);
+        }
         deps.pathGuard.assertNotSensitive(src);
         deps.pathGuard.assertNotSensitive(dst);
         deps.pathGuard.assertNotGitInternal(src, { forceBlock: !ctx.allowShellScope });
@@ -320,8 +337,12 @@ const tools = [
           if (err && err.code === 'ENOENT') throw new Error(`Not found: ${from}.${await deps.fs.suggestNearbyFilesAsync(src)}`);
           throw deps.fs.wrapFsErr(err, deps.pathGuard.relOf(src));
         }
-        if (deps.pathGuard.realpathOrAncestor(src) === deps.pathGuard.realpathOrAncestor(deps.getProjectRoot())) {
-          throw new Error('Cannot move the project folder itself');
+        if (isWorkspaceRootPath(deps.pathGuard, src, deps.getProjectRoot)) {
+          const srcRelCheck = deps.pathGuard.relOf(src);
+          throw new Error(srcRelCheck === '.' ? 'Cannot move the project folder itself' : 'Cannot move a mounted root folder');
+        }
+        if (isWorkspaceRootPath(deps.pathGuard, dst, deps.getProjectRoot)) {
+          throw new Error('Cannot overwrite a workspace root folder');
         }
         if (srcStat.isDirectory()) {
           await deps.pathGuard.assertDirHasNoSensitiveFiles(src);
@@ -388,10 +409,13 @@ const tools = [
           throw new Error('path must be a non-empty directory path (cannot be ".")');
         }
         const abs = deps.pathGuard.resolveInProject(trimmed);
+        if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(abs);
         deps.pathGuard.assertNotSensitive(abs);
         deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = deps.pathGuard.relOf(abs);
-        if (rel === '.') throw new Error('path cannot resolve to the project root (".")');
+        if (rel === '.' || isWorkspaceRootPath(deps.pathGuard, abs, deps.getProjectRoot)) {
+          throw new Error(rel === '.' ? 'path cannot resolve to the project root (".")' : `path cannot resolve to a mounted root ("${rel}")`);
+        }
         let existingStat = null;
         try { existingStat = await fs.promises.stat(abs); } catch {}
         if (existingStat) {

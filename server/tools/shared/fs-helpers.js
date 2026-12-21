@@ -241,7 +241,7 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
   return { symbols, truncated, totalLines: lines.length };
 }
 
-function createFsHelpers({ pathGuard, getProjectRoot, isProtectSecrets, snapshots }) {
+function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], isProtectSecrets, snapshots }) {
   const MAX_SINGLE_SNAPSHOT_BYTES = snapshots.MAX_SINGLE_SNAPSHOT_BYTES;
   // Per-file async mutex to serialize concurrent mutations to the same file
   const fileLockChains = new Map();
@@ -404,7 +404,8 @@ function createFsHelpers({ pathGuard, getProjectRoot, isProtectSecrets, snapshot
 
   async function walkFiles(dir, state = null, depth = 0, useGitignore = true) {
     if (!state) {
-      const root = pathGuard.realpathOrAncestor(getProjectRoot());
+      const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(dir) : null);
+      const root = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(getProjectRoot());
       state = {
         files: [],
         truncated: false,
@@ -521,7 +522,8 @@ function createFsHelpers({ pathGuard, getProjectRoot, isProtectSecrets, snapshot
       const baseExt = path.extname(base);
       const entries = await fs.promises.readdir(dir);
       const protectSecrets = isProtectSecrets();
-      const root = pathGuard.realpathOrAncestor(getProjectRoot());
+      const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(absTarget) : null);
+      const root = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(getProjectRoot());
       const safeEntries = entries.filter(name => {
         if (name.toLowerCase() === '.git') return false;
         if (!protectSecrets) return true;

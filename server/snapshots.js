@@ -190,11 +190,16 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
     for (const e of selectedEntries) {
       if (e.kind === 'file') {
         pathGuard.resolveInProject(e.abs);
+        if (typeof pathGuard.assertWritable === 'function') pathGuard.assertWritable(e.abs);
         pathGuard.assertNotSensitive(e.abs);
         pathGuard.assertNotGitInternal(e.abs);
       } else if (e.kind === 'move') {
         pathGuard.resolveInProject(e.srcAbs);
         pathGuard.resolveInProject(e.dstAbs);
+        if (typeof pathGuard.assertWritable === 'function') {
+          pathGuard.assertWritable(e.srcAbs);
+          pathGuard.assertWritable(e.dstAbs);
+        }
         pathGuard.assertNotSensitive(e.srcAbs);
         pathGuard.assertNotSensitive(e.dstAbs);
         pathGuard.assertNotGitInternal(e.srcAbs);

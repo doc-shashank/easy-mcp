@@ -205,8 +205,9 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.equal(normalShellState.disabled, false);
   assert.equal(normalShellState.badgeText, '');
 
-  // Structured profile command tools must be included in RESULT_PREVIEW_TOOLS in server/index.js
-  const serverIndexSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+  // Structured profile command tools must be included in RESULT_PREVIEW_TOOLS in server/workspaces.js (or server/index.js)
+  const serverIndexSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8')
+    + '\n' + fs.readFileSync(path.join(__dirname, '..', 'server', 'workspaces.js'), 'utf8');
   for (const tName of ['cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint', 'node_script', 'node_test', 'node_typecheck', 'python_test', 'python_lint', 'python_typecheck']) {
     assert.match(serverIndexSrc, new RegExp(`'${tName}'`), `RESULT_PREVIEW_TOOLS must include ${tName}`);
   }

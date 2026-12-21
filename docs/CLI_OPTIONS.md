@@ -20,6 +20,7 @@ node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
 
 ## Local Configuration Files
 
+- `~/.easy-mcp/workspaces.json` — Persisted workspaces (`default` + `ws_*`), mounted extra roots (`@alias`), per-workspace profiles, safe settings, and workspace instant tokens (`disableShell` and `skipJail` are never persisted unsafe).
 - `~/.easy-mcp/config.json` — Tunnel mode, recent workspaces, and allowlisted presets.
 - `~/.easy-mcp/profiles.json` — Built-in and custom Tool Call Profiles and project pins.
 - `~/.easy-mcp/keys.json` — Named master tokens.

@@ -60,6 +60,10 @@ Switchable live from the dashboard (saved in `~/.easy-mcp/config.json`):
 - **Smart file editing** — `edit_file` and `edit_files` with 4-pass matching (exact, CRLF, trailing whitespace, uniform indentation delta), line-offset auto-shifting, and granular per-file revert.
 - **Real-time dashboard** — SSE live tool feed, inline diffs, 1-click Undo/Revert, preset manager, live console, and background job viewer.
 
+## Upcoming (`v3.0.0`)
+
+- **Multi-Workspace & Multi-Root Support** — Run multiple isolated workspaces (`/mcp` + `/w/ws_<id>/mcp`) from one server, one tunnel (including a single Tailscale Funnel), and one tabbed dashboard — each with its own folder jail, profile, security toggles, workspace-scoped OAuth 2.1 issuer, and rotatable instant token. Mount additional unrelated folders inside any workspace via `@alias/path` with optional per-root Read-Only locks.
+
 ---
 
 ## Reference Documentation

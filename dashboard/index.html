@@ -46,7 +46,21 @@
     </p>
   </header>
 
+  <!-- Persistent Workspace Tab Strip -->
+  <nav id="workspaceBar" class="workspace-bar" aria-label="Workspaces">
+    <div id="workspaceTabs" class="workspace-tabs" role="tablist"></div>
+    <div id="workspaceActions" class="workspace-actions">
+      <button type="button" class="btn ws-action-btn" id="wsRenameBtn" onclick="openRenameWorkspaceModal()" title="Rename active workspace">Rename</button>
+      <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsDeleteBtn" onclick="deleteActiveWorkspace(this)" style="display:none;" title="Delete active workspace">Delete</button>
+      <button type="button" class="btn btn-primary ws-action-btn ws-new-btn" id="wsNewBtn" onclick="openCreateWorkspaceModal()" title="Create a new isolated workspace tab">+ New Workspace</button>
+    </div>
+  </nav>
+
   <!-- Danger / warning banners -->
+  <div class="danger-alert warn-alert" id="missingRootWarn">
+    <div class="alert-text"><strong>⚠ WORKSPACE FOLDER MISSING:</strong> The primary folder for this workspace no longer exists or is unreachable. Pick a valid folder to resume tool calls.</div>
+    <button type="button" class="btn alert-btn" onclick="pickFolder(document.getElementById('pickBtn'))">Choose Folder</button>
+  </div>
   <div class="danger-alert" id="jailWarn">
     <div class="alert-text"><strong>⚠ CRITICAL SECURITY ALERT:</strong> Folder jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.</div>
     <button type="button" class="btn btn-danger-ghost alert-btn" onclick="saveSetting('skipJail', false)">Re-enable Folder Jail</button>
@@ -68,6 +82,7 @@
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
           Direct MCP Tunnel Endpoint
+          <span id="wsEndpointBadge" class="ws-endpoint-badge" style="display:none;"></span>
         </div>
         <span style="font-size: 11px; color: var(--muted);" id="stUptime">⏱ Uptime: --</span>
       </div>
@@ -154,6 +169,19 @@
         </button>
       </div>
 
+      <div class="extra-roots-block" id="extraRootsBlock">
+        <div class="extra-roots-head">
+          <div class="extra-roots-title">
+            <span>Extra Mounted Folders</span>
+            <span class="ws-count-pill" id="extraRootsCount">0</span>
+          </div>
+          <button type="button" class="btn extra-roots-add-btn" id="mountRootBtn" onclick="openMountRootModal()">+ Mount Folder</button>
+        </div>
+        <div id="extraRootsList" class="extra-roots-list">
+          <div class="extra-roots-empty">Mount unrelated folders accessible via <code>@alias/path</code> without disabling Folder Jail.</div>
+        </div>
+      </div>
+
       <div class="recents-label">Recent Workspaces</div>
       <div id="recent"></div>
       <div id="msg"></div>
@@ -221,13 +249,24 @@
           </label>
         </div>
 
+        <div class="toggle-item" data-tip="When enabled, switching this workspace's primary folder automatically revokes its approved OAuth clients and tokens so clients must re-approve access to the new folder.">
+          <div class="toggle-meta">
+            <div class="t-title">Revoke OAuth on Folder Switch</div>
+            <div class="t-desc">Forces OAuth clients for this workspace to re-approve when its folder changes</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="togRevokeOnFolderSwitch" onchange="saveSetting('revokeOnFolderSwitch', this.checked)">
+            <span class="slider"></span>
+          </label>
+        </div>
+
         <div class="toggle-item" data-tip="OAuth clients ask for Yes/No approval on this dashboard (or master token fallback). Access tokens expire in 24h; refresh tokens persist until revoked.">
           <div class="toggle-meta">
             <div class="t-title">OAuth Access &amp; Consent</div>
             <div class="t-desc" id="oauthSummary"><div>0 approved clients</div><div>0 access · 0 refresh</div></div>
           </div>
           <div style="display:flex; gap:6px; flex-shrink:0; margin-left:14px; flex-wrap:wrap;">
-            <button class="btn" type="button" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Master Token</button>
+            <button class="btn" type="button" id="copyTokenBtn" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Master Token</button>
             <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:6px 10px; font-size:11px;" onclick="revokeOAuth(this)">Revoke All</button>
           </div>
         </div>
@@ -686,6 +725,7 @@
   <div class="modal-card">
     <h2>Approve MCP Client Access?</h2>
     <p>An AI client is requesting OAuth 2.1 access to your Easy MCP server. Confirm the details and verification code match your browser tab:</p>
+    <div id="oauthApprovalWorkspaceBadge" class="oauth-ws-badge" style="display:none;"></div>
     <div class="verify-code-box">
       <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);">Verification Code</div>
       <div class="verify-code-val" id="oauthPopCode">------</div>
@@ -709,18 +749,76 @@
 
 <div id="rotateTokenOverlay" onclick="if(event.target===this) closeRotateModal()">
   <div class="modal-card">
-    <h2 style="color:var(--err);">Rotate Master Token?</h2>
-    <div class="modal-warn">
+    <h2 id="rotateModalTitle" style="color:var(--err);">Rotate Master Token?</h2>
+    <div class="modal-warn" id="rotateModalWarn">
       <strong>Warning:</strong> Rotating immediately replaces your active Master Token. All existing <strong>Tailscale Funnel</strong> and <strong>Cloudflare</strong> direct token links (<code>/mcp/&lt;token&gt;</code>) will stop working and require updating.
     </div>
-    <label class="check-pill" style="color:var(--text);font-size:12px;align-items:flex-start;margin-bottom:14px;">
+    <label class="check-pill" id="rotSeverRow" style="color:var(--text);font-size:12px;align-items:flex-start;margin-bottom:14px;">
       <input type="checkbox" id="rotSeverAll" checked style="margin-top:2px;">
       <span>Sever all active connections &amp; revoke all OAuth clients/tokens (all connected Tailscale &amp; Cloudflare clients must re-login)</span>
     </label>
     <div id="rotateModalMsg" style="font-size:12px;color:var(--err);margin-bottom:8px;"></div>
     <div style="display:flex;gap:10px;">
       <button type="button" class="btn" style="flex:1;" onclick="closeRotateModal()">Cancel</button>
-      <button type="button" class="btn btn-danger-ghost" style="flex:1;background:rgba(239,68,68,.16);" onclick="confirmRotateToken(this)">Rotate Master Token Now</button>
+      <button type="button" class="btn btn-danger-ghost" id="rotateModalConfirmBtn" style="flex:1;background:rgba(239,68,68,.16);" onclick="confirmRotateToken(this)">Rotate Master Token Now</button>
+    </div>
+  </div>
+</div>
+
+<div id="workspaceModalOverlay" onclick="if(event.target===this) closeWorkspaceModal()">
+  <div class="modal-card" id="workspaceModal">
+    <h2 id="wsModalTitle">New Workspace</h2>
+    <p id="wsModalDesc">Create an isolated workspace tab with its own folder, mounted extra roots, policies, MCP endpoint, and token.</p>
+    <div class="ws-modal-form">
+      <div>
+        <label class="profile-field-label" for="wsModalName">Workspace Name</label>
+        <input type="text" class="input-text" id="wsModalName" maxlength="60" placeholder="e.g. Backend API, Docs" onkeydown="if(event.key==='Enter') submitWorkspaceModal(document.getElementById('wsModalSubmitBtn'))">
+      </div>
+      <div id="wsModalPathGroup">
+        <label class="profile-field-label" for="wsModalPath">Primary Folder Path</label>
+        <div class="input-row">
+          <input type="text" class="input-text" id="wsModalPath" placeholder="C:\path\to\project" onkeydown="if(event.key==='Enter') submitWorkspaceModal(document.getElementById('wsModalSubmitBtn'))">
+          <button type="button" class="btn" id="wsModalBrowseBtn" style="padding:0 14px;font-size:12px;" onclick="browseWorkspaceModalPath(this)">Browse</button>
+        </div>
+      </div>
+      <label class="check-pill" id="wsModalReadOnlyGroup" style="color:var(--text);font-size:12px;">
+        <input type="checkbox" id="wsModalReadOnly">
+        <span>Start in Read-Only mode</span>
+      </label>
+    </div>
+    <div id="wsModalMsg" class="ws-modal-msg"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button type="button" class="btn" style="flex:1;" onclick="closeWorkspaceModal()">Cancel</button>
+      <button type="button" class="btn btn-primary" id="wsModalSubmitBtn" style="flex:1;" onclick="submitWorkspaceModal(this)">Create Workspace</button>
+    </div>
+  </div>
+</div>
+
+<div id="mountRootOverlay" onclick="if(event.target===this) closeMountRootModal()">
+  <div class="modal-card" id="mountRootModal">
+    <h2>Mount Extra Folder</h2>
+    <p>Expose an unrelated folder inside this workspace via <code>@alias/path</code> without disabling Folder Jail.</p>
+    <div class="ws-modal-form">
+      <div>
+        <label class="profile-field-label" for="mountRootPath">Folder Path</label>
+        <div class="input-row">
+          <input type="text" class="input-text" id="mountRootPath" placeholder="C:\path\to\folder" oninput="maybeAutoFillMountAlias()" onkeydown="if(event.key==='Enter') submitMountRootModal(document.getElementById('mountRootSubmitBtn'))">
+          <button type="button" class="btn" id="mountRootBrowseBtn" style="padding:0 14px;font-size:12px;" onclick="browseMountRootPath(this)">Browse</button>
+        </div>
+      </div>
+      <div>
+        <label class="profile-field-label" for="mountRootAlias">Alias</label>
+        <input type="text" class="input-text" id="mountRootAlias" maxlength="40" placeholder="e.g. specs, docs — letters, digits, _, -" onkeydown="if(event.key==='Enter') submitMountRootModal(document.getElementById('mountRootSubmitBtn'))">
+      </div>
+      <label class="check-pill" style="color:var(--text);font-size:12px;">
+        <input type="checkbox" id="mountRootReadOnly" checked>
+        <span>Read-Only mount (recommended for safety)</span>
+      </label>
+    </div>
+    <div id="mountRootMsg" class="ws-modal-msg"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button type="button" class="btn" style="flex:1;" onclick="closeMountRootModal()">Cancel</button>
+      <button type="button" class="btn btn-primary" id="mountRootSubmitBtn" style="flex:1;" onclick="submitMountRootModal(this)">Mount Folder</button>
     </div>
   </div>
 </div>

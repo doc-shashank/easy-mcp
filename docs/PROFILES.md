@@ -20,7 +20,8 @@ Supports a 3-mode execution engine:
 
 ## Local Dashboard (`http://127.0.0.1:9494/`)
 
-- **Connection & Tunnel Controls** — Copyable MCP URL (OAuth 2.1 vs Instant Token) and live Cloudflare/Tailscale switching.
+- **Workspace Tab Strip & Extra Folder Mounts** — Create isolated workspaces (`/w/ws_<id>/mcp`) with independent folder jails, profiles, security settings, and tokens; attach unrelated extra folders (`@alias/path`, optional per-root Read-Only); dynamic browser tab titles (`Easy MCP · <workspace> [:<port>]`) and cross-tab OAuth consent popups.
+- **Connection & Tunnel Controls** — Copyable MCP URL (OAuth 2.1 vs Instant Token) and live Cloudflare/Tailscale switching (one Funnel routes all workspaces).
 - **Workspace & Native Folder Picker** — Switch active projects on the fly via recent workspaces or the OS folder dialog.
 - **Profiles Drawer** — Switch, create, duplicate, pin, or reset profiles, configure ecosystem settings, and view live REPL logs.
 - **Real-Time Tool Feed & Granular Revert** — SSE-pushed live rows, inline Unified/Split diffs, 1-click Undo/Revert (including per-file revert modal for multi-file batches), and Markdown audit export.

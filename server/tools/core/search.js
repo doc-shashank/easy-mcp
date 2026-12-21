@@ -127,10 +127,25 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
     return subs;
   }
 
-  async function tryFastSearchAsync(deps, { projectRoot, targetAbs, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, searchRe, needle, protectSecrets, maxMatches, maxMatchesPerFile, offset, maxOutputChars }) {
+  function getMountedExtraRoots(deps) {
+    return typeof deps.getExtraRoots === 'function' ? (deps.getExtraRoots() || []) : [];
+  }
+
+  function isRootPathArg(p) {
+    return !p || p === '.' || p === './';
+  }
+
+  function formatExtraRootsNotSearchedHint(extraRoots) {
+    return `extra roots not searched (${extraRoots.map(r => '@' + r.alias).join(', ')}); pass path: "@alias" or all_roots: true`;
+  }
+
+  async function tryFastSearchAsync(deps, { projectRoot, targetAbs, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, searchRe, needle, protectSecrets, maxMatches, maxMatchesPerFile, offset, maxOutputChars, extraNote = '' }) {
     const { pathGuard } = deps;
+    const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(targetAbs) : null);
+    const isPrimaryRoot = !owning || owning.isPrimary;
+    const searchRoot = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(projectRoot);
     const env = buildSafeChildEnv();
-    if (!deps.isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(deps.pathGuard.realpathOrAncestor(projectRoot));
+    if (!deps.isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(searchRoot);
 
     const formatFileGroups = (fileMap, skippedSecretCount, timedOut, cappedBuf, backendName) => {
       const blocks = [];
@@ -151,6 +166,7 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
         if (skippedSecretCount > 0) notes.push(`skipped ${skippedSecretCount} protected secret file${skippedSecretCount === 1 ? '' : 's'}`);
         if (cappedBuf) notes.push('search output buffer capped — pass path or file_pattern to narrow');
         if (timedOut) notes.push('search timed out; results may be incomplete');
+        if (extraNote) notes.push(extraNote);
         return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
       };
       const reservedNoteLen = buildNote(true, 0).length;
@@ -274,7 +290,7 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
     };
 
     // Tier 1: ripgrep (`rg`) on system PATH
-    const rgBin = await deps.runner.findSystemBinaryAsync('rg', projectRoot);
+    const rgBin = await deps.runner.findSystemBinaryAsync('rg', searchRoot);
     if (rgBin) {
       const rgArgs = [
         '--json', '--hidden', '--no-messages',
@@ -297,9 +313,11 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
       if (case_insensitive) rgArgs.push('-i');
       if (!regex) rgArgs.push('-F');
       if (ctx > 0 && !files_only) rgArgs.push('-C', String(ctx));
-      rgArgs.push('--', query, targetRel || '.');
+      const relFromSearchRoot = targetAbs ? path.relative(searchRoot, targetAbs).split(path.sep).join('/') : '.';
+      const rgTarget = (!relFromSearchRoot || relFromSearchRoot === '.' || relFromSearchRoot.startsWith('..')) ? '.' : relFromSearchRoot;
+      rgArgs.push('--', query, rgTarget);
 
-      const res = await execSearchProcess(rgBin, rgArgs, projectRoot, env, 10000, deps.runner.killJob);
+      const res = await execSearchProcess(rgBin, rgArgs, searchRoot, env, 10000, deps.runner.killJob);
       if (!res.spawnErr && (res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
         const fileMap = new Map();
         const skippedSecretFiles = new Set();
@@ -312,9 +330,10 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
           const lineNum = ev.data?.line_number;
           const lineText = String(ev.data?.lines?.text ?? '').replace(/\r?\n$/, '');
           if (!rawPath || !Number.isInteger(lineNum)) continue;
-          const rel = pathGuard.relOf(path.resolve(projectRoot, rawPath));
+          const absHit = path.resolve(searchRoot, rawPath);
+          const rel = pathGuard.relOf(absHit);
           if (hasSkippedDirSegment(rel)) continue;
-          if (protectSecrets && isSensitiveRelPath(rel)) {
+          if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
             skippedSecretFiles.add(rel);
             continue;
           }
@@ -336,15 +355,14 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
 
     // Tier 2: `git grep --untracked` across nearest git repo and any submodules inside targetAbs
     const hasNonPosixRegex = regex && /\\(?:[dDwWsSbBxu0-9])|\(\?[=:!<]|[*+?}]\?/.test(query);
-    const nearestGitRoot = !hasNonPosixRegex ? await findGitRepoRootAsync(pathGuard, targetAbs || projectRoot, projectRoot) : '';
+    const nearestGitRoot = !hasNonPosixRegex ? await findGitRepoRootAsync(pathGuard, targetAbs || searchRoot, searchRoot) : '';
     if (!hasNonPosixRegex && nearestGitRoot) {
-      const gitBin = await deps.runner.findSystemBinaryAsync('git', projectRoot);
+      const gitBin = await deps.runner.findSystemBinaryAsync('git', searchRoot);
       if (gitBin) {
         const repoRoots = [nearestGitRoot];
-        const rootCanon = pathGuard.realpathOrAncestor(projectRoot);
-        const isSuperRoot = (process.platform === 'win32' ? nearestGitRoot.toLowerCase() === rootCanon.toLowerCase() : nearestGitRoot === rootCanon);
-        if (isSuperRoot) {
-          const subs = await discoverSubmoduleRootsAsync(pathGuard, projectRoot, targetAbs || projectRoot, gitBin, env, deps.runner.killJob);
+        const isSuperRoot = (process.platform === 'win32' ? nearestGitRoot.toLowerCase() === searchRoot.toLowerCase() : nearestGitRoot === searchRoot);
+        if (isSuperRoot && isPrimaryRoot) {
+          const subs = await discoverSubmoduleRootsAsync(pathGuard, searchRoot, targetAbs || searchRoot, gitBin, env, deps.runner.killJob);
           for (const s of subs) {
             const sNorm = process.platform === 'win32' ? s.toLowerCase() : s;
             const nNorm = process.platform === 'win32' ? nearestGitRoot.toLowerCase() : nearestGitRoot;
@@ -359,7 +377,7 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
         let anySucceeded = false;
 
         for (const repoRoot of repoRoots) {
-          const relFromRepo = path.relative(repoRoot, targetAbs || projectRoot).split(path.sep).join('/');
+          const relFromRepo = path.relative(repoRoot, targetAbs || searchRoot).split(path.sep).join('/');
           const subTarget = (!relFromRepo || relFromRepo === '.' || relFromRepo.startsWith('..')) ? '.' : relFromRepo;
           const gArgs = [
             '--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false',
@@ -462,6 +480,10 @@ const tools = [
           throw deps.fs.wrapFsErr(err, rel);
         }
         if (!st.isDirectory()) throw new Error(`Not a directory: ${rel}`);
+        const extraRoots = getMountedExtraRoots(deps);
+        const extraSection = (isRootPathArg(p) && extraRoots.length > 0)
+          ? `\n\nMounted extra folders (use path "@<alias>" to inspect):\n` + extraRoots.map(r => `- @${r.alias} -> ${r.path} [${r.readOnly ? 'read-only' : 'read-write'}]`).join('\n')
+          : '';
         if (d === 1) {
           let entries;
           try {
@@ -480,13 +502,13 @@ const tools = [
             return `${e.name} (${formatBytesShort(size)})`;
           }));
           return {
-            text: `Directory: ${rel}\n\n${lines.join('\n') || '(empty)'}`,
+            text: `Directory: ${rel}\n\n${lines.join('\n') || '(empty)'}${extraSection}`,
             meta: { path: rel, depth: 1, count: entries.length }
           };
         }
         const lines = await deps.fs.listDirectoryTreeAsync(abs, d);
         return {
-          text: `Directory: ${rel} (depth ${d})\n\n${lines.join('\n') || '(empty)'}`,
+          text: `Directory: ${rel} (depth ${d})\n\n${lines.join('\n') || '(empty)'}${extraSection}`,
           meta: { path: rel, depth: d, count: lines.length }
         };
       }
@@ -521,11 +543,12 @@ const tools = [
           context_lines: { type: 'number', description: 'Optional surrounding context lines (integer 0–5, default 0).' },
           files_only: { type: 'boolean', description: 'Return only matching file paths and match counts.' },
           max_matches_per_file: { type: 'number', description: 'Optional max matches shown per file (integer 1–200; defaults to 20 when searching a directory).' },
-          offset: { type: 'number', description: 'Optional number of matching files to skip for pagination (integer >= 0, default 0).' }
+          offset: { type: 'number', description: 'Optional number of matching files to skip for pagination (integer >= 0, default 0).' },
+          all_roots: { type: 'boolean', description: 'When true and path is omitted or ".", search primary project root AND all mounted extra folders (default false).' }
         },
         required: ['query']
       },
-      async run({ query, path: p, case_insensitive, regex, file_pattern, context_lines, files_only, max_matches_per_file, offset }, _ctx, deps) {
+      async run({ query, path: p, case_insensitive, regex, file_pattern, context_lines, files_only, max_matches_per_file, offset, all_roots }, _ctx, deps) {
         if (typeof query !== 'string' || !query.length) throw new Error('query must be a non-empty string');
         if (context_lines !== undefined && (!Number.isInteger(context_lines) || context_lines < 0 || context_lines > 5)) {
           throw new Error('context_lines must be an integer between 0 and 5');
@@ -564,11 +587,16 @@ const tools = [
         }
         const isDir = baseStat.isDirectory();
         const protectSecrets = deps.isProtectSecrets();
+        const extraRoots = getMountedExtraRoots(deps);
+        const searchingAllRoots = !!all_roots && isRootPathArg(p) && extraRoots.length > 0;
+        const extraRootsHint = (!all_roots && isRootPathArg(p) && extraRoots.length > 0)
+          ? formatExtraRootsNotSearchedHint(extraRoots)
+          : '';
         const MAX_MATCHES = 200;
         const MAX_SEARCH_OUTPUT_CHARS = 25000;
         const effPerFileCap = max_matches_per_file !== undefined ? max_matches_per_file : (isDir ? 20 : MAX_MATCHES);
         const effOffset = offset !== undefined ? offset : 0;
-        if (isDir) {
+        if (isDir && !searchingAllRoots) {
           const fastResult = await tryFastSearchAsync(deps, {
             projectRoot: deps.getProjectRoot(),
             targetAbs: base,
@@ -587,11 +615,48 @@ const tools = [
             maxMatches: MAX_MATCHES,
             maxMatchesPerFile: effPerFileCap,
             offset: effOffset,
-            maxOutputChars: MAX_SEARCH_OUTPUT_CHARS
+            maxOutputChars: MAX_SEARCH_OUTPUT_CHARS,
+            extraNote: extraRootsHint
           });
           if (fastResult) return fastResult;
         }
-        const { files, truncated } = isDir ? await deps.fs.walkFiles(base) : { files: [base], truncated: false };
+        let files = [];
+        let truncated = false;
+        if (searchingAllRoots) {
+          const seenFiles = new Set();
+          const pushUnique = (list) => {
+            for (const f of list) {
+              const key = process.platform === 'win32' ? f.toLowerCase() : f;
+              if (!seenFiles.has(key)) {
+                seenFiles.add(key);
+                files.push(f);
+              }
+            }
+          };
+          const primaryWalk = await deps.fs.walkFiles(base);
+          pushUnique(primaryWalk.files);
+          if (primaryWalk.truncated) truncated = true;
+          for (const er of extraRoots) {
+            if (!er || !er.alias || !er.path) continue;
+            let erAbs;
+            try {
+              const rawStat = await fs.promises.stat(er.path);
+              if (!rawStat.isDirectory()) continue;
+              erAbs = deps.pathGuard.resolveInProject('@' + er.alias);
+              const erStat = await fs.promises.stat(erAbs);
+              if (!erStat.isDirectory()) continue;
+            } catch {
+              continue;
+            }
+            const erWalk = await deps.fs.walkFiles(erAbs);
+            pushUnique(erWalk.files);
+            if (erWalk.truncated) truncated = true;
+          }
+        } else {
+          const walkRes = isDir ? await deps.fs.walkFiles(base) : { files: [base], truncated: false };
+          files = walkRes.files;
+          truncated = walkRes.truncated;
+        }
         const matchedEntries = [];
         let skippedSecrets = 0;
         const SEARCH_DEADLINE_MS = Date.now() + 10000;
@@ -645,6 +710,7 @@ const tools = [
           if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
           if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
           if (timedOut) notes.push('search timed out; results may be incomplete');
+          if (extraRootsHint) notes.push(extraRootsHint);
           return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
         };
         const reservedNoteLen = buildNote(true, 0).length;
@@ -748,7 +814,7 @@ const tools = [
           : bodyText + note;
         return {
           text: finalText,
-          meta: { query, path: deps.pathGuard.relOf(base), matchCount, totalMatchingFiles, offset: effOffset, filesOnly: !!files_only, backend: 'js' }
+          meta: { query, path: deps.pathGuard.relOf(base), matchCount, totalMatchingFiles, offset: effOffset, filesOnly: !!files_only, backend: 'js', ...(searchingAllRoots ? { allRoots: true } : {}) }
         };
       }
     },
@@ -774,11 +840,12 @@ const tools = [
         properties: {
           pattern: { type: 'string', minLength: 1, description: 'Filename glob (e.g. "*.test.js") or case-insensitive path substring.' },
           path: { type: 'string', description: 'Optional relative subdirectory to search within (defaults to ".").' },
-          limit: { type: 'number', description: 'Optional max results to return (integer 1–500, default 200).' }
+          limit: { type: 'number', description: 'Optional max results to return (integer 1–500, default 200).' },
+          all_roots: { type: 'boolean', description: 'When true and path is omitted or ".", search primary project root AND all mounted extra folders (default false).' }
         },
         required: ['pattern']
       },
-      async run({ pattern, path: p, limit }, _ctx, deps) {
+      async run({ pattern, path: p, limit, all_roots }, _ctx, deps) {
         if (!String(pattern).trim()) throw new Error('pattern must be a non-empty string');
         if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) {
           throw new Error('limit must be an integer between 1 and 500');
@@ -791,7 +858,48 @@ const tools = [
           throw deps.fs.wrapFsErr(err, p || '.');
         }
         const isDir = st.isDirectory();
-        const { files, truncated } = isDir ? await deps.fs.walkFiles(base) : { files: [base], truncated: false };
+        const extraRoots = getMountedExtraRoots(deps);
+        const searchingAllRoots = !!all_roots && isRootPathArg(p) && extraRoots.length > 0;
+        const extraRootsHint = (!all_roots && isRootPathArg(p) && extraRoots.length > 0)
+          ? formatExtraRootsNotSearchedHint(extraRoots)
+          : '';
+        let files = [];
+        let truncated = false;
+        if (searchingAllRoots) {
+          const seenFiles = new Set();
+          const pushUnique = (list) => {
+            for (const f of list) {
+              const key = process.platform === 'win32' ? f.toLowerCase() : f;
+              if (!seenFiles.has(key)) {
+                seenFiles.add(key);
+                files.push(f);
+              }
+            }
+          };
+          const primaryWalk = await deps.fs.walkFiles(base);
+          pushUnique(primaryWalk.files);
+          if (primaryWalk.truncated) truncated = true;
+          for (const er of extraRoots) {
+            if (!er || !er.alias || !er.path) continue;
+            let erAbs;
+            try {
+              const rawStat = await fs.promises.stat(er.path);
+              if (!rawStat.isDirectory()) continue;
+              erAbs = deps.pathGuard.resolveInProject('@' + er.alias);
+              const erStat = await fs.promises.stat(erAbs);
+              if (!erStat.isDirectory()) continue;
+            } catch {
+              continue;
+            }
+            const erWalk = await deps.fs.walkFiles(erAbs);
+            pushUnique(erWalk.files);
+            if (erWalk.truncated) truncated = true;
+          }
+        } else {
+          const walkRes = isDir ? await deps.fs.walkFiles(base) : { files: [base], truncated: false };
+          files = walkRes.files;
+          truncated = walkRes.truncated;
+        }
         const cap = limit !== undefined ? limit : 200;
         const wildcard = /[*?]/.test(String(pattern));
         const re = wildcard ? globToRegExp(pattern) : null;
@@ -804,10 +912,13 @@ const tools = [
           if (matched) hits.push(rel);
           if (hits.length >= cap) break;
         }
-        const note = truncated ? `\n\n[note: scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete]` : '';
+        const notes = [];
+        if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
+        if (extraRootsHint) notes.push(extraRootsHint);
+        const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
         return {
           text: (hits.length ? `${hits.length} match(es):\n` + hits.join('\n') : 'No matches.') + note,
-          meta: { pattern, path: deps.pathGuard.relOf(base), matchCount: hits.length, matches: hits.slice(0, 200), truncated: !!truncated }
+          meta: { pattern, path: deps.pathGuard.relOf(base), matchCount: hits.length, matches: hits.slice(0, 200), truncated: !!truncated, ...(searchingAllRoots ? { allRoots: true } : {}) }
         };
       }
     },
@@ -840,17 +951,21 @@ const tools = [
         const treeLines = await deps.fs.listDirectoryTreeAsync(projectRoot, 2, 80);
         const manifests = await deps.fs.detectProjectManifestsAsync(projectRoot);
         const git = await deps.runner.runGit(['status', '--short', '--branch']);
+        const extraRoots = getMountedExtraRoots(deps);
         const sections = [
-          `Project: ${projectRoot}`,
-          `Files (recursive; respects .gitignore & skips build/vendor dirs): ${files.length}${truncated ? ' (capped)' : ''}`,
-          `Common file types: ${exts}`
+          `Project: ${projectRoot}`
         ];
+        if (extraRoots.length > 0) {
+          sections.push(`Mounted extra folders:\n${extraRoots.map(r => `- @${r.alias}: ${r.path} (${r.readOnly ? 'read-only' : 'read-write'})`).join('\n')}`);
+        }
+        sections.push(`Files (recursive; respects .gitignore & skips build/vendor dirs): ${files.length}${truncated ? ' (capped)' : ''}`);
+        sections.push(`Common file types: ${exts}`);
         if (manifests.length) sections.push(`Detected stack / manifests:\n${manifests.map(m => '- ' + m).join('\n')}`);
         sections.push(`Git:\n${git.output.split('\n').slice(0, 20).join('\n') || '(not a git repo / clean)'}`);
         sections.push(`Tree (depth 2, max 80 entries):\n${treeLines.join('\n') || '(empty)'}`);
         return {
           text: sections.join('\n\n'),
-          meta: { fileCount: files.length, truncated }
+          meta: { fileCount: files.length, truncated, extraRoots: extraRoots.length }
         };
       }
     },

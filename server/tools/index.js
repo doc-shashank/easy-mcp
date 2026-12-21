@@ -86,6 +86,7 @@ function createToolRegistry({
   pathGuard,
   snapshots,
   getProjectRoot,
+  getExtraRoots = () => [],
   setProjectAsync,
   isReadOnly,
   isDisableShell,
@@ -143,6 +144,7 @@ function createToolRegistry({
   const fsHelpers = createFsHelpers({
     pathGuard,
     getProjectRoot,
+    getExtraRoots,
     isProtectSecrets,
     snapshots
   });
@@ -266,6 +268,7 @@ function createToolRegistry({
     pathGuard,
     snapshots,
     getProjectRoot,
+    getExtraRoots,
     setProjectAsync,
     isReadOnly,
     isDisableShell,
@@ -478,6 +481,7 @@ function createToolRegistry({
 
   const promptsResources = createPromptsAndResources({
     getProjectRoot,
+    getExtraRoots,
     pathGuard,
     isProtectSecrets,
     isReadOnly,

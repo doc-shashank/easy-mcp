@@ -13,6 +13,34 @@ const {
 const SUPPORTED_SCOPES = ['mcp', 'mcp:read', 'mcp:write', 'mcp:shell'];
 const SUPPORTED_SCOPE_SET = new Set(SUPPORTED_SCOPES);
 
+const ROOT_OAUTH_PATHS = new Set([
+  '/.well-known/oauth-authorization-server',
+  '/.well-known/openid-configuration',
+  '/oauth/register',
+  '/oauth/authorize',
+  '/oauth/authorize/status',
+  '/oauth/authorize/complete',
+  '/oauth/token'
+]);
+const WS_OAUTH_PREFIX_RE = /^\/w\/(ws_[a-f0-9]{6,12})(\/(?:\.well-known\/(?:oauth-authorization-server|openid-configuration)|oauth\/(?:register|authorize(?:\/status|\/complete)?|token)))$/;
+const WS_DISCOVERY_INSERTION_RE = /^\/\.well-known\/(?:oauth-authorization-server|openid-configuration)\/w\/(ws_[a-f0-9]{6,12})$/;
+const WS_PROTECTED_RESOURCE_SUFFIX_RE = /^\/w\/(ws_[a-f0-9]{6,12})(?:\/.*)?$/;
+
+function normWs(id) {
+  return typeof id === 'string' && id.trim() ? id.trim() : 'default';
+}
+
+function isOAuthPublicPath(pathname) {
+  if (typeof pathname !== 'string') return false;
+  if (ROOT_OAUTH_PATHS.has(pathname)) return true;
+  if (pathname === '/.well-known/oauth-protected-resource' || pathname.startsWith('/.well-known/oauth-protected-resource/')) {
+    return true;
+  }
+  if (WS_OAUTH_PREFIX_RE.test(pathname)) return true;
+  if (WS_DISCOVERY_INSERTION_RE.test(pathname)) return true;
+  return false;
+}
+
 /**
  * Parse and validate an OAuth `scope` string against `SUPPORTED_SCOPES`.
  * Omitted or whitespace-only scope defaults to `'mcp'`.
@@ -140,7 +168,9 @@ function createOAuthManager({
   sendJson,
   readBody,
   pushServerLog,
-  onStateChanged = () => {}
+  onStateChanged = () => {},
+  hasWorkspace = (id) => id === 'default',
+  getWorkspaceInfo = () => null
 }) {
   const resolvePort = () => (typeof getPort === 'function' ? getPort() : port);
   const oauthClientsFile = path.join(easyMcpHome, 'oauth-clients.json');
@@ -280,7 +310,9 @@ function createOAuthManager({
 
   function buildOAuthRedirectUrl(pending, req, { code, error }) {
     const publicUrl = getPublicUrl();
-    const issBase = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
+    const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
+    const wsId = normWs(pending && pending.workspaceId);
+    const issBase = wsId === 'default' ? base : `${base}/w/${wsId}`;
     const target = new URL(pending.redirectUri);
     if (pending.state) target.searchParams.set('state', pending.state);
     target.searchParams.set('iss', issBase);
@@ -289,7 +321,7 @@ function createOAuthManager({
     return target.toString();
   }
 
-  function renderAuthorizePage(res, statusCode, { reqId, verifyCode, clientId, clientName, clientUri, redirectUri, scope, error, showFallbackOpen }) {
+  function renderAuthorizePage(res, statusCode, { reqId, verifyCode, clientId, clientName, clientUri, redirectUri, scope, error, showFallbackOpen, oauthPrefix = '', workspaceName = '' }) {
     const parsed = new URL(redirectUri);
     const isLoopback = parsed.protocol === 'http:' && isLoopbackRedirectHost(parsed.hostname);
     const displayName = clientName || parsed.host || 'Unnamed MCP Client';
@@ -298,6 +330,7 @@ function createOAuthManager({
 <style>body{font-family:system-ui,-apple-system,sans-serif;background:#0d0c0a;color:#f5f0eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
 .box{max-width:480px;width:100%;background:#151311;border:1px solid #29241f;border-radius:14px;padding:24px;box-sizing:border-box}
 h1{font-size:18px;margin:0 0 12px}p{font-size:13px;color:#96897b;line-height:1.5;margin:0 0 12px}code{color:#f59e0b;word-break:break-all;font-family:monospace}
+.ws-badge{display:inline-block;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.4);color:#fcd34d;border-radius:6px;padding:3px 9px;font-size:11px;font-weight:600;margin:0 0 12px}
 .meta{background:#100f0d;border:1px solid #29241f;border-radius:8px;padding:10px 12px;margin:0 0 14px;font-size:12px;color:#d6cdc2;word-break:break-all}
 .meta div+div{margin-top:6px}.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.45);color:#fcd34d;border-radius:8px;padding:9px 11px;font-size:12px;margin:0 0 14px;line-height:1.45}
 .err{background:rgba(239,68,68,.12);border:1px solid #ef4444;color:#fca5a5;border-radius:8px;padding:9px 11px;font-size:12px;margin:0 0 14px;line-height:1.45}
@@ -312,6 +345,7 @@ input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;border-r
 .ok{background:#d9480f;border-color:#d9480f;color:#fff}.no{background:#1a1715;color:#f5f0eb}</style></head>
 <body><div class="box">
 <h1>Authorize MCP Client</h1>
+${workspaceName ? `<div class="ws-badge">Workspace: ${escapeHtml(workspaceName)}</div>` : ''}
 <p><strong>${escapeHtml(displayName)}</strong> is requesting access to your Easy MCP server. Verify the destination and scope below before approving:</p>
 <div class="meta">
 <div><strong>Client Name:</strong> <code>${escapeHtml(displayName)}</code></div>
@@ -328,12 +362,12 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 <p style="margin:0 0 4px;">Match this verification code in the popup on <code>http://127.0.0.1:${resolvePort()}/</code> and click <strong>Yes</strong>:</p>
 <div class="verify-code">${escapeHtml(verifyCode || '------')}</div>
 <div class="dash-status" id="authStatus">Waiting for Yes / No confirmation in your Easy MCP dashboard…</div>
-<noscript><p class="warn" style="margin-top:10px;">JavaScript is disabled. After confirming in the dashboard, <a style="color:#f59e0b" href="/oauth/authorize/complete?req_id=${encodeURIComponent(reqId)}">click here to continue</a>.</p></noscript>
+<noscript><p class="warn" style="margin-top:10px;">JavaScript is disabled. After confirming in the dashboard, <a style="color:#f59e0b" href="${oauthPrefix}/oauth/authorize/complete?req_id=${encodeURIComponent(reqId)}">click here to continue</a>.</p></noscript>
 </div>
 <details${showFallbackOpen ? ' open' : ''}>
 <summary>Can't access local dashboard? Approve with Master Token instead</summary>
 <p style="margin-top:10px;">Paste your Easy MCP master token (from the Security sidepanel or <code>~/.easy-mcp/token</code>):</p>
-<form method="POST" action="/oauth/authorize">
+<form method="POST" action="${oauthPrefix}/oauth/authorize">
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
 <input type="password" name="token" placeholder="Paste Easy MCP master token" autocomplete="off" required>
 <div class="row">
@@ -343,16 +377,17 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 <script nonce="${nonce}">
 (function(){
   var reqId = ${JSON.stringify(reqId)};
+  var oauthPrefix = ${JSON.stringify(oauthPrefix)};
   var statusEl = document.getElementById('authStatus');
   var timer = setInterval(function(){
-    fetch('/oauth/authorize/status?req_id=' + encodeURIComponent(reqId), { cache: 'no-store' })
+    fetch(oauthPrefix + '/oauth/authorize/status?req_id=' + encodeURIComponent(reqId), { cache: 'no-store' })
       .then(function(r){ return r.json(); })
       .then(function(d){
         if (!d || d.status === 'pending') return;
         clearInterval(timer);
         if (d.status === 'approved' || d.status === 'denied') {
           if (statusEl) statusEl.textContent = d.status === 'approved' ? 'Approved — redirecting back to client…' : 'Denied — redirecting back to client…';
-          window.location.replace('/oauth/authorize/complete?req_id=' + encodeURIComponent(reqId));
+          window.location.replace(oauthPrefix + '/oauth/authorize/complete?req_id=' + encodeURIComponent(reqId));
         } else if (d.status === 'expired') {
           if (statusEl) statusEl.textContent = 'Authorization request expired. Please restart from your AI client.';
         }
@@ -377,16 +412,24 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     return sendJson(res, 429, { error: 'rate_limited', error_description: msg });
   }
 
-  function isExpiredOAuthToken(token) {
+  function isExpiredOAuthToken(token, expectedWorkspaceId = 'default') {
     if (!token) return false;
     const rec = oauthTokens.get(sha256hex(token));
-    return !!(rec && rec.type === 'access' && rec.exp && rec.exp <= Date.now());
+    return !!(
+      rec &&
+      rec.type === 'access' &&
+      normWs(rec.workspaceId) === normWs(expectedWorkspaceId) &&
+      rec.exp &&
+      rec.exp <= Date.now()
+    );
   }
 
-  function verifyOAuthBearer(token) {
+  function verifyOAuthBearer(token, expectedWorkspaceId = 'default') {
     if (!token) return null;
     const rec = oauthTokens.get(sha256hex(token));
     if (!rec || rec.type !== 'access' || (rec.exp && rec.exp <= Date.now())) return null;
+    const recWsId = normWs(rec.workspaceId);
+    if (recWsId !== normWs(expectedWorkspaceId)) return null;
     const now = Date.now();
     if (!rec.lastUsedAt || now - rec.lastUsedAt > 60000) {
       rec.lastUsedAt = now;
@@ -399,10 +442,42 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     return {
       ok: true,
       kind: 'oauth',
+      workspaceId: recWsId,
       clientId: rec.clientId || null,
       scope,
       scopes: new Set(scope.split(' '))
     };
+  }
+
+  function revokeWorkspaceOAuthState(workspaceId) {
+    const wsId = normWs(workspaceId);
+    let revokedClients = 0;
+    let revokedTokens = 0;
+    for (const [id, c] of oauthClients.entries()) {
+      if (normWs(c && c.workspaceId) === wsId) {
+        oauthClients.delete(id);
+        revokedClients++;
+      }
+    }
+    for (const [hash, rec] of oauthTokens.entries()) {
+      if (normWs(rec && rec.workspaceId) === wsId) {
+        oauthTokens.delete(hash);
+        revokedTokens++;
+      }
+    }
+    for (const [code, rec] of oauthCodes.entries()) {
+      if (normWs(rec && rec.workspaceId) === wsId) {
+        oauthCodes.delete(code);
+      }
+    }
+    for (const [rid, rec] of pendingOAuthRequests.entries()) {
+      if (normWs(rec && rec.workspaceId) === wsId) {
+        pendingOAuthRequests.delete(rid);
+      }
+    }
+    saveOAuth();
+    try { onStateChanged('oauth'); } catch {}
+    return { workspaceId: wsId, revokedClients, revokedTokens };
   }
 
   function revokeAllOAuthState() {
@@ -449,8 +524,9 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       pending.exp = Date.now() + 60000;
       return { ok: true, status: 'denied', pending };
     }
+    const pendingWsId = normWs(pending.workspaceId);
     const client = oauthClients.get(pending.clientId);
-    if (!client) {
+    if (!client || normWs(client.workspaceId) !== pendingWsId) {
       pendingOAuthRequests.delete(reqId);
       return { ok: false, status: 400, error: 'Client registration no longer exists' };
     }
@@ -462,6 +538,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       challenge: pending.challenge,
       method: 'S256',
       clientId: pending.clientId,
+      workspaceId: pendingWsId,
       redirectUri: pending.redirectUri,
       scope: pending.scope || 'mcp'
     });
@@ -477,9 +554,10 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     return { ok: true, status: 'approved', pending, client };
   }
 
-  function getDashboardOAuthState() {
+  function getDashboardOAuthState(workspaceId = null) {
     pruneOAuthTokens();
     prunePendingOAuthRequests();
+    const filterWs = workspaceId !== null && workspaceId !== undefined ? normWs(workspaceId) : null;
     const now = Date.now();
     let oauthActiveAccessTokens = 0;
     let oauthActiveRefreshTokens = 0;
@@ -487,6 +565,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     const clientHasRefresh = new Set();
     for (const rec of oauthTokens.values()) {
       if (!rec || (rec.exp && rec.exp <= now)) continue;
+      if (filterWs !== null && normWs(rec.workspaceId) !== filterWs) continue;
       if (rec.type === 'access') {
         oauthActiveAccessTokens++;
         if (rec.clientId && rec.exp) {
@@ -499,9 +578,10 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       }
     }
     const approvedClients = [...oauthClients.entries()]
-      .filter(([, c]) => c && c.authorizedAt)
+      .filter(([, c]) => c && c.authorizedAt && (filterWs === null || normWs(c.workspaceId) === filterWs))
       .map(([id, c]) => ({
         id,
+        workspaceId: normWs(c.workspaceId),
         name: c.name || (Array.isArray(c.redirectHosts) && c.redirectHosts[0]) || 'Unnamed MCP Client',
         clientUri: c.clientUri || '',
         redirectHosts: Array.isArray(c.redirectHosts) ? c.redirectHosts : [],
@@ -513,11 +593,15 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       }))
       .sort((a, b) => new Date(b.authorizedAt).getTime() - new Date(a.authorizedAt).getTime());
 
-    const pendingApprovals = [...pendingOAuthRequests.entries()]
-      .filter(([, p]) => p && p.status === 'pending' && p.exp > now)
-      .map(([reqId, p]) => ({
+    const mapPending = ([reqId, p]) => {
+      const wsId = normWs(p.workspaceId);
+      const wsInfo = typeof getWorkspaceInfo === 'function' ? getWorkspaceInfo(wsId) : null;
+      return {
         reqId,
         verifyCode: p.verifyCode,
+        workspaceId: wsId,
+        workspaceName: (wsInfo && wsInfo.name) ? String(wsInfo.name) : (p.workspaceName || ''),
+        workspaceRoot: (wsInfo && wsInfo.projectRoot) ? String(wsInfo.projectRoot) : (p.workspaceRoot || ''),
         clientId: p.clientId,
         clientName: p.clientName || p.redirectHost || 'Unnamed MCP Client',
         clientUri: p.clientUri || '',
@@ -527,12 +611,28 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         isLoopback: !!p.isLoopback,
         createdAt: new Date(p.createdAt || now).toISOString(),
         expiresAt: new Date(p.exp).toISOString()
-      }))
+      };
+    };
+
+    const allPendingApprovals = [...pendingOAuthRequests.entries()]
+      .filter(([, p]) => p && p.status === 'pending' && p.exp > now)
+      .map(mapPending)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const pendingCountsByWorkspace = {};
+    for (const p of allPendingApprovals) {
+      pendingCountsByWorkspace[p.workspaceId] = (pendingCountsByWorkspace[p.workspaceId] || 0) + 1;
+    }
+
+    const pendingApprovals = filterWs === null
+      ? allPendingApprovals
+      : allPendingApprovals.filter(p => p.workspaceId === filterWs);
 
     return {
       approvedClients,
       pendingApprovals,
+      allPendingApprovals,
+      pendingCountsByWorkspace,
       oauthActiveAccessTokens,
       oauthActiveRefreshTokens
     };
@@ -545,13 +645,14 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
   async function handleOAuthRoute(req, res, url) {
     const publicUrl = getPublicUrl();
     const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
+    const baseResourceName = version ? `Easy MCP v${version}` : 'Easy MCP';
 
-    if (url.pathname === '/.well-known/oauth-authorization-server' || url.pathname === '/.well-known/openid-configuration') {
+    const sendAuthServerMeta = (issuerBase, oauthPrefix) => {
       sendJson(res, 200, {
-        issuer: base,
-        authorization_endpoint: `${base}/oauth/authorize`,
-        token_endpoint: `${base}/oauth/token`,
-        registration_endpoint: `${base}/oauth/register`,
+        issuer: issuerBase,
+        authorization_endpoint: `${base}${oauthPrefix}/oauth/authorize`,
+        token_endpoint: `${base}${oauthPrefix}/oauth/token`,
+        registration_endpoint: `${base}${oauthPrefix}/oauth/register`,
         scopes_supported: SUPPORTED_SCOPES,
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
@@ -559,14 +660,31 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'none'],
         authorization_response_iss_parameter_supported: true
       });
-      return true;
-    }
+    };
 
     if (url.pathname === '/.well-known/oauth-protected-resource' || url.pathname.startsWith('/.well-known/oauth-protected-resource/')) {
       const suffix = url.pathname.slice('/.well-known/oauth-protected-resource'.length) || '/mcp';
+      const wsMatch = WS_PROTECTED_RESOURCE_SUFFIX_RE.exec(suffix);
+      if (wsMatch) {
+        const prWsId = wsMatch[1];
+        if (!hasWorkspace(prWsId)) {
+          sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
+          return true;
+        }
+        const wsInfo = typeof getWorkspaceInfo === 'function' ? getWorkspaceInfo(prWsId) : null;
+        const resourceName = wsInfo && wsInfo.name ? `${baseResourceName} (${wsInfo.name})` : baseResourceName;
+        sendJson(res, 200, {
+          resource: `${base}${suffix}`,
+          resource_name: resourceName,
+          authorization_servers: [`${base}/w/${prWsId}`],
+          bearer_methods_supported: ['header'],
+          scopes_supported: SUPPORTED_SCOPES
+        });
+        return true;
+      }
       sendJson(res, 200, {
         resource: `${base}${suffix}`,
-        resource_name: version ? `Easy MCP v${version}` : 'Easy MCP',
+        resource_name: baseResourceName,
         authorization_servers: [base],
         bearer_methods_supported: ['header'],
         scopes_supported: SUPPORTED_SCOPES
@@ -574,7 +692,38 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       return true;
     }
 
-    if (url.pathname === '/oauth/register' && req.method === 'POST') {
+    const insertionMatch = WS_DISCOVERY_INSERTION_RE.exec(url.pathname);
+    if (insertionMatch) {
+      const wsId = insertionMatch[1];
+      if (!hasWorkspace(wsId)) {
+        sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
+        return true;
+      }
+      sendAuthServerMeta(`${base}/w/${wsId}`, `/w/${wsId}`);
+      return true;
+    }
+
+    let wsId = 'default';
+    let routePath = url.pathname;
+    let oauthPrefix = '';
+    const wsPrefixMatch = WS_OAUTH_PREFIX_RE.exec(url.pathname);
+    if (wsPrefixMatch) {
+      wsId = wsPrefixMatch[1];
+      routePath = wsPrefixMatch[2];
+      oauthPrefix = `/w/${wsId}`;
+      if (!hasWorkspace(wsId)) {
+        sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
+        return true;
+      }
+    }
+
+    if (routePath === '/.well-known/oauth-authorization-server' || routePath === '/.well-known/openid-configuration') {
+      const issuerBase = wsId === 'default' ? base : `${base}/w/${wsId}`;
+      sendAuthServerMeta(issuerBase, oauthPrefix);
+      return true;
+    }
+
+    if (routePath === '/oauth/register' && req.method === 'POST') {
       const rateKey = getClientRateKey(req);
       const regLimit = registerLimiter.consume(rateKey);
       if (!regLimit.allowed) {
@@ -601,6 +750,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       const clientId = 'mcp_' + crypto.randomBytes(16).toString('hex');
       const clientSecret = authMethod === 'none' ? '' : crypto.randomBytes(32).toString('hex');
       oauthClients.set(clientId, {
+        workspaceId: wsId,
         name: clientName || redirectHosts[0] || 'Unnamed MCP Client',
         clientUri,
         redirectHosts,
@@ -629,7 +779,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       return true;
     }
 
-    if (url.pathname === '/oauth/authorize') {
+    if (routePath === '/oauth/authorize') {
       if (req.method === 'GET') {
         const redirectUri = url.searchParams.get('redirect_uri') || '';
         const state = url.searchParams.get('state') || '';
@@ -647,7 +797,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 
         const client = oauthClients.get(clientId);
 
-        if (!client) { sendJson(res, 400, { error: 'invalid_client', error_description: 'Unknown client_id — register first' }); return true; }
+        if (!client || normWs(client.workspaceId) !== wsId) { sendJson(res, 400, { error: 'invalid_client', error_description: 'Unknown client_id — register first' }); return true; }
         if (url.searchParams.get('response_type') !== 'code') { sendJson(res, 400, { error: 'unsupported_response_type' }); return true; }
         const uriOk = !!redirectUri && Array.isArray(client.redirect_uris) && client.redirect_uris.some(u => redirectUriMatches(u, redirectUri));
         if (!uriOk) { sendJson(res, 400, { error: 'invalid_redirect_uri' }); return true; }
@@ -671,11 +821,18 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           pendingOAuthRequests.delete(oldestKey);
         }
 
+        const wsInfo = typeof getWorkspaceInfo === 'function' ? getWorkspaceInfo(wsId) : null;
+        const workspaceName = wsInfo && wsInfo.name ? String(wsInfo.name) : '';
+        const workspaceRoot = wsInfo && wsInfo.projectRoot ? String(wsInfo.projectRoot) : '';
+
         const parsedRedirect = new URL(redirectUri);
         const reqId = crypto.randomBytes(24).toString('hex');
         const verifyCode = generateVerifyCode();
         pendingOAuthRequests.set(reqId, {
           verifyCode,
+          workspaceId: wsId,
+          workspaceName,
+          workspaceRoot,
           clientId,
           clientName: client.name || '',
           clientUri: client.clientUri || '',
@@ -702,7 +859,9 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           redirectUri,
           scope: scopeParsed.scope,
           error: '',
-          showFallbackOpen: false
+          showFallbackOpen: false,
+          oauthPrefix,
+          workspaceName
         });
         return true;
       }
@@ -720,8 +879,8 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         const submittedToken = (form.get('token') || '').trim();
 
         const pending = pendingOAuthRequests.get(reqId);
-        if (!pending || pending.exp < Date.now() || pending.status !== 'pending') {
-          pendingOAuthRequests.delete(reqId);
+        if (!pending || pending.exp < Date.now() || pending.status !== 'pending' || normWs(pending.workspaceId) !== wsId) {
+          if (pending && normWs(pending.workspaceId) === wsId) pendingOAuthRequests.delete(reqId);
           sendJson(res, 400, { error: 'invalid_request', error_description: 'Authorization session expired; please restart from your AI client' });
           return true;
         }
@@ -733,13 +892,14 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           return true;
         }
 
-        if (!safeEqual(submittedToken, getMasterToken())) {
+        if (!safeEqual(submittedToken, getMasterToken(wsId))) {
           const failRes = authorizeFailLimiter.record(rateKey);
           if (!failRes.allowed) {
             pendingOAuthRequests.delete(reqId);
             sendRateLimited(res, failRes.retryAfterSec, 'Too many failed authorization attempts, try again in a minute');
             return true;
           }
+          const wsInfo = typeof getWorkspaceInfo === 'function' ? getWorkspaceInfo(wsId) : null;
           renderAuthorizePage(res, 403, {
             reqId,
             verifyCode: pending.verifyCode,
@@ -749,14 +909,16 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
             redirectUri: pending.redirectUri,
             scope: pending.scope || 'mcp',
             error: 'Invalid Easy MCP token. Copy the master token from the Security sidepanel and try again.',
-            showFallbackOpen: true
+            showFallbackOpen: true,
+            oauthPrefix,
+            workspaceName: (wsInfo && wsInfo.name) ? String(wsInfo.name) : (pending.workspaceName || '')
           });
           return true;
         }
 
         pendingOAuthRequests.delete(reqId);
         const client = oauthClients.get(pending.clientId);
-        if (!client) {
+        if (!client || normWs(client.workspaceId) !== wsId) {
           sendJson(res, 400, { error: 'invalid_client', error_description: 'Client registration no longer exists' });
           return true;
         }
@@ -770,6 +932,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           challenge: pending.challenge,
           method: 'S256',
           clientId: pending.clientId,
+          workspaceId: wsId,
           redirectUri: pending.redirectUri,
           scope: pending.scope || 'mcp'
         });
@@ -786,12 +949,12 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       return true;
     }
 
-    if (url.pathname === '/oauth/authorize/status' && req.method === 'GET') {
+    if (routePath === '/oauth/authorize/status' && req.method === 'GET') {
       res.setHeader('Cache-Control', 'no-store');
       const reqId = url.searchParams.get('req_id') || '';
       const pending = pendingOAuthRequests.get(reqId);
-      if (!pending || pending.exp <= Date.now()) {
-        if (pending) pendingOAuthRequests.delete(reqId);
+      if (!pending || pending.exp <= Date.now() || normWs(pending.workspaceId) !== wsId) {
+        if (pending && pending.exp <= Date.now() && normWs(pending.workspaceId) === wsId) pendingOAuthRequests.delete(reqId);
         sendJson(res, 200, { status: 'expired' });
         return true;
       }
@@ -799,11 +962,11 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       return true;
     }
 
-    if (url.pathname === '/oauth/authorize/complete' && req.method === 'GET') {
+    if (routePath === '/oauth/authorize/complete' && req.method === 'GET') {
       const reqId = url.searchParams.get('req_id') || '';
       const pending = pendingOAuthRequests.get(reqId);
-      if (!pending || pending.exp <= Date.now()) {
-        if (pending) pendingOAuthRequests.delete(reqId);
+      if (!pending || pending.exp <= Date.now() || normWs(pending.workspaceId) !== wsId) {
+        if (pending && pending.exp <= Date.now() && normWs(pending.workspaceId) === wsId) pendingOAuthRequests.delete(reqId);
         sendJson(res, 400, { error: 'invalid_request', error_description: 'Authorization request expired or already completed' });
         return true;
       }
@@ -820,7 +983,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       return true;
     }
 
-    if (url.pathname === '/oauth/token' && req.method === 'POST') {
+    if (routePath === '/oauth/token' && req.method === 'POST') {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Pragma', 'no-cache');
       const rateKey = getClientRateKey(req);
@@ -859,12 +1022,15 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       }
       const grantType = form.get('grant_type') || 'authorization_code';
 
-      const mintTokens = (cid, keepRefresh, tokenScope) => {
+      const mintTokens = (cid, keepRefresh, tokenScope, tokenWsId = wsId) => {
+        const effWs = normWs(tokenWsId);
         const effectiveParsed = parseScopes(tokenScope);
         const effectiveScope = effectiveParsed.ok ? effectiveParsed.scope : 'mcp';
         const priorAccess = [];
         for (const [h, rec] of oauthTokens.entries()) {
-          if (rec && rec.type === 'access' && rec.clientId === cid) priorAccess.push([h, rec.createdAt || 0]);
+          if (rec && rec.type === 'access' && rec.clientId === cid && normWs(rec.workspaceId) === effWs) {
+            priorAccess.push([h, rec.createdAt || 0]);
+          }
         }
         if (priorAccess.length > 1) {
           priorAccess.sort((a, b) => a[1] - b[1]);
@@ -873,6 +1039,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         const access = 'emcp_at_' + crypto.randomBytes(32).toString('hex');
         oauthTokens.set(sha256hex(access), {
           type: 'access',
+          workspaceId: effWs,
           clientId: cid,
           scope: effectiveScope,
           exp: Date.now() + 86400000,
@@ -883,6 +1050,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           refresh = 'emcp_rt_' + crypto.randomBytes(32).toString('hex');
           oauthTokens.set(sha256hex(refresh), {
             type: 'refresh',
+            workspaceId: effWs,
             clientId: cid,
             scope: effectiveScope,
             exp: 0,
@@ -897,14 +1065,14 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         const rt = form.get('refresh_token') || '';
         const rtHash = rt ? sha256hex(rt) : '';
         const rec = rtHash ? oauthTokens.get(rtHash) : null;
-        if (!rec || rec.type !== 'refresh') {
+        if (!rec || rec.type !== 'refresh' || normWs(rec.workspaceId) !== wsId) {
           return failToken(401, 'invalid_grant', 'Unknown refresh token');
         }
         if (clientId && clientId !== rec.clientId) {
           return failToken(401, 'invalid_grant', 'Refresh token was issued to another client');
         }
         const client = oauthClients.get(rec.clientId);
-        if (!client) {
+        if (!client || normWs(client.workspaceId) !== wsId) {
           return failToken(401, 'invalid_client', 'Unknown client');
         }
         if (client.authMethod !== 'none' && (!secret || !safeEqual(sha256hex(secret), client.secretHash))) {
@@ -926,10 +1094,10 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         }
         if (client.authMethod === 'none') {
           oauthTokens.delete(rtHash);
-          sendJson(res, 200, mintTokens(rec.clientId, '', effectiveScope));
+          sendJson(res, 200, mintTokens(rec.clientId, '', effectiveScope, wsId));
           return true;
         }
-        sendJson(res, 200, mintTokens(rec.clientId, rt, effectiveScope));
+        sendJson(res, 200, mintTokens(rec.clientId, rt, effectiveScope, wsId));
         return true;
       }
 
@@ -939,6 +1107,9 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       }
       const code = form.get('code') || '';
       const rec = oauthCodes.get(code);
+      if (rec && normWs(rec.workspaceId) !== wsId) {
+        return failToken(401, 'invalid_grant', 'Unknown or expired code');
+      }
       if (code) oauthCodes.delete(code); // single-use
       if (!rec || rec.exp < Date.now()) {
         return failToken(401, 'invalid_grant', 'Unknown or expired code');
@@ -954,7 +1125,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       const computedChallenge = verifier ? crypto.createHash('sha256').update(verifier).digest('base64url') : '';
       const pkceOk = !!verifier && safeEqual(computedChallenge, rec.challenge);
       const client = oauthClients.get(rec.clientId);
-      if (!client) {
+      if (!client || normWs(client.workspaceId) !== wsId) {
         return failToken(401, 'invalid_client', 'Unknown client');
       }
       const secretOk = client.authMethod === 'none'
@@ -963,7 +1134,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       if (!pkceOk || !secretOk) {
         return failToken(401, 'invalid_client', 'PKCE verifier or client secret mismatch');
       }
-      sendJson(res, 200, mintTokens(rec.clientId, '', rec.scope || 'mcp'));
+      sendJson(res, 200, mintTokens(rec.clientId, '', rec.scope || 'mcp', wsId));
       return true;
     }
 
@@ -983,6 +1154,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     verifyOAuthBearer,
     isExpiredOAuthToken,
     revokeAllOAuthState,
+    revokeWorkspaceOAuthState,
     revokeOAuthClient,
     decidePendingRequest,
     getDashboardOAuthState,
@@ -999,5 +1171,6 @@ module.exports = {
   scopeAllowsWrite,
   scopeAllowsShell,
   isScopeSubset,
+  isOAuthPublicPath,
   createOAuthManager
 };

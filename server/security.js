@@ -167,9 +167,122 @@ function assertSafeWin32Path(candidate, raw) {
   }
 }
 
-function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtectSecrets }) {
+const VALID_ROOT_ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const RESERVED_ROOT_ALIASES = new Set(['default', 'primary']);
+
+function validateRootAlias(raw) {
+  const clean = String(raw ?? '').trim();
+  if (!clean) throw new Error('Root alias cannot be empty');
+  if (!VALID_ROOT_ALIAS_RE.test(clean)) {
+    throw new Error('Root alias must be 1–32 characters (letters, digits, _, -), starting with a letter or digit');
+  }
+  const lower = clean.toLowerCase();
+  if (RESERVED_ROOT_ALIASES.has(lower)) {
+    throw new Error(`Root alias "${clean}" is reserved`);
+  }
+  return lower;
+}
+
+function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail, isDisableShell, isProtectSecrets }) {
+  function pathsEqual(a, b) {
+    const na = path.resolve(a);
+    const nb = path.resolve(b);
+    return process.platform === 'win32'
+      ? na.toLowerCase() === nb.toLowerCase()
+      : na === nb;
+  }
+
+  function getMountedRoots() {
+    const projectRoot = getProjectRoot();
+    const primary = {
+      isPrimary: true,
+      alias: '',
+      path: projectRoot,
+      canonicalPath: realpathOrAncestor(projectRoot),
+      readOnly: false
+    };
+    const roots = [primary];
+    const extras = (typeof getExtraRoots === 'function' ? getExtraRoots() : []) || [];
+    if (Array.isArray(extras)) {
+      for (const entry of extras) {
+        if (!entry || typeof entry !== 'object') continue;
+        const alias = String(entry.alias ?? '').trim().toLowerCase();
+        const rawPath = String(entry.path ?? '').trim();
+        if (!alias || !rawPath) continue;
+        const resolvedPath = path.resolve(rawPath);
+        let missing = false;
+        let canonicalPath = resolvedPath;
+        try {
+          const st = fs.statSync(resolvedPath);
+          if (st.isDirectory()) {
+            canonicalPath = fs.realpathSync(resolvedPath);
+          } else {
+            missing = true;
+          }
+        } catch {
+          missing = true;
+        }
+        roots.push({
+          isPrimary: false,
+          alias,
+          path: resolvedPath,
+          canonicalPath,
+          readOnly: !!entry.readOnly,
+          missing
+        });
+      }
+    }
+    return roots;
+  }
+
+  function rootOf(abs) {
+    if (!abs) return null;
+    const resolved = path.resolve(String(abs));
+    const canonical = resolveCanonicalPath(resolved);
+    const roots = getMountedRoots();
+    let best = null;
+    for (const entry of roots) {
+      if (entry.missing) continue;
+      if (!isOutsideRoot(entry.canonicalPath, canonical)) {
+        if (!best || entry.canonicalPath.length > best.canonicalPath.length) {
+          best = entry;
+        }
+      }
+    }
+    return best;
+  }
+
+  function isWorkspaceRoot(abs) {
+    if (!abs) return false;
+    const canonical = resolveCanonicalPath(path.resolve(String(abs)));
+    const roots = getMountedRoots();
+    return roots.some(entry => !entry.missing && pathsEqual(entry.canonicalPath, canonical));
+  }
+
+  function assertWritable(abs) {
+    const entry = rootOf(abs);
+    if (entry && !entry.isPrimary && entry.readOnly) {
+      throw new Error(`Access denied: mounted root "@${entry.alias}" is read-only.`);
+    }
+  }
+
+  function owningRootCanonical(abs) {
+    const entry = rootOf(abs);
+    return entry ? entry.canonicalPath : realpathOrAncestor(getProjectRoot());
+  }
+
   function relOf(abs) {
     const projectRoot = getProjectRoot();
+    const entry = rootOf(abs);
+    if (entry && !entry.isPrimary) {
+      const canonical = resolveCanonicalPath(path.resolve(String(abs)));
+      let r = path.relative(entry.canonicalPath, canonical);
+      if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
+        r = path.relative(entry.path, abs);
+      }
+      const posix = r.split(path.sep).join('/');
+      return (posix === '' || posix === '.') ? '@' + entry.alias : '@' + entry.alias + '/' + posix;
+    }
     const root = realpathOrAncestor(projectRoot);
     const r = path.relative(root, abs);
     if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
@@ -180,20 +293,70 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
     return r === '' ? '.' : r.split(path.sep).join('/');
   }
 
-  function resolveInProject(p) {
+  function resolveInProject(p, opts = {}) {
     const raw = String(p || '.');
     if (raw.includes('\0')) throw new Error('Invalid path');
-    const projectRoot = getProjectRoot();
-    if (isSkipJail()) return path.resolve(projectRoot, raw);
-    const root = realpathOrAncestor(projectRoot);
+    const roots = getMountedRoots();
+    const primary = roots[0];
+    const extraRoots = roots.slice(1);
+    const skipJail = isSkipJail();
+
+    const aliasMatch = raw.match(/^@([^\\/]+)(?:[\\/](.*))?$/);
+    if (aliasMatch) {
+      const aliasKey = aliasMatch[1].toLowerCase();
+      const matched = extraRoots.find(r => r.alias === aliasKey);
+      if (matched) {
+        if (matched.missing) {
+          throw new Error(`Mounted root "@${matched.alias}" is unavailable (folder does not exist on disk).`);
+        }
+        const sub = aliasMatch[2] || '.';
+        if (path.isAbsolute(sub) || (process.platform === 'win32' && /^[a-zA-Z]:/.test(sub))) {
+          throw new Error(`Invalid path inside mounted root "@${matched.alias}": ${p}`);
+        }
+        if (skipJail) {
+          const res = path.resolve(matched.canonicalPath, sub);
+          if (opts && opts.write && matched.readOnly) {
+            throw new Error(`Access denied: mounted root "@${matched.alias}" is read-only.`);
+          }
+          if (opts && opts.write) assertWritable(res);
+          return res;
+        }
+        const candidate = path.resolve(matched.canonicalPath, sub);
+        assertSafeWin32Path(candidate, sub);
+        const canonical = resolveCanonicalPath(candidate);
+        if (isOutsideRoot(matched.canonicalPath, canonical)) {
+          throw new Error(`Path escapes mounted root "@${matched.alias}": ${p}`);
+        }
+        if (opts && opts.write && matched.readOnly) {
+          throw new Error(`Access denied: mounted root "@${matched.alias}" is read-only.`);
+        }
+        if (opts && opts.write) assertWritable(canonical);
+        return canonical;
+      }
+    }
+
+    if (skipJail) {
+      const res = path.resolve(primary.path, raw);
+      if (opts && opts.write) assertWritable(res);
+      return res;
+    }
+    const root = primary.canonicalPath;
     // Resolve relative paths against canonical root (fixes symlinked projectRoot
     // such as /tmp -> /private/tmp on macOS or junctions on Windows).
     const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
     assertSafeWin32Path(candidate, raw);
     const canonical = resolveCanonicalPath(candidate);
     if (isOutsideRoot(root, canonical)) {
+      if (path.isAbsolute(raw)) {
+        const extraMatch = extraRoots.find(r => !r.missing && !isOutsideRoot(r.canonicalPath, canonical));
+        if (extraMatch) {
+          if (opts && opts.write) assertWritable(canonical);
+          return canonical;
+        }
+      }
       throw new Error(`Path escapes project folder: ${p}`);
     }
+    if (opts && opts.write) assertWritable(canonical);
     return canonical;
   }
 
@@ -210,7 +373,7 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
   }
 
   function isSensitivePath(abs) {
-    const root = realpathOrAncestor(getProjectRoot());
+    const root = owningRootCanonical(abs);
     const relInput = path.relative(root, abs).split(path.sep).join('/');
     if (isSensitiveRelPath(relInput)) return true;
     const canonical = resolveCanonicalPath(abs);
@@ -236,7 +399,7 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
   async function assertDirHasNoSensitiveFiles(dirAbs, { maxDepth = 12, maxEntries = 5000 } = {}) {
     if (!isProtectSecrets()) return;
     assertNotSensitive(dirAbs);
-    const root = realpathOrAncestor(getProjectRoot());
+    const root = owningRootCanonical(dirAbs);
     let seen = 0;
 
     async function walk(cur, depth) {
@@ -270,7 +433,7 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
 
   function assertNotGitInternal(abs, { forceBlock = false } = {}) {
     if (!isDisableShell() && !forceBlock) return;
-    const root = realpathOrAncestor(getProjectRoot());
+    const root = owningRootCanonical(abs);
     const relInput = path.relative(root, abs).split(path.sep).join('/');
     const canonical = resolveCanonicalPath(abs);
     const relCanonical = path.relative(root, canonical).split(path.sep).join('/');
@@ -319,6 +482,9 @@ function createPathGuard({ getProjectRoot, isSkipJail, isDisableShell, isProtect
     resolveInProject,
     resolveGitPath,
     relOf,
+    rootOf,
+    isWorkspaceRoot,
+    assertWritable,
     isSensitivePath,
     assertNotSensitive,
     assertDirHasNoSensitiveFiles,
@@ -648,6 +814,8 @@ module.exports = {
   resolveCanonicalPath,
   isOutsideRoot,
   assertSafeWin32Path,
+  VALID_ROOT_ALIAS_RE,
+  validateRootAlias,
   createPathGuard,
   isPrivateIpv4,
   expandIpv6,

@@ -11,6 +11,7 @@ const { stripAnsi, safePrefix } = require('./shared/output');
 
 function createPromptsAndResources({
   getProjectRoot,
+  getExtraRoots = () => [],
   pathGuard,
   isProtectSecrets,
   isReadOnly,
@@ -85,6 +86,10 @@ function createPromptsAndResources({
       };
     }
     if (name === 'project-tour') {
+      const extraRoots = (typeof getExtraRoots === 'function' ? getExtraRoots() : []) || [];
+      const extraHint = extraRoots.length > 0
+        ? ` Also available are mounted extra folders: ${extraRoots.map(r => `@${r.alias} (${r.readOnly ? 'read-only' : 'read-write'})`).join(', ')} — inspect them with path "@<alias>" if relevant.`
+        : '';
       return {
         description: 'Summarize workspace architecture, stack, and key entry points.',
         messages: [
@@ -92,7 +97,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Give a concise technical tour of "${projectRoot}". Call project_summary first, then use file_outline and targeted read_file slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.`
+              text: `Give a concise technical tour of "${projectRoot}". Call project_summary first, then use file_outline and targeted read_file slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
             }
           }
         ]
