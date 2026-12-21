@@ -99,7 +99,6 @@
           </button>
           <button type="button" role="tab" id="navProfiles" class="ws-nav-btn" aria-selected="false" data-ws-tab="profiles" onclick="setWorkspaceTab('profiles')">
             <span>Profiles</span>
-            <span class="shell-badge" id="profilesBadge">Default</span>
           </button>
         </nav>
       </div>
@@ -213,7 +212,6 @@
             </div>
             <div class="workspace-actions" id="wsHeaderActions">
               <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsResetBtn" onclick="openDeleteOrResetWorkspaceModal('default', 'reset')" style="display:none;" title="Reset Default Workspace folders, OAuth clients, and settings">Reset</button>
-              <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsDeleteBtn" onclick="openDeleteOrResetWorkspaceModal(selectedWorkspaceId, 'delete')" style="display:none;" title="Delete active workspace">Delete</button>
             </div>
           </div>
 
@@ -568,8 +566,8 @@
           </div>
 
           <div class="input-row">
-            <input type="password" class="input-text" id="secMasterToken" readonly value="">
-            <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="toggleMaskMasterToken(this)">Show</button>
+            <input type="text" class="input-text token-display-input is-masked" id="secMasterToken" readonly autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" value="">
+            <button class="btn" type="button" id="secMasterTokenToggleBtn" style="padding:8px 12px;font-size:11.5px;" onclick="toggleMaskMasterToken(this)">Show</button>
             <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap;">
@@ -596,15 +594,21 @@
     <!-- =================================================================== -->
     <section id="pageProfiles" class="ws-page" role="tabpanel" aria-labelledby="navProfiles" hidden>
       <div class="profiles-page-grid" id="profilesPageGrid">
-        <!-- Left Card: Vertical Profile Selector -->
-        <div class="card profiles-available-card" id="profilesAvailableCard">
-          <div class="sec-title profiles-available-head">
-            <span>Profiles</span>
-            <span class="mono muted" id="profilesMetaCount" style="font-size:11px;font-weight:500;">0</span>
+        <!-- Left Column: Built In / Custom Switch + Vertical Profile Selector -->
+        <div class="profiles-sidebar-col">
+          <div class="profiles-scope-switch tun-group" id="profilesScopeSwitch" role="tablist" aria-label="Profile Category">
+            <button type="button" role="tab" id="profTabBuiltIn" class="tun-btn active" aria-selected="true" data-profiles-scope="builtin" onclick="setProfilesSelectorScope('builtin')">Built In</button>
+            <button type="button" role="tab" id="profTabCustom" class="tun-btn" aria-selected="false" data-profiles-scope="custom" onclick="setProfilesSelectorScope('custom')">Custom</button>
           </div>
-          <div id="profilesList" class="profile-selector-list" role="listbox" aria-label="Available Profiles"></div>
-          <div class="profiles-selector-foot">
-            <button type="button" class="btn btn-primary profiles-new-btn" id="newProfileBtn" onclick="openNewProfilePanel()">+ New Profile</button>
+          <div class="card profiles-available-card" id="profilesAvailableCard">
+            <div class="sec-title profiles-available-head">
+              <span id="profilesSelectorTitle">Built In</span>
+              <span class="mono muted" id="profilesMetaCount" style="font-size:11px;font-weight:500;">0</span>
+            </div>
+            <div id="profilesList" class="profile-selector-list" role="listbox" aria-label="Available Profiles"></div>
+            <div class="profiles-selector-foot" id="profilesSelectorFoot" style="display:none;">
+              <button type="button" class="btn btn-primary profiles-new-btn" id="newProfileBtn" onclick="openNewProfilePanel()">+ New Profile</button>
+            </div>
           </div>
         </div>
 
@@ -621,17 +625,17 @@
               </div>
               <div class="profile-detail-head-actions">
                 <button type="button" class="btn btn-activate" id="profActivateBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="activateSelectedProfile(this)">Activate</button>
+                <button type="button" class="btn btn-primary" id="profModifyBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="startForkBuiltInProfile()">Modify</button>
+                <button type="button" class="btn" id="profCancelForkBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="cancelForkBuiltInProfile()">Cancel</button>
                 <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
-                <button type="button" class="btn" id="profResetBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="resetSelectedProfile(this)">Reset</button>
                 <button type="button" class="btn btn-danger-ghost" id="profDeleteBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="deleteSelectedProfile(this)">Delete</button>
               </div>
             </div>
-            <div id="profileEditorMsg" class="profile-form-msg"></div>
           </div>
 
           <div class="profile-detail-content">
             <div id="profileDetailEmpty" class="profile-detail-empty">
-              <p class="muted">Select a profile on the left to configure its details, tool policies, language settings, or CLI sandbox entries, or click <strong>+ New Profile</strong> to create one.</p>
+              <p class="muted">Select a profile on the left to inspect or configure its details, tool policies, language settings, or CLI sandbox entries.</p>
             </div>
 
             <div id="newProfileCreator" class="key-form" style="display:none;">
@@ -641,6 +645,13 @@
                   <span class="mono muted" id="newProfileNameCount" style="font-size:10.5px;">0/30</span>
                 </div>
                 <input type="text" class="input-text" id="newProfileNameInput" maxlength="30" placeholder="Profile name (e.g. Review Only, Unity C#)">
+              </div>
+              <div>
+                <div class="profile-field-head">
+                  <label class="profile-field-label" for="newProfileDescInput" style="margin-bottom:0;">Description</label>
+                  <span class="mono muted" id="newProfileDescCount" style="font-size:10.5px;">0/150</span>
+                </div>
+                <textarea class="input-text profile-desc-textarea" id="newProfileDescInput" maxlength="150" rows="3" placeholder="Describe when to use this profile"></textarea>
               </div>
               <div>
                 <label class="profile-field-label" for="newProfileKindSelect">Profile Type</label>
@@ -661,7 +672,6 @@
                   <button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:11px;" onclick="createNewProfileFromTemplate(this)">Create</button>
                 </div>
               </div>
-              <div id="newProfileMsg" class="profile-form-msg"></div>
             </div>
 
             <div id="profileEditorSection" style="display:none;">
@@ -893,7 +903,6 @@
       <a class="landing-meta-link" id="releaseNotesGithubLink" href="https://github.com/doc-shashank/easy-mcp/releases" target="_blank" rel="noopener noreferrer">
         <span>View on GitHub Releases ↗</span>
       </a>
-      <button type="button" class="btn btn-primary" style="padding:7px 16px;font-size:12px;" onclick="closeReleaseNotesModal()">Got it</button>
     </div>
   </div>
 </div>

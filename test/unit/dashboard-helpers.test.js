@@ -224,6 +224,16 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(rnHtml, /<strong>Dual Tunnels<\/strong>/);
     assert.match(rnHtml, /<code>cloudflared<\/code>/);
     assert.equal(rnHtml.includes('<script>'), false);
+
+    // Deterministic stableStringify (fixes Rust key-order false-positive dirty check) & timestamp custom IDs
+    assert.equal(
+      ui.stableStringify({ rustConfig: { cargoPath: 'cargo', defaultRelease: false, defaultManifestPath: '', allTargets: false } }),
+      ui.stableStringify({ rustConfig: { cargoPath: 'cargo', defaultManifestPath: '', defaultRelease: false, allTargets: false } })
+    );
+    const fixedDt = new Date(2026, 5, 10, 9, 5, 3, 478);
+    assert.equal(ui.generateCustomProfileId({}, fixedDt), 'ctm09050347');
+    assert.equal(ui.generateCustomProfileId({ ctm09050347: {} }, fixedDt), 'ctm09050348');
+    assert.equal(ui.maskTokenDisplay('secret-token-123456'), '•••••••••••••••••••');
   });
 
   it('dashboard/index.html has unique element IDs and required multi-view landmarks', () => {
@@ -237,16 +247,27 @@ describe('dashboard pure UI helper functions', () => {
       'topbarWsBadge', 'statusLine', 'wsNameInput', 'wsStatusFlags',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
-      'mcpUrl', 'cfProtoRow', 'wsResetBtn', 'wsDeleteBtn', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
+      'mcpUrl', 'cfProtoRow', 'wsResetBtn', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
+      'secMasterToken', 'secMasterTokenToggleBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
-      'profilesAvailableCard', 'newProfileBtn', 'profileDetailPane', 'profActivateBtn', 'profSaveBtn', 'profResetBtn', 'profDeleteBtn',
+      'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesSelectorFoot', 'newProfileBtn',
+      'profileDetailPane', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profSaveBtn', 'profDeleteBtn',
       'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
       'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'toastStack'
     ];
     for (const id of requiredIds) {
       assert.ok(dom.getElementById(id), `Missing required element #${id} in dashboard/index.html`);
     }
+
+    // Master token must NEVER use type="password" (prevents browser Save Password prompts)
+    assert.equal(dom.getElementById('secMasterToken').getAttribute('type'), 'text');
+    assert.equal(dom.querySelectorAll('input[type="password"]').length, 0);
+
+    // Release notes modal keeps only Close button (no duplicate Got it button)
+    const rnButtons = dom.getElementById('releaseNotesOverlay').querySelectorAll('button');
+    assert.equal(rnButtons.length, 1);
+    assert.equal(rnButtons[0].textContent.trim(), 'Close');
 
     // Tool drawer search controls sit outside #toolDrawerBody so ticks never wipe input focus
     const toolBody = dom.getElementById('toolDrawerBody');
@@ -262,6 +283,11 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(dom.getElementById('wsEndpointBadge'), null);
     assert.equal(dom.getElementById('tunnelUnconfiguredWarn'), null);
     assert.equal(dom.getElementById('wsRenameBtn'), null);
+    assert.equal(dom.getElementById('wsDeleteBtn'), null);
+    assert.equal(dom.getElementById('profilesBadge'), null);
+    assert.equal(dom.getElementById('profResetBtn'), null);
+    assert.equal(dom.getElementById('profileEditorMsg'), null);
+    assert.equal(dom.getElementById('newProfileMsg'), null);
     assert.equal(dom.getElementById('workspaceModalOverlay'), null);
     assert.equal(dom.getElementById('savedKeysSection'), null);
     assert.equal(dom.getElementById('profilesScrollPrev'), null);

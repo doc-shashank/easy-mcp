@@ -62,8 +62,16 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     await assertRejectsCode(() => registry.callToolDetailed('write_file', { path: 'x.txt', content: 'no' }), 'READ_ONLY');
     await assertRejectsCode(() => registry.callToolDetailed('search_files', { query: 'hi' }), 'PROFILE_BLOCKED');
 
-    // Profile-aware run-and-fix prompts
-    for (const [profId, expectedTool] of [['csharp', 'dotnet_test'], ['rust', 'cargo_test'], ['node', 'node_test'], ['python', 'python_test'], ['cli-sandbox', 'available_paths'], ['default', 'execute_command']]) {
+    // Profile-aware run-and-fix prompts (custom CLI Sandbox fork since stock built-in cli-sandbox is unactivatable)
+    const cliFork = profileManager.saveProfile({
+      ...profileManager.getProfile('cli-sandbox'),
+      id: 'ctm21111111',
+      builtIn: false,
+      name: 'CLI Sandbox - Fork',
+      description: 'Modified from CLI Sandbox profile',
+      cliTools: []
+    }).profile;
+    for (const [profId, expectedTool] of [['csharp', 'dotnet_test'], ['rust', 'cargo_test'], ['node', 'node_test'], ['python', 'python_test'], [cliFork.id, 'available_paths'], ['default', 'execute_command']]) {
       profileManager.activateProfile(profId);
       const prompt = await registry.getPrompt('run-and-fix');
       assert.match(prompt.messages[0].content.text, new RegExp(expectedTool));
@@ -83,11 +91,16 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
       }
     });
 
+    const csharpForkId = 'ctm21111112';
     profileManager.saveProfile({
       ...profileManager.getProfile('csharp'),
+      id: csharpForkId,
+      builtIn: false,
+      name: 'C# / .NET - Fork',
+      description: 'Modified from C# / .NET profile',
       csharpConfig: { dotnetPath: mockDotnet, defaultConfiguration: 'Release', defaultTarget: 'src/App.csproj' }
     });
-    profileManager.activateProfile('csharp');
+    profileManager.activateProfile(csharpForkId);
 
     const buildRes = await registry.callToolDetailed('dotnet_build', { no_restore: true });
     assert.equal(buildRes.isError, false);
@@ -111,7 +124,7 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     await assert.rejects(() => registry.callToolDetailed('dotnet_project', { action: 'clean', outdated: true }), /outdated is only supported/i);
 
     profileManager.saveProfile({
-      ...profileManager.getProfile('csharp'),
+      ...profileManager.getProfile(csharpForkId),
       csharpConfig: { dotnetPath: path.join(binDir, 'missing-dotnet.exe'), defaultConfiguration: 'Debug', defaultTarget: '' }
     });
     await assert.rejects(() => registry.callToolDetailed('dotnet_build', {}), /dotnet executable not found/i);
@@ -141,9 +154,13 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     // Rust / Cargo execution (check, build, test, lint) & input/path-escape guards
     profileManager.saveProfile({
       ...profileManager.getProfile('rust'),
+      id: 'ctm21111113',
+      builtIn: false,
+      name: 'Rust / Cargo - Fork',
+      description: 'Modified from Rust / Cargo profile',
       rustConfig: { cargoPath: mockCargo, defaultManifestPath: 'Cargo.toml' }
     });
-    profileManager.activateProfile('rust');
+    profileManager.activateProfile('ctm21111113');
 
     const cargoCheck = await registry.callToolDetailed('cargo_check', { package: 'demo', release: true });
     assert.equal(cargoCheck.isError, false);
@@ -180,9 +197,13 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     // Node.js / TS execution (node_script, node_test, node_typecheck) & allowlist/path guards
     profileManager.saveProfile({
       ...profileManager.getProfile('node'),
+      id: 'ctm21111114',
+      builtIn: false,
+      name: 'Node.js / TS - Fork',
+      description: 'Modified from Node.js / TS profile',
       nodeConfig: { packageManager: 'npm', pmPath: mockPm, nodePath: mockNode }
     });
-    profileManager.activateProfile('node');
+    profileManager.activateProfile('ctm21111114');
 
     const listScripts = await registry.callToolDetailed('node_script', { list_only: true });
     assert.equal(listScripts.isError, false);
@@ -235,9 +256,13 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     // Python execution & path-escape / flag-injection guards
     profileManager.saveProfile({
       ...profileManager.getProfile('python'),
+      id: 'ctm21111115',
+      builtIn: false,
+      name: 'Python - Fork',
+      description: 'Modified from Python profile',
       pythonConfig: { pythonPath: mockPython, defaultTestPath: 'tests', typechecker: 'mypy' }
     });
-    profileManager.activateProfile('python');
+    profileManager.activateProfile('ctm21111115');
 
     const pyTest = await registry.callToolDetailed('python_test', { k_expr: 'auth', verbose: true, maxfail: 2 });
     assert.equal(pyTest.isError, false);

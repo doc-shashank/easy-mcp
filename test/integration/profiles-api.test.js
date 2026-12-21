@@ -68,7 +68,9 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
     assert.equal(dash.data.version, PKG_VERSION);
     assert.equal(dash.data.profilesSummary.activeProfileId, 'csharp');
 
-    assert.equal((await app.admin('/api/profiles/reset', { method: 'POST', body: { id: 'csharp' } })).status, 200);
+    assert.equal((await app.admin('/api/profiles/save', { method: 'POST', body: { profile: { ...listRes.data.profiles.csharp, name: 'Tampered' } } })).status, 400);
+    assert.equal((await app.admin('/api/profiles/reset', { method: 'POST', body: { id: 'csharp' } })).status, 400);
+    assert.equal((await app.admin('/api/profiles/activate', { method: 'POST', body: { id: 'cli-sandbox' } })).status, 400);
     assert.equal((await app.admin('/api/profiles/delete', { method: 'POST', body: { id: 'minimal' } })).status, 200);
   });
 
@@ -83,11 +85,12 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
       ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe')
       : '/bin/sh';
 
+    const customCliId = 'ctm12345678';
     assert.equal((await app.admin('/api/profiles/save', {
       method: 'POST',
       body: {
         profile: {
-          id: 'cli-sandbox', name: 'CLI Sandbox', kind: 'cli_restricted', shellPolicy: 'disabled',
+          id: customCliId, name: 'CLI Sandbox - Fork', kind: 'cli_restricted', shellPolicy: 'disabled',
           readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] },
           cliTools: [{ identifier: 'bad-shell', executablePath: shellBinPath, mode: 'oneshot' }]
         }
@@ -98,25 +101,25 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
       method: 'POST',
       body: {
         profile: {
-          id: 'cli-sandbox', name: 'CLI Sandbox', kind: 'cli_restricted', shellPolicy: 'disabled',
+          id: customCliId, name: 'CLI Sandbox - Fork', kind: 'cli_restricted', shellPolicy: 'disabled',
           readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] },
           cliTools: [{ identifier: 'bad-re', executablePath: process.execPath, mode: 'repl', promptPattern: '(a+)+$' }]
         }
       }
     })).status, 400);
 
-    // Save valid CLI Sandbox & activate
+    // Save valid custom CLI Sandbox fork & activate
     assert.equal((await app.admin('/api/profiles/save', {
       method: 'POST',
       body: {
         profile: {
-          id: 'cli-sandbox', name: 'CLI Sandbox', kind: 'cli_restricted', shellPolicy: 'disabled',
+          id: customCliId, name: 'CLI Sandbox - Fork', description: 'Modified from CLI Sandbox profile', kind: 'cli_restricted', shellPolicy: 'disabled',
           readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] },
           cliTools: [{ identifier: 'myrepl', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, exitCommand: 'exit' }]
         }
       }
     })).status, 200);
-    assert.equal((await app.admin('/api/profiles/activate', { method: 'POST', body: { id: 'cli-sandbox' } })).status, 200);
+    assert.equal((await app.admin('/api/profiles/activate', { method: 'POST', body: { id: customCliId } })).status, 200);
 
     const startReplAndGetPid = async () => {
       const res = await app.callTool('execute', { identifier: 'myrepl', command: 'pid' });
@@ -133,14 +136,14 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
     assert.equal(await waitForPidExit(pid1), true);
 
     // Folder switch stops REPL
-    await app.admin('/api/profiles/activate', { method: 'POST', body: { id: 'cli-sandbox' } });
+    await app.admin('/api/profiles/activate', { method: 'POST', body: { id: customCliId } });
     const pid2 = await startReplAndGetPid();
     await app.admin('/api/set-project', { method: 'POST', body: { path: dirB } });
     assert.equal(await waitForPidExit(pid2), true);
 
     // Explicit /api/cli/repl-stop stops REPL
     const pid3 = await startReplAndGetPid();
-    const stopRes = await app.admin('/api/cli/repl-stop', { method: 'POST', body: { identifier: 'myrepl', profileId: 'cli-sandbox' } });
+    const stopRes = await app.admin('/api/cli/repl-stop', { method: 'POST', body: { identifier: 'myrepl', profileId: customCliId } });
     assert.equal(stopRes.data.stopped, 1);
     assert.equal(await waitForPidExit(pid3), true);
 
@@ -150,7 +153,7 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
     await app.admin('/api/profiles/delete', { method: 'POST', body: { id: 'temp-inactive' } });
     assert.equal(isPidAlive(pid4), true);
 
-    const cur = (await app.admin('/api/profiles')).data.profiles['cli-sandbox'];
+    const cur = (await app.admin('/api/profiles')).data.profiles[customCliId];
     await app.admin('/api/profiles/save', {
       method: 'POST',
       body: {
@@ -163,7 +166,7 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
     });
     assert.equal(isPidAlive(pid4), true);
 
-    const cur2 = (await app.admin('/api/profiles')).data.profiles['cli-sandbox'];
+    const cur2 = (await app.admin('/api/profiles')).data.profiles[customCliId];
     await app.admin('/api/profiles/save', {
       method: 'POST',
       body: {

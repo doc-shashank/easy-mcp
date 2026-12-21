@@ -29,11 +29,15 @@ function setupCliSandbox(t, cliToolsFactory) {
   const fixtures = writeCliFixtures(fixDir);
   const harness = createTestRegistry(t, { withProfiles: true, disableShell: true });
   const tools = cliToolsFactory(fixtures, harness.dir);
-  harness.profileManager.saveProfile({
+  const saved = harness.profileManager.saveProfile({
     ...harness.profileManager.getProfile('cli-sandbox'),
+    id: 'ctm21000001',
+    builtIn: false,
+    name: 'CLI Sandbox - Fork',
+    description: 'Modified from CLI Sandbox profile',
     cliTools: tools
   });
-  harness.profileManager.activateProfile('cli-sandbox');
+  harness.profileManager.activateProfile(saved.profile.id);
   return { ...harness, fixDir, fixtures };
 }
 
@@ -178,7 +182,7 @@ describe('CLI Sandbox access control and 3-mode execution engine', () => {
     const t0 = Date.now();
     const turnP = registry.callToolDetailed('execute', { identifier: 'hang-repl', command: 'hang', timeout_ms: 15000 }, '', 'TEST', '', SHELL_AUTH);
     await new Promise(r => setTimeout(r, 200));
-    await registry.cliRunner.closeReplSession('cli-sandbox::hang-repl', { reason: 'forced-close-test', graceful: false });
+    await registry.cliRunner.closeReplSession('ctm21000001::hang-repl', { reason: 'forced-close-test', graceful: false });
     const turnRes = await turnP;
     assert.ok(Date.now() - t0 < 4000);
     assert.equal(turnRes.isError, true);

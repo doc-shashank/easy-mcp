@@ -96,12 +96,13 @@ describe('CLI server process E2E smoke tests', () => {
     assert.ok(adminSecret);
     const adminHeaders = { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret };
 
+    const customCliId = 'ctm22000001';
     await fetch(`${baseUrl}/api/profiles/save`, {
       method: 'POST',
       headers: adminHeaders,
       body: JSON.stringify({
         profile: {
-          id: 'cli-sandbox', name: 'CLI Sandbox', kind: 'cli_restricted', shellPolicy: 'disabled',
+          id: customCliId, name: 'CLI Sandbox - Fork', description: 'Modified from CLI Sandbox profile', kind: 'cli_restricted', shellPolicy: 'disabled',
           readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] },
           cliTools: [{ identifier: 'e2erepl', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, exitCommand: 'exit' }]
         }
@@ -110,7 +111,7 @@ describe('CLI server process E2E smoke tests', () => {
     await fetch(`${baseUrl}/api/profiles/activate`, {
       method: 'POST',
       headers: adminHeaders,
-      body: JSON.stringify({ id: 'cli-sandbox' })
+      body: JSON.stringify({ id: customCliId })
     });
 
     const callRes = await fetch(`${baseUrl}/call`, {

@@ -2737,6 +2737,9 @@ const PROFILE_NAME_MAX_LEN = 30;
 const PROFILE_DESC_MAX_LEN = 150;
 let selectedProfileEditId = '';
 let profileDetailMode = '';
+let profilesSelectorScope = 'builtin';
+let forkSourceProfileId = '';
+let profileToolSearch = '';
 let prevProfilesDrawerKey = '';
 let profileEditorDraft = null;
 let profileEditorCleanSnapshot = '';
@@ -2745,15 +2748,63 @@ let cliToolFormOpen = false;
 let cliToolEditIndex = -1;
 let cliToolDraft = null;
 
+function stableStringify(val){
+  if (val === null || val === undefined) return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map(stableStringify).join(',') + ']';
+  if (typeof val === 'object') {
+    const keys = Object.keys(val).sort();
+    return '{' + keys.map(k => JSON.stringify(k) + ':' + stableStringify(val[k])).join(',') + '}';
+  }
+  return JSON.stringify(val);
+}
+
+function formatCustomProfileIdClient(date){
+  const d = date instanceof Date ? date : new Date(date);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms2 = String(d.getMilliseconds()).padStart(3, '0').slice(0, 2);
+  return 'ctm' + hh + mm + ss + ms2;
+}
+
+function generateCustomProfileId(existingObj, nowDate){
+  const existing = existingObj && typeof existingObj === 'object' ? existingObj : {};
+  const baseMs = (nowDate instanceof Date ? nowDate : new Date(nowDate || Date.now())).getTime();
+  for (let step = 0; step < 10000; step++) {
+    const candidate = formatCustomProfileIdClient(new Date(baseMs + step * 10));
+    if (!Object.prototype.hasOwnProperty.call(existing, candidate)) return candidate;
+  }
+  return formatCustomProfileIdClient(new Date(baseMs)) + String(Math.floor(Math.random() * 90 + 10));
+}
+
+function isProfileActivatableClient(p){
+  if (!p || typeof p !== 'object') return false;
+  if (p.builtIn && (p.activatable === false || p.id === 'cli-sandbox')) return false;
+  return true;
+}
+
 function getProfileEditorSnapshot(){
   if (!profileEditorDraft) return '';
   const copy = JSON.parse(JSON.stringify(profileEditorDraft));
   delete copy.modified;
-  return JSON.stringify(copy);
+  delete copy.activatable;
+  if (copy.toolPolicy && typeof copy.toolPolicy === 'object') {
+    const mode = copy.toolPolicy.mode || 'all_except_disabled';
+    copy.toolPolicy = {
+      mode,
+      tools: mode === 'allowlist' && Array.isArray(copy.toolPolicy.tools)
+        ? [...new Set(copy.toolPolicy.tools)].sort()
+        : []
+    };
+  }
+  return stableStringify(copy);
 }
 
 function isProfileEditorDirty(){
-  if (profileDetailMode !== 'edit' || !profileEditorDraft || !profileEditorCleanSnapshot) return false;
+  if (!profileEditorDraft) return false;
+  if (profileDetailMode === 'fork') return true;
+  if (profileDetailMode !== 'edit' || !profileEditorCleanSnapshot) return false;
+  if (profileEditorDraft.builtIn) return false;
   if (typeof syncDraftFromEditorInputs === 'function') syncDraftFromEditorInputs();
   return getProfileEditorSnapshot() !== profileEditorCleanSnapshot;
 }
@@ -2762,6 +2813,60 @@ function confirmDiscardUnsavedProfile(){
   if (!isProfileEditorDirty()) return true;
   if (typeof confirm !== 'function') return true;
   return confirm('You have unsaved changes to this profile. Discard changes and continue?');
+}
+
+function syncProfilesScopeSwitchUi(){
+  const biBtn = document.getElementById('profTabBuiltIn');
+  const cuBtn = document.getElementById('profTabCustom');
+  const titleEl = document.getElementById('profilesSelectorTitle');
+  const footEl = document.getElementById('profilesSelectorFoot');
+  const isCustom = profilesSelectorScope === 'custom';
+  if (biBtn) {
+    biBtn.classList.toggle('active', !isCustom);
+    biBtn.setAttribute('aria-selected', !isCustom ? 'true' : 'false');
+  }
+  if (cuBtn) {
+    cuBtn.classList.toggle('active', isCustom);
+    cuBtn.setAttribute('aria-selected', isCustom ? 'true' : 'false');
+  }
+  if (titleEl) titleEl.textContent = isCustom ? 'Custom' : 'Built In';
+  if (footEl) footEl.style.display = isCustom ? 'block' : 'none';
+}
+
+function setProfilesSelectorScope(scope){
+  const next = scope === 'custom' ? 'custom' : 'builtin';
+  profilesSelectorScope = next;
+  syncProfilesScopeSwitchUi();
+  if (lastDashboard) {
+    prevProfilesDrawerKey = '';
+    renderProfilesDrawer(lastDashboard, { force: true });
+  }
+}
+
+function syncProfileSelectorMarquees(){
+  const listEl = document.getElementById('profilesList');
+  if (!listEl || typeof listEl.querySelectorAll !== 'function') return;
+  const run = () => {
+    const items = listEl.querySelectorAll('.profile-selector-item');
+    items.forEach((item) => {
+      const box = item.querySelector('.profile-selector-name');
+      const txt = item.querySelector('.profile-selector-name-text');
+      if (!box || !txt) return;
+      const overflow = Math.ceil((txt.scrollWidth || 0) - (box.clientWidth || 0));
+      if (overflow > 1) {
+        item.classList.add('is-overflowing');
+        item.style.setProperty('--marquee-dist', '-' + (overflow + 8) + 'px');
+        const dur = Math.max(4.2, Math.min(12, 2.6 + overflow / 24)).toFixed(2) + 's';
+        item.style.setProperty('--marquee-dur', dur);
+      } else {
+        item.classList.remove('is-overflowing');
+        item.style.removeProperty('--marquee-dist');
+        item.style.removeProperty('--marquee-dur');
+      }
+    });
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+  else run();
 }
 
 function ensureActiveProfileLoadedInEditor(d){
@@ -2773,7 +2878,11 @@ function ensureActiveProfileLoadedInEditor(d){
     || (Array.isArray(st.profilesList) ? st.profilesList.find(p => p.id === activeId) : null)
     || (Array.isArray(st.profilesList) ? st.profilesList[0] : null);
   if (activeProf && typeof loadProfileIntoEditor === 'function') {
+    profilesSelectorScope = activeProf.builtIn ? 'builtin' : 'custom';
+    syncProfilesScopeSwitchUi();
     loadProfileIntoEditor(activeProf);
+    prevProfilesDrawerKey = '';
+    renderProfilesDrawer(d, { force: true });
   }
 }
 
@@ -2848,7 +2957,8 @@ async function refreshProfilesMetaFromApi(){
     }
     if (profileEditorDraft && profileEditorDraft.kind === 'cli_restricted') {
       const sub = document.getElementById('profCliSubpanel');
-      if (sub && !cliToolFormOpen) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+      const isRo = !!profileEditorDraft.builtIn && profileDetailMode !== 'fork';
+      if (sub && !cliToolFormOpen) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard, isRo);
     }
   } catch {}
 }
@@ -2896,15 +3006,7 @@ function getDisableShellControlState(d){
 function renderProfilesBadge(d){
   if (!d) return;
   const sum = d.profilesSummary || {};
-  const activeId = sum.activeProfileId || 'default';
   const activeName = sum.activeProfileName || 'Default';
-  const isCustomOrRestricted = activeId !== 'default' || !!sum.activeProfileShellDisabled || !!sum.activeProfileReadOnly;
-
-  const badge = document.getElementById('profilesBadge');
-  if (badge) {
-    badge.textContent = activeName;
-    badge.classList.toggle('is-restricted', isCustomOrRestricted);
-  }
 
   const shellState = getDisableShellControlState(d);
   const shellBadge = document.getElementById('shellProfileOverrideBadge');
@@ -2942,51 +3044,69 @@ function syncProfileHeaderButtons(d){
   const st = getProfilesState(src);
   const activeId = st.activeProfileId || src?.profilesSummary?.activeProfileId || 'default';
   const isEdit = profileDetailMode === 'edit' && !!profileEditorDraft;
+  const isFork = profileDetailMode === 'fork' && !!profileEditorDraft;
   const actBtn = document.getElementById('profActivateBtn');
+  const modBtn = document.getElementById('profModifyBtn');
+  const cancelForkBtn = document.getElementById('profCancelForkBtn');
   const saveBtn = document.getElementById('profSaveBtn');
-  const resetBtn = document.getElementById('profResetBtn');
   const delBtn = document.getElementById('profDeleteBtn');
   const badgesEl = document.getElementById('profileEditorBadges');
 
-  if (!isEdit) {
+  if (!isEdit && !isFork) {
     if (actBtn) { actBtn.style.display = 'none'; actBtn.disabled = false; }
+    if (modBtn) modBtn.style.display = 'none';
+    if (cancelForkBtn) cancelForkBtn.style.display = 'none';
     if (saveBtn) saveBtn.style.display = 'none';
-    if (resetBtn) { resetBtn.style.display = 'none'; resetBtn.disabled = false; resetBtn.title = ''; }
     if (delBtn) { delBtn.style.display = 'none'; delBtn.disabled = false; }
     if (badgesEl) badgesEl.innerHTML = '';
     return;
   }
 
   const p = profileEditorDraft;
-  const isActive = p.id === activeId;
-  if (actBtn) {
-    actBtn.style.display = 'inline-flex';
-    actBtn.disabled = isActive;
-    actBtn.textContent = isActive ? 'Active' : 'Activate';
-    actBtn.title = isActive ? 'This profile is active for this workspace' : 'Activate this profile for this workspace';
+  if (isFork) {
+    if (actBtn) { actBtn.style.display = 'none'; actBtn.disabled = false; }
+    if (modBtn) modBtn.style.display = 'none';
+    if (cancelForkBtn) cancelForkBtn.style.display = 'inline-flex';
+    if (saveBtn) { saveBtn.style.display = 'inline-flex'; saveBtn.textContent = 'Save'; }
+    if (delBtn) delBtn.style.display = 'none';
+    if (badgesEl) {
+      badgesEl.innerHTML = '<span class="pill custom">Custom</span><span class="pill info">New Fork</span>';
+    }
+    return;
   }
-  if (saveBtn) saveBtn.style.display = 'inline-flex';
-  if (resetBtn) {
-    if (p.builtIn) {
-      resetBtn.style.display = 'inline-flex';
-      const isMod = !!p.modified;
-      resetBtn.disabled = !isMod;
-      resetBtn.title = isMod ? 'Reset built-in profile to factory defaults' : 'Already at factory defaults';
+
+  const isBuiltIn = !!p.builtIn;
+  const isActive = p.id === activeId;
+  const activatable = isProfileActivatableClient(p);
+
+  if (actBtn) {
+    if (!activatable) {
+      actBtn.style.display = 'none';
+      actBtn.disabled = true;
     } else {
-      resetBtn.style.display = 'none';
-      resetBtn.disabled = false;
-      resetBtn.title = '';
+      actBtn.style.display = 'inline-flex';
+      actBtn.disabled = isActive;
+      actBtn.textContent = isActive ? 'Active' : 'Activate';
+      actBtn.title = isActive ? 'This profile is active for this workspace' : 'Activate this profile for this workspace';
     }
   }
+  if (modBtn) {
+    modBtn.style.display = isBuiltIn ? 'inline-flex' : 'none';
+    modBtn.title = 'Create an editable custom fork from this built-in profile';
+  }
+  if (cancelForkBtn) cancelForkBtn.style.display = 'none';
+  if (saveBtn) {
+    saveBtn.style.display = isBuiltIn ? 'none' : 'inline-flex';
+    saveBtn.textContent = 'Save';
+  }
   if (delBtn) {
-    delBtn.style.display = p.builtIn ? 'none' : 'inline-flex';
+    delBtn.style.display = isBuiltIn ? 'none' : 'inline-flex';
     delBtn.disabled = false;
   }
   if (badgesEl) {
     badgesEl.innerHTML =
-      (p.builtIn
-        ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>' +
-          (p.modified ? '<span class="pill info">Modified</span>' : '')
+      (isBuiltIn
+        ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>'
         : '<span class="pill custom">Custom</span>') +
       (isActive ? '<span class="pill ok">Active</span>' : '');
   }
@@ -3002,6 +3122,8 @@ function openProfileDetailDrawer(mode){
 function closeProfileDetailDrawer(opts){
   profileDetailMode = '';
   selectedProfileEditId = '';
+  forkSourceProfileId = '';
+  profileToolSearch = '';
   profileEditorDraft = null;
   profileEditorCleanSnapshot = '';
   cliToolFormOpen = false;
@@ -3012,7 +3134,6 @@ function closeProfileDetailDrawer(opts){
   if (heading) heading.textContent = 'Select a Profile';
   const idTag = document.getElementById('profileEditorIdTag');
   if (idTag) idTag.textContent = '';
-  setProfileEditorMsg('');
   const creator = document.getElementById('newProfileCreator');
   if (creator) creator.style.display = 'none';
   const sec = document.getElementById('profileEditorSection');
@@ -3029,7 +3150,11 @@ function closeProfileDetailDrawer(opts){
 
 function openNewProfilePanel(){
   if (!confirmDiscardUnsavedProfile()) return;
+  profilesSelectorScope = 'custom';
+  syncProfilesScopeSwitchUi();
   selectedProfileEditId = '';
+  forkSourceProfileId = '';
+  profileToolSearch = '';
   profileEditorDraft = null;
   profileEditorCleanSnapshot = '';
   cliToolFormOpen = false;
@@ -3039,19 +3164,20 @@ function openNewProfilePanel(){
   if (sec) sec.style.display = 'none';
   const body = document.getElementById('profileEditorBody');
   if (body) body.innerHTML = '';
-  setProfileEditorMsg('');
   const heading = document.getElementById('profileDetailHeading');
-  if (heading) heading.textContent = 'Create Profile';
+  if (heading) heading.textContent = 'New Profile';
   const idTag = document.getElementById('profileEditorIdTag');
   if (idTag) idTag.textContent = '';
   const el = document.getElementById('newProfileCreator');
   if (el) el.style.display = 'flex';
-  const msg = document.getElementById('newProfileMsg');
-  if (msg) msg.textContent = '';
   const inp = document.getElementById('newProfileNameInput');
   if (inp) inp.value = '';
   const cnt = document.getElementById('newProfileNameCount');
   if (cnt) cnt.textContent = '0/' + PROFILE_NAME_MAX_LEN;
+  const descInp = document.getElementById('newProfileDescInput');
+  if (descInp) descInp.value = '';
+  const descCnt = document.getElementById('newProfileDescCount');
+  if (descCnt) descCnt.textContent = '0/' + PROFILE_DESC_MAX_LEN;
   openProfileDetailDrawer('create');
   if (lastDashboard) {
     prevProfilesDrawerKey = '';
@@ -3060,47 +3186,121 @@ function openNewProfilePanel(){
   if (inp) inp.focus();
 }
 
+function startForkBuiltInProfile(){
+  if (!profileEditorDraft || !profileEditorDraft.builtIn) return;
+  const source = JSON.parse(JSON.stringify(profileEditorDraft));
+  const st = getProfilesState(lastDashboard);
+  const existing = st.profiles || {};
+  const newId = generateCustomProfileId(existing);
+  const forkName = (String(source.name || source.id) + ' - Fork').slice(0, PROFILE_NAME_MAX_LEN);
+  const forkDesc = ('Modified from ' + String(source.name || source.id) + ' profile').slice(0, PROFILE_DESC_MAX_LEN);
+
+  forkSourceProfileId = source.id;
+  selectedProfileEditId = '';
+  profileToolSearch = '';
+  cliToolFormOpen = false;
+  cliToolEditIndex = -1;
+  cliToolDraft = null;
+
+  profileEditorDraft = {
+    ...source,
+    id: newId,
+    name: forkName,
+    description: forkDesc,
+    builtIn: false,
+    modified: false,
+    activatable: true
+  };
+  profileEditorCleanSnapshot = '';
+  profilesSelectorScope = 'custom';
+  syncProfilesScopeSwitchUi();
+  profileDetailMode = 'fork';
+  renderProfileEditor();
+  if (lastDashboard) {
+    prevProfilesDrawerKey = '';
+    renderProfilesDrawer(lastDashboard, { force: true });
+  }
+  const nameInp = document.getElementById('profEditName');
+  if (nameInp && typeof nameInp.focus === 'function') nameInp.focus();
+}
+
+function cancelForkBuiltInProfile(){
+  const srcId = forkSourceProfileId;
+  forkSourceProfileId = '';
+  if (srcId && lastDashboard) {
+    const st = getProfilesState(lastDashboard);
+    const srcProf = st.profiles && st.profiles[srcId];
+    if (srcProf) {
+      profilesSelectorScope = srcProf.builtIn ? 'builtin' : 'custom';
+      syncProfilesScopeSwitchUi();
+      loadProfileIntoEditor(srcProf);
+      prevProfilesDrawerKey = '';
+      renderProfilesDrawer(lastDashboard, { force: true });
+      return;
+    }
+  }
+  closeProfileDetailDrawer();
+}
+
 function setProfileEditorMsg(text, isOk){
-  const el = document.getElementById('profileEditorMsg');
-  if (!el) return;
-  el.textContent = text || '';
-  el.style.color = isOk ? 'var(--ok)' : 'var(--err)';
+  if (!text) return;
+  const kind = isOk === 'warn' ? 'warn' : (isOk === 'info' ? 'info' : (isOk ? 'ok' : 'err'));
+  if (typeof showToast === 'function') showToast(String(text), kind);
 }
 
 function setNewProfileMsg(text, isOk){
-  const el = document.getElementById('newProfileMsg');
-  if (!el) return;
-  el.textContent = text || '';
-  el.style.color = isOk ? 'var(--ok)' : 'var(--err)';
+  if (!text) return;
+  const kind = isOk === 'warn' ? 'warn' : (isOk === 'info' ? 'info' : (isOk ? 'ok' : 'err'));
+  if (typeof showToast === 'function') showToast(String(text), kind);
 }
 
 function renderProfilesDrawer(d, opts){
   if (!d) return;
   const st = getProfilesState(d);
   const sum = d.profilesSummary || {};
-  const list = Array.isArray(st.profilesList) && st.profilesList.length
+  const allList = Array.isArray(st.profilesList) && st.profilesList.length
     ? st.profilesList
     : Object.values(st.profiles || {});
+  const isCustomTab = profilesSelectorScope === 'custom';
+  const filteredList = allList.filter(p => (isCustomTab ? !p.builtIn : !!p.builtIn));
   const activeId = st.activeProfileId || sum.activeProfileId || 'default';
 
+  syncProfilesScopeSwitchUi();
+
   const replList = Array.isArray(d.replSessions) ? d.replSessions : [];
-  const key = JSON.stringify([activeId, d.toolsCount, d.disableShell, d.readOnly, list, selectedProfileEditId, replList]);
+  const key = JSON.stringify([profilesSelectorScope, activeId, d.toolsCount, d.disableShell, d.readOnly, filteredList, selectedProfileEditId, profileDetailMode, replList]);
   if (!(opts && opts.force) && key === prevProfilesDrawerKey) return;
   prevProfilesDrawerKey = key;
 
   const cntEl = document.getElementById('profilesMetaCount');
-  if (cntEl) cntEl.textContent = String(list.length);
+  if (cntEl) cntEl.textContent = String(filteredList.length);
+
+  const checkSvg = '<span class="profile-active-check" aria-label="Active"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>';
 
   const listEl = document.getElementById('profilesList');
   if (listEl) {
-    listEl.innerHTML = list.map(p => {
-      const isActive = p.id === activeId;
-      const isSelected = p.id === selectedProfileEditId;
-      return '<button type="button" role="option" aria-selected="' + (isSelected ? 'true' : 'false') + '" class="profile-selector-item' + (isActive ? ' is-active' : '') + (isSelected ? ' is-selected' : '') + '" data-profile-select="' + esc(p.id) + '" title="' + esc(p.name) + '">' +
-        (isActive ? '<span class="profile-active-dot" aria-hidden="true"></span>' : '') +
-        '<span class="profile-selector-name">' + esc(p.name) + '</span>' +
-        '</button>';
-    }).join('');
+    if (!filteredList.length) {
+      listEl.innerHTML = '<div class="profile-selector-empty">' +
+        (isCustomTab
+          ? 'No custom profiles yet. Click <strong>+ New Profile</strong> below or <strong>Modify</strong> a built-in profile.'
+          : 'No built-in profiles found.') +
+        '</div>';
+    } else {
+      listEl.innerHTML = filteredList.map(p => {
+        const isActive = p.id === activeId;
+        const isSelected = profileDetailMode === 'edit' && p.id === selectedProfileEditId;
+        return '<button type="button" role="option" aria-selected="' + (isSelected ? 'true' : 'false') + '" class="profile-selector-item' + (isActive ? ' is-active' : '') + (isSelected ? ' is-selected' : '') + '" data-profile-select="' + esc(p.id) + '" title="' + esc(p.name) + '">' +
+          '<span class="profile-selector-name"><span class="profile-selector-name-text">' + esc(p.name) + '</span></span>' +
+          (isActive ? checkSvg : '') +
+          '</button>';
+      }).join('');
+      syncProfileSelectorMarquees();
+    }
+  }
+
+  if (profileDetailMode === 'fork') {
+    syncProfileHeaderButtons(d);
+    return;
   }
 
   if (selectedProfileEditId) {
@@ -3110,12 +3310,13 @@ function renderProfilesDrawer(d, opts){
     } else if (!profileEditorDraft || profileEditorDraft.id !== selectedProfileEditId) {
       loadProfileIntoEditor(liveMatch);
     } else {
-      profileEditorDraft.modified = !!liveMatch.modified;
+      profileEditorDraft.modified = false;
+      profileEditorDraft.activatable = liveMatch.activatable;
       syncProfileHeaderButtons(d);
       if (profileEditorDraft.kind === 'cli_restricted') {
         const sub = document.getElementById('profCliSubpanel');
         if (sub && !cliToolFormOpen) {
-          sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, d);
+          sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, d, !!profileEditorDraft.builtIn);
         }
       }
     }
@@ -3127,6 +3328,8 @@ function renderProfilesDrawer(d, opts){
 function loadProfileIntoEditor(profile){
   if (!profile) return;
   selectedProfileEditId = profile.id;
+  forkSourceProfileId = '';
+  profileToolSearch = '';
   profileEditorDraft = JSON.parse(JSON.stringify(profile));
   cliToolFormOpen = false;
   cliToolEditIndex = -1;
@@ -3147,8 +3350,8 @@ function loadProfileIntoEditor(profile){
   if (profileEditorDraft.kind === 'cli_restricted' && !Array.isArray(profileEditorDraft.cliTools)) {
     profileEditorDraft.cliTools = [];
   }
+  profileDetailMode = 'edit';
   profileEditorCleanSnapshot = getProfileEditorSnapshot();
-  setProfileEditorMsg('');
   renderProfileEditor();
   if (profileEditorDraft.kind === 'cli_restricted') {
     refreshProfilesMetaFromApi();
@@ -3259,10 +3462,11 @@ function renderCliToolFormHtml(){
   '</div>';
 }
 
-function renderCliToolsSubpanelInnerHtml(p, d){
+function renderCliToolsSubpanelInnerHtml(p, d, isReadOnly){
   const list = Array.isArray(p.cliTools) ? p.cliTools : [];
   const repls = Array.isArray(d && d.replSessions) ? d.replSessions : [];
   const replByKey = new Map(repls.map(r => [String(r.key || '').toLowerCase(), r]));
+  const readOnly = !!isReadOnly;
 
   const cardsHtml = list.length
     ? '<div class="cli-tool-list">' + list.map((entry, idx) => {
@@ -3293,11 +3497,13 @@ function renderCliToolsSubpanelInnerHtml(p, d){
               (!enabled ? '<span class="pill err">Disabled</span>' : '') +
               replPill +
             '</div>' +
-            '<div class="cli-tool-actions">' +
-              '<button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-cli-edit="' + idx + '">Edit</button>' +
-              '<button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-cli-toggle="' + idx + '">' + (enabled ? 'Disable' : 'Enable') + '</button>' +
-              '<button type="button" class="btn btn-danger-ghost" style="padding:2px 8px;font-size:10.5px;" data-cli-delete="' + idx + '">Delete</button>' +
-            '</div>' +
+            (!readOnly
+              ? '<div class="cli-tool-actions">' +
+                  '<button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-cli-edit="' + idx + '">Edit</button>' +
+                  '<button type="button" class="btn" style="padding:2px 8px;font-size:10.5px;" data-cli-toggle="' + idx + '">' + (enabled ? 'Disable' : 'Enable') + '</button>' +
+                  '<button type="button" class="btn btn-danger-ghost" style="padding:2px 8px;font-size:10.5px;" data-cli-delete="' + idx + '">Delete</button>' +
+                '</div>'
+              : '') +
           '</div>' +
           '<div class="cli-tool-path" title="' + esc(entry.executablePath) + '">' + esc(entry.executablePath) + '</div>' +
           (entry.description || argsChip
@@ -3308,16 +3514,18 @@ function renderCliToolsSubpanelInnerHtml(p, d){
             : '') +
         '</div>';
       }).join('') + '</div>'
-    : '<div class="muted" style="font-size:11.5px;line-height:1.45;">No CLI executables configured yet. Click <strong>+ Add CLI</strong> to allowlist a local executable for <code>available_paths</code> and <code>execute</code>.</div>';
+    : (readOnly
+        ? '<div class="profile-readonly-note">Built-in <strong>CLI Sandbox</strong> is a read-only template with no executables and cannot be activated directly. Click <strong>Modify</strong> above to fork it into a custom profile and add local CLI tools.</div>'
+        : '<div class="muted" style="font-size:11.5px;line-height:1.45;">No CLI executables configured yet. Click <strong>+ Add CLI</strong> to allowlist a local executable for <code>available_paths</code> and <code>execute</code>.</div>');
 
   return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
       '<div class="profile-subpanel-title">Allowed CLI Tools (' + list.length + ')</div>' +
-      (!cliToolFormOpen
+      (!readOnly && !cliToolFormOpen
         ? '<button type="button" class="btn btn-primary" style="padding:3px 9px;font-size:11px;" data-cli-add="1">+ Add CLI</button>'
         : '') +
     '</div>' +
     cardsHtml +
-    (cliToolFormOpen ? renderCliToolFormHtml() : '');
+    (!readOnly && cliToolFormOpen ? renderCliToolFormHtml() : '');
 }
 
 function syncCliToolDraftFromInputs(){
@@ -3459,7 +3667,8 @@ async function stopCliReplSession(key, btn){
     renderProfilesDrawer(lastDashboard, { force: true });
     if (profileEditorDraft && profileEditorDraft.kind === 'cli_restricted') {
       const sub = document.getElementById('profCliSubpanel');
-      if (sub && !cliToolFormOpen) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+      const isRo = !!profileEditorDraft.builtIn && profileDetailMode !== 'fork';
+      if (sub && !cliToolFormOpen) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard, isRo);
     }
   } catch (e) {
     showToast('Failed to stop REPL session: ' + e.message, 'err');
@@ -3468,55 +3677,136 @@ async function stopCliReplSession(key, btn){
   }
 }
 
-function renderProfileToolMatrixHtml(draft, d){
+function getEligibleToolsForDraft(draft, d){
   const allTools = (d && Array.isArray(d.allTools)) ? d.allTools : [];
-  const cats = (d && Array.isArray(d.toolCategories)) ? d.toolCategories : ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'Rust / Cargo', 'Node.js / TS', 'Python', 'CLI', 'Workflow'];
-  const eligible = allTools.filter(t => !Array.isArray(t.profileKinds) || t.profileKinds.includes(draft.kind));
-  const mode = draft.toolPolicy?.mode || 'all_except_disabled';
-  const allowSet = new Set(Array.isArray(draft.toolPolicy?.tools) ? draft.toolPolicy.tools : []);
-  const modeNote = mode === 'allowlist'
-    ? 'Only checked tools below are exposed when this profile is active.'
-    : 'All eligible tools are exposed (subject to Dashboard toggles and profile shell/read-only rules). Switch to Allowlist to restrict to a specific subset.';
+  return allTools.filter(t => !Array.isArray(t.profileKinds) || t.profileKinds.includes(draft.kind));
+}
 
-  let html =
-    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-      '<span class="muted" style="font-size:11px;">Tool Policy:</span>' +
-      '<div class="tun-group">' +
-        '<button type="button" class="tun-btn' + (mode === 'all_except_disabled' ? ' active' : '') + '" data-prof-policy-mode="all_except_disabled">All Eligible</button>' +
-        '<button type="button" class="tun-btn' + (mode === 'allowlist' ? ' active' : '') + '" data-prof-policy-mode="allowlist">Allowlist Only</button>' +
+function getEffectiveAllowSet(draft, eligible){
+  const mode = draft.toolPolicy?.mode || 'all_except_disabled';
+  if (mode !== 'allowlist') {
+    return new Set(eligible.map(t => t.name));
+  }
+  return new Set(Array.isArray(draft.toolPolicy?.tools) ? draft.toolPolicy.tools : []);
+}
+
+function getToolPolicySummaryLabel(draft, d){
+  const eligible = getEligibleToolsForDraft(draft, d);
+  const mode = draft.toolPolicy?.mode || 'all_except_disabled';
+  if (mode === 'allowlist') {
+    const allowSet = new Set(Array.isArray(draft.toolPolicy?.tools) ? draft.toolPolicy.tools : []);
+    const cnt = eligible.length ? eligible.filter(t => allowSet.has(t.name)).length : allowSet.size;
+    return 'Allowlist (' + cnt + (eligible.length ? '/' + eligible.length : '') + ' tools)';
+  }
+  return 'All Eligible (' + eligible.length + ' tools)';
+}
+
+function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
+  const eligible = getEligibleToolsForDraft(draft, d);
+  const cats = (d && Array.isArray(d.toolCategories)) ? d.toolCategories : ['File Read', 'File Write', 'Git', 'Web', 'Shell', 'C# / .NET', 'Rust / Cargo', 'Node.js / TS', 'Python', 'CLI', 'Workflow'];
+  const allowSet = getEffectiveAllowSet(draft, eligible);
+  const readOnly = !!isReadOnly;
+  const disAttr = readOnly ? ' disabled' : '';
+
+  const usedCats = [];
+  for (const c of cats) if (eligible.some(t => t.category === c)) usedCats.push(c);
+  for (const t of eligible) if (!usedCats.includes(t.category || 'Other')) usedCats.push(t.category || 'Other');
+
+  const chipsHtml = '<div class="cat-chips" style="margin-bottom:6px;">' + usedCats.map(cat => {
+    const inCat = eligible.filter(t => (t.category || 'Other') === cat);
+    const checkedCnt = inCat.filter(t => allowSet.has(t.name)).length;
+    const allOn = inCat.length > 0 && checkedCnt === inCat.length;
+    const cls = allOn ? 'on' : (checkedCnt > 0 ? 'partial' : 'off');
+    const catCls = CATEGORY_ICON_CLASS[cat] ? ' cat-' + CATEGORY_ICON_CLASS[cat] : '';
+    return '<button type="button" class="cat-chip' + catCls + ' ' + cls + '" data-prof-matrix-cat="' + esc(cat) + '" data-prof-matrix-next="' + (allOn ? '0' : '1') + '"' + disAttr + '>' +
+      esc(cat) + ' (' + checkedCnt + '/' + inCat.length + ')</button>';
+  }).join('') + '</div>';
+
+  const q = String(profileToolSearch || '').trim().toLowerCase();
+  const visible = q
+    ? eligible.filter(t =>
+        String(t.name || '').toLowerCase().includes(q) ||
+        String(t.friendlyName || '').toLowerCase().includes(q) ||
+        String(t.category || '').toLowerCase().includes(q)
+      )
+    : eligible;
+
+  const gridHtml = visible.length
+    ? '<div class="profile-tool-grid">' + visible.map(t => {
+        const isChecked = allowSet.has(t.name);
+        const shellBlocked = draft.shellPolicy === 'disabled' && (t.name === 'execute_command' || t.name === 'background_job');
+        const statusBadge = t.disabled
+          ? ' <span class="pill err" title="Currently disabled globally in Registered Tools">global off</span>'
+          : (shellBlocked ? ' <span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);" title="Blocked by Force General Shell OFF">shell off</span>' : '');
+        const itemCls = 'profile-tool-item' +
+          (isChecked ? ' is-checked' : '') +
+          (t.disabled ? ' is-disabled' : '') +
+          (readOnly ? ' is-readonly' : '');
+        const tip = t.friendlyName ? (t.friendlyName + (t.summary ? ' — ' + t.summary : '')) : t.name;
+        return '<label class="' + itemCls + '" title="' + esc(tip) + '">' +
+          '<span class="profile-tool-item-left">' +
+            '<input type="checkbox" data-prof-matrix-tool="' + esc(t.name) + '"' + (isChecked ? ' checked' : '') + disAttr + '>' +
+            toolIconSvg(t.name) +
+            '<span class="profile-tool-item-name">' + esc(t.name) + '</span>' +
+          '</span>' +
+          statusBadge +
+          '</label>';
+      }).join('') + '</div>'
+    : '<div class="profile-tool-empty">No tools match "' + esc(profileToolSearch) + '".</div>';
+
+  return chipsHtml + gridHtml;
+}
+
+function renderProfileToolMatrixHtml(draft, d, isReadOnly){
+  const mode = draft.toolPolicy?.mode || 'all_except_disabled';
+  const readOnly = !!isReadOnly;
+  const disAttr = readOnly ? ' disabled' : '';
+  const modeNote = readOnly
+    ? 'Read-only preview of eligible tools for this built-in profile. Click Modify above to customize.'
+    : (mode === 'allowlist'
+      ? 'Allowlist mode: only checked tools below are exposed when this profile is active.'
+      : 'All eligible tools are selected and exposed automatically (subject to Dashboard & profile shell/read-only rules). Uncheck any tool or category below to switch to Allowlist.');
+
+  return '<div class="tool-access-toolbar">' +
+      '<div class="tool-access-toolbar-left">' +
+        '<span class="muted" style="font-size:11px;">Tool Policy:</span>' +
+        '<div class="tun-group">' +
+          '<button type="button" class="tun-btn' + (mode === 'all_except_disabled' ? ' active' : '') + '" data-prof-policy-mode="all_except_disabled"' + disAttr + '>All Eligible</button>' +
+          '<button type="button" class="tun-btn' + (mode === 'allowlist' ? ' active' : '') + '" data-prof-policy-mode="allowlist"' + disAttr + '>Allowlist Only</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="tool-access-toolbar-right">' +
+        '<input type="search" id="profToolSearchInput" class="input-text tool-access-search" placeholder="Filter tools…" value="' + esc(profileToolSearch) + '">' +
+        (!readOnly
+          ? '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;" data-prof-matrix-clear="1">Clear All</button>'
+          : '') +
       '</div>' +
     '</div>' +
-    '<div class="muted" style="font-size:11px;line-height:1.4;">' + esc(modeNote) + '</div>';
+    '<div class="muted" id="profToolPolicyNote" style="font-size:11px;line-height:1.4;">' + esc(modeNote) + '</div>' +
+    '<div id="profToolMatrixInner">' + renderProfileToolMatrixGridHtml(draft, d, readOnly) + '</div>';
+}
 
-  if (mode === 'allowlist') {
-    const usedCats = [];
-    for (const c of cats) if (eligible.some(t => t.category === c)) usedCats.push(c);
-    for (const t of eligible) if (!usedCats.includes(t.category || 'Other')) usedCats.push(t.category || 'Other');
-
-    html += '<div class="cat-chips" style="margin-bottom:4px;">' + usedCats.map(cat => {
-      const inCat = eligible.filter(t => (t.category || 'Other') === cat);
-      const checkedCnt = inCat.filter(t => allowSet.has(t.name)).length;
-      const allOn = checkedCnt === inCat.length;
-      const cls = allOn ? 'on' : (checkedCnt > 0 ? 'partial' : 'off');
-      const catCls = CATEGORY_ICON_CLASS[cat] ? ' cat-' + CATEGORY_ICON_CLASS[cat] : '';
-      return '<button type="button" class="cat-chip' + catCls + ' ' + cls + '" data-prof-matrix-cat="' + esc(cat) + '" data-prof-matrix-next="' + (allOn ? '0' : '1') + '">' +
-        esc(cat) + ' (' + checkedCnt + '/' + inCat.length + ')</button>';
-    }).join('') + '</div>';
-
-    html += '<div class="profile-tool-grid">' + eligible.map(t => {
-      const isChecked = allowSet.has(t.name);
-      const globalDis = t.disabled ? ' <span class="pill err" title="Currently disabled globally in Registered Tools">global off</span>' : '';
-      return '<label class="profile-tool-item' + (t.disabled ? ' is-disabled' : '') + '">' +
-        '<span class="profile-tool-item-left">' +
-          '<input type="checkbox" data-prof-matrix-tool="' + esc(t.name) + '"' + (isChecked ? ' checked' : '') + '>' +
-          toolIconSvg(t.name) +
-          '<span class="profile-tool-item-name" title="' + esc(t.name) + '">' + esc(t.name) + '</span>' +
-        '</span>' +
-        globalDis +
-        '</label>';
-    }).join('') + '</div>';
+function refreshProfileToolMatrixOnly(){
+  if (!profileEditorDraft) return;
+  const isReadOnly = !!profileEditorDraft.builtIn && profileDetailMode !== 'fork';
+  const mode = profileEditorDraft.toolPolicy?.mode || 'all_except_disabled';
+  const lblEl = document.getElementById('profToolPolicyLabel');
+  if (lblEl) lblEl.textContent = getToolPolicySummaryLabel(profileEditorDraft, lastDashboard);
+  const noteEl = document.getElementById('profToolPolicyNote');
+  if (noteEl && !isReadOnly) {
+    noteEl.textContent = mode === 'allowlist'
+      ? 'Allowlist mode: only checked tools below are exposed when this profile is active.'
+      : 'All eligible tools are selected and exposed automatically (subject to Dashboard & profile shell/read-only rules). Uncheck any tool or category below to switch to Allowlist.';
   }
-  return html;
+  const bodyEl = document.getElementById('profToolMatrixBody');
+  if (bodyEl) {
+    const modeBtns = bodyEl.querySelectorAll('button[data-prof-policy-mode]');
+    modeBtns.forEach(b => b.classList.toggle('active', b.dataset.profPolicyMode === mode));
+  }
+  const inner = document.getElementById('profToolMatrixInner');
+  if (inner) {
+    inner.innerHTML = renderProfileToolMatrixGridHtml(profileEditorDraft, lastDashboard, isReadOnly);
+  }
 }
 
 function renderProfileEditor(){
@@ -3524,22 +3814,25 @@ function renderProfileEditor(){
   const body = document.getElementById('profileEditorBody');
   const heading = document.getElementById('profileDetailHeading');
   const idTag = document.getElementById('profileEditorIdTag');
-  const saveBtn = document.getElementById('profSaveBtn');
   const creator = document.getElementById('newProfileCreator');
   if (!sec || !body) return;
   if (!profileEditorDraft) {
     sec.style.display = 'none';
     body.innerHTML = '';
-    if (saveBtn) saveBtn.style.display = 'none';
+    syncProfileHeaderButtons();
     return;
   }
   const p = profileEditorDraft;
+  const isFork = profileDetailMode === 'fork';
+  const isReadOnly = !!p.builtIn && !isFork;
+  const disAttr = isReadOnly ? ' disabled' : '';
+
   if (creator) creator.style.display = 'none';
   sec.style.display = 'block';
-  if (heading) heading.textContent = 'Configure Profile: ' + p.name;
+  sec.classList.toggle('profile-editor-readonly', isReadOnly);
+  if (heading) heading.textContent = p.name || 'Untitled Profile';
   if (idTag) idTag.textContent = p.id;
-  if (saveBtn) saveBtn.style.display = '';
-  openProfileDetailDrawer('edit');
+  openProfileDetailDrawer(isFork ? 'fork' : 'edit');
 
   let kindSettingsHtml = '';
   if (p.kind === 'csharp') {
@@ -3550,21 +3843,21 @@ function renderProfileEditor(){
           '<div>' +
             '<label class="profile-field-label" for="profEditDotnetPath">dotnet Executable Path</label>' +
             '<div class="input-row">' +
-              '<input type="text" class="input-text mono" id="profEditDotnetPath" maxlength="500" value="' + esc(p.csharpConfig?.dotnetPath || 'dotnet') + '" placeholder="dotnet or full path to dotnet.exe">' +
-              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfileDotnetPath(this)">Browse</button>' +
+              '<input type="text" class="input-text mono" id="profEditDotnetPath" maxlength="500" value="' + esc(p.csharpConfig?.dotnetPath || 'dotnet') + '" placeholder="dotnet or full path to dotnet.exe"' + disAttr + '>' +
+              (!isReadOnly ? '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfileDotnetPath(this)">Browse</button>' : '') +
             '</div>' +
           '</div>' +
           '<div class="preset-form-row">' +
             '<div style="flex:0 0 150px;">' +
               '<label class="profile-field-label" for="profEditDotnetCfg">Default Configuration</label>' +
-              '<select class="input-text profile-select" id="profEditDotnetCfg">' +
+              '<select class="input-text profile-select" id="profEditDotnetCfg"' + disAttr + '>' +
                 '<option value="Debug"' + ((p.csharpConfig?.defaultConfiguration || 'Debug') === 'Debug' ? ' selected' : '') + '>Debug</option>' +
                 '<option value="Release"' + (p.csharpConfig?.defaultConfiguration === 'Release' ? ' selected' : '') + '>Release</option>' +
               '</select>' +
             '</div>' +
             '<div style="flex:1;min-width:170px;">' +
               '<label class="profile-field-label" for="profEditDotnetTarget">Default .sln / .csproj (optional)</label>' +
-              '<input type="text" class="input-text mono" id="profEditDotnetTarget" maxlength="300" value="' + esc(p.csharpConfig?.defaultTarget || '') + '" placeholder="e.g. App.sln or src/App.csproj">' +
+              '<input type="text" class="input-text mono" id="profEditDotnetTarget" maxlength="300" value="' + esc(p.csharpConfig?.defaultTarget || '') + '" placeholder="e.g. App.sln or src/App.csproj"' + disAttr + '>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -3577,13 +3870,13 @@ function renderProfileEditor(){
           '<div>' +
             '<label class="profile-field-label" for="profEditCargoPath">cargo Executable Path</label>' +
             '<div class="input-row">' +
-              '<input type="text" class="input-text mono" id="profEditCargoPath" maxlength="500" value="' + esc(p.rustConfig?.cargoPath || 'cargo') + '" placeholder="cargo or full path to cargo.exe">' +
-              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditCargoPath\', this, \'cargo\')">Browse</button>' +
+              '<input type="text" class="input-text mono" id="profEditCargoPath" maxlength="500" value="' + esc(p.rustConfig?.cargoPath || 'cargo') + '" placeholder="cargo or full path to cargo.exe"' + disAttr + '>' +
+              (!isReadOnly ? '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditCargoPath\', this, \'cargo\')">Browse</button>' : '') +
             '</div>' +
           '</div>' +
           '<div>' +
             '<label class="profile-field-label" for="profEditRustManifest">Default Cargo.toml (optional)</label>' +
-            '<input type="text" class="input-text mono" id="profEditRustManifest" maxlength="300" value="' + esc(p.rustConfig?.defaultManifestPath || '') + '" placeholder="e.g. Cargo.toml or crates/app/Cargo.toml">' +
+            '<input type="text" class="input-text mono" id="profEditRustManifest" maxlength="300" value="' + esc(p.rustConfig?.defaultManifestPath || '') + '" placeholder="e.g. Cargo.toml or crates/app/Cargo.toml"' + disAttr + '>' +
           '</div>' +
           '<div class="toggle-group">' +
             '<div class="toggle-item" style="padding:6px 0;">' +
@@ -3591,14 +3884,14 @@ function renderProfileEditor(){
                 '<div class="t-title">Default to --release</div>' +
                 '<div class="t-desc">Run cargo check, build, and test in release mode unless overridden per call</div>' +
               '</div>' +
-              '<label class="switch"><input type="checkbox" id="profEditRustRelease"' + (p.rustConfig?.defaultRelease ? ' checked' : '') + '><span class="slider"></span></label>' +
+              '<label class="switch"><input type="checkbox" id="profEditRustRelease"' + (p.rustConfig?.defaultRelease ? ' checked' : '') + disAttr + '><span class="slider"></span></label>' +
             '</div>' +
             '<div class="toggle-item" style="padding:6px 0;">' +
               '<div class="toggle-meta">' +
                 '<div class="t-title">Default to --all-targets</div>' +
                 '<div class="t-desc">Include tests, benches, and examples in cargo check and cargo clippy</div>' +
               '</div>' +
-              '<label class="switch"><input type="checkbox" id="profEditRustAllTargets"' + (p.rustConfig?.allTargets ? ' checked' : '') + '><span class="slider"></span></label>' +
+              '<label class="switch"><input type="checkbox" id="profEditRustAllTargets"' + (p.rustConfig?.allTargets ? ' checked' : '') + disAttr + '><span class="slider"></span></label>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -3612,7 +3905,7 @@ function renderProfileEditor(){
           '<div class="preset-form-row">' +
             '<div style="flex:0 0 150px;">' +
               '<label class="profile-field-label" for="profEditNodePm">Package Manager</label>' +
-              '<select class="input-text profile-select" id="profEditNodePm">' +
+              '<select class="input-text profile-select" id="profEditNodePm"' + disAttr + '>' +
                 '<option value="npm"' + (pm === 'npm' ? ' selected' : '') + '>npm</option>' +
                 '<option value="pnpm"' + (pm === 'pnpm' ? ' selected' : '') + '>pnpm</option>' +
                 '<option value="yarn"' + (pm === 'yarn' ? ' selected' : '') + '>yarn</option>' +
@@ -3621,21 +3914,21 @@ function renderProfileEditor(){
             '</div>' +
             '<div style="flex:1;min-width:170px;">' +
               '<label class="profile-field-label" for="profEditNodeDir">Default Workspace Subdir (optional)</label>' +
-              '<input type="text" class="input-text mono" id="profEditNodeDir" maxlength="300" value="' + esc(p.nodeConfig?.defaultWorkspaceDir || '') + '" placeholder="e.g. packages/web">' +
+              '<input type="text" class="input-text mono" id="profEditNodeDir" maxlength="300" value="' + esc(p.nodeConfig?.defaultWorkspaceDir || '') + '" placeholder="e.g. packages/web"' + disAttr + '>' +
             '</div>' +
           '</div>' +
           '<div>' +
             '<label class="profile-field-label" for="profEditNodePath">Node Executable Path</label>' +
             '<div class="input-row">' +
-              '<input type="text" class="input-text mono" id="profEditNodePath" maxlength="500" value="' + esc(p.nodeConfig?.nodePath || 'node') + '" placeholder="node or full path to node.exe">' +
-              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditNodePath\', this, \'node\')">Browse</button>' +
+              '<input type="text" class="input-text mono" id="profEditNodePath" maxlength="500" value="' + esc(p.nodeConfig?.nodePath || 'node') + '" placeholder="node or full path to node.exe"' + disAttr + '>' +
+              (!isReadOnly ? '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditNodePath\', this, \'node\')">Browse</button>' : '') +
             '</div>' +
           '</div>' +
           '<div>' +
             '<label class="profile-field-label" for="profEditNodePmPath">Package Manager Path Override (optional)</label>' +
             '<div class="input-row">' +
-              '<input type="text" class="input-text mono" id="profEditNodePmPath" maxlength="500" value="' + esc(p.nodeConfig?.pmPath || '') + '" placeholder="Leave blank to resolve from PATH">' +
-              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditNodePmPath\', this, \'package manager\')">Browse</button>' +
+              '<input type="text" class="input-text mono" id="profEditNodePmPath" maxlength="500" value="' + esc(p.nodeConfig?.pmPath || '') + '" placeholder="Leave blank to resolve from PATH"' + disAttr + '>' +
+              (!isReadOnly ? '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditNodePmPath\', this, \'package manager\')">Browse</button>' : '') +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -3649,21 +3942,21 @@ function renderProfileEditor(){
           '<div>' +
             '<label class="profile-field-label" for="profEditPythonPath">Python Executable Path (system or .venv)</label>' +
             '<div class="input-row">' +
-              '<input type="text" class="input-text mono" id="profEditPythonPath" maxlength="500" value="' + esc(p.pythonConfig?.pythonPath || 'python') + '" placeholder="python or full path to .venv python">' +
-              '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditPythonPath\', this, \'python\')">Browse</button>' +
+              '<input type="text" class="input-text mono" id="profEditPythonPath" maxlength="500" value="' + esc(p.pythonConfig?.pythonPath || 'python') + '" placeholder="python or full path to .venv python"' + disAttr + '>' +
+              (!isReadOnly ? '<button type="button" class="btn" style="padding:0 12px;font-size:11.5px;" onclick="browseProfilePathInput(\'profEditPythonPath\', this, \'python\')">Browse</button>' : '') +
             '</div>' +
           '</div>' +
           '<div class="preset-form-row">' +
             '<div style="flex:0 0 150px;">' +
               '<label class="profile-field-label" for="profEditPythonTc">Default Typechecker</label>' +
-              '<select class="input-text profile-select" id="profEditPythonTc">' +
+              '<select class="input-text profile-select" id="profEditPythonTc"' + disAttr + '>' +
                 '<option value="pyright"' + (tc === 'pyright' ? ' selected' : '') + '>pyright</option>' +
                 '<option value="mypy"' + (tc === 'mypy' ? ' selected' : '') + '>mypy</option>' +
               '</select>' +
             '</div>' +
             '<div style="flex:1;min-width:170px;">' +
               '<label class="profile-field-label" for="profEditPythonTestPath">Default Test Path (optional)</label>' +
-              '<input type="text" class="input-text mono" id="profEditPythonTestPath" maxlength="300" value="' + esc(p.pythonConfig?.defaultTestPath || '') + '" placeholder="e.g. tests">' +
+              '<input type="text" class="input-text mono" id="profEditPythonTestPath" maxlength="300" value="' + esc(p.pythonConfig?.defaultTestPath || '') + '" placeholder="e.g. tests"' + disAttr + '>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -3672,13 +3965,11 @@ function renderProfileEditor(){
     kindSettingsHtml =
       '<div class="sec-section">' +
         '<div class="sec-title"><span style="color:var(--ico-cli);">CLI Sandbox Settings</span></div>' +
-        '<div class="profile-editor-fields" id="profCliSubpanel">' + renderCliToolsSubpanelInnerHtml(p, lastDashboard) + '</div>' +
+        '<div class="profile-editor-fields" id="profCliSubpanel">' + renderCliToolsSubpanelInnerHtml(p, lastDashboard, isReadOnly) + '</div>' +
       '</div>';
   }
 
-  const toolPolicyLabel = p.toolPolicy?.mode === 'allowlist'
-    ? ('Allowlist (' + (p.toolPolicy?.tools?.length || 0) + ' tools)')
-    : 'All Eligible Tools';
+  const toolPolicyLabel = getToolPolicySummaryLabel(p, lastDashboard);
 
   body.innerHTML =
     '<div class="sec-section">' +
@@ -3689,14 +3980,14 @@ function renderProfileEditor(){
             '<label class="profile-field-label" for="profEditName" style="margin-bottom:0;">Profile Name</label>' +
             '<span class="mono muted" id="profEditNameCount" style="font-size:10.5px;">' + String(p.name || '').length + '/' + PROFILE_NAME_MAX_LEN + '</span>' +
           '</div>' +
-          '<input type="text" class="input-text" id="profEditName" maxlength="' + PROFILE_NAME_MAX_LEN + '" value="' + esc(p.name) + '">' +
+          '<input type="text" class="input-text" id="profEditName" maxlength="' + PROFILE_NAME_MAX_LEN + '" value="' + esc(p.name) + '"' + disAttr + '>' +
         '</div>' +
         '<div>' +
           '<div class="profile-field-head">' +
             '<label class="profile-field-label" for="profEditDesc" style="margin-bottom:0;">Description</label>' +
             '<span class="mono muted" id="profEditDescCount" style="font-size:10.5px;">' + String(p.description || '').length + '/' + PROFILE_DESC_MAX_LEN + '</span>' +
           '</div>' +
-          '<textarea class="input-text profile-desc-textarea" id="profEditDesc" maxlength="' + PROFILE_DESC_MAX_LEN + '" rows="3" placeholder="Describe when to use this profile">' + esc(p.description || '') + '</textarea>' +
+          '<textarea class="input-text profile-desc-textarea" id="profEditDesc" maxlength="' + PROFILE_DESC_MAX_LEN + '" rows="3" placeholder="Describe when to use this profile"' + disAttr + '>' + esc(p.description || '') + '</textarea>' +
         '</div>' +
       '</div>' +
     '</div>' +
@@ -3708,21 +3999,21 @@ function renderProfileEditor(){
             '<div class="t-title">Force General Shell OFF</div>' +
             '<div class="t-desc">Blocks execute_command &amp; background_job(start) even when Dashboard Shell is ON</div>' +
           '</div>' +
-          '<label class="switch"><input type="checkbox" id="profEditShellDisabled"' + (p.shellPolicy === 'disabled' ? ' checked' : '') + '><span class="slider"></span></label>' +
+          '<label class="switch"><input type="checkbox" id="profEditShellDisabled"' + (p.shellPolicy === 'disabled' ? ' checked' : '') + disAttr + '><span class="slider"></span></label>' +
         '</div>' +
         '<div class="toggle-item" style="padding:6px 0;">' +
           '<div class="toggle-meta">' +
             '<div class="t-title">Force Read-Only Mode</div>' +
             '<div class="t-desc">Blocks all file writes and command execution while this profile is active</div>' +
           '</div>' +
-          '<label class="switch"><input type="checkbox" id="profEditReadOnly"' + (p.readOnlyOverride === 'force_read_only' ? ' checked' : '') + '><span class="slider"></span></label>' +
+          '<label class="switch"><input type="checkbox" id="profEditReadOnly"' + (p.readOnlyOverride === 'force_read_only' ? ' checked' : '') + disAttr + '><span class="slider"></span></label>' +
         '</div>' +
       '</div>' +
     '</div>' +
     kindSettingsHtml +
     '<div class="sec-section">' +
-      '<div class="sec-title"><span>Tool Access</span><span class="mono muted" style="font-size:10.5px;text-transform:none;letter-spacing:0;">' + esc(toolPolicyLabel) + '</span></div>' +
-      '<div class="profile-editor-fields" id="profToolMatrixBody">' + renderProfileToolMatrixHtml(p, lastDashboard) + '</div>' +
+      '<div class="sec-title"><span>Tool Access</span><span class="mono muted" id="profToolPolicyLabel" style="font-size:10.5px;text-transform:none;letter-spacing:0;">' + esc(toolPolicyLabel) + '</span></div>' +
+      '<div class="profile-editor-fields" id="profToolMatrixBody">' + renderProfileToolMatrixHtml(p, lastDashboard, isReadOnly) + '</div>' +
     '</div>';
 }
 
@@ -3732,6 +4023,7 @@ function closeProfileEditor(){
 
 function syncDraftFromEditorInputs(){
   if (!profileEditorDraft) return;
+  if (profileEditorDraft.builtIn && profileDetailMode !== 'fork') return;
   const nameEl = document.getElementById('profEditName');
   const descEl = document.getElementById('profEditDesc');
   const shellEl = document.getElementById('profEditShellDisabled');
@@ -3756,8 +4048,8 @@ function syncDraftFromEditorInputs(){
     const ra = document.getElementById('profEditRustAllTargets');
     profileEditorDraft.rustConfig = {
       cargoPath: cp ? cp.value.trim() : 'cargo',
-      defaultManifestPath: rm ? rm.value.trim() : '',
       defaultRelease: !!(rr && rr.checked),
+      defaultManifestPath: rm ? rm.value.trim() : '',
       allTargets: !!(ra && ra.checked)
     };
   } else if (profileEditorDraft.kind === 'node') {
@@ -3856,12 +4148,23 @@ async function activateSelectedProfile(btn){
 
 async function saveProfileEditor(btn){
   if (!profileEditorDraft) return;
+  if (profileEditorDraft.builtIn && profileDetailMode !== 'fork') {
+    return showToast('Built-in profiles are read-only. Click Modify to create a custom fork.', 'warn');
+  }
   syncDraftFromEditorInputs();
-  if (!profileEditorDraft.name) return setProfileEditorMsg('Profile name is required.');
-  if (profileEditorDraft.name.length > PROFILE_NAME_MAX_LEN) return setProfileEditorMsg('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.');
-  if ((profileEditorDraft.description || '').length > PROFILE_DESC_MAX_LEN) return setProfileEditorMsg('Description must be ' + PROFILE_DESC_MAX_LEN + ' characters or fewer.');
+  if (!profileEditorDraft.name) return showToast('Profile name is required.', 'err');
+  if (profileEditorDraft.name.length > PROFILE_NAME_MAX_LEN) return showToast('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.', 'err');
+  if ((profileEditorDraft.description || '').length > PROFILE_DESC_MAX_LEN) return showToast('Description must be ' + PROFILE_DESC_MAX_LEN + ' characters or fewer.', 'err');
+  const wasFork = profileDetailMode === 'fork';
+  if (wasFork) {
+    const st = getProfilesState(lastDashboard);
+    const existing = st.profiles || {};
+    if (!profileEditorDraft.id || Object.prototype.hasOwnProperty.call(existing, profileEditorDraft.id)) {
+      profileEditorDraft.id = generateCustomProfileId(existing);
+    }
+    profileEditorDraft.builtIn = false;
+  }
   if (btn) btn.disabled = true;
-  setProfileEditorMsg('');
   try {
     const res = await fetch('/api/profiles/save', {
       method: 'POST',
@@ -3869,10 +4172,15 @@ async function saveProfileEditor(btn){
       body: JSON.stringify({ profile: profileEditorDraft })
     });
     const d = await res.json();
-    if (!res.ok || !d.success) return setProfileEditorMsg(d.error || 'Failed to save profile');
+    if (!res.ok || !d.success) return showToast(d.error || 'Failed to save profile', 'err');
     if (d.cliPathStatuses && typeof d.cliPathStatuses === 'object') {
       Object.assign(cliPathStatusesCache, d.cliPathStatuses);
     }
+    forkSourceProfileId = '';
+    selectedProfileEditId = d.profile.id;
+    profileDetailMode = 'edit';
+    profilesSelectorScope = d.profile.builtIn ? 'builtin' : 'custom';
+    syncProfilesScopeSwitchUi();
     profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
     profileEditorCleanSnapshot = getProfileEditorSnapshot();
     prevProfilesDrawerKey = '';
@@ -3880,11 +4188,12 @@ async function saveProfileEditor(btn){
     renderProfilesDrawer(lastDashboard, { force: true });
     renderProfileEditor();
     const warnNote = Array.isArray(d.warnings) && d.warnings.length ? (' Warning: ' + d.warnings[0]) : '';
-    setProfileEditorMsg('Saved "' + d.profile.name + '".' + warnNote, !warnNote);
+    const verb = wasFork ? 'Created' : 'Saved';
+    showToast(verb + ' "' + d.profile.name + '".' + warnNote, warnNote ? 'warn' : 'ok');
     const toolDrawer = document.getElementById('toolDrawer');
     if (toolDrawer && toolDrawer.classList.contains('open')) renderToolList(lastDashboard);
   } catch (e) {
-    setProfileEditorMsg('Error: ' + e.message);
+    showToast('Error: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -3892,25 +4201,24 @@ async function saveProfileEditor(btn){
 
 async function createNewProfileFromTemplate(btn){
   const nameEl = document.getElementById('newProfileNameInput');
+  const descEl = document.getElementById('newProfileDescInput');
   const kindEl = document.getElementById('newProfileKindSelect');
   const name = (nameEl?.value || '').trim();
+  const description = (descEl?.value || '').trim();
   const kind = kindEl ? kindEl.value : 'standard';
-  if (!name) return setNewProfileMsg('Enter a profile name first.');
-  if (name.length > PROFILE_NAME_MAX_LEN) return setNewProfileMsg('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.');
+  if (!name) return showToast('Enter a profile name first.', 'err');
+  if (name.length > PROFILE_NAME_MAX_LEN) return showToast('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.', 'err');
+  if (description.length > PROFILE_DESC_MAX_LEN) return showToast('Description must be ' + PROFILE_DESC_MAX_LEN + ' characters or fewer.', 'err');
 
   const st = getProfilesState(lastDashboard);
   const existing = st.profiles || {};
-  let id = slugifyProfileId(name);
-  let suffix = 2;
-  while (Object.prototype.hasOwnProperty.call(existing, id)) {
-    id = slugifyProfileId(name).slice(0, 42) + '-' + suffix++;
-  }
+  const id = generateCustomProfileId(existing);
 
   const shellOffKinds = new Set(['csharp', 'rust', 'node', 'python', 'cli_restricted']);
   const profile = {
     id,
     name,
-    description: '',
+    description,
     kind,
     shellPolicy: shellOffKinds.has(kind) ? 'disabled' : 'inherit',
     readOnlyOverride: 'inherit',
@@ -3925,7 +4233,6 @@ async function createNewProfileFromTemplate(btn){
   };
 
   if (btn) btn.disabled = true;
-  setNewProfileMsg('');
   try {
     const res = await fetch('/api/profiles/save', {
       method: 'POST',
@@ -3933,20 +4240,25 @@ async function createNewProfileFromTemplate(btn){
       body: JSON.stringify({ profile })
     });
     const d = await res.json();
-    if (!res.ok || !d.success) return setNewProfileMsg(d.error || 'Failed to create profile');
+    if (!res.ok || !d.success) return showToast(d.error || 'Failed to create profile', 'err');
+    profilesSelectorScope = 'custom';
+    syncProfilesScopeSwitchUi();
     loadProfileIntoEditor(d.profile);
+    showToast('Created "' + d.profile.name + '".', 'ok');
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
   } catch (e) {
-    setNewProfileMsg('Error: ' + e.message);
+    showToast('Error: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
 }
 
 async function deleteProfileById(id, btn){
-  if (!confirm('Delete profile "' + id + '"?')) return;
+  const st = getProfilesState(lastDashboard);
+  const targetName = (st.profiles && st.profiles[id] && st.profiles[id].name) || id;
+  if (!confirm('Delete profile "' + targetName + '"?')) return;
   if (btn) btn.disabled = true;
   try {
     const res = await fetch('/api/profiles/delete', {
@@ -3956,7 +4268,7 @@ async function deleteProfileById(id, btn){
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Delete failed');
-    showToast('Deleted profile "' + id + '".', 'ok');
+    showToast('Deleted profile "' + targetName + '".', 'ok');
     if (selectedProfileEditId === id) {
       closeProfileDetailDrawer({ skipRender: true });
     }
@@ -4199,12 +4511,31 @@ async function addSuggestedPreset(idx, btn){
     if (btn) btn.disabled = false;
   }
 }
-function toggleMaskMasterToken(btn){
+let isMasterTokenRevealed = false;
+let currentDisplayedMasterToken = '';
+
+function maskTokenDisplay(tok){
+  const len = Math.min(36, Math.max(16, String(tok || '').length));
+  return '•'.repeat(len);
+}
+
+function syncMasterTokenInputDisplay(btn){
   const inp = document.getElementById('secMasterToken');
-  if (!inp) return;
-  const show = inp.type === 'password';
-  inp.type = show ? 'text' : 'password';
-  if (btn) btn.textContent = show ? 'Hide' : 'Show';
+  const toggleBtn = btn || document.getElementById('secMasterTokenToggleBtn');
+  if (inp) {
+    if (!currentDisplayedMasterToken) {
+      inp.value = '';
+    } else {
+      inp.value = isMasterTokenRevealed ? currentDisplayedMasterToken : maskTokenDisplay(currentDisplayedMasterToken);
+    }
+    inp.classList.toggle('is-masked', !isMasterTokenRevealed);
+  }
+  if (toggleBtn) toggleBtn.textContent = isMasterTokenRevealed ? 'Hide' : 'Show';
+}
+
+function toggleMaskMasterToken(btn){
+  isMasterTokenRevealed = !isMasterTokenRevealed;
+  syncMasterTokenInputDisplay(btn);
 }
 
 let rotateModalForceMaster = false;
@@ -4291,9 +4622,9 @@ function renderSecurity(d){
     else if (isDefaultTok) srcEl.innerHTML = '<span class="pill ok">Default Saved Token</span>';
     else srcEl.innerHTML = '<span class="pill ok">Saved Token: ' + esc(activeDispName) + '</span>';
   }
-  const tokInp = document.getElementById('secMasterToken');
   const activeTokenVal = isNonDefault ? (d.workspaceToken || '') : (d.masterToken || '');
-  if (tokInp && activeTokenVal) tokInp.value = activeTokenVal;
+  currentDisplayedMasterToken = activeTokenVal || '';
+  syncMasterTokenInputDisplay();
 
   const cfRotRow = document.getElementById('cfRotateTokenRow');
   if (cfRotRow) cfRotRow.style.display = isNonDefault ? 'none' : '';
@@ -4713,6 +5044,8 @@ function resetTransientWorkspaceState(){
   maxSeenDoneCallId = 0;
   seenDoneCallIds.clear();
   liveCallStartMs.clear();
+  isMasterTokenRevealed = false;
+  syncMasterTokenInputDisplay();
   const msgEl = document.getElementById('msg');
   if (msgEl) msgEl.textContent = '';
   if (typeof closeCallDetail === 'function') {
@@ -4791,8 +5124,6 @@ function renderLandingWorkspaces(d){
   const isDef = !!(d && d.isDefaultWorkspace);
   const resetBtn = document.getElementById('wsResetBtn');
   if (resetBtn) resetBtn.style.display = isDef ? 'inline-flex' : 'none';
-  const delBtn = document.getElementById('wsDeleteBtn');
-  if (delBtn) delBtn.style.display = isDef ? 'none' : 'inline-flex';
 }
 
 const WORKSPACE_NAME_MAX_LEN = 40;
@@ -4888,6 +5219,10 @@ function openDeleteOrResetWorkspaceModal(wsId, mode){
   const wsList = (lastDashboard && Array.isArray(lastDashboard.workspaces)) ? lastDashboard.workspaces : [];
   const match = wsList.find(w => w.id === targetId);
   const isReset = mode === 'reset' || targetId === 'default' || (match && match.isDefault);
+  if (!isReset && currentView !== 'landing') {
+    if (typeof showToast === 'function') showToast('Workspaces can only be deleted from the landing page.', 'warn');
+    return;
+  }
   const wsName = (match && match.name)
     || ((lastDashboard && lastDashboard.workspaceId === targetId && lastDashboard.workspaceName) ? lastDashboard.workspaceName : (isReset ? 'Default Workspace' : targetId));
 
@@ -5253,36 +5588,45 @@ if (typeof document !== 'undefined') {
       return;
     }
     const profPolicyBtn = e.target.closest('#profileEditorBody button[data-prof-policy-mode]');
-    if (profPolicyBtn && profileEditorDraft) {
+    if (profPolicyBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       const nextMode = profPolicyBtn.dataset.profPolicyMode;
       const prevMode = profileEditorDraft.toolPolicy?.mode || 'all_except_disabled';
       if (nextMode !== prevMode) {
-        if (nextMode === 'allowlist' && (!profileEditorDraft.toolPolicy?.tools || !profileEditorDraft.toolPolicy.tools.length)) {
-          const allTools = (lastDashboard && Array.isArray(lastDashboard.allTools)) ? lastDashboard.allTools : [];
-          const eligible = allTools.filter(t => !Array.isArray(t.profileKinds) || t.profileKinds.includes(profileEditorDraft.kind));
-          profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: eligible.map(t => t.name) };
+        if (nextMode === 'allowlist') {
+          const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
+          const curTools = Array.isArray(profileEditorDraft.toolPolicy?.tools) && profileEditorDraft.toolPolicy.tools.length
+            ? profileEditorDraft.toolPolicy.tools
+            : eligible.map(t => t.name);
+          profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [...curTools] };
         } else {
-          profileEditorDraft.toolPolicy = { mode: nextMode, tools: [...(profileEditorDraft.toolPolicy?.tools || [])] };
+          profileEditorDraft.toolPolicy = { mode: 'all_except_disabled', tools: [] };
         }
-        renderProfileEditor();
+        refreshProfileToolMatrixOnly();
       }
       return;
     }
+    const profMatClear = e.target.closest('#profileEditorBody button[data-prof-matrix-clear]');
+    if (profMatClear && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [] };
+      refreshProfileToolMatrixOnly();
+      return;
+    }
     const profMatCat = e.target.closest('#profileEditorBody button[data-prof-matrix-cat]');
-    if (profMatCat && profileEditorDraft) {
+    if (profMatCat && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       const cat = profMatCat.dataset.profMatrixCat;
       const enable = profMatCat.dataset.profMatrixNext === '1';
-      const allTools = (lastDashboard && Array.isArray(lastDashboard.allTools)) ? lastDashboard.allTools : [];
-      const inCat = allTools.filter(t => (t.category || 'Other') === cat && (!Array.isArray(t.profileKinds) || t.profileKinds.includes(profileEditorDraft.kind)));
-      const set = new Set(profileEditorDraft.toolPolicy?.tools || []);
+      const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
+      const inCat = eligible.filter(t => (t.category || 'Other') === cat);
+      const set = getEffectiveAllowSet(profileEditorDraft, eligible);
       for (const t of inCat) {
         if (enable) set.add(t.name);
         else set.delete(t.name);
       }
       profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [...set] };
-      renderProfileEditor();
+      refreshProfileToolMatrixOnly();
       return;
     }
     const cliReplLogsBtn = e.target.closest('#profileEditorBody button[data-cli-repl-logs]');
@@ -5433,13 +5777,18 @@ if (typeof document !== 'undefined') {
     const cb = e.target.closest('#toolDrawerBody input[data-toggle-tool]');
     if (cb && !cb.disabled) toggleSingleTool(cb.dataset.toggleTool, cb.checked);
     const pmCb = e.target.closest('#profileEditorBody input[data-prof-matrix-tool]');
-    if (pmCb && profileEditorDraft) {
+    if (pmCb && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
-      const set = new Set(profileEditorDraft.toolPolicy?.tools || []);
+      const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
+      const set = getEffectiveAllowSet(profileEditorDraft, eligible);
       if (pmCb.checked) set.add(pmCb.dataset.profMatrixTool);
       else set.delete(pmCb.dataset.profMatrixTool);
       profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [...set] };
-      renderProfileEditor();
+      refreshProfileToolMatrixOnly();
+    }
+    if (e.target && e.target.id === 'profEditShellDisabled' && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      refreshProfileToolMatrixOnly();
     }
   });
   document.addEventListener('input', (e) => {
@@ -5447,13 +5796,23 @@ if (typeof document !== 'undefined') {
       const cnt = document.getElementById('newProfileNameCount');
       if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
     }
+    if (e.target && e.target.id === 'newProfileDescInput') {
+      const cnt = document.getElementById('newProfileDescCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_DESC_MAX_LEN;
+    }
     if (e.target && e.target.id === 'profEditName') {
       const cnt = document.getElementById('profEditNameCount');
       if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
+      const heading = document.getElementById('profileDetailHeading');
+      if (heading) heading.textContent = e.target.value.trim() || 'Untitled Profile';
     }
     if (e.target && e.target.id === 'profEditDesc') {
       const cnt = document.getElementById('profEditDescCount');
       if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_DESC_MAX_LEN;
+    }
+    if (e.target && e.target.id === 'profToolSearchInput') {
+      profileToolSearch = e.target.value || '';
+      refreshProfileToolMatrixOnly();
     }
     if (e.target && e.target.id === 'cliFormDefaultArgs') {
       const prev = document.getElementById('cliFormArgsPreview');
@@ -6804,6 +7163,9 @@ if (typeof module !== 'undefined' && module.exports) {
     computeDisplayedEndpoint,
     computeDashboardTitle,
     sanitizeMountAlias,
-    renderReleaseNotesMarkdown
+    renderReleaseNotesMarkdown,
+    stableStringify,
+    generateCustomProfileId,
+    maskTokenDisplay
   };
 }

@@ -8,6 +8,9 @@ const path = require('node:path');
 const {
   createProfileManager,
   BUILT_IN_PROFILES,
+  LEGACY_BUILT_IN_DESCRIPTIONS,
+  generateCustomProfileId,
+  isProfileActivatable,
   isShellBinaryPath,
   validatePromptPattern
 } = require('../../server/profiles');
@@ -84,25 +87,84 @@ describe('profile manager unit behavior', () => {
     assert.equal(mgr2.handleProjectChanged(projB).profile.id, 'csharp');
     assert.equal(mgr2.handleProjectChanged(projA).profile.id, 'review-only');
 
-    // Built-in protection, modification tracking, and reset
+    // Built-in protection: immutable built-ins reject save, delete, and reset; stock cli-sandbox cannot be activated
     assertThrowsCode(() => mgr2.deleteProfile('csharp'), 'BUILTIN_PROFILE_PROTECTED');
-    assert.equal(mgr2.getState().profiles.csharp.modified, false);
-    const modSave = mgr2.saveProfile({
+    assertThrowsCode(() => mgr2.saveProfile({
       ...mgr2.getProfile('csharp'),
       name: 'My C# Setup',
       csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Release', defaultTarget: 'App.sln' }
-    });
-    assert.equal(modSave.profile.modified, true);
-    assert.equal('allowRun' in mgr2.getProfile('csharp').csharpConfig, false);
-    const resetRes = mgr2.resetBuiltInProfile('csharp');
-    assert.equal(resetRes.profile.name, BUILT_IN_PROFILES.csharp.name);
-    assert.equal(resetRes.profile.modified, false);
+    }), 'BUILTIN_PROFILE_IMMUTABLE');
+    assertThrowsCode(() => mgr2.resetBuiltInProfile('csharp'), 'BUILTIN_PROFILE_IMMUTABLE');
+    assert.equal(mgr2.getState().profiles.csharp.modified, false);
+    assert.equal(isProfileActivatable(mgr2.getProfile('cli-sandbox')), false);
+    assert.equal(isProfileActivatable(mgr2.getProfile('csharp')), true);
+    assertThrowsCode(() => mgr2.activateProfile('cli-sandbox'), 'PROFILE_NOT_ACTIVATABLE');
+
+    // Timestamp custom profile ID generation (ctm<hh><mm><ss><ms2>) and collision stepping
+    const fixedDate = new Date(2026, 5, 10, 21, 7, 4, 895);
+    const id1 = generateCustomProfileId(new Set(), fixedDate);
+    assert.equal(id1, 'ctm21070489');
+    const id2 = generateCustomProfileId(new Set([id1]), fixedDate);
+    assert.equal(id2, 'ctm21070490');
+
+    // Unlimited custom profiles (creating >50 custom profiles succeeds)
+    const manyHome = createTempDir(t, 'emcp-prof-many-');
+    const manyMgr = createProfileManager({ easyMcpHome: manyHome });
+    for (let i = 0; i < 55; i++) {
+      const r = manyMgr.saveProfile({ name: `Custom ${i}`, kind: 'custom' });
+      assert.match(r.profile.id, /^ctm\d{8}$/);
+    }
+    assert.ok(manyMgr.getState().profilesList.filter(p => !p.builtIn).length === 55);
 
     // Deleting active custom profile falls back to default
     mgr2.activateProfile('review-only');
     const del = mgr2.deleteProfile('review-only');
     assert.equal(del.fellBackToDefault, true);
     assert.equal(mgr2.getActiveProfile().id, 'default');
+
+    // Legacy migration: untouched built-ins with prior factory descriptions do NOT fork; genuinely modified built-ins migrate cleanly
+    const migHome = createTempDir(t, 'emcp-prof-mig-');
+    const migFile = path.join(migHome, 'profiles.json');
+    fs.writeFileSync(migFile, JSON.stringify({
+      version: 1,
+      activeProfileId: 'cli-sandbox',
+      autoSwitchByProject: false,
+      projectDefaults: { [projA]: 'csharp' },
+      profiles: {
+        default: { ...BUILT_IN_PROFILES.default, description: LEGACY_BUILT_IN_DESCRIPTIONS.default },
+        rust: { ...BUILT_IN_PROFILES.rust, description: LEGACY_BUILT_IN_DESCRIPTIONS.rust },
+        csharp: {
+          ...BUILT_IN_PROFILES.csharp,
+          name: 'Legacy C# Renamed',
+          csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Release', defaultTarget: 'App.sln' }
+        },
+        'cli-sandbox': {
+          ...BUILT_IN_PROFILES['cli-sandbox'],
+          cliTools: [{ identifier: 'nodecli', executablePath: process.execPath, mode: 'oneshot', defaultArgs: ['-v'] }]
+        }
+      }
+    }, null, 2), 'utf8');
+    const migratedMgr = createProfileManager({ easyMcpHome: migHome });
+    const migMap = migratedMgr.getMigratedBuiltInMap();
+    assert.ok(migMap.csharp && /^ctm\d{8}$/.test(migMap.csharp), 'Expected modified csharp to migrate to ctm... custom profile');
+    assert.ok(migMap['cli-sandbox'] && /^ctm\d{8}$/.test(migMap['cli-sandbox']), 'Expected modified cli-sandbox to migrate to ctm... custom profile');
+    assert.equal(migMap.default, undefined, 'Untouched default with legacy factory description must NOT migrate');
+    assert.equal(migMap.rust, undefined, 'Untouched rust with legacy factory description must NOT migrate');
+    const csharpFork = migratedMgr.getProfile(migMap.csharp);
+    assert.equal(csharpFork.builtIn, false);
+    assert.equal(csharpFork.name, 'C# / .NET - Fork');
+    assert.equal(csharpFork.description, 'Modified from C# / .NET profile');
+    assert.equal(csharpFork.csharpConfig.defaultConfiguration, 'Release');
+    const cliFork = migratedMgr.getProfile(migMap['cli-sandbox']);
+    assert.equal(cliFork.builtIn, false);
+    assert.equal(cliFork.name, 'CLI Sandbox - Fork');
+    assert.equal(cliFork.description, 'Modified from CLI Sandbox profile');
+    assert.equal(cliFork.cliTools.length, 1);
+    assert.equal(migratedMgr.getActiveProfile().id, cliFork.id, 'Active legacy modified cli-sandbox should remap to migrated fork');
+    assert.equal(migratedMgr.getPinnedProfileIdForProject(projA), csharpFork.id, 'Project pin should remap to migrated fork');
+    // Built-in profiles restored to clean factory defaults
+    assert.equal(migratedMgr.getProfile('csharp').csharpConfig.defaultConfiguration, 'Debug');
+    assert.equal(migratedMgr.getProfile('cli-sandbox').cliTools.length, 0);
 
     // Corrupted JSON falls back cleanly
     const warnings = [];
@@ -130,7 +192,12 @@ describe('profile manager unit behavior', () => {
       : '/bin/sh';
 
     assertThrowsCode(() => mgr.saveProfile({
-      ...mgr.getProfile('cli-sandbox'),
+      id: 'ctm12000001',
+      name: 'CLI Sandbox - Fork',
+      kind: 'cli_restricted',
+      shellPolicy: 'disabled',
+      readOnlyOverride: 'inherit',
+      toolPolicy: { mode: 'all_except_disabled', tools: [] },
       cliTools: [{ identifier: 'bad-shell', executablePath: shellBin, mode: 'oneshot' }]
     }), 'SHELL_BINARY_UNCONFIRMED');
   });

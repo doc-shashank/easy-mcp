@@ -2487,7 +2487,7 @@ const server = http.createServer(async (req, res) => {
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, error: err.message });
+        return sendJson(res, code, { success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/save') {
@@ -2522,7 +2522,7 @@ const server = http.createServer(async (req, res) => {
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, error: err.message });
+        return sendJson(res, code, { success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/delete') {
@@ -2564,7 +2564,7 @@ const server = http.createServer(async (req, res) => {
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, error: err.message });
+        return sendJson(res, code, { success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/profiles/project-binding') {

@@ -391,15 +391,20 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     const profilesState = {
       activeProfileId: 'default',
       profilesList: [
-        { id: 'default', name: 'Default', kind: 'standard', builtIn: true, modified: false, description: 'Standard workspace tools', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
-        { id: 'my-review', name: 'My Review', kind: 'custom', builtIn: false, modified: false, description: 'Read-only code review setup', shellPolicy: 'disabled', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
+        { id: 'default', name: 'Default', kind: 'standard', builtIn: true, modified: false, activatable: true, description: 'Standard workspace tools', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
+        { id: 'rust', name: 'Rust / Cargo', kind: 'rust', builtIn: true, modified: false, activatable: true, description: 'Rust tools', shellPolicy: 'disabled', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] }, rustConfig: { cargoPath: 'cargo', defaultRelease: false, defaultManifestPath: '', allTargets: false } },
+        { id: 'cli-sandbox', name: 'CLI Sandbox', kind: 'cli_restricted', builtIn: true, modified: false, activatable: false, description: 'CLI Sandbox template', shellPolicy: 'disabled', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] }, cliTools: [] },
+        { id: 'ctm21300012', name: 'My Review', kind: 'custom', builtIn: false, modified: false, activatable: true, description: 'Read-only code review setup', shellPolicy: 'disabled', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
       ],
       profiles: {
-        default: { id: 'default', name: 'Default', kind: 'standard', builtIn: true, modified: false, description: 'Standard workspace tools', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
-        'my-review': { id: 'my-review', name: 'My Review', kind: 'custom', builtIn: false, modified: false, description: 'Read-only code review setup', shellPolicy: 'disabled', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
+        default: { id: 'default', name: 'Default', kind: 'standard', builtIn: true, modified: false, activatable: true, description: 'Standard workspace tools', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
+        rust: { id: 'rust', name: 'Rust / Cargo', kind: 'rust', builtIn: true, modified: false, activatable: true, description: 'Rust tools', shellPolicy: 'disabled', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] }, rustConfig: { cargoPath: 'cargo', defaultRelease: false, defaultManifestPath: '', allTargets: false } },
+        'cli-sandbox': { id: 'cli-sandbox', name: 'CLI Sandbox', kind: 'cli_restricted', builtIn: true, modified: false, activatable: false, description: 'CLI Sandbox template', shellPolicy: 'disabled', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] }, cliTools: [] },
+        ctm21300012: { id: 'ctm21300012', name: 'My Review', kind: 'custom', builtIn: false, modified: false, activatable: true, description: 'Read-only code review setup', shellPolicy: 'disabled', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
       }
     };
     let currentDash = sampleDashboardPayload({
+      masterToken: 'super-secret-master-token-xyz',
       workspaceTunnelMode: 'cloudflare',
       tunnelMode: 'cloudflare',
       tailscaleInstalled: false,
@@ -413,8 +418,12 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       fetchHandler: (url, opts) => {
         if (url.startsWith('/api/dashboard')) return { status: 200, json: currentDash };
         if (opts && opts.method === 'POST') {
-          apiPosts.push({ url, body: JSON.parse(opts.body || '{}') });
-          return { status: 200, json: { success: true, profile: profilesState.profiles['my-review'] } };
+          const parsedBody = JSON.parse(opts.body || '{}');
+          apiPosts.push({ url, body: parsedBody });
+          if (url === '/api/profiles/save' && parsedBody.profile) {
+            return { status: 200, json: { success: true, profile: parsedBody.profile } };
+          }
+          return { status: 200, json: { success: true, profile: profilesState.profiles.ctm21300012 } };
         }
         return { status: 200, json: { success: true } };
       }
@@ -422,14 +431,23 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     t.after(() => app.destroy());
     await app.flush();
 
+    // Master token displays masked bullets in a type="text" input and reveals on toggle
+    const tokInp = app.document.getElementById('secMasterToken');
+    assert.equal(tokInp.getAttribute('type'), 'text');
+    assert.equal(tokInp.value.includes('super-secret'), false);
+    assert.match(tokInp.value, /^•+$/);
+    app.eval('toggleMaskMasterToken(document.getElementById("secMasterTokenToggleBtn"))');
+    assert.equal(tokInp.value, 'super-secret-master-token-xyz');
+    assert.equal(app.document.getElementById('secMasterTokenToggleBtn').textContent, 'Hide');
+
     // Fatal tunnel error shows "(tunnel unavailable...)" and disables Copy Link; CF Proto active (not faded) on Cloudflare
     assert.equal(app.document.getElementById('mcpUrl').value, '(tunnel unavailable — see Tunnel & Server)');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, true);
     assert.equal(app.document.getElementById('cfProtoRow').classList.contains('is-faded'), false);
     assert.equal(app.document.getElementById('cfProtoAuto').disabled, false);
 
-    // Default Workspace hides Delete, shows Reset, and locks inline rename
-    assert.equal(app.document.getElementById('wsDeleteBtn').style.display, 'none');
+    // Default Workspace has no inside-workspace Delete button, shows Reset, and locks inline rename
+    assert.equal(app.document.getElementById('wsDeleteBtn'), null);
     assert.equal(app.document.getElementById('wsResetBtn').style.display, 'inline-flex');
     app.eval('startInlineWorkspaceRename()');
     assert.equal(app.eval('isRenamingWorkspace'), false);
@@ -475,30 +493,71 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.ok(apiPosts.some(p => p.url === '/api/workspaces/rename' && p.body.workspaceId === 'ws_112233' && p.body.name === 'Beta Renamed'));
     assert.equal(wsInp.style.display, 'none');
 
-    // Profiles page: minimal left selector buttons + right config card with 150-char textarea & Activate/Reset/Delete (no Duplicate)
+    // Profiles page: Built In / Custom switch, right checkmark active indicator, read-only built-ins with Modify
     app.eval("enterWorkspaceView('ws_112233', 'profiles', { force: true })");
     await app.flush();
     const listHtml = app.document.getElementById('profilesList').innerHTML;
     assert.match(listHtml, /data-profile-select="default"/);
-    assert.match(listHtml, /profile-active-dot/);
-    assert.equal(listHtml.includes('data-profile-duplicate'), false);
+    assert.match(listHtml, /profile-active-check/);
+    assert.equal(listHtml.includes('profile-active-dot'), false);
+    assert.equal(listHtml.includes('ctm21300012'), false, 'Custom profiles should not appear under Built In tab');
+    assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'none', '+ New Profile hidden under Built In tab');
 
-    // Built-in default profile loaded: Activate disabled ("Active"), Reset shown, Delete hidden, textarea maxlength="150"
+    // Built-in default profile: title is just profile name, Activate disabled ("Active"), Modify shown, Save/Delete hidden, Tool Access not collapsed
+    assert.equal(app.document.getElementById('profileDetailHeading').textContent, 'Default');
     assert.equal(app.document.getElementById('profActivateBtn').disabled, true);
-    assert.equal(app.document.getElementById('profResetBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profModifyBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profSaveBtn').style.display, 'none');
     assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'none');
-    assert.match(app.document.getElementById('profileEditorBody').innerHTML, /<textarea[^>]+id="profEditDesc"[^>]+maxlength="150"/);
+    const defaultEditorHtml = app.document.getElementById('profileEditorBody').innerHTML;
+    assert.match(defaultEditorHtml, /<textarea[^>]+id="profEditDesc"[^>]+maxlength="150"/);
+    assert.match(defaultEditorHtml, /data-prof-matrix-tool="read_file"/, 'All Eligible mode should keep tool grid expanded');
 
-    // Selecting custom profile enables Activate & shows Delete (hides Reset)
-    app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles['my-review'])");
+    // Rust built-in profile must NOT trigger dirty state on untouched switch
+    app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles.rust)");
+    assert.equal(app.eval('isProfileEditorDirty()'), false);
+
+    // Stock CLI Sandbox built-in hides Activate button completely, shows only Modify
+    app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles['cli-sandbox'])");
+    assert.equal(app.document.getElementById('profActivateBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('profModifyBtn').style.display, 'inline-flex');
+
+    // Clicking Modify opens Fork mode pre-filled with "<Name> - Fork", "Modified from <Name> profile", and ctm... ID
+    app.eval('startForkBuiltInProfile()');
+    assert.equal(app.eval('profileDetailMode'), 'fork');
+    assert.equal(app.eval('profilesSelectorScope'), 'custom');
+    assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'block');
+    assert.equal(app.document.getElementById('profileDetailHeading').textContent, 'CLI Sandbox - Fork');
+    assert.match(app.document.getElementById('profileEditorIdTag').textContent, /^ctm\d{8}$/);
+    assert.equal(app.document.getElementById('profSaveBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profCancelForkBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profModifyBtn').style.display, 'none');
+    app.eval('cancelForkBuiltInProfile()');
+    assert.equal(app.eval('profileDetailMode'), 'edit');
+
+    // Switching to Custom tab shows custom profile & + New Profile button; selecting custom shows Activate/Save/Delete
+    app.eval("setProfilesSelectorScope('custom')");
+    assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'block');
+    assert.match(app.document.getElementById('profilesList').innerHTML, /data-profile-select="ctm21300012"/);
+    app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles.ctm21300012)");
+    assert.equal(app.document.getElementById('profileDetailHeading').textContent, 'My Review');
     assert.equal(app.document.getElementById('profActivateBtn').disabled, false);
     assert.equal(app.document.getElementById('profActivateBtn').textContent, 'Activate');
-    assert.equal(app.document.getElementById('profResetBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('profSaveBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profModifyBtn').style.display, 'none');
+    await app.eval('saveProfileEditor(null)');
+    await app.flush();
+    assert.match(app.document.getElementById('toastStack').textContent, /Saved "My Review"/);
     await app.eval('activateSelectedProfile(null)');
-    assert.ok(apiPosts.some(p => p.url === '/api/profiles/activate' && p.body.id === 'my-review'));
+    assert.ok(apiPosts.some(p => p.url === '/api/profiles/activate' && p.body.id === 'ctm21300012'));
 
-    // Landing page renders delete button only for non-default workspace; opening modal + confirming calls /api/workspaces/delete
+    // Deleting a workspace while inside workspace view is blocked; works from landing page only
+    app.eval("openDeleteOrResetWorkspaceModal('ws_112233', 'delete')");
+    assert.notEqual(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
+
+    app.eval('showLandingView({ force: true })');
+    await app.flush();
     const landingHtml = app.document.getElementById('landingWorkspaceList').innerHTML;
     assert.match(landingHtml, /data-ws-delete="ws_112233"/);
     assert.equal(landingHtml.includes('data-ws-delete="default"'), false);

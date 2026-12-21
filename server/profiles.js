@@ -6,12 +6,13 @@ const { codedError } = require('./security');
 
 const PROFILES_SCHEMA_VERSION = 1;
 const DEFAULT_PROFILE_ID = 'default';
-const MAX_PROFILES = 50;
+const MAX_PROFILES = Infinity;
 const MAX_PROFILE_NAME_LEN = 30;
 const MAX_PROFILE_DESC_LEN = 150;
 const MAX_PROJECT_DEFAULTS = 200;
 const MAX_CLI_TOOLS = 40;
 const VALID_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const UNACTIVATABLE_BUILT_IN_IDS = new Set(['cli-sandbox']);
 const PROFILE_KINDS = ['standard', 'csharp', 'rust', 'node', 'python', 'cli_restricted', 'custom'];
 const STRUCTURED_SHELL_OFF_KINDS = new Set(['csharp', 'rust', 'node', 'python', 'cli_restricted']);
 const SHELL_POLICIES = ['inherit', 'disabled'];
@@ -170,11 +171,20 @@ function normalizeCliTool(raw, { strict = false } = {}) {
   };
 }
 
+const LEGACY_BUILT_IN_DESCRIPTIONS = Object.freeze({
+  default: 'Standard Easy MCP workspace tools following your dashboard security toggles.',
+  csharp: 'Structured dotnet build, test, format & project tools with shell forced OFF.',
+  rust: 'Structured cargo check, build, test, clippy & fmt tools with shell forced OFF.',
+  node: 'Package script runner, Node tests & TS typecheck with shell forced OFF.',
+  python: 'Structured pytest, ruff lint/format & typecheck tools with shell forced OFF.',
+  'cli-sandbox': 'Allowlisted local CLI tools plus workspace file & git tools; shell forced OFF.'
+});
+
 const BUILT_IN_PROFILES = Object.freeze({
   default: Object.freeze({
     id: 'default',
     name: 'Default',
-    description: 'Standard Easy MCP workspace tools following your dashboard security toggles.',
+    description: 'All core workspace file, search, git, web, and batch tools. Follows your dashboard security toggles for Read-Only Mode and Shell access.',
     kind: 'standard',
     builtIn: true,
     shellPolicy: 'inherit',
@@ -184,7 +194,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   csharp: Object.freeze({
     id: 'csharp',
     name: 'C# / .NET',
-    description: 'Structured dotnet build, test, format & project tools with shell forced OFF.',
+    description: 'C# & .NET development: adds structured dotnet build, test, format, and project tools alongside file & git access, with general shell forced OFF.',
     kind: 'csharp',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -199,7 +209,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   rust: Object.freeze({
     id: 'rust',
     name: 'Rust / Cargo',
-    description: 'Structured cargo check, build, test, clippy & fmt tools with shell forced OFF.',
+    description: 'Rust & Cargo workflows: adds structured cargo check, build, test, clippy, and fmt tools alongside file & git access, with general shell forced OFF.',
     kind: 'rust',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -215,7 +225,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   node: Object.freeze({
     id: 'node',
     name: 'Node.js / TS',
-    description: 'Package script runner, Node tests & TS typecheck with shell forced OFF.',
+    description: 'Node.js & TypeScript projects: adds structured package script, node test, and tsc typecheck tools alongside file & git access; shell forced OFF.',
     kind: 'node',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -231,7 +241,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   python: Object.freeze({
     id: 'python',
     name: 'Python',
-    description: 'Structured pytest, ruff lint/format & typecheck tools with shell forced OFF.',
+    description: 'Python projects: adds structured pytest, ruff lint/format, and pyright/mypy typecheck tools alongside file & git access, with shell forced OFF.',
     kind: 'python',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -246,7 +256,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   'cli-sandbox': Object.freeze({
     id: 'cli-sandbox',
     name: 'CLI Sandbox',
-    description: 'Allowlisted local CLI tools plus workspace file & git tools; shell forced OFF.',
+    description: 'Sandboxed CLI execution template: fork via Modify to allowlist local executables (oneshot/REPL/auto) with file & git access; shell forced OFF.',
     kind: 'cli_restricted',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -255,6 +265,34 @@ const BUILT_IN_PROFILES = Object.freeze({
     cliTools: Object.freeze([])
   })
 });
+
+function formatCustomProfileId(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms2 = String(d.getMilliseconds()).padStart(3, '0').slice(0, 2);
+  return `ctm${hh}${mm}${ss}${ms2}`;
+}
+
+function generateCustomProfileId(existingIds = new Set(), nowDate = new Date()) {
+  const taken = existingIds instanceof Set
+    ? existingIds
+    : new Set(Array.isArray(existingIds) ? existingIds : Object.keys(existingIds || {}));
+  const baseMs = (nowDate instanceof Date ? nowDate : new Date(nowDate)).getTime();
+  for (let step = 0; step < 10000; step++) {
+    const candidate = formatCustomProfileId(new Date(baseMs + step * 10));
+    if (!taken.has(candidate)) return candidate;
+  }
+  return formatCustomProfileId(new Date(baseMs)) + String(Math.floor(Math.random() * 90 + 10));
+}
+
+function isProfileActivatable(profile) {
+  if (!profile || typeof profile !== 'object') return false;
+  const id = String(profile.id || '').trim().toLowerCase();
+  if (profile.builtIn && UNACTIVATABLE_BUILT_IN_IDS.has(id)) return false;
+  return true;
+}
 
 function cloneBuiltIn(id) {
   const base = BUILT_IN_PROFILES[id];
@@ -586,6 +624,18 @@ function isBuiltInModified(profile) {
   return JSON.stringify(canonicalizeForDiff(profile)) !== JSON.stringify(canonicalizeForDiff(template));
 }
 
+function isLegacyBuiltInModified(profile, builtInId) {
+  if (!profile || typeof profile !== 'object') return false;
+  const template = BUILT_IN_PROFILES[builtInId];
+  if (!template) return false;
+  const candCanon = canonicalizeForDiff(profile);
+  const tmplCanon = canonicalizeForDiff(template);
+  if (candCanon && LEGACY_BUILT_IN_DESCRIPTIONS[builtInId] && candCanon.description === LEGACY_BUILT_IN_DESCRIPTIONS[builtInId]) {
+    candCanon.description = tmplCanon.description;
+  }
+  return JSON.stringify(candCanon) !== JSON.stringify(tmplCanon);
+}
+
 function defaultProjectKeyOf(dir) {
   const abs = path.resolve(String(dir || '.'));
   return process.platform === 'win32' ? abs.toLowerCase() : abs;
@@ -606,6 +656,7 @@ function createProfileManager({
     projectDefaults: {},
     profiles: {}
   };
+  let migratedBuiltInIds = {};
 
   function writeAtomic(filePath, content) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -648,6 +699,7 @@ function createProfileManager({
   }
 
   function loadState() {
+    migratedBuiltInIds = {};
     let raw = null;
     if (fs.existsSync(profilesFile)) {
       try {
@@ -669,25 +721,54 @@ function createProfileManager({
       ? raw.profiles
       : {};
 
-    let customCount = 0;
-    const builtInCount = Object.keys(BUILT_IN_PROFILES).length;
+    const legacyBuiltInCandidates = [];
+    // Pass 1: load all custom profiles first so generated migration IDs cannot collide with existing custom IDs.
     for (const [key, val] of Object.entries(rawProfiles)) {
       if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
       const candidateId = String(val.id || key || '').trim().toLowerCase();
       if (!VALID_PROFILE_ID_RE.test(candidateId)) continue;
       const isBuiltIn = Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, candidateId);
-      if (!isBuiltIn && builtInCount + customCount >= MAX_PROFILES) continue;
+      if (isBuiltIn) {
+        legacyBuiltInCandidates.push([candidateId, val]);
+        continue;
+      }
       try {
-        const mergedInput = isBuiltIn ? { ...cloneBuiltIn(candidateId), ...val, id: candidateId } : { ...val, id: candidateId };
-        const norm = normalizeProfile(mergedInput, { strict: false, existingBuiltInId: isBuiltIn ? candidateId : null });
+        const norm = normalizeProfile({ ...val, id: candidateId }, { strict: false, existingBuiltInId: null });
         next.profiles[norm.id] = norm;
-        if (!isBuiltIn) customCount++;
       } catch {}
     }
 
-    const reqActive = typeof raw.activeProfileId === 'string' ? raw.activeProfileId.trim().toLowerCase() : '';
-    next.activeProfileId = Object.prototype.hasOwnProperty.call(next.profiles, reqActive)
-      ? reqActive
+    // Pass 2: inspect legacy built-in entries; keep built-ins strictly immutable and migrate any legacy modifications to custom forks.
+    let didMigrateLegacy = false;
+    for (const [builtInId, val] of legacyBuiltInCandidates) {
+      const template = BUILT_IN_PROFILES[builtInId];
+      try {
+        const mergedInput = { ...cloneBuiltIn(builtInId), ...val, id: builtInId };
+        const legacyNorm = normalizeProfile(mergedInput, { strict: false, existingBuiltInId: builtInId });
+        if (isLegacyBuiltInModified(legacyNorm, builtInId)) {
+          const newId = generateCustomProfileId(next.profiles);
+          const forkRaw = {
+            ...legacyNorm,
+            id: newId,
+            builtIn: false,
+            name: `${template.name} - Fork`.slice(0, MAX_PROFILE_NAME_LEN),
+            description: `Modified from ${template.name} profile`.slice(0, MAX_PROFILE_DESC_LEN)
+          };
+          const migrated = normalizeProfile(forkRaw, { strict: false, existingBuiltInId: null });
+          next.profiles[migrated.id] = migrated;
+          migratedBuiltInIds[builtInId] = migrated.id;
+          didMigrateLegacy = true;
+          onLog('info', `Migrated legacy modified built-in profile "${template.name}" (${builtInId}) to custom profile "${migrated.name}" (${migrated.id})`);
+        }
+      } catch {}
+      // Built-in profile always stays at immutable factory defaults
+      next.profiles[builtInId] = cloneBuiltIn(builtInId);
+    }
+
+    const rawActive = typeof raw.activeProfileId === 'string' ? raw.activeProfileId.trim().toLowerCase() : '';
+    const remappedActive = migratedBuiltInIds[rawActive] || rawActive;
+    next.activeProfileId = (Object.prototype.hasOwnProperty.call(next.profiles, remappedActive) && isProfileActivatable(next.profiles[remappedActive]))
+      ? remappedActive
       : DEFAULT_PROFILE_ID;
 
     next.autoSwitchByProject = !!raw.autoSwitchByProject;
@@ -697,14 +778,21 @@ function createProfileManager({
       for (const [projKey, profId] of Object.entries(raw.projectDefaults)) {
         if (count >= MAX_PROJECT_DEFAULTS) break;
         const cleanKey = String(projKey || '').trim();
-        const cleanProf = String(profId || '').trim().toLowerCase();
+        const rawProf = String(profId || '').trim().toLowerCase();
+        const cleanProf = migratedBuiltInIds[rawProf] || rawProf;
         if (!cleanKey || !Object.prototype.hasOwnProperty.call(next.profiles, cleanProf)) continue;
+        if (!isProfileActivatable(next.profiles[cleanProf])) continue;
         next.projectDefaults[cleanKey] = cleanProf;
         count++;
       }
     }
 
     state = next;
+    if (didMigrateLegacy) {
+      try { saveState(); } catch (err) {
+        onLog('warn', `Failed to persist migrated profiles.json: ${err?.message || err}`);
+      }
+    }
   }
 
   loadState();
@@ -728,7 +816,8 @@ function createProfileManager({
 
   function serializeProfile(p) {
     const copy = JSON.parse(JSON.stringify(p));
-    copy.modified = isBuiltInModified(copy);
+    copy.modified = false;
+    copy.activatable = isProfileActivatable(copy);
     return copy;
   }
 
@@ -822,6 +911,12 @@ function createProfileManager({
     if (!Object.prototype.hasOwnProperty.call(state.profiles, targetId)) {
       throw new Error(`Unknown profile: ${id || '(empty)'}`);
     }
+    if (!isProfileActivatable(state.profiles[targetId])) {
+      throw codedError(
+        'PROFILE_NOT_ACTIVATABLE',
+        `Built-in profile "${state.profiles[targetId].name}" cannot be activated directly. Click Modify to fork it into a custom profile first.`
+      );
+    }
     const previousId = state.activeProfileId;
     const changed = previousId !== targetId;
     state.activeProfileId = targetId;
@@ -840,13 +935,16 @@ function createProfileManager({
     if (!rawProfile || typeof rawProfile !== 'object' || Array.isArray(rawProfile)) {
       throw new Error('profile object is required');
     }
-    const candidateId = String(rawProfile.id || '').trim().toLowerCase();
-    const isBuiltIn = Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, candidateId);
-    const exists = Object.prototype.hasOwnProperty.call(state.profiles, candidateId);
-    if (!exists && Object.keys(state.profiles).length >= MAX_PROFILES) {
-      throw new Error(`Maximum of ${MAX_PROFILES} profiles reached`);
+    const rawId = String(rawProfile.id || '').trim().toLowerCase();
+    const candidateId = rawId || generateCustomProfileId(state.profiles);
+    if (Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, candidateId)) {
+      throw codedError(
+        'BUILTIN_PROFILE_IMMUTABLE',
+        `Built-in profile "${candidateId}" is read-only and cannot be modified. Fork it into a custom profile instead.`
+      );
     }
-    const norm = normalizeProfile(rawProfile, { strict: true, existingBuiltInId: isBuiltIn ? candidateId : null });
+    const exists = Object.prototype.hasOwnProperty.call(state.profiles, candidateId);
+    const norm = normalizeProfile({ ...rawProfile, id: candidateId, builtIn: false }, { strict: true, existingBuiltInId: null });
     state.profiles[norm.id] = norm;
     saveState();
     return {
@@ -862,7 +960,7 @@ function createProfileManager({
       throw new Error(`Unknown profile: ${id || '(empty)'}`);
     }
     if (Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, targetId) || state.profiles[targetId].builtIn) {
-      throw codedError('BUILTIN_PROFILE_PROTECTED', `Built-in profile "${targetId}" cannot be deleted (use Reset instead)`);
+      throw codedError('BUILTIN_PROFILE_PROTECTED', `Built-in profile "${targetId}" cannot be deleted`);
     }
     delete state.profiles[targetId];
     for (const [projKey, profId] of Object.entries(state.projectDefaults)) {
@@ -886,13 +984,10 @@ function createProfileManager({
     if (!Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, targetId)) {
       throw new Error(`Profile "${id || '(empty)'}" is not a built-in profile`);
     }
-    const fresh = cloneBuiltIn(targetId);
-    state.profiles[targetId] = fresh;
-    saveState();
-    return {
-      profile: serializeProfile(fresh),
-      isActive: state.activeProfileId === targetId
-    };
+    throw codedError(
+      'BUILTIN_PROFILE_IMMUTABLE',
+      `Built-in profile "${targetId}" is immutable and cannot be modified or reset.`
+    );
   }
 
   function setProjectBinding({ autoSwitchByProject, pinCurrentProject, unpinCurrentProject, projectRoot, profileId } = {}) {
@@ -905,6 +1000,12 @@ function createProfileManager({
       const targetId = profileId ? String(profileId).trim().toLowerCase() : state.activeProfileId;
       if (!Object.prototype.hasOwnProperty.call(state.profiles, targetId)) {
         throw new Error(`Unknown profile: ${targetId}`);
+      }
+      if (!isProfileActivatable(state.profiles[targetId])) {
+        throw codedError(
+          'PROFILE_NOT_ACTIVATABLE',
+          `Built-in profile "${state.profiles[targetId].name}" cannot be pinned or activated directly.`
+        );
       }
       setProjectPinInternal(projectRoot, targetId);
     }
@@ -942,6 +1043,7 @@ function createProfileManager({
     getProfile,
     getSummary,
     getPinnedProfileIdForProject,
+    getMigratedBuiltInMap: () => ({ ...migratedBuiltInIds }),
     activateProfile,
     saveProfile,
     deleteProfile,
@@ -961,6 +1063,7 @@ module.exports = {
   MAX_PROJECT_DEFAULTS,
   MAX_CLI_TOOLS,
   VALID_PROFILE_ID_RE,
+  UNACTIVATABLE_BUILT_IN_IDS,
   PROFILE_KINDS,
   SHELL_POLICIES,
   READ_ONLY_OVERRIDES,
@@ -971,9 +1074,14 @@ module.exports = {
   CLI_MODES,
   VALID_CLI_IDENTIFIER_RE,
   SHELL_BINARY_BASENAMES,
+  LEGACY_BUILT_IN_DESCRIPTIONS,
   BUILT_IN_PROFILES,
+  formatCustomProfileId,
+  generateCustomProfileId,
+  isProfileActivatable,
   isShellBinaryPath,
   isBuiltInModified,
+  isLegacyBuiltInModified,
   validatePromptPattern,
   normalizeCliTool,
   normalizeProfile,

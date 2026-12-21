@@ -151,13 +151,24 @@ function createWorkspaceManager({
     return ++localCallSeq;
   }
 
+  function isActivatableProfile(profile) {
+    if (!profile) return false;
+    return profile.activatable !== false;
+  }
+
   function resolveValidProfileId(requestedId, fallbackId = 'default') {
-    const candidate = typeof requestedId === 'string' && requestedId.trim() ? requestedId.trim() : '';
+    const rawCandidate = typeof requestedId === 'string' && requestedId.trim() ? requestedId.trim() : '';
+    const migratedMap = (profileManager && typeof profileManager.getMigratedBuiltInMap === 'function')
+      ? profileManager.getMigratedBuiltInMap()
+      : null;
+    const candidate = (migratedMap && rawCandidate && migratedMap[rawCandidate.toLowerCase()]) || rawCandidate;
     if (candidate && profileManager && typeof profileManager.getProfile === 'function') {
-      if (profileManager.getProfile(candidate)) return candidate;
+      const p = profileManager.getProfile(candidate);
+      if (p && isActivatableProfile(p)) return candidate;
     }
     if (fallbackId && profileManager && typeof profileManager.getProfile === 'function') {
-      if (profileManager.getProfile(fallbackId)) return fallbackId;
+      const fb = profileManager.getProfile(fallbackId);
+      if (fb && isActivatableProfile(fb)) return fallbackId;
     }
     return 'default';
   }
@@ -660,8 +671,12 @@ function createWorkspaceManager({
       const targetId = String(profileId || '').trim();
       if (!targetId) throw new HttpError(400, 'Profile id is required');
       if (profileManager && typeof profileManager.getProfile === 'function') {
-        if (!profileManager.getProfile(targetId)) {
+        const targetProf = profileManager.getProfile(targetId);
+        if (!targetProf) {
           throw new HttpError(400, `Unknown profile: ${targetId}`);
+        }
+        if (!isActivatableProfile(targetProf)) {
+          throw new HttpError(400, `Built-in profile "${targetProf.name}" cannot be activated directly. Click Modify to fork it into a custom profile first.`);
         }
       }
       const changed = ws.profileId !== targetId;
@@ -779,12 +794,16 @@ function createWorkspaceManager({
       : 'default';
     const normalizedInitialTunnel = normalizeTunnelMode(initialTunnelMode, 'cloudflare');
 
+    const resolvedDefaultProfileId = resolveValidProfileId(savedDefault ? savedDefault.profileId : defaultProfileSeed, 'default');
+    if (savedDefault && savedDefault.profileId && savedDefault.profileId !== resolvedDefaultProfileId) {
+      needsSave = true;
+    }
     const defaultCfg = {
       id: DEFAULT_WORKSPACE_ID,
       name: DEFAULT_WORKSPACE_NAME,
       primaryRoot: defaultRoot,
       extraRoots: defaultRoot ? sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot) : [],
-      profileId: resolveValidProfileId(savedDefault ? savedDefault.profileId : defaultProfileSeed, 'default'),
+      profileId: resolvedDefaultProfileId,
       readOnly: (hasReadOnlyOverride || initialReadOnly === true)
         ? !!initialReadOnly
         : (savedDefault && typeof savedDefault.readOnly === 'boolean' ? savedDefault.readOnly : !!initialReadOnly),
@@ -829,12 +848,16 @@ function createWorkspaceManager({
         needsSave = true;
       }
 
+      const resolvedWsProfileId = resolveValidProfileId(item.profileId, 'default');
+      if (item.profileId && item.profileId !== resolvedWsProfileId) {
+        needsSave = true;
+      }
       const wsCfg = {
         id,
         name: sanitizePersistedName(item.name, absPrimary ? folderBaseName(absPrimary, id) : id),
         primaryRoot: absPrimary,
         extraRoots: absPrimary ? sanitizePersistedExtraRoots(item.extraRoots, absPrimary) : [],
-        profileId: resolveValidProfileId(item.profileId, 'default'),
+        profileId: resolvedWsProfileId,
         readOnly: !!item.readOnly,
         // SECURITY INVARIANT: always reset shell off & jail on at startup
         disableShell: true,
@@ -1008,8 +1031,14 @@ function createWorkspaceManager({
       }
     }
     const targetProfileId = String(profileId || 'default').trim() || 'default';
-    if (profileManager && typeof profileManager.getProfile === 'function' && !profileManager.getProfile(targetProfileId)) {
-      throw new HttpError(400, `Unknown profile: ${targetProfileId}`);
+    if (profileManager && typeof profileManager.getProfile === 'function') {
+      const targetProf = profileManager.getProfile(targetProfileId);
+      if (!targetProf) {
+        throw new HttpError(400, `Unknown profile: ${targetProfileId}`);
+      }
+      if (!isActivatableProfile(targetProf)) {
+        throw new HttpError(400, `Built-in profile "${targetProf.name}" cannot be activated directly. Fork it into a custom profile first.`);
+      }
     }
     const cleanTunnelMode = normalizeTunnelMode(tunnelMode, '');
     if (!cleanTunnelMode) {
