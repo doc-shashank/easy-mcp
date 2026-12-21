@@ -24,6 +24,22 @@ async function pathExists(p) {
   }
 }
 
+async function renameCrossDevice(src, dst) {
+  try {
+    await fs.promises.rename(src, dst);
+  } catch (err) {
+    if (!err || err.code !== 'EXDEV') throw err;
+    const st = await fs.promises.lstat(src);
+    if (st.isDirectory()) {
+      await fs.promises.cp(src, dst, { recursive: true, force: true });
+      await fs.promises.rm(src, { recursive: true, force: true });
+    } else {
+      await fs.promises.copyFile(src, dst);
+      await fs.promises.unlink(src);
+    }
+  }
+}
+
 /**
  * In-memory snapshot ring buffer for 1-click Undo / Revert in the Call Detail Drawer.
  * All restore / conflict-check I/O runs asynchronously via fs.promises.
@@ -275,7 +291,7 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
       } else if (e.kind === 'move') {
         if (await pathExists(e.dstAbs)) {
           await fs.promises.mkdir(path.dirname(e.srcAbs), { recursive: true });
-          await fs.promises.rename(e.dstAbs, e.srcAbs);
+          await renameCrossDevice(e.dstAbs, e.srcAbs);
         }
         if (e.dstExisted && Buffer.isBuffer(e.dstPrevBuf)) {
           await fs.promises.mkdir(path.dirname(e.dstAbs), { recursive: true });

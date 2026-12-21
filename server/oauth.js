@@ -325,6 +325,12 @@ function createOAuthManager({
     const parsed = new URL(redirectUri);
     const isLoopback = parsed.protocol === 'http:' && isLoopbackRedirectHost(parsed.hostname);
     const displayName = clientName || parsed.host || 'Unnamed MCP Client';
+    const isWorkspaceScoped = !!oauthPrefix;
+    const tokenLabel = isWorkspaceScoped ? 'Workspace Token' : 'Master Token';
+    const tokenHelpHtml = isWorkspaceScoped
+      ? 'Paste this workspace\'s instant token (from the <strong>Copy Workspace Token</strong> button in your Easy MCP dashboard):'
+      : 'Paste your Easy MCP master token (from the Security sidepanel or <code>~/.easy-mcp/token</code>):';
+    const tokenPlaceholder = isWorkspaceScoped ? 'Paste workspace token' : 'Paste Easy MCP master token';
     const nonce = crypto.randomBytes(16).toString('base64');
     const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Easy MCP</title>
 <style>body{font-family:system-ui,-apple-system,sans-serif;background:#0d0c0a;color:#f5f0eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
@@ -365,11 +371,11 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 <noscript><p class="warn" style="margin-top:10px;">JavaScript is disabled. After confirming in the dashboard, <a style="color:#f59e0b" href="${oauthPrefix}/oauth/authorize/complete?req_id=${encodeURIComponent(reqId)}">click here to continue</a>.</p></noscript>
 </div>
 <details${showFallbackOpen ? ' open' : ''}>
-<summary>Can't access local dashboard? Approve with Master Token instead</summary>
-<p style="margin-top:10px;">Paste your Easy MCP master token (from the Security sidepanel or <code>~/.easy-mcp/token</code>):</p>
+<summary>Can't access local dashboard? Approve with ${tokenLabel} instead</summary>
+<p style="margin-top:10px;">${tokenHelpHtml}</p>
 <form method="POST" action="${oauthPrefix}/oauth/authorize">
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
-<input type="password" name="token" placeholder="Paste Easy MCP master token" autocomplete="off" required>
+<input type="password" name="token" placeholder="${tokenPlaceholder}" autocomplete="off" required>
 <div class="row">
 <button type="submit" name="decision" value="deny" class="no" formnovalidate>Deny</button>
 <button type="submit" name="decision" value="approve" class="ok">Approve Access</button>
@@ -491,9 +497,12 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     return { revokedClients, revokedTokens };
   }
 
-  function revokeOAuthClient(clientId) {
+  function revokeOAuthClient(clientId, expectedWorkspaceId = null) {
     const client = oauthClients.get(clientId);
     if (!client) return null;
+    if (expectedWorkspaceId !== null && expectedWorkspaceId !== undefined && normWs(client.workspaceId) !== normWs(expectedWorkspaceId)) {
+      return null;
+    }
     oauthClients.delete(clientId);
     let revokedTokens = 0;
     for (const [hash, rec] of oauthTokens.entries()) {
@@ -509,6 +518,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       if (rec && rec.clientId === clientId) pendingOAuthRequests.delete(rid);
     }
     saveOAuth();
+    try { onStateChanged('oauth'); } catch {}
     return { client, revokedTokens };
   }
 
@@ -908,7 +918,9 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
             clientUri: pending.clientUri || oauthClients.get(pending.clientId)?.clientUri || '',
             redirectUri: pending.redirectUri,
             scope: pending.scope || 'mcp',
-            error: 'Invalid Easy MCP token. Copy the master token from the Security sidepanel and try again.',
+            error: oauthPrefix
+              ? 'Invalid workspace token. Copy the workspace token from your Easy MCP dashboard and try again.'
+              : 'Invalid Easy MCP token. Copy the master token from the Security sidepanel and try again.',
             showFallbackOpen: true,
             oauthPrefix,
             workspaceName: (wsInfo && wsInfo.name) ? String(wsInfo.name) : (pending.workspaceName || '')

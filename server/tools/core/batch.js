@@ -461,7 +461,7 @@ const tools = [
             const ms = Date.now() - stT0;
             const curRoot = deps.getProjectRoot();
             const curCanonRoot = deps.pathGuard.realpathOrAncestor(curRoot);
-            const safeMsg = deps.redactSecrets(redactProjectRoot(err && err.message ? err.message : String(err), curRoot, curCanonRoot));
+            const safeMsg = deps.redactSecrets(redactProjectRoot(err && err.message ? err.message : String(err), curRoot, curCanonRoot, deps.fs.getExtraRootsForRedaction()));
             stepResults[st.index] = {
               index: stepNum,
               id: st.id,
@@ -584,7 +584,7 @@ const tools = [
             ? `Skipped (${r.skipReason || 'stopped on prior error'})`
             : (r.ok && BATCH_KEEP_PROJECT_ROOT_TOOLS.has(r.tool)
               ? deps.redactSecrets(r.text || '')
-              : deps.redactSecrets(redactProjectRoot(r.text || '', projectRoot, canonicalRoot)));
+              : deps.redactSecrets(redactProjectRoot(r.text || '', projectRoot, canonicalRoot, deps.fs.getExtraRootsForRedaction())));
           remBudget -= stepHeader.length;
           if (!r.ok && !r.skipped && !firstErrorMsg) {
             firstErrorMsg = `[${i + 1}/${totalCount}] ${r.tool}: ${String(r.error || body).split(/\r?\n/)[0].slice(0, 300)}`;

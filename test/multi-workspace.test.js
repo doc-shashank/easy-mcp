@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const { createWorkspaceManager, DEFAULT_WORKSPACE_ID } = require('../server/workspaces');
-const { computeDashboardTitle } = require('../dashboard/app');
+const { computeDashboardTitle, sanitizeMountAlias } = require('../dashboard/app');
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -106,6 +106,11 @@ async function obtainWorkspaceOAuthToken(baseUrl, adminSecret, workspaceId, { cl
   const authRes = await fetch(authUrl);
   assert.equal(authRes.status, 200);
   const authHtml = await authRes.text();
+  if (workspaceId === 'default') {
+    assert.match(authHtml, /Approve with Master Token instead/);
+  } else {
+    assert.match(authHtml, /Approve with Workspace Token instead/);
+  }
   const reqMatch = authHtml.match(/name="req_id" value="([^"]+)"/);
   assert.ok(reqMatch, 'authorize HTML should include req_id');
   const reqId = reqMatch[1];
@@ -665,6 +670,14 @@ test('live multi-workspace routing, cross-workspace auth isolation, OAuth 2.1 PK
   assert.equal((await rpcPost(`${baseUrl}/w/${wsCId}/mcp`, oauthC.token.access_token, 'ping')).status, 200);
 
   // --- Per-Workspace Explicit Revocation & Deletion ---
+  // Revoking wsC's client while targeting 'default' workspace must not succeed (404)
+  const wrongWsRev = await adminJson(baseUrl, adminSecret, '/api/revoke-oauth-client', {
+    method: 'POST',
+    body: { clientId: oauthC.client.client_id, workspaceId: 'default' }
+  });
+  assert.equal(wrongWsRev.status, 404);
+  assert.equal((await rpcPost(`${baseUrl}/w/${wsCId}/mcp`, oauthC.token.access_token, 'ping')).status, 200);
+
   const revC = await adminJson(baseUrl, adminSecret, '/api/revoke-oauth', {
     method: 'POST',
     body: { workspaceId: wsCId }
@@ -707,4 +720,64 @@ test('computeDashboardTitle formats default, non-default, port fallback, and emp
   assert.equal(computeDashboardTitle({}, {}), 'Easy MCP');
   // Empty label with loc.port fallback
   assert.equal(computeDashboardTitle(null, { port: '9001' }), 'Easy MCP [9001]');
+});
+
+test('workspace regression fixes: missing extraRoot fails closed, setProjectAsync blocks extraRoot collision, default persists safe toggles, and sanitizeMountAlias obeys 32-char limit', async (t) => {
+  const homeDir = makeTempDir(t, 'emcp-ws-reg-home-');
+  const base = makeTempDir(t, 'emcp-ws-reg-base-');
+  const primary = path.join(base, 'primary');
+  const extraLive = path.join(base, 'extra-live');
+  const extraMissing = path.join(base, 'extra-missing');
+  const primaryMissing = path.join(base, 'primary-missing');
+  fs.mkdirSync(primary, { recursive: true });
+  fs.mkdirSync(extraLive, { recursive: true });
+  fs.writeFileSync(path.join(base, 'sibling.txt'), 'DO_NOT_LEAK\n');
+
+  fs.writeFileSync(path.join(homeDir, 'workspaces.json'), JSON.stringify({
+    version: 1,
+    workspaces: [
+      {
+        id: 'default',
+        name: 'Default',
+        primaryRoot: primary,
+        extraRoots: [
+          { alias: 'live', path: extraLive, readOnly: true },
+          { alias: 'gone', path: extraMissing, readOnly: true }
+        ],
+        readOnly: true,
+        protectSecrets: false
+      },
+      {
+        id: 'ws_aabbcc',
+        name: 'Missing Primary',
+        primaryRoot: primaryMissing,
+        extraRoots: []
+      }
+    ]
+  }, null, 2));
+
+  const mgr = createWorkspaceManager({
+    easyMcpHome: homeDir,
+    initialProjectRoot: primary
+  });
+  t.after(() => mgr.stopAll());
+
+  const def = mgr.getDefaultWorkspace();
+  // Default restores persisted readOnly & protectSecrets when no CLI override was given
+  assert.equal(def.readOnly, true);
+  assert.equal(def.protectSecrets, false);
+  // Missing extraRoot must fail closed instead of falling through to primaryRoot/@gone
+  assert.throws(() => def.pathGuard.resolveInProject('@gone/file.txt', { write: true }), /Mounted root "@gone" is unavailable/i);
+  // Switching primaryRoot to collide with an already-mounted extraRoot must be rejected
+  await assert.rejects(() => def.setProjectAsync(extraLive), /already mounted as extra root "@live"/i);
+
+  // Missing non-default primaryRoot must fail closed and never escape to parent directory
+  const missingWs = mgr.getWorkspace('ws_aabbcc');
+  assert.equal(missingWs.rootMissing, true);
+  assert.throws(() => missingWs.pathGuard.resolveInProject('sibling.txt'), /primary folder is unavailable/i);
+
+  // sanitizeMountAlias strictly obeys server 32-char and leading-alnum rules
+  const longAlias = sanitizeMountAlias('---My Very Long Folder Name That Exceeds Thirty Two Characters---');
+  assert.ok(longAlias.length <= 32, `Expected <= 32 chars, got ${longAlias.length}`);
+  assert.match(longAlias, /^[a-z0-9][a-z0-9_-]{0,31}$/);
 });

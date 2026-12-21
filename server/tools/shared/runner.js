@@ -923,7 +923,11 @@ function createProcessRunner({
     const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
     const env = buildSafeChildEnv();
     const projectRoot = getProjectRoot();
-    if (!isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(pathGuard.realpathOrAncestor(projectRoot));
+    if (!isSkipJail()) {
+      const owning = typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(cwd) : null;
+      const ceilingRoot = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(projectRoot);
+      env.GIT_CEILING_DIRECTORIES = path.dirname(ceilingRoot);
+    }
     return new Promise((resolve) => {
       execFile('git', safeArgs, { cwd, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
         if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine', stdout: '' });

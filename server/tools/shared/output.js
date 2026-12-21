@@ -162,27 +162,47 @@ function escapeRegExpStr(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function redactProjectRoot(msg, projectRoot, canonicalRoot) {
+function redactProjectRoot(msg, projectRoot, canonicalRoot, extraRoots = []) {
   let out = String(msg ?? '');
-  const roots = new Set();
-  for (const r of [projectRoot, canonicalRoot]) {
-    if (!r) continue;
-    roots.add(String(r));
-    roots.add(String(r).replace(/\\/g, '/'));
-    roots.add(String(r).replace(/\//g, '\\'));
+  const replacements = [];
+  const seen = new Set();
+  const addEntry = (rawRoot, bareRepl, sepRepl) => {
+    if (!rawRoot) return;
+    const base = String(rawRoot);
+    const variants = [base, base.replace(/\\/g, '/'), base.replace(/\//g, '\\')];
+    for (const v of variants) {
+      if (!v) continue;
+      const key = process.platform === 'win32' ? v.toLowerCase() : v;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      replacements.push({ root: v, bareRepl, sepRepl });
+    }
+  };
+  if (Array.isArray(extraRoots)) {
+    for (const er of extraRoots) {
+      if (!er || typeof er !== 'object') continue;
+      const alias = String(er.alias || '').trim();
+      if (!alias) continue;
+      const bare = '@' + alias;
+      const sep = '@' + alias + '/';
+      if (er.canonicalPath) addEntry(er.canonicalPath, bare, sep);
+      if (er.path) addEntry(er.path, bare, sep);
+    }
   }
-  const sorted = [...roots].filter(Boolean).sort((a, b) => b.length - a.length);
+  addEntry(canonicalRoot, '.', '');
+  addEntry(projectRoot, '.', '');
+  replacements.sort((a, b) => b.root.length - a.root.length);
   const flags = process.platform === 'win32' ? 'gi' : 'g';
-  for (const r of sorted) {
+  for (const { root: r, bareRepl, sepRepl } of replacements) {
     const withSepRe = new RegExp(escapeRegExpStr(r) + '[\\\\/]+', flags);
-    out = out.replace(withSepRe, '');
+    out = out.replace(withSepRe, sepRepl);
     const bareRe = new RegExp(escapeRegExpStr(r), flags);
-    out = out.replace(bareRe, '.');
+    out = out.replace(bareRe, bareRepl);
   }
   return out;
 }
 
-function sanitizeFsError(err, relLabel, projectRoot, canonicalRoot) {
+function sanitizeFsError(err, relLabel, projectRoot, canonicalRoot, extraRoots = []) {
   const code = err && err.code;
   const label = relLabel || '.';
   if (code === 'ENOENT') return `Not found: ${label}`;
@@ -190,7 +210,7 @@ function sanitizeFsError(err, relLabel, projectRoot, canonicalRoot) {
   if (code === 'ENOTDIR') return `Not a directory: ${label}`;
   if (code === 'EEXIST') return `Already exists: ${label}`;
   if (code === 'EACCES' || code === 'EPERM') return `Permission denied: ${label}`;
-  return redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot);
+  return redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot, extraRoots);
 }
 
 module.exports = {

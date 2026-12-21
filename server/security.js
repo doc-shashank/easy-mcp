@@ -194,12 +194,26 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
   function getMountedRoots() {
     const projectRoot = getProjectRoot();
+    const resolvedPrimary = path.resolve(String(projectRoot || '.'));
+    let primaryMissing = false;
+    let primaryCanonical = resolvedPrimary;
+    try {
+      const st = fs.statSync(resolvedPrimary);
+      if (st.isDirectory()) {
+        primaryCanonical = fs.realpathSync(resolvedPrimary);
+      } else {
+        primaryMissing = true;
+      }
+    } catch {
+      primaryMissing = true;
+    }
     const primary = {
       isPrimary: true,
       alias: '',
-      path: projectRoot,
-      canonicalPath: realpathOrAncestor(projectRoot),
-      readOnly: false
+      path: resolvedPrimary,
+      canonicalPath: primaryCanonical,
+      readOnly: false,
+      missing: primaryMissing
     };
     const roots = [primary];
     const extras = (typeof getExtraRoots === 'function' ? getExtraRoots() : []) || [];
@@ -268,7 +282,9 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
   function owningRootCanonical(abs) {
     const entry = rootOf(abs);
-    return entry ? entry.canonicalPath : realpathOrAncestor(getProjectRoot());
+    if (entry) return entry.canonicalPath;
+    const primary = getMountedRoots()[0];
+    return primary.missing ? primary.path : primary.canonicalPath;
   }
 
   function relOf(abs) {
@@ -283,7 +299,8 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
       const posix = r.split(path.sep).join('/');
       return (posix === '' || posix === '.') ? '@' + entry.alias : '@' + entry.alias + '/' + posix;
     }
-    const root = realpathOrAncestor(projectRoot);
+    const primary = getMountedRoots()[0];
+    const root = primary.missing ? primary.path : primary.canonicalPath;
     const r = path.relative(root, abs);
     if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
       const r2 = path.relative(projectRoot, abs);
@@ -336,9 +353,25 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
     }
 
     if (skipJail) {
+      if (primary.missing && !path.isAbsolute(raw)) {
+        throw new Error('Workspace primary folder is unavailable (folder does not exist on disk).');
+      }
       const res = path.resolve(primary.path, raw);
       if (opts && opts.write) assertWritable(res);
       return res;
+    }
+    if (primary.missing) {
+      if (path.isAbsolute(raw)) {
+        const candidate = path.resolve(raw);
+        assertSafeWin32Path(candidate, raw);
+        const canonical = resolveCanonicalPath(candidate);
+        const extraMatch = extraRoots.find(r => !r.missing && !isOutsideRoot(r.canonicalPath, canonical));
+        if (extraMatch) {
+          if (opts && opts.write) assertWritable(canonical);
+          return canonical;
+        }
+      }
+      throw new Error('Workspace primary folder is unavailable (folder does not exist on disk).');
     }
     const root = primary.canonicalPath;
     // Resolve relative paths against canonical root (fixes symlinked projectRoot

@@ -71,6 +71,22 @@ async function pathExists(p) {
   }
 }
 
+async function movePathCrossDevice(src, dst) {
+  try {
+    await fs.promises.rename(src, dst);
+  } catch (err) {
+    if (!err || err.code !== 'EXDEV') throw err;
+    const st = await fs.promises.lstat(src);
+    if (st.isDirectory()) {
+      await fs.promises.cp(src, dst, { recursive: true, force: true });
+      await fs.promises.rm(src, { recursive: true, force: true });
+    } else {
+      await fs.promises.copyFile(src, dst);
+      await fs.promises.unlink(src);
+    }
+  }
+}
+
 function extractFileOutline(text, absPath, maxChars = 15000) {
   const ext = path.extname(absPath).toLowerCase();
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -551,10 +567,20 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     }
   }
 
+  function getExtraRootsForRedaction() {
+    const raw = (typeof getExtraRoots === 'function' ? getExtraRoots() : []) || [];
+    return raw.map(r => {
+      if (!r || !r.alias || !r.path) return null;
+      let canonicalPath = r.path;
+      try { canonicalPath = pathGuard.realpathOrAncestor(r.path); } catch {}
+      return { alias: r.alias, path: r.path, canonicalPath };
+    }).filter(Boolean);
+  }
+
   function wrapFsErr(err, relLabel) {
     const projectRoot = getProjectRoot();
     const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
-    return new Error(sanitizeFsError(err, relLabel, projectRoot, canonicalRoot));
+    return new Error(sanitizeFsError(err, relLabel, projectRoot, canonicalRoot, getExtraRootsForRedaction()));
   }
 
   return {
@@ -571,6 +597,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     listDirectoryTreeAsync,
     detectProjectManifestsAsync,
     suggestNearbyFilesAsync,
+    getExtraRootsForRedaction,
     wrapFsErr
   };
 }
@@ -584,6 +611,7 @@ function resolveSafeRelPathArg(pathGuard, rawPath, fieldName, { forMutation = fa
     throw new Error(`Invalid ${fieldName} "${trimmed}": paths must not start with "-"`);
   }
   const abs = pathGuard.resolveInProject(trimmed);
+  if (forMutation && typeof pathGuard.assertWritable === 'function') pathGuard.assertWritable(abs);
   pathGuard.assertNotSensitive(abs);
   if (forMutation) pathGuard.assertNotGitInternal(abs);
   const rel = pathGuard.relOf(abs);
@@ -606,6 +634,7 @@ module.exports = {
   bufferToUtf8Text,
   readTextFileAsync,
   pathExists,
+  movePathCrossDevice,
   extractFileOutline,
   resolveSafeRelPathArg,
   createFsHelpers

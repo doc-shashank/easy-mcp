@@ -594,3 +594,68 @@ test('list_directory, project_summary, search_files, find_files, and workspace s
   assert.ok(cappedSearch.length <= 25000, `Expected <= 25000 chars, got ${cappedSearch.length}`);
   assert.match(cappedSearch, /capped/i);
 });
+
+test('missing primaryRoot fails closed without escaping to parent dir, and redactProjectRoot redacts extraRoots', async (t) => {
+  const { redactProjectRoot } = require('../server/tools/shared/output');
+  const { execFileSync } = require('child_process');
+  const base = makeTempDir('emcp-mr-regress-');
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const deletedPrimary = path.join(base, 'deleted-primary');
+  const liveExtra = path.join(base, 'live-extra');
+  fs.mkdirSync(liveExtra, { recursive: true });
+  fs.writeFileSync(path.join(base, 'parent-secret.txt'), 'PARENT_SECRET_DATA\n');
+  fs.writeFileSync(path.join(liveExtra, 'ok.txt'), 'extra ok\n');
+
+  const { pathGuard, registry } = makeMultiRootHarness({
+    primaryRoot: deletedPrimary,
+    extraRoots: [{ alias: 'live', path: liveExtra, readOnly: true }]
+  });
+
+  // Missing primaryRoot MUST NOT resolve sibling files in parent directory
+  assert.throws(() => pathGuard.resolveInProject('.'), /primary folder is unavailable/i);
+  assert.throws(() => pathGuard.resolveInProject('parent-secret.txt'), /primary folder is unavailable/i);
+  assert.throws(() => pathGuard.resolveInProject('new.txt', { write: true }), /primary folder is unavailable/i);
+  await assert.rejects(() => registry.callTool('read_file', { path: 'parent-secret.txt' }), /primary folder is unavailable/i);
+  await assert.rejects(() => registry.callTool('list_directory', { path: '.' }), /primary folder is unavailable/i);
+  await assert.rejects(() => registry.callTool('project_summary', {}), /primary folder is unavailable/i);
+
+  // Live @alias extra root still enforces read-only and works safely
+  assert.equal(await registry.callTool('read_file', { path: '@live/ok.txt' }).then(s => s.includes('extra ok')), true);
+  await assert.rejects(() => registry.callTool('write_file', { path: '@live/x.txt', content: 'no' }), /read-only/i);
+
+  // redactProjectRoot redacts mounted extra root host paths to @alias/...
+  const liveExtraCanon = fs.realpathSync(liveExtra);
+  const leaked = `Failed reading ${path.join(liveExtraCanon, 'sub', 'file.txt')} and ${liveExtra}`;
+  const redacted = redactProjectRoot(leaked, deletedPrimary, deletedPrimary, [
+    { alias: 'live', path: liveExtra, canonicalPath: liveExtraCanon }
+  ]);
+  assert.equal(redacted.includes(liveExtra), false);
+  assert.equal(redacted.includes(liveExtraCanon), false);
+  assert.match(redacted, /@live\/sub[\\/]file\.txt/);
+  assert.match(redacted, /and @live$/);
+
+  // git(repo_path: "@extra") must not traverse above @extra into a parent git repository
+  const gitBase = makeTempDir('emcp-mr-gitceil-');
+  t.after(() => fs.rmSync(gitBase, { recursive: true, force: true }));
+  const primary2 = path.join(gitBase, 'primary');
+  const outerRepo = path.join(gitBase, 'outer-repo');
+  const nestedExtra = path.join(outerRepo, 'sub-extra');
+  fs.mkdirSync(primary2, { recursive: true });
+  fs.mkdirSync(nestedExtra, { recursive: true });
+  fs.writeFileSync(path.join(outerRepo, 'outer-file.txt'), 'outer\n');
+  fs.writeFileSync(path.join(nestedExtra, 'inner.txt'), 'inner\n');
+  try {
+    execFileSync('git', ['init'], { cwd: outerRepo, stdio: 'ignore' });
+  } catch {
+    return; // skip if git unavailable
+  }
+  const h2 = makeMultiRootHarness({
+    primaryRoot: primary2,
+    extraRoots: [{ alias: 'sub', path: nestedExtra, readOnly: true }]
+  });
+  await assert.rejects(
+    () => h2.registry.callTool('git', { action: 'status', repo_path: '@sub' }),
+    /not a git repository/i
+  );
+});

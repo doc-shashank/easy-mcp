@@ -267,7 +267,7 @@
           </div>
           <div style="display:flex; gap:6px; flex-shrink:0; margin-left:14px; flex-wrap:wrap;">
             <button class="btn" type="button" id="copyTokenBtn" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Master Token</button>
-            <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:6px 10px; font-size:11px;" onclick="revokeOAuth(this)">Revoke All</button>
+            <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:6px 10px; font-size:11px;" onclick="revokeOAuth(this)">Revoke Workspace OAuth</button>
           </div>
         </div>
         <div id="oauthClientsList" class="oauth-clients-list"></div>
@@ -494,11 +494,11 @@
     <div class="input-row">
       <input type="password" class="input-text" id="secMasterToken" readonly value="">
       <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="toggleMaskMasterToken(this)">Show</button>
-      <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
+      <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this, true)">Copy</button>
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap;">
       <span class="muted" style="font-size:11px;">Persists across runs until rotated or switched.</span>
-      <button class="btn btn-danger-ghost" type="button" style="padding:7px 12px;font-size:11.5px;" onclick="openRotateModal()">Rotate Token</button>
+      <button class="btn btn-danger-ghost" type="button" style="padding:7px 12px;font-size:11.5px;" onclick="openRotateModal(true)">Rotate Token</button>
     </div>
   </div>
 
@@ -772,7 +772,7 @@
     <div class="ws-modal-form">
       <div>
         <label class="profile-field-label" for="wsModalName">Workspace Name</label>
-        <input type="text" class="input-text" id="wsModalName" maxlength="60" placeholder="e.g. Backend API, Docs" onkeydown="if(event.key==='Enter') submitWorkspaceModal(document.getElementById('wsModalSubmitBtn'))">
+        <input type="text" class="input-text" id="wsModalName" maxlength="40" placeholder="e.g. Backend API, Docs" onkeydown="if(event.key==='Enter') submitWorkspaceModal(document.getElementById('wsModalSubmitBtn'))">
       </div>
       <div id="wsModalPathGroup">
         <label class="profile-field-label" for="wsModalPath">Primary Folder Path</label>
@@ -808,7 +808,7 @@
       </div>
       <div>
         <label class="profile-field-label" for="mountRootAlias">Alias</label>
-        <input type="text" class="input-text" id="mountRootAlias" maxlength="40" placeholder="e.g. specs, docs — letters, digits, _, -" onkeydown="if(event.key==='Enter') submitMountRootModal(document.getElementById('mountRootSubmitBtn'))">
+        <input type="text" class="input-text" id="mountRootAlias" maxlength="32" placeholder="e.g. specs, docs — letters, digits, _, -" onkeydown="if(event.key==='Enter') submitMountRootModal(document.getElementById('mountRootSubmitBtn'))">
       </div>
       <label class="check-pill" style="color:var(--text);font-size:12px;">
         <input type="checkbox" id="mountRootReadOnly" checked>

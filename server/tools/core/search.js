@@ -939,7 +939,7 @@ const tools = [
       description: 'Get a one-shot overview of the project: workspace path, file count, detected manifests/scripts, 2-level directory tree, common file types, and git status. Useful for orienting in a new project with a single call.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       async run(_args, _ctx, deps) {
-        const projectRoot = deps.getProjectRoot();
+        const projectRoot = deps.pathGuard.resolveInProject('.');
         const { files, truncated } = await deps.fs.walkFiles(projectRoot);
         const extCounts = {};
         for (const f of files) {

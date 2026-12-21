@@ -134,8 +134,8 @@ function sanitizeMountAlias(name){
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^[-_]+|[-_]+$/g, '')
-    .slice(0, 40);
+    .replace(/^[^a-z0-9]+|[-_]+$/g, '')
+    .slice(0, 32);
 }
 
 function prettyJson(s){
@@ -1800,7 +1800,7 @@ if (typeof document !== 'undefined') {
         closeProfileDetailDrawer();
         return;
       }
-      hideToolHoverCard(); hideProfileHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal();
+      hideToolHoverCard(); hideProfileHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeSecurityDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeProfilesDrawer(); closeRotateModal(); closeWorkspaceModal(); closeMountRootModal();
     }
   });
   document.addEventListener('mouseover', (e) => {
@@ -3884,8 +3884,10 @@ async function copySavedKey(id, btn){
   } catch (e) {}
 }
 
-function openRotateModal(){
-  const isNonDefault = !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
+let rotateModalForceMaster = false;
+function openRotateModal(forceMaster = false){
+  rotateModalForceMaster = !!forceMaster;
+  const isNonDefault = !rotateModalForceMaster && !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
   const titleEl = document.getElementById('rotateModalTitle');
   const warnEl = document.getElementById('rotateModalWarn');
   const severRow = document.getElementById('rotSeverRow');
@@ -3915,7 +3917,7 @@ function closeRotateModal(){
   syncBodyScrollLock();
 }
 async function confirmRotateToken(btn){
-  const isNonDefault = !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
+  const isNonDefault = !rotateModalForceMaster && !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
   const sever = !!document.getElementById('rotSeverAll')?.checked;
   if (btn) { btn.disabled = true; btn.textContent = 'Rotating…'; }
   try {
@@ -4311,8 +4313,8 @@ async function clearSessions(btn){
   }
 }
 
-async function copyMasterToken(btn){
-  const tok = (lastDashboard && !lastDashboard.isDefaultWorkspace && lastDashboard.workspaceToken)
+async function copyMasterToken(btn, forceMaster = false){
+  const tok = (!forceMaster && lastDashboard && !lastDashboard.isDefaultWorkspace && lastDashboard.workspaceToken)
     ? lastDashboard.workspaceToken
     : (lastDashboard && lastDashboard.masterToken);
   if (!tok) return;
@@ -6030,6 +6032,16 @@ async function tick(){
       if (await handleAuthSecretRotated()) return;
       throw new Error('Unauthorized');
     }
+    if (res.status === 404 && selectedWorkspaceId !== 'default') {
+      persistSelectedWorkspace('default');
+      resetTransientWorkspaceState();
+      prevWorkspacesKey = '';
+      tickQueued = true;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error('HTTP ' + res.status);
+    }
     const d = await res.json();
 
     // If selected workspace was deleted (e.g. from another browser tab), fall back gracefully
@@ -6491,6 +6503,7 @@ if (typeof module !== 'undefined' && module.exports) {
     renderToolResult,
     filterRecentCalls,
     parsePresetCommand,
-    computeDashboardTitle
+    computeDashboardTitle,
+    sanitizeMountAlias
   };
 }

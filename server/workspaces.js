@@ -107,6 +107,8 @@ function createWorkspaceManager({
   initialDisableShell = true,
   initialSkipJail = false,
   initialProtectSecrets = true,
+  hasReadOnlyOverride = false,
+  hasProtectSecretsOverride = false,
   initialDisabledTools = new Set(),
   profileManager,
   loadPresetsDetailedForRoot = () => ({ globalPresets: {}, projectPresets: {}, effectivePresets: {}, projectKey: '' }),
@@ -500,6 +502,11 @@ function createWorkspaceManager({
       let st;
       try { st = await fs.promises.stat(abs); } catch { st = null; }
       if (!st || !st.isDirectory()) throw new Error(`Not a folder: ${p}`);
+      const nextKey = canonicalDirKey(abs);
+      const collidingExtra = ws.extraRoots.find(r => canonicalDirKey(r.path) === nextKey);
+      if (collidingExtra) {
+        throw new Error(`Folder is already mounted as extra root "@${collidingExtra.alias}". Unmount "@${collidingExtra.alias}" before setting it as the primary workspace folder.`);
+      }
       const prevRoot = ws.projectRoot;
       const changed = abs !== prevRoot;
       ws.projectRoot = abs;
@@ -634,7 +641,7 @@ function createWorkspaceManager({
 
     ws.pathGuard = createPathGuard({
       getProjectRoot: () => ws.projectRoot,
-      getExtraRoots: () => ws.extraRoots.filter(r => !r.missing),
+      getExtraRoots: () => ws.extraRoots,
       isSkipJail: () => ws.skipJail,
       isDisableShell: () => ws.disableShell,
       isProtectSecrets: () => ws.protectSecrets
@@ -650,7 +657,7 @@ function createWorkspaceManager({
       pathGuard: ws.pathGuard,
       snapshots: ws.snapshots,
       getProjectRoot: () => ws.projectRoot,
-      getExtraRoots: () => ws.extraRoots.filter(r => !r.missing),
+      getExtraRoots: () => ws.getExtraRootsWithStatus().filter(r => !r.missing),
       setProjectAsync: (p) => ws.setProjectAsync(p),
       isReadOnly: () => ws.readOnly,
       isDisableShell: () => ws.disableShell,
@@ -710,10 +717,14 @@ function createWorkspaceManager({
       primaryRoot: defaultRoot,
       extraRoots: sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot),
       profileId: resolveValidProfileId(savedDefault ? savedDefault.profileId : defaultProfileSeed, 'default'),
-      readOnly: !!initialReadOnly,
+      readOnly: (hasReadOnlyOverride || initialReadOnly === true)
+        ? !!initialReadOnly
+        : (savedDefault && typeof savedDefault.readOnly === 'boolean' ? savedDefault.readOnly : !!initialReadOnly),
       disableShell: !!initialDisableShell,
       skipJail: !!initialSkipJail,
-      protectSecrets: initialProtectSecrets !== false,
+      protectSecrets: (hasProtectSecretsOverride || initialProtectSecrets === false)
+        ? initialProtectSecrets !== false
+        : (savedDefault && typeof savedDefault.protectSecrets === 'boolean' ? savedDefault.protectSecrets : initialProtectSecrets !== false),
       disabledTools: savedDefault && Array.isArray(savedDefault.disabledTools)
         ? savedDefault.disabledTools
         : initialDisabledTools,

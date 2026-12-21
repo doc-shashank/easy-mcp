@@ -349,6 +349,8 @@ registerRedactSecret(ADMIN_SECRET);
 let INCLUDE_TOKEN_IN_LINK = loadConfig().includeTokenInLink === true;
 let CLOUDFLARE_ROTATE_TOKEN = loadConfig().cloudflareRotateToken === true;
 
+const HAS_READ_ONLY_OVERRIDE = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY !== undefined;
+const HAS_PROTECT_SECRETS_OVERRIDE = args.includes('--allow-secrets') || process.env.EASY_MCP_PROTECT_SECRETS !== undefined;
 let DISABLE_SHELL = !args.includes('--enable-shell') && process.env.EASY_MCP_ENABLE_SHELL !== '1';
 let READ_ONLY = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY === '1';
 let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP_SKIP_JAIL === '1';
@@ -688,6 +690,8 @@ workspaceManager = createWorkspaceManager({
   initialDisableShell: DISABLE_SHELL,
   initialSkipJail: SKIP_JAIL,
   initialProtectSecrets: PROTECT_SECRETS,
+  hasReadOnlyOverride: HAS_READ_ONLY_OVERRIDE,
+  hasProtectSecretsOverride: HAS_PROTECT_SECRETS_OVERRIDE,
   initialDisabledTools: disabledTools,
   profileManager,
   loadPresetsDetailedForRoot: loadPresetsDetailed,
@@ -1281,7 +1285,7 @@ async function handleRpc(ws, msg, sessionId, source, userAgent, authCtx, signal 
         'Long-running commands automatically detach to background_job (default 10s, max 25s, cannot be disabled); never re-run a detached command — poll background_job(action: "status", id) until finished, and use background_job(action: "start") directly for dev servers or watchers',
         'On Windows, pass shell: "powershell" to execute_command when using pipes, regexes, or complex quoting'
       ].filter(Boolean);
-      const liveExtraRoots = ws.extraRoots.filter(r => !r.missing);
+      const liveExtraRoots = ws.getExtraRootsWithStatus().filter(r => !r.missing);
       const extraRootsNote = liveExtraRoots.length > 0
         ? `Mounted extra folders: ${liveExtraRoots.map(r => `@${r.alias}${r.readOnly ? ' [read-only]' : ''}`).join(', ')} — access via "@alias/path"`
         : null;
@@ -2472,11 +2476,15 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, ...stats });
     }
     if (req.method === 'POST' && url.pathname === '/api/revoke-oauth-client') {
-      const { clientId } = await readJsonBody(req);
+      const body = await readJsonBody(req);
+      const { clientId } = body;
       if (!clientId || typeof clientId !== 'string') {
         return sendJson(res, 400, { success: false, error: 'clientId is required' });
       }
-      const revoked = oauth.revokeOAuthClient(clientId);
+      const expectedWs = (typeof body.workspaceId === 'string' && body.workspaceId.trim())
+        ? body.workspaceId.trim()
+        : (url.searchParams.get('ws') || null);
+      const revoked = oauth.revokeOAuthClient(clientId, expectedWs);
       if (!revoked) return sendJson(res, 404, { success: false, error: 'OAuth client not found' });
       console.log(`Dashboard: revoked OAuth client ${clientId} (${revoked.client.name || 'Unnamed'}, ${revoked.revokedTokens} tokens)`);
       return sendJson(res, 200, { success: true, clientId, revokedTokens: revoked.revokedTokens });

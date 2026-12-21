@@ -290,7 +290,7 @@ const tools = [
             });
           } catch (e) {
             failedCount++;
-            const cleanErr = sanitizeFsError(e, p, projectRoot, canonicalRoot);
+            const cleanErr = sanitizeFsError(e, p, projectRoot, canonicalRoot, deps.fs.getExtraRootsForRedaction());
             if (!firstError) firstError = cleanErr;
             const block = `===== ${p} =====\n[error] ${cleanErr}`;
             entries.push({ kind: 'fixed', block, fullLen: block.length });

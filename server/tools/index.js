@@ -260,7 +260,8 @@ function createToolRegistry({
     const text = isRich ? raw.text : String(raw);
     const meta = isRich ? (raw.meta || null) : null;
     const isError = !!(isRich && raw.isError);
-    const error = isError ? redactProjectRoot(raw.error || text, projectRoot, canonicalRoot) : '';
+    const extraRootsForRedact = fsHelpers.getExtraRootsForRedaction();
+    const error = isError ? redactProjectRoot(raw.error || text, projectRoot, canonicalRoot, extraRootsForRedact) : '';
     return { text, meta, isError, error };
   }
 
@@ -467,7 +468,7 @@ function createToolRegistry({
       onCallCompleted(name, !isError, Date.now() - t0, { id, ts, args: normalizedArgs, meta, result: text, error, sessionId, source, userAgent });
       return { text, meta, isError, error };
     } catch (err) {
-      const safeMsg = redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot);
+      const safeMsg = redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot, fsHelpers.getExtraRootsForRedaction());
       onCallCompleted(name, false, Date.now() - t0, { id, ts, args: toolArgs, error: safeMsg, sessionId, source, userAgent });
       if (err instanceof ScopeError) throw err;
       throw new Error(safeMsg);

@@ -121,6 +121,7 @@ const tools = [
             meta: { listOnly: true, packageManager: pm, dir: relDir, count: scriptNames.length }
           };
         }
+        if (typeof deps.pathGuard.assertWritable === 'function') deps.pathGuard.assertWritable(cwdAbs);
         const cleanScript = typeof script === 'string' ? script.trim() : '';
         if (!cleanScript || /[\r\n\0]/.test(cleanScript)) {
           throw new Error(`script is required (available: ${scriptNames.join(', ') || 'none'})`);
