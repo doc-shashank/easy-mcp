@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isSensitiveRelPath } = require('../security');
+const { isSensitiveRelPath, NO_ACTIVE_FOLDER_ERROR } = require('../security');
 const {
   readTextFileAsync,
   extractFileOutline
@@ -68,7 +68,8 @@ function createPromptsAndResources({
 
   async function getPrompt(name, promptArgs = {}) {
     const a = (promptArgs && typeof promptArgs === 'object') ? promptArgs : {};
-    const projectRoot = getProjectRoot();
+    const projectRoot = getProjectRoot() || '';
+    const rootLabel = projectRoot || '(no active folder set)';
     const presets = Object.keys(loadPresets());
     if (name === 'review-diff') {
       const focus = typeof a.focus === 'string' && a.focus.trim() ? ` Pay special attention to: ${a.focus.trim()}.` : '';
@@ -79,7 +80,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Review the current uncommitted changes in "${projectRoot}". Start by calling git(action: "status") and git(action: "diff") (and git(action: "diff", staged: true) if staged changes exist). Read surrounding context with read_file where needed, then list concrete bugs, security issues, edge cases, and missing tests.${focus}`
+              text: `Review the current uncommitted changes in "${rootLabel}". Start by calling git(action: "status") and git(action: "diff") (and git(action: "diff", staged: true) if staged changes exist). Read surrounding context with read_file where needed, then list concrete bugs, security issues, edge cases, and missing tests.${focus}`
             }
           }
         ]
@@ -97,7 +98,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Give a concise technical tour of "${projectRoot}". Call project_summary first, then use file_outline and targeted read_file slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
+              text: `Give a concise technical tour of "${rootLabel}". Call project_summary first, then use file_outline and targeted read_file slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
             }
           }
         ]
@@ -179,6 +180,9 @@ function createPromptsAndResources({
 
   async function listResources() {
     const projectRoot = getProjectRoot();
+    if (!projectRoot || !String(projectRoot).trim()) {
+      return [];
+    }
     const protectSecrets = isProtectSecrets();
     const items = [
       {
@@ -230,6 +234,10 @@ function createPromptsAndResources({
   }
 
   async function readResource(uri) {
+    const projectRoot = getProjectRoot();
+    if (!projectRoot || !String(projectRoot).trim()) {
+      throw new Error(NO_ACTIVE_FOLDER_ERROR);
+    }
     const rawUri = String(uri || '').trim();
     if (rawUri === 'easymcp://workspace/summary') {
       const summaryTool = getTools().find(t => t.name === 'project_summary');

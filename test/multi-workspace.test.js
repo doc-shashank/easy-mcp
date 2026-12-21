@@ -230,8 +230,7 @@ test('workspaces.json persistence, safe startup resets, missing folder resilienc
     extraRoots: [{ alias: 'specs', path: extraSpecsDir, readOnly: true }],
     profileId: 'default',
     readOnly: true,
-    protectSecrets: false,
-    revokeOnFolderSwitch: true
+    protectSecrets: false
   });
   assert.match(wsB.id, /^ws_[a-f0-9]{6}$/);
   assert.equal(wsB.isDefault, false);
@@ -266,7 +265,7 @@ test('workspaces.json persistence, safe startup resets, missing folder resilienc
   assert.equal(diskB.readOnly, true);
   assert.equal(diskB.protectSecrets, false);
   assert.deepEqual(diskB.disabledTools, ['delete_file', 'move_file']);
-  assert.equal(diskB.revokeOnFolderSwitch, true);
+  assert.equal('revokeOnFolderSwitch' in diskB, false, 'revokeOnFolderSwitch must no longer be persisted');
   assert.equal(diskB.instantToken, wsB.instantToken);
   assert.equal('disableShell' in diskB, false, 'disableShell must never be persisted');
   assert.equal('skipJail' in diskB, false, 'skipJail must never be persisted');
@@ -299,7 +298,6 @@ test('workspaces.json persistence, safe startup resets, missing folder resilienc
   assert.equal(reloadedB.instantToken, wsB.instantToken);
   assert.equal(reloadedB.readOnly, true);
   assert.equal(reloadedB.protectSecrets, false);
-  assert.equal(reloadedB.revokeOnFolderSwitch, true);
   assert.deepEqual([...reloadedB.disabledTools].sort(), ['delete_file', 'move_file']);
   assert.equal(reloadedB.disableShell, true, 'non-default workspace must reset disableShell=true on startup');
   assert.equal(reloadedB.skipJail, false, 'non-default workspace must reset skipJail=false on startup');
@@ -641,7 +639,7 @@ test('live multi-workspace routing, cross-workspace auth isolation, OAuth 2.1 PK
     clientName: 'Gamma OAuth Client'
   });
 
-  // --- Folder Switch OAuth Survival vs. Opt-In Revocation ---
+  // --- Folder Switch OAuth Survival ---
   const switchSurvive = await adminJson(baseUrl, adminSecret, '/api/set-project', {
     method: 'POST',
     body: { workspaceId: wsBId, path: dirB2 }
@@ -651,23 +649,15 @@ test('live multi-workspace routing, cross-workspace auth isolation, OAuth 2.1 PK
     name: 'read_file',
     arguments: { path: 'beta2-only.txt' }
   });
-  assert.equal(bAfterSwitch.status, 200, 'OAuth token must survive folder switch when revokeOnFolderSwitch is false');
+  assert.equal(bAfterSwitch.status, 200, 'OAuth token must survive folder switch');
   assert.match(JSON.stringify(bAfterSwitch.data.result), /from-beta-v2/);
 
-  // Enable revokeOnFolderSwitch on wsB and switch back to dirB
-  const enableRevoke = await adminJson(baseUrl, adminSecret, '/api/settings', {
-    method: 'POST',
-    body: { workspaceId: wsBId, revokeOnFolderSwitch: true }
-  });
-  assert.equal(enableRevoke.status, 200);
-  const switchRevoke = await adminJson(baseUrl, adminSecret, '/api/set-project', {
+  const switchBack = await adminJson(baseUrl, adminSecret, '/api/set-project', {
     method: 'POST',
     body: { workspaceId: wsBId, path: dirB }
   });
-  assert.equal(switchRevoke.status, 200);
-
-  // wsB OAuth token is NOW revoked, while default & wsC remain valid
-  assert.equal((await rpcPost(`${baseUrl}/w/${wsBId}/mcp`, oauthB.token.access_token, 'ping')).status, 401);
+  assert.equal(switchBack.status, 200);
+  assert.equal((await rpcPost(`${baseUrl}/w/${wsBId}/mcp`, oauthB.token.access_token, 'ping')).status, 200);
   assert.equal((await rpcPost(`${baseUrl}/mcp`, oauthDefault.token.access_token, 'ping')).status, 200);
   assert.equal((await rpcPost(`${baseUrl}/w/${wsCId}/mcp`, oauthC.token.access_token, 'ping')).status, 200);
 
@@ -698,12 +688,12 @@ test('live multi-workspace routing, cross-workspace auth isolation, OAuth 2.1 PK
 });
 
 test('computeDashboardTitle formats default, non-default, port fallback, and empty states', () => {
-  // Default workspace uses project folder basename + localPort
+  // Prefers workspaceName over project folder basename
   assert.equal(
     computeDashboardTitle({ isDefaultWorkspace: true, workspaceName: 'Default', project: '/home/dev/my-repo', localPort: 3456 }, {}),
-    'Easy MCP · my-repo [3456]'
+    'Easy MCP · Default [3456]'
   );
-  // Windows path basename on default workspace
+  // Falls back to Windows path basename when workspaceName is absent
   assert.equal(
     computeDashboardTitle({ isDefaultWorkspace: true, project: 'C:\\Work\\alpha-app\\', localPort: 8080 }, {}),
     'Easy MCP · alpha-app [8080]'
@@ -712,6 +702,11 @@ test('computeDashboardTitle formats default, non-default, port fallback, and emp
   assert.equal(
     computeDashboardTitle({ isDefaultWorkspace: false, workspaceName: 'Client Beta', project: '/tmp/unrelated-dir', localPort: 4000 }, {}),
     'Easy MCP · Client Beta [4000]'
+  );
+  // Folder-less workspace uses workspaceName cleanly
+  assert.equal(
+    computeDashboardTitle({ isDefaultWorkspace: false, workspaceName: 'Empty WS', project: '', localPort: 4000 }, {}),
+    'Easy MCP · Empty WS [4000]'
   );
   // Falls back to loc.port when localPort is absent
   assert.equal(
@@ -1102,4 +1097,177 @@ test('dual Cloudflare + Tailscale Funnel workspaces run concurrently with host-m
   assert.equal(tsAuthMeta.status, 200);
   assert.equal(tsAuthMeta.json.issuer, `${tsOrigin}/w/${tsWsId}`);
   assert.equal(tsAuthMeta.json.authorization_endpoint, `${tsOrigin}/w/${tsWsId}/oauth/authorize`);
+});
+
+test('folder-less workspace persistence, tool blocking, and unified /api/workspaces/folders/add|remove promotion', async (t) => {
+  const homeDir = makeTempDir(t, 'emcp-fl-home-');
+  const dirDef = makeTempDir(t, 'emcp-fl-def-');
+  const dirOne = makeTempDir(t, 'emcp-fl-one-');
+  const dirTwo = makeTempDir(t, 'emcp-fl-two-');
+  fs.writeFileSync(path.join(dirOne, 'one.txt'), 'folder-one\n');
+  fs.writeFileSync(path.join(dirTwo, 'two.txt'), 'folder-two\n');
+
+  // 1. Unit persistence check: folder-less workspace persists primaryRoot: '' across restarts
+  const mgr1 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: dirDef });
+  const emptyWs = mgr1.createWorkspace({ name: 'Empty Sandbox', primaryRoot: '' });
+  assert.equal(emptyWs.projectRoot, '');
+  assert.equal(emptyWs.rootMissing, false);
+  assert.equal(emptyWs.hasActiveFolder(), false);
+  assert.equal(mgr1.listSummaries().find(s => s.id === emptyWs.id).foldersCount, 0);
+  mgr1.stopAll();
+
+  const mgr2 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: dirDef });
+  t.after(() => mgr2.stopAll());
+  const reloadedEmpty = mgr2.getWorkspace(emptyWs.id);
+  assert.ok(reloadedEmpty);
+  assert.equal(reloadedEmpty.projectRoot, '');
+  assert.equal(reloadedEmpty.rootMissing, false);
+  assert.equal(reloadedEmpty.hasActiveFolder(), false);
+
+  // 2. Live server check: creating folder-less workspace via HTTP, blocking ALL tools, and unified add/remove promotion
+  const port = await getFreePort();
+  const masterToken = 'folderless_test_master_token_123456';
+  const serverEntry = path.resolve(__dirname, '..', 'server', 'index.js');
+  const child = spawn(process.execPath, [serverEntry, dirDef, '--port', String(port), '--no-tunnel'], {
+    env: {
+      ...process.env,
+      EASY_MCP_HOME: homeDir,
+      EASY_MCP_PORT: String(port),
+      EASY_MCP_TOKEN: masterToken,
+      EASY_MCP_TOKEN_EXPLICIT: '1',
+      EASY_MCP_TUNNEL: 'none'
+    },
+    stdio: 'ignore'
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      try { child.kill(); } catch {}
+      await Promise.race([exited, new Promise(r => setTimeout(r, 3000))]);
+    }
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  await waitForServer(baseUrl);
+  const dashHtml = await (await fetch(`${baseUrl}/dashboard`)).text();
+  const adminSecret = dashHtml.match(/<meta name="easy-mcp-admin" content="([^"]+)">/)?.[1];
+  assert.ok(adminSecret);
+
+  // Create folder-less workspace via API
+  const createRes = await adminJson(baseUrl, adminSecret, '/api/workspaces/create', {
+    method: 'POST',
+    body: { name: 'Blank WS', path: '' }
+  });
+  assert.equal(createRes.status, 200);
+  assert.equal(createRes.data.success, true);
+  assert.equal(createRes.data.workspace.primaryRoot, '');
+  assert.deepEqual(createRes.data.workspace.folders, []);
+  const wsId = createRes.data.workspace.id;
+  const wsTok = createRes.data.workspace.workspaceToken;
+
+  // initialize instructs AI that no active folder is set
+  const initRes = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'initialize', {
+    protocolVersion: '2025-03-26',
+    capabilities: {},
+    clientInfo: { name: 'fl-test', version: '1.0' }
+  });
+  assert.equal(initRes.status, 200);
+  assert.match(initRes.data.result.instructions, /No active folder is currently set/i);
+
+  // Every tool call returns actionable error instructing AI to ask user to add an active folder
+  for (const [toolName, toolArgs] of [
+    ['read_file', { path: 'one.txt' }],
+    ['list_directory', { path: '.' }],
+    ['project_summary', {}],
+    ['fetch_url', { url: 'https://example.com' }],
+    ['batch', { calls: [{ tool: 'list_directory', arguments: { path: '.' } }] }]
+  ]) {
+    const callRes = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'tools/call', {
+      name: toolName,
+      arguments: toolArgs
+    });
+    assert.equal(callRes.status, 200);
+    assert.equal(callRes.data.result.isError, true, `${toolName} must fail on folder-less workspace`);
+    assert.match(
+      callRes.data.result.content[0].text,
+      /No active folder is set.*add an active folder in the Easy MCP dashboard/i,
+      `${toolName} error must instruct agent to ask user to add an active folder`
+    );
+  }
+
+  // resources/list is empty and resources/read fails with actionable message
+  const resList = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'resources/list', {});
+  assert.deepEqual(resList.data.result.resources, []);
+  const resRead = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'resources/read', { uri: 'easymcp://workspace/summary' });
+  assert.match(resRead.data.error.message, /No active folder is set/i);
+
+  // Unified /api/workspaces/folders/add: 1st becomes primaryRoot, 2nd becomes auto-aliased extraRoot (readOnly: false)
+  const add1 = await adminJson(baseUrl, adminSecret, '/api/workspaces/folders/add', {
+    method: 'POST',
+    body: { workspaceId: wsId, path: dirOne }
+  });
+  assert.equal(add1.status, 200);
+  assert.equal(add1.data.project, path.resolve(dirOne));
+  assert.equal(add1.data.folders.length, 1);
+  assert.equal(add1.data.folders[0].isPrimary, true);
+
+  const add2 = await adminJson(baseUrl, adminSecret, '/api/workspaces/folders/add', {
+    method: 'POST',
+    body: { workspaceId: wsId, path: dirTwo }
+  });
+  assert.equal(add2.status, 200);
+  assert.equal(add2.data.folders.length, 2);
+  assert.equal(add2.data.extraRoots.length, 1);
+  assert.equal(add2.data.extraRoots[0].readOnly, false);
+
+  // Duplicate add rejected
+  const dupAdd = await adminJson(baseUrl, adminSecret, '/api/workspaces/folders/add', {
+    method: 'POST',
+    body: { workspaceId: wsId, path: dirOne }
+  });
+  assert.equal(dupAdd.status, 400);
+
+  // Tools now work on primary folder
+  const okRead = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'tools/call', {
+    name: 'read_file',
+    arguments: { path: 'one.txt' }
+  });
+  assert.equal(okRead.status, 200);
+  assert.equal(okRead.data.result.isError, false);
+  assert.match(okRead.data.result.content[0].text, /folder-one/);
+
+  // Removing index 0 promotes dirTwo to primaryRoot
+  const rem0 = await adminJson(baseUrl, adminSecret, '/api/workspaces/folders/remove', {
+    method: 'POST',
+    body: { workspaceId: wsId, index: 0 }
+  });
+  assert.equal(rem0.status, 200);
+  assert.equal(rem0.data.project, path.resolve(dirTwo));
+  assert.equal(rem0.data.extraRoots.length, 0);
+  assert.equal(rem0.data.folders.length, 1);
+
+  const promotedRead = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'tools/call', {
+    name: 'read_file',
+    arguments: { path: 'two.txt' }
+  });
+  assert.equal(promotedRead.status, 200);
+  assert.equal(promotedRead.data.result.isError, false);
+  assert.match(promotedRead.data.result.content[0].text, /folder-two/);
+
+  // Removing last remaining folder returns workspace to folder-less and blocks tools again
+  const remLast = await adminJson(baseUrl, adminSecret, '/api/workspaces/folders/remove', {
+    method: 'POST',
+    body: { workspaceId: wsId, index: 0 }
+  });
+  assert.equal(remLast.status, 200);
+  assert.equal(remLast.data.project, '');
+  assert.deepEqual(remLast.data.folders, []);
+
+  const blockedAgain = await rpcPost(`${baseUrl}/w/${wsId}/mcp`, wsTok, 'tools/call', {
+    name: 'read_file',
+    arguments: { path: 'two.txt' }
+  });
+  assert.equal(blockedAgain.status, 200);
+  assert.equal(blockedAgain.data.result.isError, true);
+  assert.match(blockedAgain.data.result.content[0].text, /No active folder is set/i);
 });

@@ -169,25 +169,34 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(pageMcpHtml, /id="restartQuickBtn"/, 'Server Restart controls must live on the MCP page');
   assert.match(pageMcpHtml, /id="restartFullBtn"/, 'Server Restart controls must live on the MCP page');
   assert.match(pageMcpHtml, /class="disclaimer"/, 'Disclaimer must live at the bottom of the MCP page');
-  assert.match(pageMcpHtml, /id="mountRootBtn"[^>]*>\+ Add Folder<\/button>/, 'Mount Folder button must be renamed to + Add Folder');
+  assert.match(pageMcpHtml, /id="workspaceFoldersList"/, 'Unified workspace folders list must live on the MCP page');
+  assert.match(pageMcpHtml, /id="addFolderBtn"[^>]*onclick="addWorkspaceFolder\(this\)"/, 'Stationary Add Folder button must open native folder chooser directly');
+  assert.doesNotMatch(pageMcpHtml, /id="activeFolderName"|id="mcpTunnelBadge"|Add unrelated folders/, 'Redundant folder name, tunnel active badge, and extra-folder helper copy must be removed');
   assert.doesNotMatch(pageToolCallsHtml, /id="mcpUrl"|class="connectors-strip"|class="disclaimer"/, 'Tool Calls page must not contain MCP Endpoint, connectors, or disclaimer');
-  assert.doesNotMatch(pageSecurityHtml, /Workspace &amp; Tunnel|id="projectPath"|id="restartQuickBtn"/, 'Security page must not contain redundant Workspace & Tunnel or Server Restart');
-  assert.doesNotMatch(html, /Mount Folder|Mount Extra Folder/, 'UI copy must use Add Folder instead of Mount Folder');
-  assert.match(html, /id="mountRootSubmitBtn"[^>]*>Add Folder<\/button>/);
-  assert.doesNotMatch(pageProfilesHtml, /id="profilesActiveSection"/, 'Redundant Active Profile box must be removed');
+  assert.match(pageToolCallsHtml, /id="sessionEventsCard"/, 'Session Events must be split into its own card');
+  assert.ok(pageToolCallsHtml.indexOf('id="sessionsCard"') < pageToolCallsHtml.indexOf('id="sessionEventsCard"'), 'Session Events card must appear below Active Sessions');
+  assert.match(pageToolCallsHtml, /id="toolsCell"[\s\S]*?<svg[\s\S]*?View Tools<\/div>/, '4th telemetry slot must display tool icon and View Tools label');
+  assert.doesNotMatch(pageSecurityHtml, /Workspace &amp; Tunnel|id="projectPath"|id="restartQuickBtn"|id="togRevokeOnFolderSwitch"|Revoke OAuth on Folder Switch/, 'Security page must not contain Workspace/Restart or removed Revoke OAuth on Folder Switch toggle');
+  assert.match(pageSecurityHtml, /class="lifetime-grid"/, 'Token Lifetimes must use the 4-icon tile grid');
+  assert.match(pageSecurityHtml, />Master<\/div>[\s\S]*?Persistent until rotated/, 'Token Lifetimes must include Master tile');
+  assert.match(pageSecurityHtml, />OAuth Access<\/div>[\s\S]*?24 hours/, 'Token Lifetimes must include OAuth Access tile');
+  assert.match(pageSecurityHtml, />OAuth Refresh<\/div>[\s\S]*?Persisted until revoked/, 'Token Lifetimes must include OAuth Refresh tile');
+  assert.match(pageSecurityHtml, />SSE Session<\/div>[\s\S]*?Ephemeral per stream/, 'Token Lifetimes must include SSE Session tile');
+  assert.doesNotMatch(html, /Mount Folder|Mount Extra Folder|id="mountRootOverlay"/, 'Mount Folder modal and copy must be removed');
+  assert.doesNotMatch(pageProfilesHtml, /id="profilesActiveSection"|id="profilesAutoSwitchCb"|id="profilesPinBtn"/, 'Redundant Active Profile box and folder-pinning bar must be removed');
   assert.doesNotMatch(pageProfilesHtml, /class="profile-detail-sticky-head"|class="profile-detail-sticky-shell"/, 'Floating sticky title card must be removed from Configure Profile');
   assert.ok(pageProfilesHtml.indexOf('id="profilesAvailableCard"') < pageProfilesHtml.indexOf('id="profileDetailPane"'), 'Available Profiles card must be placed above Configure Profile card');
   assert.doesNotMatch(html, /class="fab-stack-left"/, 'Legacy floating Profiles FAB stack must be removed');
   assert.doesNotMatch(html, /id="profilesDrawer"/, 'Legacy slide-out Profiles drawer must be replaced by full-page #pageProfiles');
   assert.doesNotMatch(html, /id="securityDrawer"/, 'Legacy slide-out Security drawer must be replaced by full-page #pageSecurity');
-  assert.match(html, /id="profSaveBtn"[^>]*>Save<\/button>\s*<button[^>]*onclick="closeProfileDetailDrawer\(\)"[^>]*>Close<\/button>/, 'Save button must sit adjacent left of Close in the top header');
+  assert.match(html, /id="profSaveBtn"[^>]*>Save<\/button>\s*<button[^>]*id="profResetBtn"[^>]*onclick="resetSelectedProfile\(this\)"[^>]*>Reset<\/button>/, 'Save button must sit adjacent left of Reset in the Configure Profile header');
+  assert.doesNotMatch(html, /id="profCloseBtn"/, 'Close button in Configure Profile header must be replaced by Reset');
   assert.match(html, /value="rust">Rust \/ Cargo<\/option>/);
   assert.match(html, /value="node">Node\.js \/ TS<\/option>/);
   assert.match(html, /value="python">Python<\/option>/);
   assert.match(html, /onclick="openNewProfilePanel\(\)"/);
   assert.match(html, /id="newProfileNameInput"[^>]*maxlength="30"/);
   assert.doesNotMatch(html, /id="stTools">20</, '#stTools must not hardcode stale 20');
-  assert.match(html, /id="stTools">—</, '#stTools should use dynamic placeholder before first tick');
 
   // v2.6.0+ UI regression guards: profile pills, horizontal profiles strip, inline editor header, tool drawer/hover card pills & locked switches
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'app.js'), 'utf8');
@@ -210,6 +219,8 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.match(styleCss, /tr\.row-finish-ok\s*\{[^}]*finishSweepOk/, 'Command completion shimmer must define one-shot green sweep');
   assert.match(styleCss, /tr\.row-finish-err\s*\{[^}]*finishSweepErr/, 'Command completion shimmer must define one-shot red sweep');
   assert.match(styleCss, /\.profile-card\.is-cli-sandbox\s*\{/, 'CLI Sandbox card in Profile panel must have a subtle highlight style');
+  assert.match(styleCss, /@keyframes landingFadeIn/, 'Dashboard to Landing fade-in animation must be defined');
+  assert.match(styleCss, /\.input-text\s*\{[^}]*width:\s*100%/s, '.input-text must default to 100% width');
   assert.match(appJs, /is-cli-sandbox/, 'renderProfilesDrawer must tag CLI Sandbox profile cards with is-cli-sandbox');
 
   // Command completion one-shot shimmer helper: green on exit 0, red on non-zero, empty for non-command/detached calls
@@ -261,8 +272,11 @@ test('dashboard UI helpers cover all 38 tools, hide empty/dot args, show filenam
   assert.ok(renderProfilesSrc.indexOf('>Built-in<') < renderProfilesSrc.indexOf('>Modified<'), 'MODIFIED pill must appear next to BUILT-IN pill');
   assert.ok(renderProfilesSrc.indexOf('>Modified<') < renderProfilesSrc.indexOf('>Active<'), 'MODIFIED pill must appear before ACTIVE pill');
   assert.match(renderProfilesSrc, />Custom<\/span>/, 'Custom user-defined profiles must display a CUSTOM pill');
+  assert.doesNotMatch(renderProfilesSrc, /data-profile-reset/, 'Individual profile cards must not render per-card Reset buttons');
   const renderEditorSrc = appJs.slice(appJs.indexOf('function renderProfileEditor('), appJs.indexOf('function closeProfileEditor('));
   assert.match(renderEditorSrc, /'Configure Profile: ' \+ p\.name/, 'Right panel title must say Configure Profile: <Name>');
+  assert.match(renderEditorSrc, /id="profEditDesc" maxlength="' \+ PROFILE_DESC_MAX_LEN/, 'Profile Description input must enforce 80-char maxlength');
+  assert.match(renderEditorSrc, /id="profEditDescCount"/, 'Profile Description input must show live character counter');
   assert.doesNotMatch(renderEditorSrc, /key-form profile-editor-grid/, 'Redundant outer key-form card must be removed in profile editor');
   assert.match(renderEditorSrc, />Profile Details<\/span>/);
   assert.match(renderEditorSrc, />General Settings<\/span>/);

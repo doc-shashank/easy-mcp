@@ -169,6 +169,8 @@ function assertSafeWin32Path(candidate, raw) {
 
 const VALID_ROOT_ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const RESERVED_ROOT_ALIASES = new Set(['default', 'primary']);
+const NO_ACTIVE_FOLDER_ERROR =
+  'No active folder is set for this workspace. Please instruct the user to add an active folder in the Easy MCP dashboard first before calling tools.';
 
 function validateRootAlias(raw) {
   const clean = String(raw ?? '').trim();
@@ -193,28 +195,43 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
   }
 
   function getMountedRoots() {
-    const projectRoot = getProjectRoot();
-    const resolvedPrimary = path.resolve(String(projectRoot || '.'));
-    let primaryMissing = false;
-    let primaryCanonical = resolvedPrimary;
-    try {
-      const st = fs.statSync(resolvedPrimary);
-      if (st.isDirectory()) {
-        primaryCanonical = fs.realpathSync(resolvedPrimary);
-      } else {
+    const rawProjectRoot = getProjectRoot();
+    const projectRootStr = typeof rawProjectRoot === 'string' ? rawProjectRoot.trim() : '';
+    let primary;
+    if (!projectRootStr) {
+      primary = {
+        isPrimary: true,
+        alias: '',
+        path: '',
+        canonicalPath: '',
+        readOnly: false,
+        missing: true,
+        unset: true
+      };
+    } else {
+      const resolvedPrimary = path.resolve(projectRootStr);
+      let primaryMissing = false;
+      let primaryCanonical = resolvedPrimary;
+      try {
+        const st = fs.statSync(resolvedPrimary);
+        if (st.isDirectory()) {
+          primaryCanonical = fs.realpathSync(resolvedPrimary);
+        } else {
+          primaryMissing = true;
+        }
+      } catch {
         primaryMissing = true;
       }
-    } catch {
-      primaryMissing = true;
+      primary = {
+        isPrimary: true,
+        alias: '',
+        path: resolvedPrimary,
+        canonicalPath: primaryCanonical,
+        readOnly: false,
+        missing: primaryMissing,
+        unset: false
+      };
     }
-    const primary = {
-      isPrimary: true,
-      alias: '',
-      path: resolvedPrimary,
-      canonicalPath: primaryCanonical,
-      readOnly: false,
-      missing: primaryMissing
-    };
     const roots = [primary];
     const extras = (typeof getExtraRoots === 'function' ? getExtraRoots() : []) || [];
     if (Array.isArray(extras)) {
@@ -256,7 +273,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
     const roots = getMountedRoots();
     let best = null;
     for (const entry of roots) {
-      if (entry.missing) continue;
+      if (entry.missing || entry.unset || !entry.canonicalPath) continue;
       if (!isOutsideRoot(entry.canonicalPath, canonical)) {
         if (!best || entry.canonicalPath.length > best.canonicalPath.length) {
           best = entry;
@@ -270,7 +287,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
     if (!abs) return false;
     const canonical = resolveCanonicalPath(path.resolve(String(abs)));
     const roots = getMountedRoots();
-    return roots.some(entry => !entry.missing && pathsEqual(entry.canonicalPath, canonical));
+    return roots.some(entry => !entry.missing && !entry.unset && entry.canonicalPath && pathsEqual(entry.canonicalPath, canonical));
   }
 
   function assertWritable(abs) {
@@ -284,10 +301,12 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
     const entry = rootOf(abs);
     if (entry) return entry.canonicalPath;
     const primary = getMountedRoots()[0];
+    if (!primary || primary.unset) return '';
     return primary.missing ? primary.path : primary.canonicalPath;
   }
 
   function relOf(abs) {
+    if (!abs) return '.';
     const projectRoot = getProjectRoot();
     const entry = rootOf(abs);
     if (entry && !entry.isPrimary) {
@@ -300,6 +319,9 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
       return (posix === '' || posix === '.') ? '@' + entry.alias : '@' + entry.alias + '/' + posix;
     }
     const primary = getMountedRoots()[0];
+    if (!primary || primary.unset || !projectRoot) {
+      return String(abs).split(path.sep).join('/');
+    }
     const root = primary.missing ? primary.path : primary.canonicalPath;
     const r = path.relative(root, abs);
     if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
@@ -315,6 +337,9 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
     if (raw.includes('\0')) throw new Error('Invalid path');
     const roots = getMountedRoots();
     const primary = roots[0];
+    if (!primary || primary.unset) {
+      throw new Error(NO_ACTIVE_FOLDER_ERROR);
+    }
     const extraRoots = roots.slice(1);
     const skipJail = isSkipJail();
 
@@ -396,7 +421,9 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
   function resolveGitPath(p) {
     if (String(p).includes('\0')) throw new Error('Invalid path');
     const abs = resolveInProject(p);
-    const root = realpathOrAncestor(getProjectRoot());
+    const projectRoot = getProjectRoot();
+    if (!projectRoot) throw new Error(NO_ACTIVE_FOLDER_ERROR);
+    const root = realpathOrAncestor(projectRoot);
     const rel = path.relative(root, abs).split(path.sep).join('/');
     if (rel === '' || rel === '.') return '.';
     if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) || rel.startsWith(':')) {
@@ -407,6 +434,10 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
   function isSensitivePath(abs) {
     const root = owningRootCanonical(abs);
+    if (!root) {
+      const relFallback = String(abs || '').split(path.sep).join('/');
+      return isSensitiveRelPath(relFallback);
+    }
     const relInput = path.relative(root, abs).split(path.sep).join('/');
     if (isSensitiveRelPath(relInput)) return true;
     const canonical = resolveCanonicalPath(abs);
@@ -852,6 +883,7 @@ module.exports = {
   isOutsideRoot,
   assertSafeWin32Path,
   VALID_ROOT_ALIAS_RE,
+  NO_ACTIVE_FOLDER_ERROR,
   validateRootAlias,
   createPathGuard,
   isPrivateIpv4,

@@ -54,6 +54,7 @@ const crypto = require('crypto');
 const {
   HttpError,
   ScopeError,
+  NO_ACTIVE_FOLDER_ERROR,
   safeEqual,
   realpathOrAncestor,
   getClientRateKey,
@@ -357,6 +358,7 @@ let DISABLE_SHELL = !args.includes('--enable-shell') && process.env.EASY_MCP_ENA
 let READ_ONLY = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY === '1';
 let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP_SKIP_JAIL === '1';
 let PROTECT_SECRETS = !args.includes('--allow-secrets') && process.env.EASY_MCP_PROTECT_SECRETS !== '0';
+const HAS_EXPLICIT_PROJECT_ROOT = Boolean(process.env.EASY_MCP_PROJECT || findPositionalArg(args));
 let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || findPositionalArg(args) || process.cwd());
 
 const MAX_GLOBAL_PRESETS = 100;
@@ -389,9 +391,12 @@ function normalizePresetMap(raw, limit = 100) {
 }
 
 function loadPresetsDetailed(dir) {
-  const targetDir = dir || defaultProjectRootPath();
+  const targetDir = (dir === undefined) ? defaultProjectRootPath() : dir;
   const cfg = loadConfig();
   const globalPresets = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
+  if (!targetDir || typeof targetDir !== 'string' || !targetDir.trim()) {
+    return { globalPresets, projectPresets: {}, effectivePresets: { ...globalPresets }, projectKey: '' };
+  }
   const projectKey = presetProjectKey(targetDir);
   const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
     ? cfg.projectPresets
@@ -418,7 +423,7 @@ function broadcastPresetsChanged(scope, key, targetWs) {
   }
   let matched = false;
   for (const w of workspaceManager.listWorkspaces()) {
-    if (presetProjectKey(w.projectRoot) === key) {
+    if (w.projectRoot && presetProjectKey(w.projectRoot) === key) {
       w.broadcastToolsListChanged();
       matched = true;
     }
@@ -431,6 +436,9 @@ function saveScopedPreset({ scope, name, originalName, argv, ws }) {
     throw new HttpError(400, 'scope must be "project" or "global"');
   }
   const targetWs = ws || workspaceManager.getDefaultWorkspace();
+  if (scope === 'project' && !targetWs.projectRoot) {
+    throw new HttpError(400, 'Add an active folder to this workspace before saving project-scoped presets (or use Global scope).');
+  }
   let clean;
   try {
     clean = validatePresetEntry(name, argv);
@@ -439,7 +447,7 @@ function saveScopedPreset({ scope, name, originalName, argv, ws }) {
   }
   const cfg = loadConfig();
   const orig = typeof originalName === 'string' ? originalName.trim() : '';
-  const key = presetProjectKey(targetWs.projectRoot);
+  const key = targetWs.projectRoot ? presetProjectKey(targetWs.projectRoot) : '';
 
   if (scope === 'global') {
     const next = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
@@ -484,10 +492,13 @@ function deleteScopedPreset({ scope, name, ws }) {
     throw new HttpError(400, 'scope must be "project" or "global"');
   }
   const targetWs = ws || workspaceManager.getDefaultWorkspace();
+  if (scope === 'project' && !targetWs.projectRoot) {
+    throw new HttpError(400, 'No active folder is set for this workspace.');
+  }
   const targetName = String(name || '').trim();
   if (!targetName) throw new HttpError(400, 'Preset name is required');
   const cfg = loadConfig();
-  const key = presetProjectKey(targetWs.projectRoot);
+  const key = targetWs.projectRoot ? presetProjectKey(targetWs.projectRoot) : '';
   let removed = false;
 
   if (scope === 'global') {
@@ -526,6 +537,7 @@ function deleteScopedPreset({ scope, name, ws }) {
 }
 
 async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
+  if (!rootDir || typeof rootDir !== 'string' || !rootDir.trim()) return [];
   const suggestions = [];
   const seenNames = new Set();
   const addSuggestion = (name, argv, source) => {
@@ -642,18 +654,12 @@ let oauth = null;
 let workspaceManager = null;
 
 function onRecentProjectAdded(abs) {
+  if (!abs) return;
   const i = recentProjects.indexOf(abs);
   if (i >= 0) recentProjects.splice(i, 1);
   recentProjects.unshift(abs);
   if (recentProjects.length > 12) recentProjects.length = 12;
   saveRecents();
-}
-
-function onFolderChanged(ws, prevRoot, nextRoot) {
-  if (ws && ws.revokeOnFolderSwitch && prevRoot !== nextRoot && oauth) {
-    const rev = oauth.revokeWorkspaceOAuthState(ws.id);
-    pushServerLog('info', 'server', `Workspace "${ws.name}": folder changed — revoked OAuth state (${rev.revokedClients} clients, ${rev.revokedTokens} tokens)`, { workspaceId: ws.id });
-  }
 }
 
 function notifyWorkspacesOfProfileChange(profileId, { prevProfile = null, nextProfile = null, mode = 'updated' } = {}) {
@@ -693,6 +699,7 @@ const profileManager = createProfileManager({
 workspaceManager = createWorkspaceManager({
   easyMcpHome,
   initialProjectRoot: projectRoot,
+  hasExplicitProjectRoot: HAS_EXPLICIT_PROJECT_ROOT,
   initialReadOnly: READ_ONLY,
   initialDisableShell: DISABLE_SHELL,
   initialSkipJail: SKIP_JAIL,
@@ -710,7 +717,6 @@ workspaceManager = createWorkspaceManager({
   redactLogSecrets,
   pushServerLog,
   scheduleDashboardPush,
-  onFolderChanged,
   nextCallId: () => ++callSeq
 });
 
@@ -1052,7 +1058,7 @@ function scheduleFullRestart() {
     ? [
         process.execPath,
         launcher,
-        defaultWs.projectRoot,
+        ...(defaultWs.projectRoot ? [defaultWs.projectRoot] : []),
         '--port', String(boundPort || PORT),
         '--no-open',
         ...(defaultWs.readOnly ? ['--read-only'] : []),
@@ -1109,10 +1115,14 @@ function scheduleFullRestart() {
 function dashboardData(wsId = 'default') {
   const ws = workspaceManager.getWorkspace(wsId) || workspaceManager.getDefaultWorkspace();
   ws.pruneIdleSessions();
-  try {
-    ws.rootMissing = !fs.statSync(ws.projectRoot).isDirectory();
-  } catch {
-    ws.rootMissing = true;
+  if (ws.projectRoot) {
+    try {
+      ws.rootMissing = !fs.statSync(ws.projectRoot).isDirectory();
+    } catch {
+      ws.rootMissing = true;
+    }
+  } else {
+    ws.rootMissing = false;
   }
   const oauthState = oauth.getDashboardOAuthState(ws.id);
   const {
@@ -1170,6 +1180,8 @@ function dashboardData(wsId = 'default') {
   const exposedPublicBase = (wsTunnelExposed && wsPublicUrl) ? `${wsPublicUrl}${mcpPath}` : null;
   const exposedPublicUrl = (wsTunnelExposed && wsPublicUrl) ? `${wsPublicUrl}${mcpPath}${activeTok ? '/' + activeTok : ''}` : null;
 
+  const folders = ws.getFoldersList();
+
   return {
     status: 'online',
     version: VERSION,
@@ -1177,8 +1189,8 @@ function dashboardData(wsId = 'default') {
     workspaceName: ws.name,
     isDefaultWorkspace: ws.isDefault,
     rootMissing: !!ws.rootMissing,
-    revokeOnFolderSwitch: !!ws.revokeOnFolderSwitch,
     extraRoots: ws.getExtraRootsWithStatus(),
+    folders,
     workspaceToken: ws.isDefault ? null : ws.instantToken,
     localPort: boundPort || PORT,
     workspaces: workspaceManager.listSummaries().map(s => {
@@ -1377,9 +1389,12 @@ async function handleRpc(ws, msg, sessionId, source, userAgent, authCtx, signal 
       const extraRootsNote = liveExtraRoots.length > 0
         ? `Mounted extra folders: ${liveExtraRoots.map(r => `@${r.alias}${r.readOnly ? ' [read-only]' : ''}`).join(', ')} — access via "@alias/path"`
         : null;
+      const folderInstruction = ws.projectRoot
+        ? `Active project workspace: ${ws.projectRoot}`
+        : 'No active folder is currently set for this workspace; if the user asks to work on files or run tools, instruct them to add an active folder in the Easy MCP dashboard first';
       const instructions = [
         ws.isDefault ? null : `Workspace: ${ws.name}`,
-        `Active project workspace: ${ws.projectRoot}`,
+        folderInstruction,
         extraRootsNote,
         ...policyNotes,
         ...protocolRules
@@ -1931,7 +1946,7 @@ const server = http.createServer(async (req, res) => {
       const ws = resolveAdminWorkspace(url, body);
       const ac = new AbortController();
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
-      const result = await pickFolderNative(ws.projectRoot, { signal: ac.signal });
+      const result = await pickFolderNative(ws.projectRoot || os.homedir(), { signal: ac.signal });
       if (result.status === 'ok') {
         if (body && body.mode === 'pick-only') {
           return sendJson(res, 200, { success: true, status: 'ok', path: result.path });
@@ -1951,7 +1966,7 @@ const server = http.createServer(async (req, res) => {
       const ws = resolveAdminWorkspace(url, body);
       const initDir = (body && typeof body.initialDir === 'string' && body.initialDir.trim())
         ? body.initialDir.trim()
-        : ws.projectRoot;
+        : (ws.projectRoot || os.homedir());
       const ac = new AbortController();
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
       const result = await pickFileNative(initDir, { signal: ac.signal });
@@ -2004,7 +2019,6 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.disableShell === 'boolean') wsPatch.disableShell = body.disableShell;
       if (typeof body.skipJail === 'boolean') wsPatch.skipJail = body.skipJail;
       if (typeof body.protectSecrets === 'boolean') wsPatch.protectSecrets = body.protectSecrets;
-      if (typeof body.revokeOnFolderSwitch === 'boolean') wsPatch.revokeOnFolderSwitch = body.revokeOnFolderSwitch;
       if (typeof body.includeTokenInLink === 'boolean') {
         wsPatch.includeTokenInLink = body.includeTokenInLink;
         if (ws.isDefault) {
@@ -2048,7 +2062,6 @@ const server = http.createServer(async (req, res) => {
         disableShell: ws.disableShell,
         skipJail: ws.skipJail,
         protectSecrets: ws.protectSecrets,
-        revokeOnFolderSwitch: ws.revokeOnFolderSwitch,
         workspaceTunnelMode: ws.tunnelMode,
         includeTokenInLink: !!ws.includeTokenInLink,
         cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
@@ -2171,6 +2184,7 @@ const server = http.createServer(async (req, res) => {
         else if (body.scope === 'project') argv = info.projectPresets[name];
         else if (name) argv = info.effectivePresets[name];
         if (!argv) return sendJson(res, 404, { success: false, error: `Unknown preset: ${name || '(empty)'}` });
+        if (!ws.projectRoot) return sendJson(res, 400, { success: false, error: NO_ACTIVE_FOLDER_ERROR });
         const t0 = Date.now();
         const r = await ws.toolRegistry.runPresetDirect(argv, 30000);
         const ms = Date.now() - t0;
@@ -2433,11 +2447,10 @@ const server = http.createServer(async (req, res) => {
       try {
         const created = workspaceManager.createWorkspace({
           name: body.name,
-          primaryRoot: body.path || body.primaryRoot,
+          primaryRoot: body.path || body.primaryRoot || '',
           profileId: body.profileId,
           readOnly: body.readOnly,
           protectSecrets: body.protectSecrets,
-          revokeOnFolderSwitch: body.revokeOnFolderSwitch,
           tunnelMode: body.tunnelMode !== undefined ? body.tunnelMode : 'none',
           includeTokenInLink: !!body.includeTokenInLink,
           extraRoots: Array.isArray(body.extraRoots) ? body.extraRoots : []
@@ -2460,12 +2473,12 @@ const server = http.createServer(async (req, res) => {
             isDefault: created.isDefault,
             primaryRoot: created.projectRoot,
             extraRoots: created.getExtraRootsWithStatus(),
+            folders: created.getFoldersList(),
             profileId: created.profileId,
             readOnly: created.readOnly,
             disableShell: created.disableShell,
             skipJail: created.skipJail,
             protectSecrets: created.protectSecrets,
-            revokeOnFolderSwitch: created.revokeOnFolderSwitch,
             tunnelMode: created.tunnelMode,
             includeTokenInLink: !!created.includeTokenInLink,
             workspaceToken: created.instantToken
@@ -2548,6 +2561,41 @@ const server = http.createServer(async (req, res) => {
         const ws = resolveAdminWorkspace(url, body);
         workspaceManager.removeExtraRoot(ws.id, body.alias);
         return sendJson(res, 200, { success: true, extraRoots: ws.getExtraRootsWithStatus() });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/folders/add') {
+      const body = await readJsonBody(req);
+      try {
+        const ws = resolveAdminWorkspace(url, body);
+        const added = await workspaceManager.addFolder(ws.id, body.path);
+        return sendJson(res, 200, {
+          success: true,
+          added,
+          project: ws.projectRoot,
+          extraRoots: ws.getExtraRootsWithStatus(),
+          folders: ws.getFoldersList()
+        });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/folders/remove') {
+      const body = await readJsonBody(req);
+      try {
+        const ws = resolveAdminWorkspace(url, body);
+        const resRem = workspaceManager.removeFolder(ws.id, {
+          index: Number.isInteger(body.index) ? body.index : undefined,
+          path: body.path,
+          alias: body.alias
+        });
+        return sendJson(res, 200, {
+          success: true,
+          ...resRem
+        });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
         return sendJson(res, code, { success: false, error: err.message });
@@ -3003,7 +3051,7 @@ server.listen(PORT, '127.0.0.1', () => {
   const actualPort = server.address()?.port || PORT;
   boundPort = actualPort;
   tunnel.writePidFile();
-  console.log(`Easy MCP server on http://127.0.0.1:${actualPort} — project: ${workspaceManager.getDefaultWorkspace().projectRoot}`);
+  console.log(`Easy MCP server on http://127.0.0.1:${actualPort} — project: ${workspaceManager.getDefaultWorkspace().projectRoot || '(no active folder)'}`);
   const noTunnelBoot = args.includes('--no-tunnel') || process.env.EASY_MCP_TUNNEL === 'none';
   if (noTunnelBoot) {
     pushServerLog('info', 'tunnel', 'Tunnel disabled at startup (--no-tunnel / local only)');

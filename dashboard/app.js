@@ -89,9 +89,8 @@ function folderNameOf(p){
 
 function computeDashboardTitle(d, loc){
   let label = '';
-  if (d && d.workspaceName && !d.isDefaultWorkspace) label = String(d.workspaceName);
+  if (d && d.workspaceName) label = String(d.workspaceName);
   else if (d && d.project) label = folderNameOf(d.project);
-  else if (d && d.workspaceName) label = String(d.workspaceName);
   const port = (d && d.localPort) ? String(d.localPort) : (loc && loc.port ? String(loc.port) : '');
   if (label) return 'Easy MCP · ' + label + (port ? ' [' + port + ']' : '');
   return 'Easy MCP' + (port ? ' [' + port + ']' : '');
@@ -103,10 +102,9 @@ let currentView = 'landing'; // 'landing' | 'workspace'
 let currentWorkspaceTab = 'mcp'; // 'mcp' | 'tool-calls' | 'security' | 'profiles'
 let isNewWorkspaceDraft = false;
 let draftWsName = '';
-let draftWsPath = '';
+let draftWsFolders = [];
 let draftWsTunnelMode = 'cloudflare';
 let draftWsIncludeToken = false;
-let draftWsExtraRoots = [];
 let releaseNotesCache = null;
 
 if (typeof window !== 'undefined') {
@@ -133,7 +131,7 @@ function withWsQuery(url){
   return url + sep + 'ws=' + encodeURIComponent(selectedWorkspaceId || 'default');
 }
 
-function syncUrlParams(wsId, tab){
+function syncUrlParams(wsId, tab, opts){
   if (typeof window === 'undefined' || !window.history || typeof window.history.replaceState !== 'function') return;
   try {
     const u = new URL(window.location.href);
@@ -145,17 +143,24 @@ function syncUrlParams(wsId, tab){
       u.searchParams.delete('ws');
       u.searchParams.delete('tab');
     }
-    window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+    const nextUrl = u.pathname + u.search + u.hash;
+    const curUrl = window.location.pathname + window.location.search + window.location.hash;
+    const stateObj = { view: currentView, wsId: wsId || '', tab: tab || '' };
+    if (opts && opts.push && typeof window.history.pushState === 'function' && nextUrl !== curUrl) {
+      window.history.pushState(stateObj, '', nextUrl);
+    } else {
+      window.history.replaceState(stateObj, '', nextUrl);
+    }
   } catch (e) {}
 }
 
-function persistSelectedWorkspace(wsId){
+function persistSelectedWorkspace(wsId, opts){
   selectedWorkspaceId = wsId || 'default';
   if (typeof window === 'undefined') return;
   try {
     if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('easyMcpWorkspaceId', selectedWorkspaceId);
   } catch (e) {}
-  if (currentView === 'workspace' && !isNewWorkspaceDraft) {
+  if (currentView === 'workspace' && !isNewWorkspaceDraft && !(opts && opts.skipUrl)) {
     syncUrlParams(selectedWorkspaceId, currentWorkspaceTab);
   }
 }
@@ -198,8 +203,6 @@ function renderMcpDraftState(){
   const draftBanner = document.getElementById('newWsDraftBanner');
   const epCard = document.getElementById('mcpEndpointCard');
   const wsHeaderActions = document.getElementById('wsHeaderActions');
-  const activeFolderSep = document.getElementById('activeFolderSep');
-  const activeFolderName = document.getElementById('activeFolderName');
   const serverDiv = document.getElementById('mcpServerDivider');
   const serverRow = document.getElementById('mcpServerControlsRow');
   const draftFoot = document.getElementById('newWsDraftFoot');
@@ -207,8 +210,6 @@ function renderMcpDraftState(){
   if (draftBanner) draftBanner.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
   if (epCard) epCard.style.display = isNewWorkspaceDraft ? 'none' : '';
   if (wsHeaderActions) wsHeaderActions.style.display = isNewWorkspaceDraft ? 'none' : 'flex';
-  if (activeFolderSep) activeFolderSep.style.display = isNewWorkspaceDraft ? 'none' : '';
-  if (activeFolderName) activeFolderName.style.display = isNewWorkspaceDraft ? 'none' : '';
   if (serverDiv) serverDiv.style.display = isNewWorkspaceDraft ? 'none' : '';
   if (serverRow) serverRow.style.display = isNewWorkspaceDraft ? 'none' : 'flex';
   if (draftFoot) draftFoot.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
@@ -223,8 +224,6 @@ function renderMcpDraftState(){
     if (statusLine) statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
     const nameInp = document.getElementById('newWsName');
     if (nameInp && document.activeElement !== nameInp) nameInp.value = draftWsName;
-    const pathInp = document.getElementById('projectPath');
-    if (pathInp && document.activeElement !== pathInp) pathInp.value = draftWsPath;
     const lmUrl = document.getElementById('linkModeUrlOnly');
     const lmTok = document.getElementById('linkModeWithToken');
     if (lmUrl && lmTok) {
@@ -241,9 +240,8 @@ function renderMcpDraftState(){
     if (te) te.textContent = '';
     const rb = document.getElementById('tunReconnectBtn');
     if (rb) rb.style.display = 'none';
-    if (typeof renderExtraRoots === 'function') {
-      prevExtraRootsKey = '';
-      renderExtraRoots({ extraRoots: draftWsExtraRoots });
+    if (typeof renderWorkspaceFolders === 'function') {
+      renderWorkspaceFolders(draftWsFolders, { force: true });
     }
   }
 }
@@ -255,15 +253,15 @@ function syncDraftWsName(val){
   if (statusLine) statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
 }
 
-function syncDraftWsPath(val){
-  if (!isNewWorkspaceDraft) return;
-  draftWsPath = String(val || '');
-}
-
-function showLandingView(){
+function showLandingView(opts){
+  if (!(opts && opts.force) && typeof confirmDiscardUnsavedProfile === 'function' && !confirmDiscardUnsavedProfile()) {
+    return;
+  }
   isNewWorkspaceDraft = false;
   currentView = 'landing';
-  syncUrlParams('', '');
+  if (!(opts && opts.skipHistory)) {
+    syncUrlParams('', '', { push: true });
+  }
   applyViewStateToDom();
   if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
   if (typeof lastDashboard !== 'undefined' && lastDashboard) {
@@ -274,8 +272,7 @@ function showLandingView(){
 function openNewWorkspaceDashboard(){
   isNewWorkspaceDraft = true;
   draftWsName = '';
-  draftWsPath = '';
-  draftWsExtraRoots = [];
+  draftWsFolders = [];
   const activeTuns = (typeof lastDashboard !== 'undefined' && lastDashboard && Array.isArray(lastDashboard.activeTunnels)) ? lastDashboard.activeTunnels : [];
   draftWsTunnelMode = activeTuns.includes('funnel') && !activeTuns.includes('cloudflare') ? 'funnel' : 'cloudflare';
   draftWsIncludeToken = false;
@@ -297,27 +294,47 @@ function openNewWorkspaceDashboard(){
 function cancelNewWorkspaceDraft(){
   isNewWorkspaceDraft = false;
   draftWsName = '';
-  draftWsPath = '';
-  draftWsExtraRoots = [];
-  showLandingView();
+  draftWsFolders = [];
+  showLandingView({ force: true });
+}
+
+function deriveClientUniqueAlias(folderName, usedAliases){
+  const reserved = new Set(['default', 'primary']);
+  let base = sanitizeMountAlias(folderName);
+  if (!base || reserved.has(base)) base = 'folder';
+  if (!usedAliases.has(base) && !reserved.has(base)) {
+    usedAliases.add(base);
+    return base;
+  }
+  for (let n = 2; n < 1000; n++) {
+    const suffix = '-' + n;
+    const cand = base.slice(0, Math.max(1, 32 - suffix.length)).replace(/[-_]+$/, '') + suffix;
+    if (!usedAliases.has(cand) && !reserved.has(cand)) {
+      usedAliases.add(cand);
+      return cand;
+    }
+  }
+  const fallback = 'folder-' + Math.random().toString(36).slice(2, 7);
+  usedAliases.add(fallback);
+  return fallback;
 }
 
 async function submitNewWorkspaceDraft(btn){
   const nameInp = document.getElementById('newWsName');
-  const pathInp = document.getElementById('projectPath');
   const msgEl = document.getElementById('newWsFormMsg');
   const name = (nameInp ? nameInp.value : draftWsName).trim();
-  const wsPath = (pathInp ? pathInp.value : draftWsPath).trim();
   if (!name) {
     if (msgEl) msgEl.textContent = 'Workspace name is required.';
     if (nameInp) nameInp.focus();
     return;
   }
-  if (!wsPath) {
-    if (msgEl) msgEl.textContent = 'Project folder path is required.';
-    if (pathInp) pathInp.focus();
-    return;
-  }
+  const primaryPath = draftWsFolders.length > 0 ? draftWsFolders[0].path : '';
+  const usedAliases = new Set();
+  const extraRoots = draftWsFolders.slice(1).map(f => ({
+    alias: deriveClientUniqueAlias(f.name || folderNameOf(f.path), usedAliases),
+    path: f.path,
+    readOnly: false
+  }));
   const orig = btn ? btn.innerHTML : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
   if (msgEl) msgEl.textContent = '';
@@ -327,8 +344,8 @@ async function submitNewWorkspaceDraft(btn){
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
       body: JSON.stringify({
         name,
-        path: wsPath,
-        extraRoots: draftWsExtraRoots.map(r => ({ alias: r.alias, path: r.path, readOnly: !!r.readOnly })),
+        path: primaryPath,
+        extraRoots,
         tunnelMode: draftWsTunnelMode,
         includeTokenInLink: !!draftWsIncludeToken
       })
@@ -346,11 +363,10 @@ async function submitNewWorkspaceDraft(btn){
     const newId = (d.workspace && d.workspace.id) || 'default';
     isNewWorkspaceDraft = false;
     draftWsName = '';
-    draftWsPath = '';
-    draftWsExtraRoots = [];
+    draftWsFolders = [];
     if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
-    if (typeof prevExtraRootsKey !== 'undefined') prevExtraRootsKey = '';
-    enterWorkspaceView(newId, 'mcp');
+    if (typeof prevFoldersKey !== 'undefined') prevFoldersKey = '';
+    enterWorkspaceView(newId, 'mcp', { force: true });
   } catch (e) {
     if (msgEl) msgEl.textContent = 'Error: ' + e.message;
   } finally {
@@ -358,7 +374,10 @@ async function submitNewWorkspaceDraft(btn){
   }
 }
 
-function enterWorkspaceView(wsId, tab){
+function enterWorkspaceView(wsId, tab, opts){
+  if (!(opts && opts.force) && typeof confirmDiscardUnsavedProfile === 'function' && !confirmDiscardUnsavedProfile()) {
+    return;
+  }
   isNewWorkspaceDraft = false;
   const nextId = String(wsId || 'default').trim() || 'default';
   const nextTab = VALID_WORKSPACE_TABS.has(tab) ? tab : 'mcp';
@@ -366,8 +385,10 @@ function enterWorkspaceView(wsId, tab){
   selectedWorkspaceId = nextId;
   currentView = 'workspace';
   currentWorkspaceTab = nextTab;
-  persistSelectedWorkspace(nextId);
-  syncUrlParams(nextId, nextTab);
+  persistSelectedWorkspace(nextId, { skipUrl: true });
+  if (!(opts && opts.skipHistory)) {
+    syncUrlParams(nextId, nextTab, { push: true });
+  }
   if (wsChanged && typeof resetTransientWorkspaceState === 'function') {
     resetTransientWorkspaceState();
   }
@@ -378,35 +399,33 @@ function enterWorkspaceView(wsId, tab){
   if (typeof tick === 'function') tick();
   if (nextTab === 'profiles') {
     if (typeof prevProfilesDrawerKey !== 'undefined') prevProfilesDrawerKey = '';
-    if (typeof lastDashboard !== 'undefined' && lastDashboard && typeof renderProfilesDrawer === 'function') {
-      renderProfilesDrawer(lastDashboard, { force: true });
+    if (typeof lastDashboard !== 'undefined' && lastDashboard) {
+      if (typeof renderProfilesDrawer === 'function') renderProfilesDrawer(lastDashboard, { force: true });
+      if (typeof ensureActiveProfileLoadedInEditor === 'function') ensureActiveProfileLoadedInEditor(lastDashboard);
     }
     if (typeof refreshProfilesMetaFromApi === 'function') refreshProfilesMetaFromApi();
   }
 }
 
-function setWorkspaceTab(tab){
+function setWorkspaceTab(tab, opts){
   if (!VALID_WORKSPACE_TABS.has(tab)) return;
   if (isNewWorkspaceDraft && tab !== 'mcp') return;
+  if (tab !== currentWorkspaceTab && !(opts && opts.force) && typeof confirmDiscardUnsavedProfile === 'function' && !confirmDiscardUnsavedProfile()) {
+    return;
+  }
   currentWorkspaceTab = tab;
-  if (currentView === 'workspace' && !isNewWorkspaceDraft) {
-    syncUrlParams(selectedWorkspaceId, tab);
+  if (currentView === 'workspace' && !isNewWorkspaceDraft && !(opts && opts.skipHistory)) {
+    syncUrlParams(selectedWorkspaceId, tab, { push: true });
   }
   applyViewStateToDom();
   if (tab === 'profiles') {
     if (typeof prevProfilesDrawerKey !== 'undefined') prevProfilesDrawerKey = '';
     if (typeof lastDashboard !== 'undefined' && lastDashboard) {
       if (typeof renderProfilesDrawer === 'function') renderProfilesDrawer(lastDashboard, { force: true });
-      if (typeof selectedProfileEditId !== 'undefined' && !selectedProfileEditId && typeof profileDetailMode !== 'undefined' && !profileDetailMode) {
-        const st = typeof getProfilesState === 'function' ? getProfilesState(lastDashboard) : {};
-        const activeId = st.activeProfileId || lastDashboard.profilesSummary?.activeProfileId || 'default';
-        const activeProf = st.profiles && st.profiles[activeId];
-        if (activeProf && typeof loadProfileIntoEditor === 'function') {
-          loadProfileIntoEditor(activeProf);
-        }
-      }
+      if (typeof ensureActiveProfileLoadedInEditor === 'function') ensureActiveProfileLoadedInEditor(lastDashboard);
     }
     if (typeof refreshProfilesMetaFromApi === 'function') refreshProfilesMetaFromApi();
+    if (typeof updateProfileCarouselControls === 'function') setTimeout(updateProfileCarouselControls, 50);
   }
   if (typeof syncScrollFades === 'function') {
     setTimeout(() => syncScrollFades(), 40);
@@ -1577,7 +1596,7 @@ async function revertCall(id){
 }
 function syncBodyScrollLock(){
   const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #oauthDrawer.open, #presetsDrawer.open');
-  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'mountRootOverlay', 'releaseNotesOverlay'].some(id => {
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'releaseNotesOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
   });
@@ -1903,7 +1922,7 @@ function renderToolList(d){
         ? ('Hidden by current dashboard settings (turns on automatically when unhidden)')
         : ('Enable or disable ' + t.name));
     return '<div class="detail-row" data-tool-hover="' + esc(t.name) + '"><div class="tool-row-head">' +
-      '<div class="tool-info-area">' +
+      '<div class="tool-info-area" tabindex="0" role="button" aria-label="Inspect ' + esc(labels[t.name] || t.name) + '">' +
       '<div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
       toolIconSvg(t.name) +
       '<strong>' + esc(labels[t.name] || t.name) + '</strong>' +
@@ -2148,11 +2167,30 @@ function syncScrollFades(targetEl){
   }
 }
 
+function isOverlayVisible(id){
+  const el = document.getElementById(id);
+  return !!(el && el.style.display && el.style.display !== 'none');
+}
+function isDrawerOpen(id){
+  const el = document.getElementById(id);
+  return !!(el && el.classList.contains('open'));
+}
+
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') {
-      hideToolHoverCard(); closeRevertModal(); closeCallDetail(); closeToolList(); closeConsoleDrawer(); closeOAuthDrawer(); closePresetsDrawer(); closeRotateModal(); closeWorkspaceModal(); closeMountRootModal(); closeReleaseNotesModal();
-    }
+    if (e.key !== 'Escape') return;
+    if (isOverlayVisible('oauthApprovalOverlay')) return;
+    if (isOverlayVisible('revertModalOverlay')) { closeRevertModal(); return; }
+    if (isOverlayVisible('rotateTokenOverlay')) { closeRotateModal(); return; }
+    if (isOverlayVisible('workspaceModalOverlay')) { closeWorkspaceModal(); return; }
+    if (isOverlayVisible('releaseNotesOverlay')) { closeReleaseNotesModal(); return; }
+    if (isOverlayVisible('introOverlay')) { closeIntro(); return; }
+    if (shownToolName) { hideToolHoverCard(); return; }
+    if (isDrawerOpen('callDrawer')) { closeCallDetail(); return; }
+    if (isDrawerOpen('toolDrawer')) { closeToolList(); return; }
+    if (isDrawerOpen('consoleDrawer')) { closeConsoleDrawer(); return; }
+    if (isDrawerOpen('oauthDrawer')) { closeOAuthDrawer(); return; }
+    if (isDrawerOpen('presetsDrawer')) { closePresetsDrawer(); return; }
   });
   document.addEventListener('mouseover', (e) => {
     const card = e.target.closest('#toolHoverCard');
@@ -2181,7 +2219,26 @@ if (typeof document !== 'undefined') {
     toolHoverTimer = setTimeout(() => {
       toolHoverTimer = null;
       if (hoveredToolName === name) showToolHoverCard(name, area);
-    }, 1000);
+    }, 250);
+  });
+  document.addEventListener('focusin', (e) => {
+    const info = e.target.closest && e.target.closest('#toolDrawerBody .tool-info-area');
+    if (!info) return;
+    const row = info.closest('[data-tool-hover]');
+    if (!row || !row.dataset.toolHover) return;
+    if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+    showToolHoverCard(row.dataset.toolHover, row);
+  });
+  document.addEventListener('focusout', (e) => {
+    const info = e.target.closest && e.target.closest('#toolDrawerBody .tool-info-area');
+    if (!info) return;
+    const next = e.relatedTarget;
+    if (next && (next.closest('#toolHoverCard') || next.closest('#toolDrawerBody .tool-info-area'))) return;
+    if (toolHideTimer) clearTimeout(toolHideTimer);
+    toolHideTimer = setTimeout(() => {
+      toolHideTimer = null;
+      if (!hoveredToolName) hideToolHoverCard();
+    }, 180);
   });
   document.addEventListener('mouseout', (e) => {
     const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
@@ -2209,8 +2266,24 @@ if (typeof document !== 'undefined') {
   document.addEventListener('scroll', (e) => {
     if (e.target && e.target.id === 'toolDrawer') hideToolHoverCard();
     if (e.target && e.target.classList && e.target.classList.contains('scroll-box')) syncScrollFades(e.target);
+    if (e.target && e.target.id === 'profilesList' && typeof updateProfileCarouselControls === 'function') updateProfileCarouselControls();
   }, true);
-  window.addEventListener('resize', () => syncScrollFades());
+  window.addEventListener('resize', () => {
+    syncScrollFades();
+    if (typeof updateProfileCarouselControls === 'function') updateProfileCarouselControls();
+  });
+  window.addEventListener('popstate', () => {
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      const fromUrl = (params.get('ws') || '').trim();
+      const rawTab = (params.get('tab') || '').trim();
+      if (fromUrl) {
+        enterWorkspaceView(fromUrl, VALID_WORKSPACE_TABS.has(rawTab) ? rawTab : 'mcp', { skipHistory: true, force: true });
+      } else {
+        showLandingView({ skipHistory: true, force: true });
+      }
+    } catch (e) {}
+  });
 }
 
 function clock(iso){
@@ -2535,14 +2608,76 @@ function closePresetsDrawer(){
 // Tool Call Profiles Left-Side Drawer
 // ---------------------------------------------------------------------------
 const PROFILE_NAME_MAX_LEN = 30;
+const PROFILE_DESC_MAX_LEN = 80;
 let selectedProfileEditId = '';
 let profileDetailMode = '';
 let prevProfilesDrawerKey = '';
 let profileEditorDraft = null;
+let profileEditorCleanSnapshot = '';
 let cliPathStatusesCache = {};
 let cliToolFormOpen = false;
 let cliToolEditIndex = -1;
 let cliToolDraft = null;
+
+function getProfileEditorSnapshot(){
+  if (!profileEditorDraft) return '';
+  const copy = JSON.parse(JSON.stringify(profileEditorDraft));
+  delete copy.modified;
+  return JSON.stringify(copy);
+}
+
+function isProfileEditorDirty(){
+  if (profileDetailMode !== 'edit' || !profileEditorDraft || !profileEditorCleanSnapshot) return false;
+  if (typeof syncDraftFromEditorInputs === 'function') syncDraftFromEditorInputs();
+  return getProfileEditorSnapshot() !== profileEditorCleanSnapshot;
+}
+
+function confirmDiscardUnsavedProfile(){
+  if (!isProfileEditorDirty()) return true;
+  if (typeof confirm !== 'function') return true;
+  return confirm('You have unsaved changes to this profile. Discard changes and continue?');
+}
+
+function updateProfileCarouselControls(){
+  if (typeof document === 'undefined') return;
+  const listEl = document.getElementById('profilesList');
+  const wrap = document.getElementById('profilesCarouselWrap');
+  const prevBtn = document.getElementById('profilesScrollPrev');
+  const nextBtn = document.getElementById('profilesScrollNext');
+  if (!listEl || !wrap) return;
+  const maxScroll = Math.max(0, listEl.scrollWidth - listEl.clientWidth);
+  const canLeft = maxScroll > 4 && listEl.scrollLeft > 4;
+  const canRight = maxScroll > 4 && listEl.scrollLeft < maxScroll - 4;
+  wrap.classList.toggle('can-left', canLeft);
+  wrap.classList.toggle('can-right', canRight);
+  if (prevBtn) prevBtn.classList.toggle('is-visible', canLeft);
+  if (nextBtn) nextBtn.classList.toggle('is-visible', canRight);
+}
+
+function scrollProfilesCarousel(dir){
+  const listEl = document.getElementById('profilesList');
+  if (!listEl) return;
+  const delta = Math.max(260, Math.round(listEl.clientWidth * 0.7)) * (dir < 0 ? -1 : 1);
+  if (typeof listEl.scrollBy === 'function') {
+    listEl.scrollBy({ left: delta, behavior: 'smooth' });
+  } else {
+    listEl.scrollLeft += delta;
+  }
+  setTimeout(updateProfileCarouselControls, 220);
+}
+
+function ensureActiveProfileLoadedInEditor(d){
+  if (!d) return;
+  if (selectedProfileEditId || profileDetailMode) return;
+  const st = getProfilesState(d);
+  const activeId = st.activeProfileId || d.profilesSummary?.activeProfileId || 'default';
+  const activeProf = (st.profiles && st.profiles[activeId])
+    || (Array.isArray(st.profilesList) ? st.profilesList.find(p => p.id === activeId) : null)
+    || (Array.isArray(st.profilesList) ? st.profilesList[0] : null);
+  if (activeProf && typeof loadProfileIntoEditor === 'function') {
+    loadProfileIntoEditor(activeProf);
+  }
+}
 
 const CLI_SHELL_INTERPRETER_BASENAMES = new Set([
   'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh',
@@ -2704,25 +2839,40 @@ function renderProfilesBadge(d){
   }
 }
 
+function syncProfileResetHeaderButton(){
+  const resetBtn = document.getElementById('profResetBtn');
+  if (!resetBtn) return;
+  if (profileDetailMode === 'edit' && profileEditorDraft && profileEditorDraft.builtIn) {
+    resetBtn.style.display = 'inline-flex';
+    const isMod = !!profileEditorDraft.modified;
+    resetBtn.disabled = !isMod;
+    resetBtn.title = isMod ? 'Reset built-in profile to factory defaults' : 'Already at factory defaults';
+  } else {
+    resetBtn.style.display = 'none';
+    resetBtn.disabled = false;
+    resetBtn.title = '';
+  }
+}
+
 function openProfileDetailDrawer(mode){
   profileDetailMode = mode || '';
   const empty = document.getElementById('profileDetailEmpty');
   if (empty) empty.style.display = 'none';
-  const closeBtn = document.getElementById('profCloseBtn');
-  if (closeBtn) closeBtn.style.display = 'inline-flex';
+  syncProfileResetHeaderButton();
 }
 
 function closeProfileDetailDrawer(opts){
   profileDetailMode = '';
   selectedProfileEditId = '';
   profileEditorDraft = null;
+  profileEditorCleanSnapshot = '';
   cliToolFormOpen = false;
   cliToolEditIndex = -1;
   cliToolDraft = null;
   const saveBtn = document.getElementById('profSaveBtn');
   if (saveBtn) saveBtn.style.display = 'none';
-  const closeBtn = document.getElementById('profCloseBtn');
-  if (closeBtn) closeBtn.style.display = 'none';
+  const resetBtn = document.getElementById('profResetBtn');
+  if (resetBtn) resetBtn.style.display = 'none';
   const heading = document.getElementById('profileDetailHeading');
   if (heading) heading.textContent = 'Select a Profile';
   const idTag = document.getElementById('profileEditorIdTag');
@@ -2743,8 +2893,10 @@ function closeProfileDetailDrawer(opts){
 }
 
 function openNewProfilePanel(){
+  if (!confirmDiscardUnsavedProfile()) return;
   selectedProfileEditId = '';
   profileEditorDraft = null;
+  profileEditorCleanSnapshot = '';
   cliToolFormOpen = false;
   cliToolEditIndex = -1;
   cliToolDraft = null;
@@ -2797,27 +2949,14 @@ function renderProfilesDrawer(d, opts){
     ? st.profilesList
     : Object.values(st.profiles || {});
   const activeId = st.activeProfileId || sum.activeProfileId || 'default';
-  const activeProf = (st.profiles && st.profiles[activeId]) || list.find(p => p.id === activeId) || list[0] || null;
-  const pinnedId = sum.currentProjectPinnedProfileId || null;
-  const folder = folderNameOf(d.project);
 
   const replList = Array.isArray(d.replSessions) ? d.replSessions : [];
-  const key = JSON.stringify([activeId, st.autoSwitchByProject, pinnedId, folder, d.toolsCount, d.disableShell, d.readOnly, list, selectedProfileEditId, replList]);
+  const key = JSON.stringify([activeId, d.toolsCount, d.disableShell, d.readOnly, list, selectedProfileEditId, replList]);
   if (!(opts && opts.force) && key === prevProfilesDrawerKey) return;
   prevProfilesDrawerKey = key;
 
   const cntEl = document.getElementById('profilesMetaCount');
   if (cntEl) cntEl.textContent = list.length + ' profile' + (list.length === 1 ? '' : 's');
-
-  const autoCb = document.getElementById('profilesAutoSwitchCb');
-  if (autoCb) autoCb.checked = !!st.autoSwitchByProject;
-
-  const pinBtn = document.getElementById('profilesPinBtn');
-  if (pinBtn && activeProf) {
-    const isPinnedSame = pinnedId === activeProf.id;
-    pinBtn.textContent = isPinnedSame ? ('Unpin from ' + folder) : ('Pin "' + activeProf.name + '" to ' + folder);
-    pinBtn.dataset.pinned = isPinnedSame ? '1' : '0';
-  }
 
   const listEl = document.getElementById('profilesList');
   if (listEl) {
@@ -2836,9 +2975,9 @@ function renderProfilesDrawer(d, opts){
           : '<button type="button" class="btn btn-primary" style="padding:3px 10px;font-size:11px;" data-profile-activate="' + esc(p.id) + '">Activate</button>') +
         '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-profile-configure="' + esc(p.id) + '">' + (isSelected ? 'Editing' : 'Configure') + '</button>' +
         '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-profile-duplicate="' + esc(p.id) + '">Duplicate</button>' +
-        (p.builtIn
-          ? '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;' + (p.modified ? '' : 'opacity:.45;') + '" data-profile-reset="' + esc(p.id) + '"' + (p.modified ? '' : ' disabled title="Already at factory defaults"') + '>Reset</button>'
-          : '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-profile-delete="' + esc(p.id) + '">Delete</button>');
+        (!p.builtIn
+          ? '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-profile-delete="' + esc(p.id) + '">Delete</button>'
+          : '');
       const isCliSandbox = p.id === 'cli-sandbox' || p.kind === 'cli_restricted';
       return '<div class="profile-card' + (isCliSandbox ? ' is-cli-sandbox' : '') + (isActive ? ' active' : '') + (isSelected ? ' selected' : '') + '">' +
         '<div class="profile-card-head">' +
@@ -2849,6 +2988,7 @@ function renderProfilesDrawer(d, opts){
         '<div class="profile-card-actions">' + actions + '</div>' +
         '</div>';
     }).join('');
+    setTimeout(updateProfileCarouselControls, 20);
   }
 
   if (selectedProfileEditId) {
@@ -2857,10 +2997,14 @@ function renderProfilesDrawer(d, opts){
       closeProfileDetailDrawer({ skipRender: true });
     } else if (!profileEditorDraft || profileEditorDraft.id !== selectedProfileEditId) {
       loadProfileIntoEditor(liveMatch);
-    } else if (profileEditorDraft.kind === 'cli_restricted') {
-      const sub = document.getElementById('profCliSubpanel');
-      if (sub && !cliToolFormOpen) {
-        sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, d);
+    } else {
+      profileEditorDraft.modified = !!liveMatch.modified;
+      syncProfileResetHeaderButton();
+      if (profileEditorDraft.kind === 'cli_restricted') {
+        const sub = document.getElementById('profCliSubpanel');
+        if (sub && !cliToolFormOpen) {
+          sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, d);
+        }
       }
     }
   }
@@ -2889,6 +3033,7 @@ function loadProfileIntoEditor(profile){
   if (profileEditorDraft.kind === 'cli_restricted' && !Array.isArray(profileEditorDraft.cliTools)) {
     profileEditorDraft.cliTools = [];
   }
+  profileEditorCleanSnapshot = getProfileEditorSnapshot();
   setProfileEditorMsg('');
   renderProfileEditor();
   if (profileEditorDraft.kind === 'cli_restricted') {
@@ -2901,7 +3046,7 @@ function renderCliArgsPreviewHtml(rawText){
   if (!trimmed) return '<span class="muted" style="font-size:10.5px;">No default arguments (AI passes args/command per call)</span>';
   try {
     const tokens = parsePresetCommand(trimmed);
-    return tokens.map(tok => '<span class="preset-argv-chip">' + esc(tok) + '</span>').join('');
+    return tokens.map(tok => '<span class="preset-chip">' + esc(tok) + '</span>').join('');
   } catch (e) {
     return '<span style="color:var(--err-text);font-size:10.5px;">' + esc(e.message) + '</span>';
   }
@@ -2953,7 +3098,7 @@ function renderCliToolFormHtml(){
     '<div>' +
       '<label class="profile-field-label" for="cliFormDefaultArgs">Default Arguments (optional, prepended on every launch)</label>' +
       '<input type="text" class="input-text mono" id="cliFormDefaultArgs" maxlength="1000" value="' + esc(c.defaultArgsText || '') + '" placeholder="e.g. -u -i or --no-ansi">' +
-      '<div class="preset-argv-preview" id="cliFormArgsPreview" style="margin-top:5px;">' + renderCliArgsPreviewHtml(c.defaultArgsText) + '</div>' +
+      '<div class="preset-argv-chips" id="cliFormArgsPreview" style="margin-top:5px;">' + renderCliArgsPreviewHtml(c.defaultArgsText) + '</div>' +
     '</div>' +
     '<div>' +
       '<label class="profile-field-label" for="cliFormDesc">Description (shown to AI in available_paths)</label>' +
@@ -3433,8 +3578,11 @@ function renderProfileEditor(){
           '<input type="text" class="input-text" id="profEditName" maxlength="' + PROFILE_NAME_MAX_LEN + '" value="' + esc(p.name) + '">' +
         '</div>' +
         '<div>' +
-          '<label class="profile-field-label" for="profEditDesc">Description</label>' +
-          '<input type="text" class="input-text" id="profEditDesc" maxlength="240" value="' + esc(p.description || '') + '" placeholder="Describe when to use this profile">' +
+          '<div class="profile-field-head">' +
+            '<label class="profile-field-label" for="profEditDesc" style="margin-bottom:0;">Description</label>' +
+            '<span class="mono muted" id="profEditDescCount" style="font-size:10.5px;">' + String(p.description || '').length + '/' + PROFILE_DESC_MAX_LEN + '</span>' +
+          '</div>' +
+          '<input type="text" class="input-text" id="profEditDesc" maxlength="' + PROFILE_DESC_MAX_LEN + '" value="' + esc(p.description || '') + '" placeholder="Describe when to use this profile">' +
         '</div>' +
       '</div>' +
     '</div>' +
@@ -3590,6 +3738,7 @@ async function saveProfileEditor(btn){
   syncDraftFromEditorInputs();
   if (!profileEditorDraft.name) return setProfileEditorMsg('Profile name is required.');
   if (profileEditorDraft.name.length > PROFILE_NAME_MAX_LEN) return setProfileEditorMsg('Profile name must be ' + PROFILE_NAME_MAX_LEN + ' characters or fewer.');
+  if ((profileEditorDraft.description || '').length > PROFILE_DESC_MAX_LEN) return setProfileEditorMsg('Description must be ' + PROFILE_DESC_MAX_LEN + ' characters or fewer.');
   if (btn) btn.disabled = true;
   setProfileEditorMsg('');
   try {
@@ -3604,6 +3753,7 @@ async function saveProfileEditor(btn){
       Object.assign(cliPathStatusesCache, d.cliPathStatuses);
     }
     profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
+    profileEditorCleanSnapshot = getProfileEditorSnapshot();
     prevProfilesDrawerKey = '';
     await tick();
     renderProfilesDrawer(lastDashboard, { force: true });
@@ -3736,6 +3886,7 @@ async function deleteProfileById(id, btn){
 }
 
 async function resetProfileById(id, btn){
+  if (!id) return;
   if (!confirm('Reset built-in profile "' + id + '" to factory defaults?')) return;
   if (btn) btn.disabled = true;
   try {
@@ -3749,6 +3900,7 @@ async function resetProfileById(id, btn){
     showToast('Reset "' + (d.profile?.name || id) + '" to factory defaults.', 'ok');
     if (selectedProfileEditId === id) {
       profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
+      profileEditorCleanSnapshot = getProfileEditorSnapshot();
     }
     prevProfilesDrawerKey = '';
     await tick();
@@ -3761,42 +3913,13 @@ async function resetProfileById(id, btn){
     showToast('Reset failed: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
+    syncProfileResetHeaderButton();
   }
 }
 
-async function toggleProfileAutoSwitch(checked){
-  try {
-    await fetch('/api/profiles/project-binding', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, autoSwitchByProject: !!checked })
-    });
-    prevProfilesDrawerKey = '';
-    await tick();
-    renderProfilesDrawer(lastDashboard, { force: true });
-  } catch (e) {
-    console.error('Failed to update auto-switch setting', e);
-  }
-}
-
-async function togglePinCurrentProjectProfile(btn){
-  const isPinned = btn && btn.dataset && btn.dataset.pinned === '1';
-  if (btn) btn.disabled = true;
-  try {
-    await fetch('/api/profiles/project-binding', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify(isPinned ? { workspaceId: selectedWorkspaceId, unpinCurrentProject: true } : { workspaceId: selectedWorkspaceId, pinCurrentProject: true })
-    });
-    prevProfilesDrawerKey = '';
-    await tick();
-    renderProfilesDrawer(lastDashboard, { force: true });
-    showToast(isPinned ? 'Removed folder profile pin.' : 'Pinned active profile to this folder.', 'ok');
-  } catch (e) {
-    showToast('Failed to update folder pin: ' + e.message, 'err');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
+async function resetSelectedProfile(btn){
+  if (!selectedProfileEditId) return;
+  return resetProfileById(selectedProfileEditId, btn);
 }
 
 async function savePresetForm(btn){
@@ -4351,71 +4474,37 @@ async function waitForRestart(){
   document.getElementById('restartFullBtn').disabled = false;
 }
 
-async function setProject(pathOverride){
-  const p = pathOverride || document.getElementById('projectPath').value.trim();
-  if (!p) return;
-  if (isNewWorkspaceDraft) {
-    draftWsPath = p;
-    if (!draftWsName.trim()) {
-      draftWsName = folderNameOf(p);
-      const nameInp = document.getElementById('newWsName');
-      if (nameInp) nameInp.value = draftWsName;
-    }
-    renderMcpDraftState();
-    return;
-  }
-  const res = await fetch('/api/set-project', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-    body: JSON.stringify({ path: p, workspaceId: selectedWorkspaceId })
-  });
-  const d = await res.json();
-  document.getElementById('msg').textContent = d.success ? '' : (d.error || 'Failed to update folder');
-  tick();
-}
-
 async function pickFolder(btn){
-  const orig = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = 'Browsing...';
-  document.getElementById('msg').textContent = '';
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = 'Browsing...'; }
+  const msgEl = document.getElementById('msg');
+  if (msgEl) msgEl.textContent = '';
   const hintTimer = setTimeout(() => {
-    document.getElementById('msg').textContent = 'Dialog open — check your taskbar if you don\'t see it, or paste a path directly.';
+    if (msgEl) msgEl.textContent = 'Dialog open — check your taskbar if you don\'t see it.';
   }, 5000);
   try {
     const res = await fetch('/api/pick-folder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: isNewWorkspaceDraft ? 'pick-only' : 'primary' })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'primary' })
     });
     const d = await res.json();
     if (d.success) {
-      document.getElementById('msg').textContent = '';
-      if (isNewWorkspaceDraft && d.path) {
-        draftWsPath = d.path;
-        const pathInp = document.getElementById('projectPath');
-        if (pathInp) pathInp.value = d.path;
-        if (!draftWsName.trim()) {
-          draftWsName = folderNameOf(d.path);
-          const nameInp = document.getElementById('newWsName');
-          if (nameInp) nameInp.value = draftWsName;
-        }
-        renderMcpDraftState();
-      }
+      if (msgEl) msgEl.textContent = '';
+      prevFoldersKey = '';
     } else if (d.status === 'cancelled') {
-      document.getElementById('msg').textContent = '';
+      if (msgEl) msgEl.textContent = '';
     } else if (d.status === 'busy') {
-      document.getElementById('msg').textContent = 'Folder picker is already open — check your taskbar.';
+      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
     } else {
-      document.getElementById('msg').textContent = 'Couldn\'t open folder picker. Please paste the folder path directly.';
+      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker.';
     }
   } catch (e) {
-    document.getElementById('msg').textContent = 'Folder picker failed';
+    if (msgEl) msgEl.textContent = 'Folder picker failed';
   }
   clearTimeout(hintTimer);
-  btn.disabled = false;
-  btn.innerHTML = orig;
-  if (!isNewWorkspaceDraft) tick();
+  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  tick();
 }
 
 async function saveSetting(key, value){
@@ -4554,10 +4643,10 @@ async function revokeOAuthClient(clientId, btn){
 }
 
 // ---------------------------------------------------------------------------
-// Workspaces & Extra Mounted Folders (Multi-Root)
+// Workspaces & Unified Workspace Folders
 // ---------------------------------------------------------------------------
 let prevWorkspacesKey = '';
-let prevExtraRootsKey = '';
+let prevFoldersKey = '';
 
 function resetTransientWorkspaceState(){
   prevCallsKey = '';
@@ -4569,7 +4658,7 @@ function resetTransientWorkspaceState(){
   prevSessionsKey = '';
   prevPresetsKey = '';
   prevToolListKey = '';
-  prevExtraRootsKey = '';
+  prevFoldersKey = '';
   prevCallsFilterState = '';
   prevPendingOAuthKey = '';
   callsTableHydrated = false;
@@ -4594,6 +4683,7 @@ function renderLandingWorkspaces(d){
     primaryRoot: (d && d.project) || '',
     rootMissing: !!(d && d.rootMissing),
     extraRootsCount: Array.isArray(d && d.extraRoots) ? d.extraRoots.length : 0,
+    foldersCount: ((d && d.project) ? 1 : 0) + (Array.isArray(d && d.extraRoots) ? d.extraRoots.length : 0),
     tunnelMode: (d && (d.workspaceTunnelMode || d.tunnelMode)) || 'none',
     tunnelExposed: !!(d && d.tunnelExposed),
     inFlightCalls: Array.isArray(d && d.inFlightCalls) ? d.inFlightCalls.length : 0,
@@ -4603,21 +4693,22 @@ function renderLandingWorkspaces(d){
   if (cntEl) cntEl.textContent = list.length + (list.length === 1 ? ' workspace' : ' workspaces');
 
   const key = JSON.stringify(list.map(w => [
-    w.id, w.name, w.primaryRoot, !!w.rootMissing, w.extraRootsCount || 0,
+    w.id, w.name, !!w.rootMissing,
+    Number.isFinite(w.foldersCount) ? w.foldersCount : ((w.primaryRoot ? 1 : 0) + (Number(w.extraRootsCount) || 0)),
     w.tunnelMode || 'none', !!w.tunnelExposed, w.inFlightCalls || 0, w.pendingOAuthCount || 0
   ]));
   if (key !== prevWorkspacesKey) {
     prevWorkspacesKey = key;
     listEl.innerHTML = list.map(ws => {
-      const displayName = ws.name || folderNameOf(ws.primaryRoot) || ws.id;
-      const baseFolder = folderNameOf(ws.primaryRoot);
-      const extraCnt = Number(ws.extraRootsCount) || 0;
+      const displayName = ws.name || ws.id;
+      const fCount = Number.isFinite(ws.foldersCount)
+        ? ws.foldersCount
+        : ((ws.primaryRoot ? 1 : 0) + (Number(ws.extraRootsCount) || 0));
       const oauthCnt = Number(ws.pendingOAuthCount) || 0;
       const liveCnt = Number(ws.inFlightCalls) || 0;
-      const subBits = [];
-      if (baseFolder && baseFolder.toLowerCase() !== String(displayName).toLowerCase()) subBits.push(baseFolder);
-      if (extraCnt > 0) subBits.push('+' + extraCnt + ' folder' + (extraCnt === 1 ? '' : 's'));
-      const subText = subBits.join(' · ');
+      const subText = fCount === 0
+        ? 'No folders'
+        : (fCount === 1 ? '1 folder' : (fCount + ' folders'));
 
       const tunMode = ws.tunnelMode || 'none';
       let tunTag = '<span class="landing-ws-tag">Local</span>';
@@ -4627,14 +4718,14 @@ function renderLandingWorkspaces(d){
         tunTag = '<span class="' + cls + '">' + lbl + '</span>';
       }
 
-      return '<button type="button" role="listitem" class="landing-ws-btn" data-ws-id="' + esc(ws.id) + '" title="' + esc(ws.primaryRoot || displayName) + '">' +
+      return '<button type="button" role="listitem" class="landing-ws-btn" data-ws-id="' + esc(ws.id) + '" title="' + esc(displayName + ' · ' + subText) + '">' +
         '<div class="landing-ws-main">' +
           '<div class="landing-ws-name-row">' +
             (liveCnt > 0 ? '<span class="ws-tab-live-dot" title="' + liveCnt + ' call(s) running"></span>' : '') +
-            (ws.rootMissing ? '<span class="ws-tab-missing" title="Primary folder missing">⚠</span>' : '') +
+            (ws.rootMissing ? '<span class="ws-tab-missing" title="Folder missing">⚠</span>' : '') +
             '<span class="landing-ws-name">' + esc(displayName) + '</span>' +
           '</div>' +
-          (subText ? '<div class="landing-ws-sub">' + esc(subText) + '</div>' : '') +
+          '<div class="landing-ws-sub">' + esc(subText) + '</div>' +
         '</div>' +
         '<div class="landing-ws-meta">' +
           (oauthCnt > 0 ? '<span class="ws-tab-oauth-badge" title="' + oauthCnt + ' pending OAuth approval(s)">' + oauthCnt + '</span>' : '') +
@@ -4728,67 +4819,67 @@ async function deleteActiveWorkspace(btn){
   }
 }
 
-function renderExtraRoots(d){
-  const listEl = document.getElementById('extraRootsList');
-  const countEl = document.getElementById('extraRootsCount');
+function buildFoldersArray(d){
+  if (Array.isArray(d && d.folders)) return d.folders;
+  const out = [];
+  if (d && d.project) {
+    out.push({
+      index: 0,
+      isPrimary: true,
+      name: folderNameOf(d.project),
+      path: d.project,
+      missing: !!d.rootMissing
+    });
+  }
+  const extras = Array.isArray(d && d.extraRoots) ? d.extraRoots : [];
+  extras.forEach((r, i) => {
+    out.push({
+      index: out.length,
+      isPrimary: false,
+      alias: r.alias || '',
+      name: folderNameOf(r.path) || r.alias || ('Folder ' + (i + 1)),
+      path: r.path,
+      missing: !!r.missing
+    });
+  });
+  return out;
+}
+
+function renderWorkspaceFolders(folders, opts){
+  const listEl = document.getElementById('workspaceFoldersList');
   if (!listEl) return;
-  const roots = Array.isArray(d && d.extraRoots) ? d.extraRoots : [];
-  if (countEl) countEl.textContent = String(roots.length);
-  const key = selectedWorkspaceId + '|' + JSON.stringify(roots.map(r => [r.alias, r.path, !!r.readOnly, !!r.missing]));
-  if (key === prevExtraRootsKey) return;
-  prevExtraRootsKey = key;
-  if (!roots.length) {
-    listEl.innerHTML = '<div class="extra-roots-empty">Add unrelated folders accessible via <code>@alias/path</code> without disabling Folder Jail.</div>';
+  const items = Array.isArray(folders) ? folders : [];
+  const key = (isNewWorkspaceDraft ? 'draft' : selectedWorkspaceId) + '|' + JSON.stringify(items.map(f => [f.path, f.name, !!f.missing]));
+  if (!(opts && opts.force) && key === prevFoldersKey) return;
+  prevFoldersKey = key;
+  if (!items.length) {
+    listEl.innerHTML = '';
     return;
   }
-  listEl.innerHTML = roots.map(r => {
-    const isRo = !!r.readOnly;
-    return '<div class="extra-root-row' + (r.missing ? ' is-missing' : '') + '">' +
-      '<span class="root-alias-pill">@' + esc(r.alias) + '</span>' +
-      '<span class="extra-root-path" title="' + esc(r.path) + '">' + esc(r.path) + '</span>' +
-      (r.missing ? '<span class="pill err" style="flex-shrink:0;">Missing</span>' : '') +
-      '<button type="button" class="extra-root-mode-btn ' + (isRo ? 'is-ro' : 'is-rw') + '" data-root-toggle="' + esc(r.alias) + '" data-root-ro="' + (isRo ? '1' : '0') + '" title="Click to toggle Read-Only / Read-Write">' + (isRo ? 'RO' : 'RW') + '</button>' +
-      '<button type="button" class="recent-del" data-root-remove="' + esc(r.alias) + '" title="Remove @' + esc(r.alias) + '" aria-label="Remove @' + esc(r.alias) + '">×</button>' +
+  const delSvg = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
+  listEl.innerHTML = items.map((f, idx) => {
+    const displayName = f.name || folderNameOf(f.path);
+    const fullTitle = f.missing ? (f.path + ' (missing on disk)') : f.path;
+    return '<div class="ws-folder-item' + (f.missing ? ' is-missing' : '') + '" role="listitem" title="' + esc(fullTitle) + '">' +
+      '<span class="ws-folder-name">' + esc(displayName) + '</span>' +
+      (f.missing ? '<span class="pill err" style="flex-shrink:0;">Missing</span>' : '') +
+      '<button type="button" class="ws-folder-del" data-folder-idx="' + idx + '" title="Remove ' + esc(displayName) + '" aria-label="Remove ' + esc(displayName) + '">' + delSvg + '</button>' +
       '</div>';
   }).join('');
 }
 
-function openMountRootModal(){
-  const pathInp = document.getElementById('mountRootPath');
-  const aliasInp = document.getElementById('mountRootAlias');
-  const roCb = document.getElementById('mountRootReadOnly');
-  const msgEl = document.getElementById('mountRootMsg');
-  const subBtn = document.getElementById('mountRootSubmitBtn');
-  if (pathInp) pathInp.value = '';
-  if (aliasInp) { aliasInp.value = ''; aliasInp.dataset.userEdited = ''; }
-  if (roCb) roCb.checked = true;
+function normalizeFolderKey(p){
+  return String(p || '').trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+}
+
+async function addWorkspaceFolder(btn){
+  const orig = btn ? btn.innerHTML : '';
+  const msgEl = document.getElementById('msg');
+  if (btn) { btn.disabled = true; btn.innerHTML = 'Browsing…'; }
   if (msgEl) msgEl.textContent = '';
-  if (subBtn) { subBtn.textContent = 'Add Folder'; subBtn.disabled = false; }
-  const ov = document.getElementById('mountRootOverlay');
-  if (ov) ov.style.display = 'flex';
-  syncBodyScrollLock();
-  if (pathInp) setTimeout(() => pathInp.focus(), 30);
-}
-
-function closeMountRootModal(){
-  const ov = document.getElementById('mountRootOverlay');
-  if (ov) ov.style.display = 'none';
-  syncBodyScrollLock();
-}
-
-function maybeAutoFillMountAlias(){
-  const pathInp = document.getElementById('mountRootPath');
-  const aliasInp = document.getElementById('mountRootAlias');
-  if (!pathInp || !aliasInp || aliasInp.value.trim()) return;
-  const candidate = sanitizeMountAlias(folderNameOf(pathInp.value));
-  if (candidate) aliasInp.value = candidate;
-}
-
-async function browseMountRootPath(btn){
-  const orig = btn ? btn.textContent : '';
-  const msgEl = document.getElementById('mountRootMsg');
-  if (btn) { btn.disabled = true; btn.textContent = 'Browsing…'; }
-  if (msgEl) msgEl.textContent = '';
+  const hintTimer = setTimeout(() => {
+    if (msgEl) msgEl.textContent = 'Dialog open — check your taskbar if you don\'t see it.';
+  }, 5000);
   try {
     const res = await fetch('/api/pick-folder', {
       method: 'POST',
@@ -4796,145 +4887,85 @@ async function browseMountRootPath(btn){
       body: JSON.stringify({ workspaceId: selectedWorkspaceId, mode: 'pick-only' })
     });
     const d = await res.json();
-    if (d && d.status === 'cancelled') return;
+    clearTimeout(hintTimer);
+    if (d && d.status === 'cancelled') {
+      if (msgEl) msgEl.textContent = '';
+      return;
+    }
     if (d && d.status === 'busy') {
       if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
       return;
     }
     if (!res.ok || !d.success || !d.path) {
-      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker. Paste the folder path directly.';
+      if (msgEl) msgEl.textContent = (d && d.error) || 'Couldn\'t open folder picker.';
       return;
     }
-    const pathInp = document.getElementById('mountRootPath');
-    const aliasInp = document.getElementById('mountRootAlias');
-    if (pathInp) pathInp.value = d.path;
-    if (aliasInp && !aliasInp.value.trim()) {
-      const candidate = sanitizeMountAlias(folderNameOf(d.path));
-      if (candidate) aliasInp.value = candidate;
+    const pickedPath = d.path;
+    const pickedName = folderNameOf(pickedPath);
+    if (isNewWorkspaceDraft) {
+      const pickedKey = normalizeFolderKey(pickedPath);
+      if (draftWsFolders.some(f => normalizeFolderKey(f.path) === pickedKey)) {
+        if (msgEl) msgEl.textContent = 'Folder is already in this workspace.';
+        return;
+      }
+      draftWsFolders.push({ path: pickedPath, name: pickedName, missing: false });
+      prevFoldersKey = '';
+      renderWorkspaceFolders(draftWsFolders, { force: true });
+      return;
     }
+    const addRes = await fetch('/api/workspaces/folders/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, path: pickedPath })
+    });
+    const addData = await addRes.json();
+    if (!addRes.ok || !addData.success) {
+      if (msgEl) msgEl.textContent = addData.error || 'Failed to add folder.';
+      return;
+    }
+    if (msgEl) msgEl.textContent = '';
+    prevFoldersKey = '';
+    prevWorkspacesKey = '';
+    if (Array.isArray(addData.folders)) renderWorkspaceFolders(addData.folders, { force: true });
+    showToast('Added "' + pickedName + '".', 'ok');
+    tick();
   } catch (e) {
     if (msgEl) msgEl.textContent = 'Folder picker failed: ' + e.message;
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
+    clearTimeout(hintTimer);
+    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
   }
 }
 
-async function submitMountRootModal(btn){
-  const pathInp = document.getElementById('mountRootPath');
-  const aliasInp = document.getElementById('mountRootAlias');
-  const roCb = document.getElementById('mountRootReadOnly');
-  const msgEl = document.getElementById('mountRootMsg');
-  const folderPath = (pathInp ? pathInp.value : '').trim();
-  const alias = (aliasInp ? aliasInp.value : '').trim();
-  if (!folderPath) {
-    if (msgEl) msgEl.textContent = 'Folder path is required.';
-    return;
-  }
-  if (!alias) {
-    if (msgEl) msgEl.textContent = 'Alias is required (e.g. specs, docs).';
-    return;
-  }
+async function removeWorkspaceFolder(idx, btn){
+  if (!Number.isInteger(idx) || idx < 0) return;
   if (isNewWorkspaceDraft) {
-    const cleanAlias = sanitizeMountAlias(alias);
-    if (!cleanAlias) {
-      if (msgEl) msgEl.textContent = 'Alias must use letters, digits, _ or -.';
-      return;
-    }
-    if (draftWsExtraRoots.some(r => r.alias.toLowerCase() === cleanAlias.toLowerCase())) {
-      if (msgEl) msgEl.textContent = 'Alias "@' + cleanAlias + '" is already added.';
-      return;
-    }
-    draftWsExtraRoots.push({ alias: cleanAlias, path: folderPath, readOnly: roCb ? !!roCb.checked : true, missing: false });
-    closeMountRootModal();
-    prevExtraRootsKey = '';
-    renderExtraRoots({ extraRoots: draftWsExtraRoots });
-    showToast('Staged @' + cleanAlias + ' for new workspace.', 'ok');
-    return;
-  }
-  if (btn) { btn.disabled = true; btn.textContent = 'Adding…'; }
-  if (msgEl) msgEl.textContent = '';
-  try {
-    const res = await fetch('/api/workspaces/roots/add', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({
-        workspaceId: selectedWorkspaceId,
-        alias,
-        path: folderPath,
-        readOnly: roCb ? !!roCb.checked : true
-      })
-    });
-    const d = await res.json();
-    if (!res.ok || !d.success) {
-      if (msgEl) msgEl.textContent = d.error || 'Failed to add folder.';
-      return;
-    }
-    closeMountRootModal();
-    prevExtraRootsKey = '';
-    prevWorkspacesKey = '';
-    showToast('Added @' + alias + '.', 'ok');
-    tick();
-  } catch (e) {
-    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Add Folder'; }
-  }
-}
-
-async function toggleExtraRootMode(alias, currentReadOnly, btn){
-  if (isNewWorkspaceDraft) {
-    const item = draftWsExtraRoots.find(r => r.alias === alias);
-    if (item) {
-      item.readOnly = !currentReadOnly;
-      prevExtraRootsKey = '';
-      renderExtraRoots({ extraRoots: draftWsExtraRoots });
+    if (idx < draftWsFolders.length) {
+      draftWsFolders.splice(idx, 1);
+      prevFoldersKey = '';
+      renderWorkspaceFolders(draftWsFolders, { force: true });
     }
     return;
   }
+  const msgEl = document.getElementById('msg');
   if (btn) btn.disabled = true;
   try {
-    const res = await fetch('/api/workspaces/roots/update', {
+    const res = await fetch('/api/workspaces/folders/remove', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, alias, readOnly: !currentReadOnly })
+      body: JSON.stringify({ workspaceId: selectedWorkspaceId, index: idx })
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
-      showToast('Update failed: ' + (d.error || 'Unknown error'), 'err');
-      return;
-    }
-    prevExtraRootsKey = '';
-    tick();
-  } catch (e) {
-    showToast('Update failed: ' + e.message, 'err');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function removeExtraRoot(alias, btn){
-  if (isNewWorkspaceDraft) {
-    draftWsExtraRoots = draftWsExtraRoots.filter(r => r.alias !== alias);
-    prevExtraRootsKey = '';
-    renderExtraRoots({ extraRoots: draftWsExtraRoots });
-    return;
-  }
-  if (!confirm('Remove @' + alias + ' from this workspace? Files on disk are NOT deleted.')) return;
-  if (btn) btn.disabled = true;
-  try {
-    const res = await fetch('/api/workspaces/roots/remove', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, alias })
-    });
-    const d = await res.json();
-    if (!res.ok || !d.success) {
+      if (msgEl) msgEl.textContent = d.error || 'Failed to remove folder.';
       showToast('Remove failed: ' + (d.error || 'Unknown error'), 'err');
       return;
     }
-    prevExtraRootsKey = '';
+    if (msgEl) msgEl.textContent = '';
+    prevFoldersKey = '';
     prevWorkspacesKey = '';
-    showToast('Removed @' + alias + '.', 'ok');
+    if (Array.isArray(d.folders)) renderWorkspaceFolders(d.folders, { force: true });
+    showToast('Removed folder from workspace.', 'ok');
     tick();
   } catch (e) {
     showToast('Remove failed: ' + e.message, 'err');
@@ -4981,13 +5012,11 @@ if (typeof document !== 'undefined') {
       if (btn) enterWorkspaceView(btn.dataset.switchWs, 'mcp');
     });
   }
-  const extraRootsEl = document.getElementById('extraRootsList');
-  if (extraRootsEl) {
-    extraRootsEl.addEventListener('click', (e) => {
-      const tog = e.target.closest('button[data-root-toggle]');
-      if (tog) return toggleExtraRootMode(tog.dataset.rootToggle, tog.dataset.rootRo === '1', tog);
-      const rem = e.target.closest('button[data-root-remove]');
-      if (rem) return removeExtraRoot(rem.dataset.rootRemove, rem);
+  const wsFoldersEl = document.getElementById('workspaceFoldersList');
+  if (wsFoldersEl) {
+    wsFoldersEl.addEventListener('click', (e) => {
+      const rem = e.target.closest('button[data-folder-idx]');
+      if (rem) return removeWorkspaceFolder(Number(rem.dataset.folderIdx), rem);
     });
   }
   document.getElementById('jobsBody').addEventListener('click', (e) => {
@@ -5034,6 +5063,15 @@ if (typeof document !== 'undefined') {
     if (chip) return toggleToolCategory(chip.dataset.toolCat, chip.dataset.catNext === '1');
     const openPresetsBtn = e.target.closest('[data-open-presets]');
     if (openPresetsBtn) { closeToolList(); return openPresetsDrawer(); }
+    const toolInfoArea = e.target.closest('#toolDrawerBody .tool-info-area');
+    if (toolInfoArea && !e.target.closest('button')) {
+      const row = toolInfoArea.closest('[data-tool-hover]');
+      if (row && row.dataset.toolHover) {
+        if (shownToolName === row.dataset.toolHover) hideToolHoverCard();
+        else showToolHoverCard(row.dataset.toolHover, row);
+      }
+      return;
+    }
     const pTestBtn = e.target.closest('#presetsList button[data-preset-test]');
     if (pTestBtn) {
       const idx = pTestBtn.dataset.presetTest.indexOf(':');
@@ -5055,8 +5093,10 @@ if (typeof document !== 'undefined') {
     if (profActBtn) return activateProfileById(profActBtn.dataset.profileActivate, profActBtn);
     const profCfgBtn = e.target.closest('#profilesList button[data-profile-configure]');
     if (profCfgBtn) {
+      const targetId = profCfgBtn.dataset.profileConfigure;
+      if (targetId !== selectedProfileEditId && !confirmDiscardUnsavedProfile()) return;
       const st = getProfilesState(lastDashboard);
-      const prof = st.profiles && st.profiles[profCfgBtn.dataset.profileConfigure];
+      const prof = st.profiles && st.profiles[targetId];
       if (prof) {
         loadProfileIntoEditor(prof);
         prevProfilesDrawerKey = '';
@@ -5068,8 +5108,6 @@ if (typeof document !== 'undefined') {
     if (profDupBtn) return duplicateProfileById(profDupBtn.dataset.profileDuplicate, profDupBtn);
     const profDelBtn = e.target.closest('#profilesList button[data-profile-delete]');
     if (profDelBtn) return deleteProfileById(profDelBtn.dataset.profileDelete, profDelBtn);
-    const profRstBtn = e.target.closest('#profilesList button[data-profile-reset]');
-    if (profRstBtn) return resetProfileById(profRstBtn.dataset.profileReset, profRstBtn);
     const profPolicyBtn = e.target.closest('#profileEditorBody button[data-prof-policy-mode]');
     if (profPolicyBtn && profileEditorDraft) {
       syncDraftFromEditorInputs();
@@ -5268,6 +5306,10 @@ if (typeof document !== 'undefined') {
     if (e.target && e.target.id === 'profEditName') {
       const cnt = document.getElementById('profEditNameCount');
       if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
+    }
+    if (e.target && e.target.id === 'profEditDesc') {
+      const cnt = document.getElementById('profEditDescCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_DESC_MAX_LEN;
     }
     if (e.target && e.target.id === 'cliFormDefaultArgs') {
       const prev = document.getElementById('cliFormArgsPreview');
@@ -6210,20 +6252,6 @@ async function tick(){
       }
     }
 
-    const mcpTunBadge = document.getElementById('mcpTunnelBadge');
-    if (mcpTunBadge) {
-      const activeList = Array.isArray(d.activeTunnels) ? d.activeTunnels : [];
-      if (activeList.includes('cloudflare') && activeList.includes('funnel')) {
-        mcpTunBadge.textContent = 'Cloudflare + Tailscale active';
-      } else if (activeList.includes('cloudflare')) {
-        mcpTunBadge.textContent = 'Cloudflare active';
-      } else if (activeList.includes('funnel')) {
-        mcpTunBadge.textContent = 'Tailscale active';
-      } else {
-        mcpTunBadge.textContent = 'Local only';
-      }
-    }
-
     // Workspace endpoint badge on Endpoint Card
     const wsEpBadge = document.getElementById('wsEndpointBadge');
     if (wsEpBadge) {
@@ -6238,10 +6266,9 @@ async function tick(){
     }
 
     // Topbar status pill & nav dots
-    const folder = folderNameOf(d.project);
     const effReadOnly = !!d.readOnly || !!d.profilesSummary?.activeProfileReadOnly;
     const effDisableShell = !!d.disableShell || !!d.profilesSummary?.activeProfileShellDisabled;
-    const wsTitleLabel = d.workspaceName || folder || 'Default';
+    const wsTitleLabel = d.workspaceName || 'Default';
     const badgeParts = [wsTitleLabel];
     if (effReadOnly) badgeParts.push('READ-ONLY');
     if (!effDisableShell) badgeParts.push('SHELL ON');
@@ -6250,9 +6277,10 @@ async function tick(){
     const statusLine = document.getElementById('statusLine');
     if (statusLine) {
       statusLine.textContent = badgeParts.join(' · ');
-      statusLine.title = 'Workspace: ' + wsTitleLabel + ' (' + d.project + ')';
       const pill = document.getElementById('topbarWsBadge');
-      if (pill) pill.title = 'v' + (d.version || '?') + ' · ' + d.project;
+      const tipText = 'Switch Workspace · ' + wsTitleLabel + ' (v' + (d.version || '?') + ')';
+      statusLine.title = tipText;
+      if (pill) pill.title = tipText;
     }
     const mcpDot = document.getElementById('navMcpWarnDot');
     if (mcpDot) mcpDot.style.display = (d.rootMissing || wsTunMode === 'none' || !!(wsTunMode !== 'none' && d.tunnelError)) ? 'inline-block' : 'none';
@@ -6260,13 +6288,6 @@ async function tick(){
     if (callsDot) callsDot.style.display = (Array.isArray(d.inFlightCalls) && d.inFlightCalls.length > 0) ? 'inline-block' : 'none';
     const secDot = document.getElementById('navSecurityWarnDot');
     if (secDot) secDot.style.display = (d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
-
-    const activeFolder = document.getElementById('activeFolderName');
-    if (activeFolder) {
-      activeFolder.textContent = folder;
-      activeFolder.title = d.project;
-      activeFolder.closest('.card-title').title = 'Project: ' + d.project;
-    }
 
     document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
     const shellWarnEl = document.getElementById('shellWarn');
@@ -6278,13 +6299,11 @@ async function tick(){
     const tps = document.getElementById('togProtectSecrets');
     if (tps) tps.checked = d.protectSecrets !== false;
     document.getElementById('togSkipJail').checked = d.skipJail;
-    const trof = document.getElementById('togRevokeOnFolderSwitch');
-    if (trof) trof.checked = !!d.revokeOnFolderSwitch;
     const copyTokBtn = document.getElementById('copyTokenBtn');
     if (copyTokBtn && copyTokBtn.textContent !== 'Copied!') {
       copyTokBtn.textContent = (!d.isDefaultWorkspace) ? 'Copy Workspace Token' : 'Copy Master Token';
     }
-    renderExtraRoots(d);
+    renderWorkspaceFolders(buildFoldersArray(d));
     const psEl = document.getElementById('presetsSummary');
     if (psEl) {
       const gCnt = Object.keys(d.globalPresets || {}).length;
@@ -6299,6 +6318,7 @@ async function tick(){
     renderProfilesBadge(d);
     if (currentView === 'workspace' && currentWorkspaceTab === 'profiles') {
       renderProfilesDrawer(d);
+      ensureActiveProfileLoadedInEditor(d);
     }
     const toolDrawer = document.getElementById('toolDrawer');
     if (toolDrawer && toolDrawer.classList.contains('open')) {
@@ -6361,16 +6381,14 @@ async function tick(){
     const rb = document.getElementById('tunReconnectBtn');
     if (rb) rb.style.display = (wsTunMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
 
-    const pp = document.getElementById('projectPath');
-    if (pp && document.activeElement !== pp) pp.value = d.project;
-
     // Telemetry
     serverStartedAt = d.startedAt || serverStartedAt;
     tickClock();
     const elCalls = document.getElementById('stCalls'); if (elCalls) elCalls.textContent = d.totalCalls;
     document.getElementById('stErrors').textContent = d.totalErrors;
     document.getElementById('stSessions').textContent = d.activeSessions;
-    document.getElementById('stTools').textContent = d.toolsCount;
+    const toolsCell = document.getElementById('toolsCell');
+    if (toolsCell) toolsCell.title = 'View registered tools (' + (d.toolsCount ?? 0) + ' exposed)';
 
     // Recent tool calls (live in-flight rows + filterable icon-prefixed clickable rows)
     renderCallsTable(d);
@@ -6400,10 +6418,13 @@ async function tick(){
 
     // Active sessions + session events
     renderSessions(d);
-    const eventsKey = JSON.stringify(d.sessionEvents || []);
+    const evList = d.sessionEvents || [];
+    const evCntEl = document.getElementById('sessionEventsCount');
+    if (evCntEl) evCntEl.textContent = '(' + evList.length + ')';
+    const eventsKey = JSON.stringify(evList);
     if (eventsKey !== prevEventsKey) {
       prevEventsKey = eventsKey;
-      document.getElementById('sessionEvents').innerHTML = (d.sessionEvents || []).map(e =>
+      document.getElementById('sessionEvents').innerHTML = evList.map(e =>
         '<div>' + clock(e.ts) + ' · ' + esc(e.kind) + ' <span class="pill info">' + esc(e.action) + '</span> <span class="muted">' + esc(e.id) + '</span></div>'
       ).join('') || '<div class="muted">No session events yet.</div>';
     }

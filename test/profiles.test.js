@@ -68,14 +68,41 @@ test('Phase 3: profile manager persists profiles.json, recovers from corruption,
   assert.equal(created.created, true);
   assert.equal(created.profile.id, 'review-only');
 
-  // Enforce 30-character profile name limit
+  // Enforce 30-character profile name limit & 80-character description limit
   assert.throws(
     () => mgr.saveProfile({ id: 'too-long-name', name: '1234567890123456789012345678901', kind: 'custom' }),
     /1–30 single-line characters/
   );
-  const maxLenSaved = mgr.saveProfile({ id: 'max-len-name', name: '123456789012345678901234567890', kind: 'custom' });
+  assert.throws(
+    () => mgr.saveProfile({ id: 'too-long-desc', name: 'Long Desc', description: 'x'.repeat(81), kind: 'custom' }),
+    /<= 80 characters/
+  );
+  for (const [bid, bp] of Object.entries(BUILT_IN_PROFILES)) {
+    assert.ok(bp.description.length <= 80, `Built-in profile "${bid}" description must be <= 80 chars (got ${bp.description.length})`);
+  }
+  const maxLenSaved = mgr.saveProfile({ id: 'max-len-name', name: '123456789012345678901234567890', description: 'd'.repeat(80), kind: 'custom' });
   assert.equal(maxLenSaved.profile.name.length, 30);
+  assert.equal(maxLenSaved.profile.description.length, 80);
   mgr.deleteProfile('max-len-name');
+
+  // Legacy custom profile on disk with description > 80 chars truncates cleanly without failing startup
+  const legacyFile = path.join(tmpHome, 'profiles.json');
+  const existingOnDisk = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+  existingOnDisk.profiles['legacy-long'] = {
+    id: 'legacy-long',
+    name: 'Legacy Long',
+    description: 'L'.repeat(140),
+    kind: 'custom',
+    builtIn: false,
+    shellPolicy: 'inherit',
+    readOnlyOverride: 'inherit',
+    toolPolicy: { mode: 'allowlist', tools: ['read_file'] }
+  };
+  fs.writeFileSync(legacyFile, JSON.stringify(existingOnDisk, null, 2), 'utf8');
+  const mgrLegacy = createProfileManager({ easyMcpHome: tmpHome });
+  assert.equal(mgrLegacy.getProfile('legacy-long').description.length, 80);
+  mgrLegacy.deleteProfile('legacy-long');
+  mgr.reload();
 
   const act = mgr.activateProfile('review-only', { pinToProject: true, projectRoot: projA });
   assert.equal(act.changed, true);

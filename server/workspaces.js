@@ -39,6 +39,12 @@ function folderBaseName(dir, fallback = 'Default') {
   return sanitizePersistedName(base, fallback);
 }
 
+function rawFolderDisplayName(dir, fallback = '') {
+  const clean = String(dir || '').replace(/[\\/]+$/, '');
+  const base = path.basename(clean);
+  return base || clean || fallback;
+}
+
 const RESULT_PREVIEW_TOOLS = new Set([
   'execute_command', 'run_preset', 'background_job',
   'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
@@ -115,6 +121,7 @@ function generateWorkspaceId(existing) {
 function createWorkspaceManager({
   easyMcpHome,
   initialProjectRoot,
+  hasExplicitProjectRoot = false,
   initialReadOnly = false,
   initialDisableShell = true,
   initialSkipJail = false,
@@ -132,7 +139,6 @@ function createWorkspaceManager({
   redactLogSecrets = (s) => String(s ?? ''),
   pushServerLog = () => {},
   scheduleDashboardPush = () => {},
-  onFolderChanged = () => {},
   nextCallId
 } = {}) {
   const workspacesFile = path.join(easyMcpHome, 'workspaces.json');
@@ -235,7 +241,7 @@ function createWorkspaceManager({
     }
     const out = [];
     const seenAliases = new Set();
-    const seenPaths = new Set([canonicalDirKey(ws.projectRoot)]);
+    const seenPaths = new Set(ws.projectRoot ? [canonicalDirKey(ws.projectRoot)] : []);
     for (const item of rawRoots) {
       if (!item || typeof item !== 'object') {
         throw new HttpError(400, 'Each extra root must be an object with alias and path');
@@ -283,7 +289,6 @@ function createWorkspaceManager({
       readOnly: !!ws.readOnly,
       protectSecrets: !!ws.protectSecrets,
       disabledTools: [...ws.disabledTools].sort(),
-      revokeOnFolderSwitch: !!ws.revokeOnFolderSwitch,
       tunnelMode: normalizeTunnelMode(ws.tunnelMode, ws.isDefault ? 'cloudflare' : 'none'),
       includeTokenInLink: !!ws.includeTokenInLink,
       instantToken: ws.isDefault ? null : (ws.instantToken || null),
@@ -310,7 +315,8 @@ function createWorkspaceManager({
 
   function buildWorkspaceContext(cfg) {
     const isDefault = cfg.id === DEFAULT_WORKSPACE_ID;
-    const resolvedRoot = path.resolve(String(cfg.primaryRoot || process.cwd()));
+    const rawPrimary = typeof cfg.primaryRoot === 'string' ? cfg.primaryRoot.trim() : '';
+    const resolvedRoot = rawPrimary ? path.resolve(rawPrimary) : '';
 
     const ws = {
       id: cfg.id,
@@ -318,7 +324,7 @@ function createWorkspaceManager({
       name: cfg.name,
       createdAt: cfg.createdAt || new Date().toISOString(),
       projectRoot: resolvedRoot,
-      rootMissing: !dirExistsSync(resolvedRoot),
+      rootMissing: resolvedRoot ? !dirExistsSync(resolvedRoot) : false,
       extraRoots: Array.isArray(cfg.extraRoots) ? cfg.extraRoots : [],
       profileId: resolveValidProfileId(cfg.profileId, 'default'),
       readOnly: !!cfg.readOnly,
@@ -326,7 +332,6 @@ function createWorkspaceManager({
       disableShell: isDefault ? !!cfg.disableShell : true,
       skipJail: isDefault ? !!cfg.skipJail : false,
       protectSecrets: cfg.protectSecrets !== false,
-      revokeOnFolderSwitch: !!cfg.revokeOnFolderSwitch,
       tunnelMode: normalizeTunnelMode(cfg.tunnelMode, isDefault ? normalizeTunnelMode(initialTunnelMode, 'cloudflare') : 'none'),
       includeTokenInLink: !!cfg.includeTokenInLink,
       disabledTools: sanitizeDisabledTools(cfg.disabledTools),
@@ -360,6 +365,8 @@ function createWorkspaceManager({
       registerRedactSecret(ws.instantToken);
     }
 
+    ws.hasActiveFolder = () => Boolean(ws.projectRoot && ws.projectRoot.trim());
+
     ws.getActiveProfile = () => getActiveProfileForId(ws.profileId);
 
     ws.getExtraRootsWithStatus = () => ws.extraRoots.map(r => {
@@ -372,6 +379,37 @@ function createWorkspaceManager({
         missing
       };
     });
+
+    ws.getFoldersList = () => {
+      const out = [];
+      if (ws.projectRoot) {
+        const missing = !dirExistsSync(ws.projectRoot);
+        ws.rootMissing = missing;
+        out.push({
+          index: 0,
+          isPrimary: true,
+          alias: '',
+          name: rawFolderDisplayName(ws.projectRoot, ws.projectRoot),
+          path: ws.projectRoot,
+          readOnly: !!ws.readOnly,
+          missing
+        });
+      } else {
+        ws.rootMissing = false;
+      }
+      ws.getExtraRootsWithStatus().forEach((r, i) => {
+        out.push({
+          index: (ws.projectRoot ? 1 : 0) + i,
+          isPrimary: false,
+          alias: r.alias,
+          name: rawFolderDisplayName(r.path, r.alias),
+          path: r.path,
+          readOnly: !!r.readOnly,
+          missing: !!r.missing
+        });
+      });
+      return out;
+    };
 
     ws.logSessionEvent = (kind, action, id) => {
       ws.sessionEvents.unshift({
@@ -553,9 +591,6 @@ function createWorkspaceManager({
           } catch {}
         }
         save();
-        if (typeof onFolderChanged === 'function') {
-          onFolderChanged(ws, prevRoot, abs);
-        }
         ws.broadcastToolsListChanged();
         ws.broadcastResourcesListChanged();
       }
@@ -586,10 +621,6 @@ function createWorkspaceManager({
       if (typeof patch.protectSecrets === 'boolean' && patch.protectSecrets !== ws.protectSecrets) {
         ws.protectSecrets = patch.protectSecrets;
         policyChanged = true;
-        anyChanged = true;
-      }
-      if (typeof patch.revokeOnFolderSwitch === 'boolean' && patch.revokeOnFolderSwitch !== ws.revokeOnFolderSwitch) {
-        ws.revokeOnFolderSwitch = patch.revokeOnFolderSwitch;
         anyChanged = true;
       }
       if (typeof patch.tunnelMode === 'string') {
@@ -737,7 +768,9 @@ function createWorkspaceManager({
     let needsSave = !fileExists || !raw || !savedDefault;
 
     // 1. Always ensure 'default' exists first.
-    const defaultRoot = path.resolve(String(initialProjectRoot || process.cwd()));
+    const fallbackDefaultRoot = path.resolve(String(initialProjectRoot || process.cwd()));
+    const savedDefaultEmpty = !hasExplicitProjectRoot && savedDefault && typeof savedDefault.primaryRoot === 'string' && savedDefault.primaryRoot.trim() === '';
+    const defaultRoot = savedDefaultEmpty ? '' : fallbackDefaultRoot;
     const defaultProfileSeed = (profileManager && typeof profileManager.getActiveProfile === 'function')
       ? (profileManager.getActiveProfile()?.id || 'default')
       : 'default';
@@ -745,9 +778,9 @@ function createWorkspaceManager({
 
     const defaultCfg = {
       id: DEFAULT_WORKSPACE_ID,
-      name: sanitizePersistedName(savedDefault?.name, folderBaseName(defaultRoot, 'Default')),
+      name: sanitizePersistedName(savedDefault?.name, defaultRoot ? folderBaseName(defaultRoot, 'Default') : 'Default'),
       primaryRoot: defaultRoot,
-      extraRoots: sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot),
+      extraRoots: defaultRoot ? sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot) : [],
       profileId: resolveValidProfileId(savedDefault ? savedDefault.profileId : defaultProfileSeed, 'default'),
       readOnly: (hasReadOnlyOverride || initialReadOnly === true)
         ? !!initialReadOnly
@@ -760,7 +793,6 @@ function createWorkspaceManager({
       disabledTools: savedDefault && Array.isArray(savedDefault.disabledTools)
         ? savedDefault.disabledTools
         : initialDisabledTools,
-      revokeOnFolderSwitch: savedDefault ? !!savedDefault.revokeOnFolderSwitch : false,
       tunnelMode: (savedDefault && typeof savedDefault.tunnelMode === 'string')
         ? normalizeTunnelMode(savedDefault.tunnelMode, normalizedInitialTunnel)
         : normalizedInitialTunnel,
@@ -784,10 +816,9 @@ function createWorkspaceManager({
       if (!id || id === DEFAULT_WORKSPACE_ID || !VALID_WORKSPACE_ID_RE.test(id)) continue;
       if (workspaces.has(id)) continue;
 
-      const rawPrimary = typeof item.primaryRoot === 'string' && item.primaryRoot.trim()
-        ? item.primaryRoot.trim()
-        : defaultRoot;
-      const absPrimary = path.resolve(rawPrimary);
+      const hasSavedPrimaryStr = typeof item.primaryRoot === 'string';
+      const rawPrimary = hasSavedPrimaryStr ? item.primaryRoot.trim() : fallbackDefaultRoot;
+      const absPrimary = rawPrimary ? path.resolve(rawPrimary) : '';
 
       let token = typeof item.instantToken === 'string' ? item.instantToken.trim() : '';
       if (!VALID_TOKEN_RE.test(token)) {
@@ -797,9 +828,9 @@ function createWorkspaceManager({
 
       const wsCfg = {
         id,
-        name: sanitizePersistedName(item.name, folderBaseName(absPrimary, id)),
+        name: sanitizePersistedName(item.name, absPrimary ? folderBaseName(absPrimary, id) : id),
         primaryRoot: absPrimary,
-        extraRoots: sanitizePersistedExtraRoots(item.extraRoots, absPrimary),
+        extraRoots: absPrimary ? sanitizePersistedExtraRoots(item.extraRoots, absPrimary) : [],
         profileId: resolveValidProfileId(item.profileId, 'default'),
         readOnly: !!item.readOnly,
         // SECURITY INVARIANT: always reset shell off & jail on at startup
@@ -807,7 +838,6 @@ function createWorkspaceManager({
         skipJail: false,
         protectSecrets: item.protectSecrets !== false,
         disabledTools: Array.isArray(item.disabledTools) ? item.disabledTools : [],
-        revokeOnFolderSwitch: !!item.revokeOnFolderSwitch,
         tunnelMode: typeof item.tunnelMode === 'string'
           ? normalizeTunnelMode(item.tunnelMode, 'none')
           : normalizedInitialTunnel,
@@ -829,7 +859,7 @@ function createWorkspaceManager({
 
     // 3. One-time pre-v3.0.0 migration: turn remaining valid recent-projects folders into local-only workspaces.
     if (!fileExists && Array.isArray(legacyRecentProjects) && legacyRecentProjects.length > 0) {
-      const seenRoots = new Set([canonicalDirKey(defaultRoot)]);
+      const seenRoots = new Set(defaultRoot ? [canonicalDirKey(defaultRoot)] : []);
       let migratedCount = 0;
       for (const rawDir of legacyRecentProjects) {
         if (workspaces.size >= MAX_WORKSPACES) break;
@@ -853,7 +883,6 @@ function createWorkspaceManager({
           skipJail: false,
           protectSecrets: true,
           disabledTools: [],
-          revokeOnFolderSwitch: false,
           tunnelMode: 'none',
           includeTokenInLink: false,
           instantToken: token,
@@ -893,12 +922,12 @@ function createWorkspaceManager({
       primaryRoot: ws.projectRoot,
       rootMissing: ws.rootMissing,
       extraRootsCount: ws.extraRoots.length,
+      foldersCount: (ws.projectRoot ? 1 : 0) + ws.extraRoots.length,
       activeProfileId: ws.getActiveProfile().id,
       readOnly: ws.readOnly,
       disableShell: ws.disableShell,
       skipJail: ws.skipJail,
       protectSecrets: ws.protectSecrets,
-      revokeOnFolderSwitch: ws.revokeOnFolderSwitch,
       tunnelMode: ws.tunnelMode,
       includeTokenInLink: !!ws.includeTokenInLink,
       activeSessions: ws.mcpSessions.size + ws.sseSessions.size,
@@ -920,14 +949,38 @@ function createWorkspaceManager({
     return workspaces.has(String(id || ''));
   }
 
+  function deriveUniqueAlias(ws, folderPath) {
+    const baseRaw = rawFolderDisplayName(folderPath, 'folder');
+    let base = String(baseRaw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^[^a-z0-9]+|[-_]+$/g, '')
+      .slice(0, 32);
+    if (!base || RESERVED_ROOT_ALIASES.has(base)) {
+      base = 'folder';
+    }
+    const used = new Set((ws && Array.isArray(ws.extraRoots) ? ws.extraRoots : []).map(r => String(r.alias || '').toLowerCase()));
+    if (!used.has(base) && !RESERVED_ROOT_ALIASES.has(base)) {
+      return base;
+    }
+    for (let n = 2; n < 1000; n++) {
+      const suffix = '-' + n;
+      const candidate = base.slice(0, Math.max(1, 32 - suffix.length)).replace(/[-_]+$/, '') + suffix;
+      if (!used.has(candidate) && !RESERVED_ROOT_ALIASES.has(candidate)) {
+        return candidate;
+      }
+    }
+    return 'folder-' + crypto.randomBytes(3).toString('hex');
+  }
+
   function createWorkspace({
     name,
-    primaryRoot,
+    primaryRoot = '',
     extraRoots = [],
     profileId = 'default',
     readOnly = false,
     protectSecrets = true,
-    revokeOnFolderSwitch = false,
     tunnelMode = 'none',
     includeTokenInLink = false
   } = {}) {
@@ -935,13 +988,21 @@ function createWorkspaceManager({
       throw new HttpError(400, `Maximum of ${MAX_WORKSPACES} workspaces reached`);
     }
     const cleanName = validateWorkspaceName(name);
-    const rawPrimary = typeof primaryRoot === 'string' ? primaryRoot.trim() : '';
-    if (!rawPrimary || /[\r\n\0]/.test(rawPrimary)) {
-      throw new HttpError(400, 'primaryRoot must be a valid directory path');
+    let rawPrimary = typeof primaryRoot === 'string' ? primaryRoot.trim() : '';
+    let remainingExtras = Array.isArray(extraRoots) ? extraRoots.slice() : [];
+    if (!rawPrimary && remainingExtras.length > 0) {
+      const first = remainingExtras.shift();
+      rawPrimary = (first && typeof first.path === 'string') ? first.path.trim() : '';
     }
-    const absPrimary = path.resolve(rawPrimary);
-    if (!dirExistsSync(absPrimary)) {
-      throw new HttpError(400, `Not a folder: ${primaryRoot}`);
+    let absPrimary = '';
+    if (rawPrimary) {
+      if (/[\r\n\0]/.test(rawPrimary)) {
+        throw new HttpError(400, 'primaryRoot must be a valid directory path');
+      }
+      absPrimary = path.resolve(rawPrimary);
+      if (!dirExistsSync(absPrimary)) {
+        throw new HttpError(400, `Not a folder: ${rawPrimary}`);
+      }
     }
     const targetProfileId = String(profileId || 'default').trim() || 'default';
     if (profileManager && typeof profileManager.getProfile === 'function' && !profileManager.getProfile(targetProfileId)) {
@@ -952,7 +1013,9 @@ function createWorkspaceManager({
       throw new HttpError(400, `Invalid tunnel mode: ${tunnelMode}`);
     }
 
-    const validatedExtra = validateExtraRootInput({ projectRoot: absPrimary }, extraRoots);
+    const validatedExtra = absPrimary
+      ? validateExtraRootInput({ projectRoot: absPrimary }, remainingExtras)
+      : [];
     const id = generateWorkspaceId(workspaces);
     const instantToken = generateInstantToken();
 
@@ -967,7 +1030,6 @@ function createWorkspaceManager({
       skipJail: false,
       protectSecrets: protectSecrets !== false,
       disabledTools: [],
-      revokeOnFolderSwitch: !!revokeOnFolderSwitch,
       tunnelMode: cleanTunnelMode,
       includeTokenInLink: !!includeTokenInLink,
       instantToken,
@@ -976,10 +1038,10 @@ function createWorkspaceManager({
 
     workspaces.set(id, ws);
     save();
-    if (typeof onRecentProjectAdded === 'function') {
+    if (absPrimary && typeof onRecentProjectAdded === 'function') {
       onRecentProjectAdded(absPrimary);
     }
-    pushServerLog('info', 'server', `Created workspace "${ws.name}" (${ws.id}) -> ${ws.projectRoot}`, { workspaceId: ws.id });
+    pushServerLog('info', 'server', `Created workspace "${ws.name}" (${ws.id}) -> ${ws.projectRoot || '(no active folder)'}`, { workspaceId: ws.id });
     scheduleDashboardPush('workspaces');
     return ws;
   }
@@ -1039,7 +1101,7 @@ function createWorkspaceManager({
       throw new HttpError(400, `Not a folder: ${rootPath}`);
     }
     const targetKey = canonicalDirKey(absPath);
-    if (targetKey === canonicalDirKey(ws.projectRoot)) {
+    if (ws.projectRoot && targetKey === canonicalDirKey(ws.projectRoot)) {
       throw new HttpError(400, 'Extra root path matches the primary workspace root');
     }
     if (ws.extraRoots.some(r => canonicalDirKey(r.path) === targetKey)) {
@@ -1100,6 +1162,127 @@ function createWorkspaceManager({
     return { removed: true, alias: removed.alias };
   }
 
+  async function addFolder(id, rawPath) {
+    const ws = requireWorkspace(id);
+    const cleanPath = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (!cleanPath || /[\r\n\0]/.test(cleanPath)) {
+      throw new HttpError(400, 'Folder path must be a valid directory path');
+    }
+    const absPath = path.resolve(cleanPath);
+    if (!dirExistsSync(absPath)) {
+      throw new HttpError(400, `Not a folder: ${rawPath}`);
+    }
+    const targetKey = canonicalDirKey(absPath);
+    if (ws.projectRoot && targetKey === canonicalDirKey(ws.projectRoot)) {
+      throw new HttpError(400, 'Folder is already in this workspace');
+    }
+    if (ws.extraRoots.some(r => canonicalDirKey(r.path) === targetKey)) {
+      throw new HttpError(400, 'Folder is already in this workspace');
+    }
+    if (!ws.projectRoot) {
+      await ws.setProjectAsync(absPath);
+      return {
+        isPrimary: true,
+        alias: '',
+        path: ws.projectRoot,
+        name: rawFolderDisplayName(ws.projectRoot, ws.projectRoot),
+        folders: ws.getFoldersList()
+      };
+    }
+    if (ws.extraRoots.length >= MAX_EXTRA_ROOTS) {
+      throw new HttpError(400, `Maximum of ${MAX_EXTRA_ROOTS + 1} folders per workspace reached`);
+    }
+    const alias = deriveUniqueAlias(ws, absPath);
+    const entry = {
+      alias,
+      path: absPath,
+      readOnly: false,
+      missing: false
+    };
+    ws.extraRoots.push(entry);
+    save();
+    ws.broadcastToolsListChanged();
+    ws.broadcastResourcesListChanged();
+    scheduleDashboardPush('workspaces');
+    return {
+      isPrimary: false,
+      alias: entry.alias,
+      path: entry.path,
+      name: rawFolderDisplayName(entry.path, entry.alias),
+      folders: ws.getFoldersList()
+    };
+  }
+
+  function removeFolder(id, { index, path: targetPath, alias } = {}) {
+    const ws = requireWorkspace(id);
+    let removePrimary = false;
+    let extraIdx = -1;
+
+    if (Number.isInteger(index)) {
+      if (index === 0) {
+        if (!ws.projectRoot) throw new HttpError(404, 'No folder at index 0');
+        removePrimary = true;
+      } else if (index >= 1) {
+        extraIdx = index - (ws.projectRoot ? 1 : 0);
+        if (extraIdx < 0 || extraIdx >= ws.extraRoots.length) {
+          throw new HttpError(404, `No folder at index ${index}`);
+        }
+      } else {
+        throw new HttpError(400, 'Invalid folder index');
+      }
+    } else if (typeof alias === 'string' && alias.trim()) {
+      const aliasKey = alias.trim().toLowerCase();
+      extraIdx = ws.extraRoots.findIndex(r => r.alias.toLowerCase() === aliasKey);
+      if (extraIdx < 0) {
+        throw new HttpError(404, `Folder alias "${alias}" not found in workspace "${ws.id}"`);
+      }
+    } else if (typeof targetPath === 'string' && targetPath.trim()) {
+      const targetKey = canonicalDirKey(targetPath.trim());
+      if (ws.projectRoot && canonicalDirKey(ws.projectRoot) === targetKey) {
+        removePrimary = true;
+      } else {
+        extraIdx = ws.extraRoots.findIndex(r => canonicalDirKey(r.path) === targetKey);
+        if (extraIdx < 0) {
+          throw new HttpError(404, `Folder "${targetPath}" not found in workspace "${ws.id}"`);
+        }
+      }
+    } else {
+      throw new HttpError(400, 'Provide index, path, or alias to remove a folder');
+    }
+
+    let removedPath = '';
+    if (removePrimary) {
+      removedPath = ws.projectRoot;
+      ws.stopActiveReplSessions('project-changed');
+      if (ws.toolRegistry && typeof ws.toolRegistry.clearCommandDedupCache === 'function') {
+        ws.toolRegistry.clearCommandDedupCache();
+      }
+      if (ws.extraRoots.length > 0) {
+        const promoted = ws.extraRoots.shift();
+        ws.projectRoot = promoted.path;
+        ws.rootMissing = !dirExistsSync(ws.projectRoot);
+      } else {
+        ws.projectRoot = '';
+        ws.rootMissing = false;
+      }
+    } else {
+      const [removed] = ws.extraRoots.splice(extraIdx, 1);
+      removedPath = removed.path;
+    }
+
+    save();
+    ws.broadcastToolsListChanged();
+    ws.broadcastResourcesListChanged();
+    scheduleDashboardPush('project');
+    return {
+      removed: true,
+      removedPath,
+      project: ws.projectRoot,
+      extraRoots: ws.getExtraRootsWithStatus(),
+      folders: ws.getFoldersList()
+    };
+  }
+
   function pruneAllIdleSessions() {
     for (const ws of workspaces.values()) {
       ws.pruneIdleSessions();
@@ -1129,6 +1312,8 @@ function createWorkspaceManager({
     addExtraRoot,
     updateExtraRoot,
     removeExtraRoot,
+    addFolder,
+    removeFolder,
     save,
     pruneAllIdleSessions,
     stopAll

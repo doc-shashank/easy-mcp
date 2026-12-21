@@ -7,6 +7,7 @@ const PROFILES_SCHEMA_VERSION = 1;
 const DEFAULT_PROFILE_ID = 'default';
 const MAX_PROFILES = 50;
 const MAX_PROFILE_NAME_LEN = 30;
+const MAX_PROFILE_DESC_LEN = 80;
 const MAX_PROJECT_DEFAULTS = 200;
 const MAX_CLI_TOOLS = 40;
 const VALID_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -181,7 +182,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   csharp: Object.freeze({
     id: 'csharp',
     name: 'C# / .NET',
-    description: 'Structured dotnet build, test, format, and project tools alongside file & git tools with general shell forced OFF.',
+    description: 'Structured dotnet build, test, format & project tools with shell forced OFF.',
     kind: 'csharp',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -196,7 +197,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   rust: Object.freeze({
     id: 'rust',
     name: 'Rust / Cargo',
-    description: 'Structured cargo check, build, test, clippy, and fmt tools alongside file & git tools with general shell forced OFF.',
+    description: 'Structured cargo check, build, test, clippy & fmt tools with shell forced OFF.',
     kind: 'rust',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -212,7 +213,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   node: Object.freeze({
     id: 'node',
     name: 'Node.js / TS',
-    description: 'Structured package.json script runner, Node test runner, and TypeScript typecheck alongside file & git tools with general shell forced OFF.',
+    description: 'Package script runner, Node tests & TS typecheck with shell forced OFF.',
     kind: 'node',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -228,7 +229,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   python: Object.freeze({
     id: 'python',
     name: 'Python',
-    description: 'Structured pytest, ruff lint/format, and pyright/mypy typecheck tools alongside file & git tools with general shell forced OFF.',
+    description: 'Structured pytest, ruff lint/format & typecheck tools with shell forced OFF.',
     kind: 'python',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -243,7 +244,7 @@ const BUILT_IN_PROFILES = Object.freeze({
   'cli-sandbox': Object.freeze({
     id: 'cli-sandbox',
     name: 'CLI Sandbox',
-    description: 'Restricted to configured local CLI executables plus active workspace file & git tools, with general shell forced OFF.',
+    description: 'Allowlisted local CLI tools plus workspace file & git tools; shell forced OFF.',
     kind: 'cli_restricted',
     builtIn: true,
     shellPolicy: 'disabled',
@@ -463,10 +464,10 @@ function normalizeProfile(raw, { strict = false, existingBuiltInId = null } = {}
   const rawDesc = raw.description !== undefined
     ? String(raw.description).trim()
     : (builtInTemplate ? builtInTemplate.description : '');
-  if (rawDesc.length > 240 || /\0/.test(rawDesc)) {
-    if (strict) throw new Error('Profile description must be <= 240 characters');
+  if (rawDesc.length > MAX_PROFILE_DESC_LEN || /\0/.test(rawDesc)) {
+    if (strict) throw new Error(`Profile description must be <= ${MAX_PROFILE_DESC_LEN} characters`);
   }
-  const description = rawDesc.replace(/\0/g, '').slice(0, 240);
+  const description = rawDesc.replace(/\0/g, '').slice(0, MAX_PROFILE_DESC_LEN);
 
   let kind = builtInTemplate ? builtInTemplate.kind : String(raw.kind || 'custom').trim();
   if (!PROFILE_KINDS.includes(kind)) {
@@ -954,6 +955,7 @@ module.exports = {
   DEFAULT_PROFILE_ID,
   MAX_PROFILES,
   MAX_PROFILE_NAME_LEN,
+  MAX_PROFILE_DESC_LEN,
   MAX_PROJECT_DEFAULTS,
   MAX_CLI_TOOLS,
   VALID_PROFILE_ID_RE,

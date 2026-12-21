@@ -1,6 +1,6 @@
 'use strict';
 
-const { ScopeError } = require('../security');
+const { ScopeError, NO_ACTIVE_FOLDER_ERROR } = require('../security');
 const { scopeAllowsShell } = require('../oauth');
 const { createCliRunner } = require('../cli-runner');
 
@@ -199,6 +199,10 @@ function createToolRegistry({
         reqScope,
         `Insufficient OAuth scope for tool "${name}" (requires "${reqScope}", token has "${authCtx.scope || 'none'}")`
       );
+    }
+    const activeRoot = getProjectRoot();
+    if (!activeRoot || !String(activeRoot).trim()) {
+      throw new Error(NO_ACTIVE_FOLDER_ERROR);
     }
     const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
     const profileBlockReason = isToolBlockedByProfile(tool, profile);
@@ -427,8 +431,8 @@ function createToolRegistry({
       ua: String(userAgent || '').slice(0, 200)
     };
     onCallStarted(liveEntry);
-    const projectRoot = getProjectRoot();
-    const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
+    const projectRoot = getProjectRoot() || '';
+    const canonicalRoot = projectRoot ? pathGuard.realpathOrAncestor(projectRoot) : '';
     try {
       const { tool, normalizedArgs } = validateToolInvocation(name, toolArgs, authCtx, { argFieldPrefix: 'arguments' });
       const allowShellScope = !authCtx || !authCtx.scopes || scopeAllowsShell(authCtx.scopes);
