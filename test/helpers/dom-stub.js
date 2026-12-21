@@ -607,7 +607,7 @@ function loadDashboardApp({
   };
 
   const context = vm.createContext(sandbox);
-  vm.runInContext(appSource, context, { filename: 'dashboard/app.js' });
+  vm.runInContext(appSource, context, { filename: path.join(DASHBOARD_DIR, 'app.js') });
 
   async function flush(turns = 6) {
     for (let i = 0; i < turns; i++) {

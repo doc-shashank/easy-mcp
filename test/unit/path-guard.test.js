@@ -165,4 +165,45 @@ describe('createPathGuard', () => {
     assert.equal(guard.isSensitivePath(aliased), true);
     assertThrowsCode(() => guard.assertNotSensitive(aliased), 'SECRET_GUARD');
   });
+
+  it('rejects Windows NTFS alternate data streams and trailing dots or spaces', (t) => {
+    if (process.platform !== 'win32') {
+      t.skip('Windows NTFS path guard is win32-only');
+      return;
+    }
+    const dir = createTempDir(t, 'emcp-pg-win32-');
+    writeFiles(dir, { 'ok.txt': 'ok\n' });
+    const guard = createPathGuard({
+      getProjectRoot: () => dir,
+      isSkipJail: () => false,
+      isDisableShell: () => true,
+      isProtectSecrets: () => true
+    });
+
+    assertThrowsCode(() => guard.resolveInProject('ok.txt:hidden'), 'INVALID_PATH');
+    assertThrowsCode(() => guard.resolveInProject('sub/file.txt:$DATA'), 'INVALID_PATH');
+    assertThrowsCode(() => guard.resolveInProject('ok.txt.'), 'INVALID_PATH');
+    assertThrowsCode(() => guard.resolveInProject('ok.txt '), 'INVALID_PATH');
+    assertThrowsCode(() => guard.resolveInProject('sub /file.txt'), 'INVALID_PATH');
+  });
+
+  it('blocks writes through dangling symlinks pointing outside the workspace root', (t) => {
+    if (!requireCapability(t, 'fileSymlink')) return;
+    const base = createTempDir(t, 'emcp-pg-dangle-');
+    const primary = path.join(base, 'primary');
+    const outside = path.join(base, 'outside');
+    fs.mkdirSync(primary, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    // Target does NOT exist yet on disk -> exercises resolveCanonicalPath dangling-symlink hop
+    fs.symlinkSync(path.join(outside, 'future-secret.txt'), path.join(primary, 'dangling-link.txt'), 'file');
+
+    const guard = createPathGuard({
+      getProjectRoot: () => primary,
+      isSkipJail: () => false,
+      isDisableShell: () => true,
+      isProtectSecrets: () => true
+    });
+
+    assertThrowsCode(() => guard.resolveInProject('dangling-link.txt', { write: true }), 'PATH_ESCAPE');
+  });
 });

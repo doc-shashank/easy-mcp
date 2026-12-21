@@ -96,8 +96,11 @@ function hasDirSymlinkSupport() {
 
 function hasNpm() {
   return probe('npm', () => {
-    const bin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    execFileSync(bin, ['--version'], { stdio: 'pipe', timeout: 5000, shell: process.platform === 'win32' });
+    if (process.platform === 'win32') {
+      execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm --version'], { stdio: 'pipe', timeout: 5000, windowsHide: true });
+    } else {
+      execFileSync('npm', ['--version'], { stdio: 'pipe', timeout: 5000 });
+    }
     return { available: true, reason: '' };
   });
 }

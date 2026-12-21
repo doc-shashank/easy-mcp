@@ -149,8 +149,8 @@ let projectDir = process.cwd();
 
 const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
 
-function writeSecretFile(filePath, content) {
-  fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
+function writeSecretFile(filePath, content, homeDir = easyMcpHome) {
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   try {
     fs.writeFileSync(tmp, content, { mode: 0o600 });
@@ -162,19 +162,19 @@ function writeSecretFile(filePath, content) {
   if (process.platform !== 'win32') fs.chmodSync(filePath, 0o600);
 }
 
-function loadToken() {
-  const rotate = args.includes('--rotate-token');
+function loadToken({ argv = args, env = process.env, homeDir = easyMcpHome } = {}) {
+  const rotate = argv.includes('--rotate-token');
   if (rotate) {
     for (const f of ['oauth-tokens.json', 'oauth-clients.json']) {
-      try { fs.unlinkSync(path.join(easyMcpHome, f)); } catch {}
+      try { fs.unlinkSync(path.join(homeDir, f)); } catch {}
     }
   }
-  const fromCli = argValue('--token', '');
-  const fromEnv = process.env.EASY_MCP_TOKEN || '';
+  const fromCli = argValueFrom(argv, '--token', '');
+  const fromEnv = env.EASY_MCP_TOKEN || '';
   if (fromCli || fromEnv) return { token: fromCli || fromEnv, explicit: true };
 
-  const tokenFile = path.join(easyMcpHome, 'token');
-  const keysFile = path.join(easyMcpHome, 'keys.json');
+  const tokenFile = path.join(homeDir, 'token');
+  const keysFile = path.join(homeDir, 'keys.json');
   let keyStore = null;
   try {
     const parsed = JSON.parse(fs.readFileSync(keysFile, 'utf8'));
@@ -194,7 +194,7 @@ function loadToken() {
   }
 
   const fresh = crypto.randomBytes(24).toString('hex');
-  try { writeSecretFile(tokenFile, fresh + '\n'); } catch {}
+  try { writeSecretFile(tokenFile, fresh + '\n', homeDir); } catch {}
   if (rotate && keyStore) {
     try {
       const nowIso = new Date().toISOString();
@@ -207,7 +207,7 @@ function loadToken() {
         keyStore.keys.push({ id: newId, name: 'Rotated Key', token: fresh, createdAt: nowIso });
         keyStore.activeKeyId = newId;
       }
-      writeSecretFile(keysFile, JSON.stringify(keyStore, null, 2) + '\n');
+      writeSecretFile(keysFile, JSON.stringify(keyStore, null, 2) + '\n', homeDir);
     } catch {}
   }
   return { token: fresh, explicit: false };

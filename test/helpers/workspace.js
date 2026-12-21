@@ -117,6 +117,7 @@ function createTestRegistry(t, options = {}) {
     now: options.now,
     sleep: options.sleep,
     subcallMinIntervalMs: options.subcallMinIntervalMs,
+    fetchUrl: options.fetchUrl,
     nextCallId: () => { lastId = ++seq; return lastId; },
     onCallStarted: options.onCallStarted || (() => {}),
     onBatchProgress: options.onBatchProgress || null,

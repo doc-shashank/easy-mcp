@@ -3,7 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createTestRegistry } = require('../helpers/workspace');
+const { createTestRegistry, createTempDir } = require('../helpers/workspace');
 const { assertRejectsCode, assertWithinBudget } = require('../helpers/assertions');
 const { requireCapability } = require('../helpers/capabilities');
 
@@ -115,5 +115,47 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
       command: `if ('alpha' -match '^(alpha|beta)$') { Write-Output 'PS_PIPE_OK' }`
     });
     assert.match(out, /PS_PIPE_OK/);
+  });
+
+  it('supports set_project only when jail is off and handles run_preset dedup, force bypass, and auto-detach', async (t) => {
+    const nextDir = createTempDir(t, 'emcp-setproj-next-');
+    const { state, registry } = createTestRegistry(t, {
+      disableShell: true,
+      skipJail: false,
+      presets: {
+        quick: [process.execPath, '-e', "console.log('PRESET_QUICK')"],
+        slow: [process.execPath, '-e', "console.log('PRESET_SLOW_START'); setTimeout(()=>{}, 3000)"]
+      }
+    });
+
+    // set_project blocked when jail is on, succeeds when skipJail is true
+    await assertRejectsCode(() => registry.callTool('set_project', { path: nextDir }), 'TOOL_DISABLED');
+    state.skipJail = true;
+    const sp = await registry.callToolDetailed('set_project', { path: nextDir });
+    assert.equal(sp.isError, false);
+    assert.match(sp.text, /Project folder:/);
+    assert.equal(state.projectRoot, nextDir);
+
+    // run_preset deduplication and force:true bypass
+    const p1 = await registry.callToolDetailed('run_preset', { name: 'quick' });
+    assert.equal(p1.isError, false);
+    assert.match(p1.text, /PRESET_QUICK/);
+    const p2 = await registry.callToolDetailed('run_preset', { name: 'quick' });
+    assert.equal(p2.meta.cached, true);
+    assert.match(p2.text, /Deduplicated/);
+    const p3 = await registry.callToolDetailed('run_preset', { name: 'quick', force: true });
+    assert.notEqual(p3.meta.cached, true);
+
+    // run_preset auto-detach -> background_job + coalescing + stop
+    const slowDet = await registry.callToolDetailed('run_preset', { name: 'slow', detach_after_ms: 150 });
+    assert.equal(slowDet.isError, false);
+    assert.equal(slowDet.meta.detached, true);
+    assert.ok(slowDet.meta.jobId);
+
+    const slowCoal = await registry.callToolDetailed('run_preset', { name: 'slow' });
+    assert.equal(slowCoal.meta.coalesced, true);
+    assert.equal(slowCoal.meta.jobId, slowDet.meta.jobId);
+
+    await registry.callTool('background_job', { action: 'stop', id: slowDet.meta.jobId });
   });
 });

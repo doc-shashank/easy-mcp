@@ -2,13 +2,16 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 
 const {
   isNewerSemver,
   parseCliArgs,
-  buildRestartArgs
+  buildRestartArgs,
+  loadToken
 } = require('../../easy-mcp');
+const { createTempDir } = require('../helpers/workspace');
 const { assertThrowsCode } = require('../helpers/assertions');
 
 describe('easy-mcp launcher CLI parsing and helpers', () => {
@@ -60,5 +63,45 @@ describe('easy-mcp launcher CLI parsing and helpers', () => {
       buildRestartArgs(['./proj', '--port', '9494', '--rotate-token', '--no-open'], 9501),
       ['./proj', '--no-open', '--port', '9501']
     );
+  });
+
+  it('loadToken resolves CLI/env overrides, keys.json precedence, legacy token fallback, fresh generation, and --rotate-token', (t) => {
+    const homeDir = createTempDir(t, 'emcp-cli-tok-');
+
+    // 1. CLI --token & EASY_MCP_TOKEN env overrides return explicit: true
+    assert.deepEqual(loadToken({ argv: ['--token', 'cli_token_123456'], env: {}, homeDir }), { token: 'cli_token_123456', explicit: true });
+    assert.deepEqual(loadToken({ argv: [], env: { EASY_MCP_TOKEN: 'env_token_123456' }, homeDir }), { token: 'env_token_123456', explicit: true });
+
+    // 2. Missing files generate a fresh 48-char hex token and persist to token file
+    const fresh = loadToken({ argv: [], env: {}, homeDir });
+    assert.equal(fresh.explicit, false);
+    assert.match(fresh.token, /^[a-f0-9]{48}$/);
+    assert.equal(fs.readFileSync(path.join(homeDir, 'token'), 'utf8').trim(), fresh.token);
+
+    // 3. Subsequent load reads persisted legacy token file
+    assert.deepEqual(loadToken({ argv: [], env: {}, homeDir }), { token: fresh.token, explicit: false });
+
+    // 4. keys.json activeKeyId takes precedence over legacy token file
+    const keyStore = {
+      activeKeyId: 'key_primary',
+      keys: [
+        { id: 'key_other', name: 'Other', token: 'other_saved_token_123456', createdAt: '2026-01-01T00:00:00.000Z' },
+        { id: 'key_primary', name: 'Primary', token: 'primary_saved_token_123456', createdAt: '2026-01-01T00:00:00.000Z' }
+      ]
+    };
+    fs.writeFileSync(path.join(homeDir, 'keys.json'), JSON.stringify(keyStore, null, 2), 'utf8');
+    assert.deepEqual(loadToken({ argv: [], env: {}, homeDir }), { token: 'primary_saved_token_123456', explicit: false });
+
+    // 5. --rotate-token removes OAuth files, rotates token file, and updates active entry in keys.json
+    fs.writeFileSync(path.join(homeDir, 'oauth-tokens.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(homeDir, 'oauth-clients.json'), '{}', 'utf8');
+    const rotated = loadToken({ argv: ['--rotate-token'], env: {}, homeDir });
+    assert.equal(rotated.explicit, false);
+    assert.notEqual(rotated.token, 'primary_saved_token_123456');
+    assert.equal(fs.existsSync(path.join(homeDir, 'oauth-tokens.json')), false);
+    assert.equal(fs.existsSync(path.join(homeDir, 'oauth-clients.json')), false);
+    assert.equal(fs.readFileSync(path.join(homeDir, 'token'), 'utf8').trim(), rotated.token);
+    const updatedKeys = JSON.parse(fs.readFileSync(path.join(homeDir, 'keys.json'), 'utf8'));
+    assert.equal(updatedKeys.keys.find(k => k.id === 'key_primary').token, rotated.token);
   });
 });

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const { findSensitiveGitPaths, redactSensitiveDiffOutput } = require('../../server/tools/core/git');
 const { createTestRegistry, createGitRepo, createTempDir, createGitHelper, writeFiles } = require('../helpers/workspace');
 const { assertRejectsCode, assertNoSecretLeak, assertWithinBudget } = require('../helpers/assertions');
 const { requireCapability } = require('../helpers/capabilities');
@@ -141,5 +142,48 @@ describe('git tool Secret Guard, caps, and repo_path boundaries', () => {
 
     await assertRejectsCode(() => registry.callTool('git', { action: 'diff', repo_path: 'modules/sub', path: '.env' }), 'SECRET_GUARD');
     await assert.rejects(() => registry.callTool('git', { action: 'diff', repo_path: 'modules/sub', path: '../root.js' }), /escapes repository/i);
+  });
+
+  it('supports git log, git branches, blocks tree objects containing secrets, and detects renamed/quoted secret paths', async (t) => {
+    if (!requireCapability(t, 'git')) return;
+    const { registry, git } = setupSecretGitRepo(t);
+
+    // git log with limit, path filter, and invalid limit rejection
+    const logAll = await registry.callTool('git', { action: 'log', limit: 5 });
+    assert.match(logAll, /initial commit/);
+    const logPath = await registry.callTool('git', { action: 'log', path: 'app.js', limit: 1 });
+    assert.match(logPath, /initial commit/);
+    await assert.rejects(() => registry.callTool('git', { action: 'log', limit: 0 }), /integer between 1 and 100/i);
+
+    // git branches
+    const branches = await registry.callTool('git', { action: 'branches' });
+    assert.match(branches, /\*\s+main/);
+
+    // git show on tree object containing secrets is blocked by Secret Guard
+    const rootTreeSha = git('rev-parse', 'HEAD^{tree}').trim();
+    await assertRejectsCode(() => registry.callTool('git', { action: 'show', ref: rootTreeSha }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('git', { action: 'show', ref: 'HEAD:certs' }), 'SECRET_GUARD');
+
+    // findSensitiveGitPaths detects rename (R) and copy (C) touching secrets
+    const renameOut = ['R100', 'public.txt', '.env', 'C090', 'certs/server.key', 'copy.txt', 'M', 'app.js'].join('\0') + '\0';
+    const found = findSensitiveGitPaths(renameOut);
+    assert.equal(found.includes('.env'), true);
+    assert.equal(found.includes('certs/server.key'), true);
+    assert.equal(found.includes('app.js'), false);
+
+    // redactSensitiveDiffOutput strips quoted-path secret sections while preserving safe sections
+    const quotedDiff = [
+      'diff --git "a/my dir/.env" "b/my dir/.env"',
+      '--- "a/my dir/.env"',
+      '+++ "b/my dir/.env"',
+      '+API_SECRET=SHOULD_BE_STRIPPED',
+      'diff --git a/app.js b/app.js',
+      '--- a/app.js',
+      '+++ b/app.js',
+      '+const visible = true;'
+    ].join('\n');
+    const redacted = redactSensitiveDiffOutput(quotedDiff);
+    assertNoSecretLeak(redacted, ['SHOULD_BE_STRIPPED']);
+    assert.match(redacted, /const visible = true;/);
   });
 });

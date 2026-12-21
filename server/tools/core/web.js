@@ -176,7 +176,8 @@ const tools = [
           throw new Error('max_chars must be an integer between 500 and 100000');
         }
         const cap = max_chars !== undefined ? max_chars : 25000;
-        const res = await fetchUrl(url, 0, 500000);
+        const fetchFn = (deps && typeof deps.fetchUrl === 'function') ? deps.fetchUrl : fetchUrl;
+        const res = await fetchFn(url, 0, 500000);
         const isHtml = /text\/html|application\/xhtml/i.test(res.contentType || '');
         let text = (!raw && isHtml) ? htmlToReadableText(res.body) : res.body;
         const header = `URL: ${res.finalUrl} (HTTP ${res.statusCode}, ${res.contentType || 'unknown'}${isHtml && !raw ? ', extracted text' : ''})`;

@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 
 const { decodeHtmlEntities, htmlToReadableText, fetchUrl } = require('../../server/tools/core/web');
-const { assertRejectsCode } = require('../helpers/assertions');
+const { createTestRegistry } = require('../helpers/workspace');
+const { assertRejectsCode, assertWithinBudget, assertNoUnpairedSurrogates } = require('../helpers/assertions');
 
 function makeMockHttpsGet(handler) {
   const calls = [];
@@ -168,5 +169,56 @@ describe('fetchUrl SSRF protection, DNS pinning, redirects, and caps', () => {
       () => fetchUrl('https://public.example.com/slow', 0, 500000, 5000, 0, { lookup: pubLookup, httpsGet: timedOut.httpsGet }),
       'FETCH_TIMEOUT'
     );
+  });
+
+  it('fetch_url tool enforces max_chars validation, HTML vs raw extraction, strict truncation budget, and 4xx/5xx isError', async (t) => {
+    const htmlBody = `<html><body><h1>Title</h1><p>${'😀'.repeat(1200)}</p><script>bad()</script></body></html>`;
+    let nextResp = {
+      statusCode: 200,
+      contentType: 'text/html',
+      finalUrl: 'https://docs.example.com/page',
+      body: htmlBody
+    };
+    const { registry } = createTestRegistry(t, {
+      fetchUrl: async () => nextResp
+    });
+
+    // max_chars bounds validation
+    await assert.rejects(() => registry.callTool('fetch_url', { url: 'https://docs.example.com/page', max_chars: 100 }), /between 500 and 100000/);
+    await assert.rejects(() => registry.callTool('fetch_url', { url: 'https://docs.example.com/page', max_chars: 1000.5 }), /integer/);
+
+    // HTML extraction + strict truncation budget + surrogate safety
+    const extracted = await registry.callToolDetailed('fetch_url', {
+      url: 'https://docs.example.com/page',
+      max_chars: 600
+    });
+    assert.equal(extracted.isError, false);
+    assertWithinBudget(extracted.text, 600, 'fetch_url extracted');
+    assertNoUnpairedSurrogates(extracted.text, 'fetch_url extracted');
+    assert.match(extracted.text, /extracted text/);
+    assert.match(extracted.text, /\[output truncated at 600/);
+    assert.equal(extracted.text.includes('bad()'), false);
+
+    // raw: true preserves raw HTML tags within budget
+    const rawRes = await registry.callToolDetailed('fetch_url', {
+      url: 'https://docs.example.com/page',
+      max_chars: 600,
+      raw: true
+    });
+    assert.equal(rawRes.isError, false);
+    assertWithinBudget(rawRes.text, 600, 'fetch_url raw');
+    assert.match(rawRes.text, /<html><body>/);
+
+    // HTTP >= 400 sets isError: true
+    nextResp = {
+      statusCode: 404,
+      contentType: 'text/plain',
+      finalUrl: 'https://docs.example.com/missing',
+      body: 'Not Found'
+    };
+    const errRes = await registry.callToolDetailed('fetch_url', { url: 'https://docs.example.com/missing' });
+    assert.equal(errRes.isError, true);
+    assert.match(errRes.error, /HTTP 404/);
+    assert.match(errRes.text, /Not Found/);
   });
 });

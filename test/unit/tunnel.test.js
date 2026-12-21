@@ -9,6 +9,7 @@ const { EventEmitter } = require('node:events');
 const {
   isCloudflareQuicUdpError,
   friendlyCloudflareMessage,
+  extractCloudflaredSha256,
   createTunnelManager
 } = require('../../server/tunnel');
 const { createTempDir } = require('../helpers/workspace');
@@ -58,8 +59,9 @@ function makeTunnelHarness(t, opts = {}) {
     origConsoleError: () => {},
     onStateChanged: (reason) => stateChanges.push(reason),
     spawnFn: opts.spawnFn,
+    spawnSyncFn: opts.spawnSyncFn,
     execFileFn: opts.execFileFn || ((_f, _a, _o, cb) => cb(Object.assign(new Error('mock execFile not configured'), { code: 'ENOENT' }), '', '')),
-    ensureCloudflaredFn: opts.ensureCloudflaredFn || (async () => '/mock/cloudflared'),
+    ensureCloudflaredFn: opts.ensureCloudflaredFn === undefined ? (async () => '/mock/cloudflared') : opts.ensureCloudflaredFn,
     env: opts.env || {}
   });
 
@@ -152,5 +154,123 @@ describe('createTunnelManager lifecycle', () => {
     assert.equal(st.url, '');
     assert.equal(st.severity, 'error');
     assert.ok(st.error.length > 0);
+  });
+
+  it('extractCloudflaredSha256 parses GitHub release asset digests and release-body checksums', () => {
+    const shaA = 'a'.repeat(64);
+    const shaB = 'b'.repeat(64);
+    const shaC = 'c'.repeat(64);
+
+    assert.deepEqual(
+      extractCloudflaredSha256({
+        assets: [{ name: 'cloudflared-linux-amd64', browser_download_url: 'https://example.com/cf', digest: `sha256:${shaA.toUpperCase()}` }]
+      }, 'cloudflared-linux-amd64'),
+      { url: 'https://example.com/cf', sha256: shaA }
+    );
+
+    assert.deepEqual(
+      extractCloudflaredSha256({
+        assets: [{ name: 'cloudflared-windows-amd64.exe', browser_download_url: 'https://example.com/cf.exe' }],
+        body: `Checksums:\ncloudflared-windows-amd64.exe: ${shaB}\n`
+      }, 'cloudflared-windows-amd64.exe'),
+      { url: 'https://example.com/cf.exe', sha256: shaB }
+    );
+
+    assert.deepEqual(
+      extractCloudflaredSha256({
+        body: `${shaC}  cloudflared-darwin-arm64.tgz\n`
+      }, 'cloudflared-darwin-arm64.tgz'),
+      { url: '', sha256: shaC }
+    );
+
+    assert.deepEqual(extractCloudflaredSha256({ body: 'no hashes here' }, 'cloudflared-linux-amd64'), { url: '', sha256: '' });
+  });
+
+  it('findSystemCloudflared ignores binaries inside projectRoot and accepts safe PATH binaries', (t) => {
+    const safeBinDir = createTempDir(t, 'emcp-cf-safepath-');
+    const projDir = createTempDir(t, 'emcp-cf-proj-');
+    const exeName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+    const stubPayload = Buffer.alloc(120 * 1024, 0x41);
+
+    const safeBin = path.join(safeBinDir, exeName);
+    const hijackBin = path.join(projDir, exeName);
+    fs.writeFileSync(safeBin, stubPayload);
+    fs.writeFileSync(hijackBin, stubPayload);
+
+    const probed = [];
+    const homeDir = createTempDir(t, 'emcp-cf-home-');
+    const mgr = createTunnelManager({
+      easyMcpHome: homeDir,
+      pidFile: path.join(homeDir, 'server.pid'),
+      port: 9494,
+      loadConfig: () => ({}),
+      saveConfig: () => {},
+      getProjectRoot: () => projDir,
+      realpathOrAncestor: (p) => p,
+      getToken: () => 'persistent_token_123456',
+      getTokenSource: () => 'saved',
+      getTokenExplicitOverride: () => false,
+      restorePersistentToken: () => {},
+      rotateMasterToken: () => {},
+      getCloudflareRotateToken: () => false,
+      isDefaultWorkspaceCloudflare: () => true,
+      getIncludeTokenInLink: () => false,
+      pushServerLog: () => {},
+      origConsoleWarn: () => {},
+      origConsoleError: () => {},
+      spawnSyncFn: (bin) => {
+        probed.push(bin);
+        return { status: 0 };
+      },
+      env: { EASY_MCP_TUNNEL: 'none', PATH: `${projDir}${path.delimiter}${safeBinDir}` }
+    });
+    t.after(() => mgr.stopTunnel());
+
+    const found = mgr.findSystemCloudflared();
+    assert.equal(fs.realpathSync(found).toLowerCase(), fs.realpathSync(safeBin).toLowerCase());
+    assert.equal(probed.some(p => p.toLowerCase().includes(path.basename(projDir).toLowerCase())), false);
+  });
+
+  it('rotates ephemeral master token on Cloudflare start, restores on stop, supports protocol switch & dual sync', async (t) => {
+    const spawned = [];
+    const spawnFn = (bin, args) => {
+      const proc = makeMockProc(6000 + spawned.length);
+      spawned.push({ bin, args, proc });
+      return proc;
+    };
+    const execFileFn = (_file, args, _opts, cb) => {
+      if (args[0] === 'funnel' && args[1] === '--bg') return cb(null, '', '');
+      if (args[0] === 'status' && args[1] === '--json') {
+        return cb(null, JSON.stringify({ Self: { DNSName: 'dual.tailnet.ts.net.' } }), '');
+      }
+      if (args[0] === 'funnel' && args.includes('off')) return cb(null, '', '');
+      return cb(null, '', '');
+    };
+
+    const { mgr, getToken, getRotatedCount, getConfig } = makeTunnelHarness(t, {
+      spawnFn,
+      execFileFn,
+      rotateToken: true,
+      env: { EASY_MCP_TUNNEL: 'none' }
+    });
+
+    await mgr.startProvider('cloudflare');
+    assert.equal(getRotatedCount(), 1);
+    assert.match(getToken(), /^ephemeral_token_1$/);
+
+    // Switching protocol to http2 persists config and reconnects active provider
+    await mgr.setCloudflareProtocol('http2');
+    assert.equal(getConfig().cloudflareProtocol, 'http2');
+    assert.equal(spawned.length, 2);
+    assert.ok(spawned[1].args.includes('http2'));
+
+    // Dual sync enables both cloudflare and funnel simultaneously
+    await mgr.syncProviders(['cloudflare', 'funnel']);
+    assert.equal(mgr.getTunnelMode(), 'both');
+    assert.equal(mgr.getPublicUrl('funnel'), 'https://dual.tailnet.ts.net');
+
+    // Stopping Cloudflare restores persistent token
+    await mgr.stopProvider('cloudflare');
+    assert.equal(getToken(), 'persistent_token_123456');
   });
 });

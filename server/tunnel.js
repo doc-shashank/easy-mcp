@@ -135,6 +135,7 @@ function createTunnelManager({
   origConsoleError = console.error.bind(console),
   onStateChanged = () => {},
   spawnFn = spawn,
+  spawnSyncFn = spawnSync,
   execFileFn = execFile,
   ensureCloudflaredFn = null,
   env = process.env
@@ -225,7 +226,7 @@ function createTunnelManager({
   }
 
   function findSystemCloudflared() {
-    const pathEnv = process.env.PATH || process.env.Path || '';
+    const pathEnv = env.PATH || env.Path || process.env.PATH || process.env.Path || '';
     if (!pathEnv) return '';
     const exeName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
     const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
@@ -256,7 +257,7 @@ function createTunnelManager({
         if (!st.isFile() || st.size <= 100000) continue;
         const binReal = fs.realpathSync(candidate);
         if (isBlocked(path.dirname(binReal))) continue;
-        const r = spawnSync(binReal, ['--version'], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 });
+        const r = spawnSyncFn(binReal, ['--version'], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 });
         if (r && r.status === 0) return binReal;
       } catch {}
     }
@@ -801,12 +802,14 @@ function createTunnelManager({
     reconnectProvider,
     startTunnel,
     stopTunnel,
-    setTunnel
+    setTunnel,
+    findSystemCloudflared
   };
 }
 
 module.exports = {
   isCloudflareQuicUdpError,
   friendlyCloudflareMessage,
+  extractCloudflaredSha256,
   createTunnelManager
 };

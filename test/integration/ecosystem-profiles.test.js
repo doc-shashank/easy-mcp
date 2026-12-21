@@ -120,20 +120,25 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
   it('executes cargo_*, node_*, and python_* via mock binaries and enforces input/allowlist guards', async (t) => {
     const binDir = createTempDir(t, 'emcp-mock-eco-');
     const mockCargo = writeMockToolBinary(binDir, 'mock-cargo', 'MOCK_CARGO');
+    const mockPm = writeMockToolBinary(binDir, 'mock-pm', 'MOCK_PM');
+    const mockNode = writeMockToolBinary(binDir, 'mock-node', 'MOCK_NODE');
     const mockPython = writeMockToolBinary(binDir, 'mock-python', 'MOCK_PY');
 
-    const { registry, profileManager } = createTestRegistry(t, {
+    const { dir, registry, profileManager } = createTestRegistry(t, {
       withProfiles: true,
       disableShell: false,
       files: {
         'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
         'package.json': JSON.stringify({ name: 'eco-demo', scripts: { hello: 'node -e "console.log(123)"', test: 'node --test' } }),
+        'sub/package.json': JSON.stringify({ name: 'sub-demo', scripts: { build: 'tsc' } }),
+        'tsconfig.json': '{}\n',
+        'tests/unit.test.js': '// mock test\n',
         'tests/test_app.py': 'def test_ok(): assert True\n',
         'src/app.py': 'x = 1\n'
       }
     });
 
-    // Rust / Cargo execution & path-escape guard
+    // Rust / Cargo execution (check, build, test, lint) & input/path-escape guards
     profileManager.saveProfile({
       ...profileManager.getProfile('rust'),
       rustConfig: { cargoPath: mockCargo, defaultManifestPath: 'Cargo.toml' }
@@ -144,23 +149,88 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     assert.equal(cargoCheck.isError, false);
     assert.match(cargoCheck.text, /MOCK_CARGO:\["check","--manifest-path","Cargo\.toml","-p","demo","--release"\]/);
 
+    const cargoBuild = await registry.callToolDetailed('cargo_build', {
+      package: 'demo',
+      bin: 'cli',
+      release: true,
+      features: ['serde', 'tokio/full'],
+      no_default_features: true
+    });
+    assert.equal(cargoBuild.isError, false);
+    assert.match(cargoBuild.text, /MOCK_CARGO:\["build","--manifest-path","Cargo\.toml","-p","demo","--bin","cli","--release","--no-default-features","--features","serde,tokio\/full"\]/);
+
+    const cargoTest = await registry.callToolDetailed('cargo_test', {
+      package: 'demo',
+      filter: 'auth_tests',
+      lib_only: true,
+      nocapture: true
+    });
+    assert.equal(cargoTest.isError, false);
+    assert.match(cargoTest.text, /MOCK_CARGO:\["test","--manifest-path","Cargo\.toml","-p","demo","--lib","auth_tests","--","--nocapture"\]/);
+
     const cargoLint = await registry.callToolDetailed('cargo_lint', { action: 'clippy', deny_warnings: true });
     assert.equal(cargoLint.isError, false);
     assert.match(cargoLint.text, /"clippy".*"-D","warnings"/);
 
     await assert.rejects(() => registry.callToolDetailed('cargo_check', { manifest_path: '../outside/Cargo.toml' }), /outside|escapes/i);
     await assert.rejects(() => registry.callToolDetailed('cargo_check', { package: '--evil-flag' }), /invalid|package/i);
+    await assert.rejects(() => registry.callToolDetailed('cargo_build', { features: ['--bad'] }), /Invalid Cargo feature/i);
+    await assert.rejects(() => registry.callToolDetailed('cargo_test', { filter: '--nocapture' }), /not starting with "-"/i);
 
-    // Node.js / TS package.json script allowlist
+    // Node.js / TS execution (node_script, node_test, node_typecheck) & allowlist/path guards
+    profileManager.saveProfile({
+      ...profileManager.getProfile('node'),
+      nodeConfig: { packageManager: 'npm', pmPath: mockPm, nodePath: mockNode }
+    });
     profileManager.activateProfile('node');
+
     const listScripts = await registry.callToolDetailed('node_script', { list_only: true });
     assert.equal(listScripts.isError, false);
     assert.match(listScripts.text, /hello:/);
+
+    const runScript = await registry.callToolDetailed('node_script', { script: 'hello', args: ['--verbose'] });
+    assert.equal(runScript.isError, false);
+    assert.match(runScript.text, /MOCK_PM:\["run","hello","--","--verbose"\]/);
+
+    const subScript = await registry.callToolDetailed('node_script', { script: 'build', dir: 'sub' });
+    assert.equal(subScript.isError, false);
+    assert.match(subScript.text, /MOCK_PM:\["run","build"\]/);
 
     await assert.rejects(
       () => registry.callToolDetailed('node_script', { script: 'rm_rf_unlisted' }),
       /not defined in package\.json/i
     );
+    await assert.rejects(
+      () => registry.callToolDetailed('node_script', { script: 'hello', args: ['line1\nline2'] }),
+      /Invalid args item/i
+    );
+
+    const nodeTestBuiltIn = await registry.callToolDetailed('node_test', {
+      runner: 'node',
+      paths: ['tests/unit.test.js'],
+      test_name_pattern: 'smoke'
+    });
+    assert.equal(nodeTestBuiltIn.isError, false);
+    assert.match(nodeTestBuiltIn.text, /MOCK_NODE:\["--test","--test-name-pattern","smoke","tests\/unit\.test\.js"\]/);
+
+    const nodeTestPm = await registry.callToolDetailed('node_test', { runner: 'pm' });
+    assert.equal(nodeTestPm.isError, false);
+    assert.match(nodeTestPm.text, /MOCK_PM:\["test"\]/);
+
+    await assert.rejects(() => registry.callToolDetailed('node_test', { paths: ['../escape.test.js'] }), /outside|escapes/i);
+
+    // node_typecheck via package-manager fallback
+    const tcFallback = await registry.callToolDetailed('node_typecheck', { project: 'tsconfig.json' });
+    assert.equal(tcFallback.isError, false);
+    assert.match(tcFallback.text, /MOCK_PM:\["exec","--","tsc","--noEmit","-p","tsconfig\.json"\]/);
+
+    // node_typecheck via local node_modules/.bin/tsc
+    const localBinDir = path.join(dir, 'node_modules', '.bin');
+    require('node:fs').mkdirSync(localBinDir, { recursive: true });
+    writeMockToolBinary(localBinDir, 'tsc', 'MOCK_LOCAL_TSC');
+    const tcLocal = await registry.callToolDetailed('node_typecheck', { project: 'tsconfig.json', force: true });
+    assert.equal(tcLocal.isError, false);
+    assert.match(tcLocal.text, /MOCK_LOCAL_TSC:\["--noEmit","-p","tsconfig\.json"\]/);
 
     // Python execution & path-escape / flag-injection guards
     profileManager.saveProfile({

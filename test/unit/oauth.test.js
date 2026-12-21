@@ -85,6 +85,8 @@ function makeOAuthHarness(t, opts = {}) {
     getMasterToken: (id) => workspaces.get(id || 'default')?.instantToken || token,
     getProjectRoot: () => homeDir,
     getWorkspace: (id) => workspaces.get(id) || null,
+    hasWorkspace: (id) => workspaces.has(id),
+    getWorkspaceInfo: (id) => workspaces.get(id) || null,
     getWorkspacePublicUrl: () => '',
     getWorkspaceToken: (id) => workspaces.get(id)?.instantToken || '',
     pushServerLog: () => {},
@@ -288,13 +290,150 @@ describe('createOAuthManager direct unit flows', () => {
     assert.equal(mgr.verifyOAuthBearer(goodTok.json.access_token, 'default'), null);
   });
 
-  it('persists tokens across reload and recovers cleanly from corrupted OAuth files', (t) => {
-    const homeDir = createTempDir(t, 'emcp-oauth-corrupt-');
-    fs.writeFileSync(path.join(homeDir, 'oauth-clients.json'), '{broken json', 'utf8');
-    fs.writeFileSync(path.join(homeDir, 'oauth-tokens.json'), '{broken json', 'utf8');
+  it('persists clients and tokens across reload and recovers cleanly from corrupted OAuth files', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-oauth-persist-');
+    const h1 = makeOAuthHarness(t, { homeDir });
 
-    const { mgr } = makeOAuthHarness(t, { homeDir });
-    assert.equal(mgr.oauthClients.size, 0);
-    assert.equal(mgr.oauthTokens.size, 0);
+    const reg = await h1.invoke('POST', '/oauth/register', {
+      body: JSON.stringify({
+        client_name: 'Persist Client',
+        redirect_uris: ['https://persist.example.com/cb'],
+        token_endpoint_auth_method: 'none'
+      })
+    });
+    assert.equal(reg.status, 201);
+    const clientId = reg.json.client_id;
+
+    const { verifier, challenge } = pkcePair();
+    const q = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: 'https://persist.example.com/cb',
+      response_type: 'code',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'persist-st',
+      scope: 'mcp:write'
+    });
+    const authPage = await h1.invoke('GET', `/oauth/authorize?${q.toString()}`);
+    const reqId = authPage.text.match(/name="req_id" value="([^"]+)"/)?.[1];
+    assert.ok(reqId);
+    const approved = h1.mgr.decidePendingRequest(reqId, 'approve');
+    assert.equal(approved.ok, true);
+
+    const tokRes = await h1.invoke('POST', '/oauth/token', {
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        redirect_uri: 'https://persist.example.com/cb',
+        code: approved.pending.code,
+        code_verifier: verifier
+      }).toString()
+    });
+    assert.equal(tokRes.status, 200);
+    h1.mgr.saveOAuthSync();
+
+    // Reload a fresh OAuth manager from the same homeDir
+    const h2 = makeOAuthHarness(t, { homeDir });
+    assert.equal(h2.mgr.oauthClients.has(clientId), true);
+    const verified = h2.mgr.verifyOAuthBearer(tokRes.json.access_token, 'default');
+    assert.ok(verified);
+    assert.equal(verified.scope, 'mcp:write');
+
+    // Corrupted JSON files recover cleanly without crashing
+    const corruptDir = createTempDir(t, 'emcp-oauth-corrupt-');
+    fs.writeFileSync(path.join(corruptDir, 'oauth-clients.json'), '{broken json', 'utf8');
+    fs.writeFileSync(path.join(corruptDir, 'oauth-tokens.json'), '{broken json', 'utf8');
+    const hCorrupt = makeOAuthHarness(t, { homeDir: corruptDir });
+    assert.equal(hCorrupt.mgr.oauthClients.size, 0);
+    assert.equal(hCorrupt.mgr.oauthTokens.size, 0);
+  });
+
+  it('supports OAuth denial flow, single-client revocation, and global revocation', async (t) => {
+    const { invoke, mgr } = makeOAuthHarness(t);
+
+    const registerAndIssue = async (name, wsPrefix = '') => {
+      const reg = await invoke('POST', `${wsPrefix}/oauth/register`, {
+        body: JSON.stringify({
+          client_name: name,
+          redirect_uris: ['https://app.example.com/cb'],
+          token_endpoint_auth_method: 'none'
+        })
+      });
+      assert.equal(reg.status, 201);
+      const clientId = reg.json.client_id;
+      const { verifier, challenge } = pkcePair();
+      const q = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: 'https://app.example.com/cb',
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: `st-${name}`,
+        scope: 'mcp:read'
+      });
+      const authPage = await invoke('GET', `${wsPrefix}/oauth/authorize?${q.toString()}`);
+      const reqId = authPage.text.match(/name="req_id" value="([^"]+)"/)?.[1];
+      assert.ok(reqId);
+      return { clientId, reqId, verifier };
+    };
+
+    // Denial flow via decidePendingRequest('deny') -> complete redirects with error=access_denied
+    const deniedFlow = await registerAndIssue('DeniedClient');
+    const denyRes = mgr.decidePendingRequest(deniedFlow.reqId, 'deny');
+    assert.equal(denyRes.ok, true);
+    assert.equal(denyRes.status, 'denied');
+    // Re-deciding an already-handled request fails with 404
+    const reDecide = mgr.decidePendingRequest(deniedFlow.reqId, 'approve');
+    assert.equal(reDecide.ok, false);
+    assert.equal(reDecide.status, 404);
+
+    const compDeny = await invoke('GET', `/oauth/authorize/complete?req_id=${encodeURIComponent(deniedFlow.reqId)}`);
+    assert.equal(compDeny.status, 302);
+    const denyLoc = new URL(compDeny.headers.location);
+    assert.equal(denyLoc.searchParams.get('error'), 'access_denied');
+    assert.equal(denyLoc.searchParams.get('state'), 'st-DeniedClient');
+
+    // Issue tokens for two default-workspace clients and one beta-workspace client
+    const issueToken = async (name, wsPrefix = '') => {
+      const flow = await registerAndIssue(name, wsPrefix);
+      const appRes = mgr.decidePendingRequest(flow.reqId, 'approve');
+      assert.equal(appRes.ok, true);
+      const tokRes = await invoke('POST', `${wsPrefix}/oauth/token`, {
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: flow.clientId,
+          redirect_uri: 'https://app.example.com/cb',
+          code: appRes.pending.code,
+          code_verifier: flow.verifier
+        }).toString()
+      });
+      assert.equal(tokRes.status, 200);
+      return { clientId: flow.clientId, accessToken: tokRes.json.access_token };
+    };
+
+    const cA = await issueToken('ClientA');
+    const cB = await issueToken('ClientB');
+    const cBeta = await issueToken('ClientBeta', '/w/ws_112233');
+
+    // Cross-workspace single-client revocation refused (returns null)
+    assert.equal(mgr.revokeOAuthClient(cA.clientId, 'ws_112233'), null);
+    assert.ok(mgr.verifyOAuthBearer(cA.accessToken, 'default'));
+
+    // Matching-workspace single-client revocation removes ClientA only
+    const revA = mgr.revokeOAuthClient(cA.clientId, 'default');
+    assert.ok(revA);
+    assert.ok(revA.revokedTokens >= 1);
+    assert.equal(mgr.verifyOAuthBearer(cA.accessToken, 'default'), null);
+    assert.ok(mgr.verifyOAuthBearer(cB.accessToken, 'default'));
+    assert.ok(mgr.verifyOAuthBearer(cBeta.accessToken, 'ws_112233'));
+
+    // Global revocation clears all remaining clients and tokens across all workspaces
+    const revAll = mgr.revokeAllOAuthState();
+    assert.ok(revAll.revokedClients >= 2);
+    assert.ok(revAll.revokedTokens >= 2);
+    assert.equal(mgr.verifyOAuthBearer(cB.accessToken, 'default'), null);
+    assert.equal(mgr.verifyOAuthBearer(cBeta.accessToken, 'ws_112233'), null);
   });
 });

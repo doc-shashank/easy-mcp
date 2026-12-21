@@ -215,4 +215,185 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.match(body.innerHTML, /<h1>Notes<\/h1>/);
     assert.equal(body.innerHTML.includes('<script>'), false);
   });
+
+  it('creates a new workspace from draft, adds/removes folders, and switches into the created workspace', async (t) => {
+    const apiPosts = [];
+    const createdWs = { id: 'ws_998877', name: 'Gamma App', isDefault: false, projectRoot: 'C:\\Work\\gamma', foldersCount: 1, tunnelMode: 'none' };
+    const app = loadDashboardApp({
+      fetchHandler: (url, opts) => {
+        if (url.startsWith('/api/dashboard')) {
+          return {
+            status: 200,
+            json: sampleDashboardPayload({
+              workspaces: [
+                { id: 'default', name: 'Default', isDefault: true, projectRoot: 'C:\\Work\\demo-app', foldersCount: 1, tunnelMode: 'none', activeSessions: 0, pendingOAuthCount: 0 },
+                createdWs
+              ]
+            })
+          };
+        }
+        if (url === '/api/workspaces/create') {
+          apiPosts.push({ url, body: JSON.parse(opts.body) });
+          return { status: 200, json: { success: true, workspace: createdWs } };
+        }
+        if (url === '/api/pick-folder') {
+          return { status: 200, json: { success: true, status: 'ok', path: 'C:\\Work\\extra-docs' } };
+        }
+        if (url === '/api/workspaces/folders/add') {
+          apiPosts.push({ url, body: JSON.parse(opts.body) });
+          return {
+            status: 200,
+            json: {
+              success: true,
+              folders: [
+                { path: 'C:\\Work\\demo-app', alias: '', isPrimary: true, readOnly: false, missing: false },
+                { path: 'C:\\Work\\extra-docs', alias: 'extra-docs', isPrimary: false, readOnly: false, missing: false }
+              ]
+            }
+          };
+        }
+        if (url === '/api/workspaces/folders/remove') {
+          apiPosts.push({ url, body: JSON.parse(opts.body) });
+          return {
+            status: 200,
+            json: {
+              success: true,
+              folders: [{ path: 'C:\\Work\\demo-app', alias: '', isPrimary: true, readOnly: false, missing: false }]
+            }
+          };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    // Submit a new workspace draft
+    app.eval('isNewWorkspaceDraft = true; draftWsFolders = [{ path: "C:\\\\Work\\\\gamma", name: "gamma" }];');
+    app.document.getElementById('newWsName').value = 'Gamma App';
+    await app.eval('submitNewWorkspaceDraft(null)');
+    await app.flush();
+
+    const createCall = apiPosts.find(p => p.url === '/api/workspaces/create');
+    assert.ok(createCall);
+    assert.equal(createCall.body.name, 'Gamma App');
+    assert.equal(createCall.body.path, 'C:\\Work\\gamma');
+    assert.equal(app.document.body.getAttribute('data-view'), 'workspace');
+
+    // Add and remove workspace folders on the active workspace
+    await app.eval('addWorkspaceFolder(null)');
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/folders/add' && p.body.path === 'C:\\Work\\extra-docs'));
+
+    await app.eval('removeWorkspaceFolder(1, null)');
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/folders/remove' && p.body.index === 1));
+  });
+
+  it('opens Call Detail Drawer, handles 409 revert conflict -> force revert, and filters Tool Drawer without replacing inputs', async (t) => {
+    const revertPayloads = [];
+    const callDetail = {
+      id: 42,
+      tool: 'batch',
+      ok: true,
+      ms: 12,
+      ts: new Date().toISOString(),
+      summary: 'Batch · 2 calls',
+      args: '{"calls":[]}',
+      result: 'ok',
+      canRevert: true,
+      canPartialRevert: true,
+      reverted: false,
+      entries: [
+        { index: 0, kind: 'file', rel: 'a.js', existed: true, actionLabel: 'Restore previous content', reverted: false },
+        { index: 1, kind: 'file', rel: 'b.js', existed: false, actionLabel: 'Remove created file', reverted: false }
+      ]
+    };
+
+    const app = loadDashboardApp({
+      fetchHandler: (url, opts) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
+        if (url.startsWith('/api/call-details')) return { status: 200, json: callDetail };
+        if (url === '/api/revert-call') {
+          const body = JSON.parse(opts.body);
+          revertPayloads.push(body);
+          if (!body.force) {
+            return { status: 409, json: { success: false, conflict: true, error: 'a.js changed externally' } };
+          }
+          callDetail.canRevert = false;
+          callDetail.reverted = true;
+          return { status: 200, json: { success: true, partial: false, revertedCount: 2, totalCount: 2, details: ['restored a.js', 'removed b.js'] } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    // Open call detail & revert modal -> 409 conflict surfaces Force Revert button -> force revert succeeds
+    await app.eval('openCallDetail(42)');
+    await app.flush();
+    app.eval('openRevertModal(42)');
+    assert.equal(app.document.getElementById('revertModalOverlay').style.display, 'flex');
+
+    await app.eval('submitRevertModal(false, null)');
+    await app.flush();
+    assert.equal(revertPayloads.length, 1);
+    assert.equal(revertPayloads[0].force, false);
+    assert.equal(app.document.getElementById('revertModalConflict').style.display, 'block');
+
+    await app.eval('submitRevertModal(true, null)');
+    await app.flush();
+    assert.equal(revertPayloads.length, 2);
+    assert.equal(revertPayloads[1].force, true);
+    assert.equal(app.document.getElementById('revertModalOverlay').style.display, 'none');
+
+    // Tool drawer filtering keeps #toolSearchInput intact outside #toolDrawerBody
+    const searchInput = app.document.getElementById('toolSearchInput');
+    const hideLockedCb = app.document.getElementById('toolHideLockedCb');
+    searchInput.value = 'read';
+    hideLockedCb.checked = true;
+    app.eval('toolDrawerSearch = "read"; toolDrawerHideLocked = true; renderToolList(lastDashboard);');
+    assert.equal(app.document.getElementById('toolSearchInput'), searchInput);
+    const drawerBody = app.document.getElementById('toolDrawerBody').innerHTML;
+    assert.match(drawerBody, /<strong>read_file<\/strong>/);
+    assert.equal(drawerBody.includes('<strong>dotnet_build</strong>'), false);
+  });
+
+  it('executes master keyring add, select, delete, and rotate actions via /api/keys/*', async (t) => {
+    const keyCalls = [];
+    const app = loadDashboardApp({
+      fetchHandler: (url, opts) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
+        if (url.startsWith('/api/keys/')) {
+          keyCalls.push({ url, body: JSON.parse(opts.body) });
+          if (url === '/api/keys/add') return { status: 200, json: { success: true, active: true, key: { id: 'key_new', name: 'CI Key' } } };
+          if (url === '/api/keys/select') return { status: 200, json: { success: true, activeKeyId: 'key_new', activeKeyName: 'CI Key' } };
+          if (url === '/api/keys/delete') return { status: 200, json: { success: true } };
+          if (url === '/api/keys/rotate') return { status: 200, json: { success: true, closedSessions: 0, revokedClients: 0, revokedTokens: 0 } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    app.document.getElementById('newKeyName').value = 'CI Key';
+    app.document.getElementById('newKeyValue').value = 'ci_custom_token_123456';
+    await app.eval('addSavedKey(null)');
+    await app.eval("selectSavedKey('key_new', null)");
+    await app.eval("deleteSavedKey('key_old', null)");
+    app.eval('openRotateModal(true)');
+    await app.eval('confirmRotateToken(null)');
+    await app.flush();
+
+    assert.deepEqual(
+      keyCalls.map(c => c.url),
+      ['/api/keys/add', '/api/keys/select', '/api/keys/delete', '/api/keys/rotate']
+    );
+    assert.equal(keyCalls[0].body.name, 'CI Key');
+    assert.equal(keyCalls[1].body.id, 'key_new');
+    assert.equal(keyCalls[2].body.id, 'key_old');
+    assert.equal(keyCalls[3].body.saveToActiveKey, true);
+  });
 });

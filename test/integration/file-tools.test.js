@@ -255,4 +255,71 @@ describe('file tools integration', () => {
     const res = await registry.readResource('easymcp://workspace/file/huge.txt');
     assertWithinBudget(res.contents[0].text, 60000, 'readResource');
   });
+
+  it('supports edit_file batch edits, insert/replace_all/delete formatting, .gitattributes CRLF, and concurrent file lock serialization', async (t) => {
+    const { dir, registry } = createTestRegistry(t, {
+      files: {
+        '.gitattributes': '* text=auto eol=crlf\n',
+        'single.txt': 'only-one-line',
+        'batch-edit.txt': 'l1\nl2\nl3\nl4\nl5\n',
+        'multi.txt': 'foo\nbar\nfoo\nbaz\n',
+        'lock.txt': 'slotA\nslotB\nslotC\n'
+      }
+    });
+
+    // Rejects combining edits array with top-level params
+    await assert.rejects(() => registry.callTool('edit_file', {
+      path: 'batch-edit.txt',
+      old_text: 'l1',
+      edits: [{ old_text: 'l1', new_text: 'L1' }]
+    }), /Cannot combine edits/);
+
+    // Multi-edit batch with coordinate shift bullets
+    const multiBatch = await registry.callToolDetailed('edit_file', {
+      path: 'batch-edit.txt',
+      edits: [
+        { old_text: 'l2', new_text: 'l2a\nl2b' },
+        { start_line: 4, end_line: 4, new_text: 'L4', expected_start: 'l4' }
+      ]
+    });
+    assert.equal(multiBatch.isError, false);
+    assert.match(multiBatch.text, /2 edits applied/);
+    assert.equal(fs.readFileSync(path.join(dir, 'batch-edit.txt'), 'utf8'), 'l1\nl2a\nl2b\nl3\nL4\nl5\n');
+
+    // insert_after_line, replace_all, and line deletion summary formatting
+    const ins = await registry.callToolDetailed('edit_file', {
+      path: 'multi.txt',
+      insert_after_line: 1,
+      new_text: 'inserted'
+    });
+    assert.match(ins.text, /inserted 1 line after line 1/);
+
+    const repAll = await registry.callToolDetailed('edit_file', {
+      path: 'multi.txt',
+      old_text: 'foo',
+      new_text: 'FOO',
+      replace_all: true
+    });
+    assert.match(repAll.text, /2 occurrences replaced/);
+
+    const delLine = await registry.callToolDetailed('edit_file', {
+      path: 'multi.txt',
+      start_line: 2,
+      end_line: 2,
+      new_text: ''
+    });
+    assert.match(delLine.text, /deleted lines 2–2/);
+
+    // .gitattributes eol=crlf applied when single-line file gains newlines
+    await registry.callTool('edit_file', { path: 'single.txt', old_text: 'only-one-line', new_text: 'line1\nline2' });
+    assert.equal(fs.readFileSync(path.join(dir, 'single.txt'), 'utf8'), 'line1\r\nline2');
+
+    // Concurrent edits on the same file are serialized cleanly by withFileLock
+    await Promise.all([
+      registry.callTool('edit_file', { path: 'lock.txt', old_text: 'slotA', new_text: 'A_DONE' }),
+      registry.callTool('edit_file', { path: 'lock.txt', old_text: 'slotB', new_text: 'B_DONE' }),
+      registry.callTool('edit_file', { path: 'lock.txt', old_text: 'slotC', new_text: 'C_DONE' })
+    ]);
+    assert.equal(fs.readFileSync(path.join(dir, 'lock.txt'), 'utf8'), 'A_DONE\nB_DONE\nC_DONE\n');
+  });
 });

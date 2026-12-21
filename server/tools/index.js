@@ -107,6 +107,7 @@ function createToolRegistry({
   now = Date.now,
   sleep = null,
   subcallMinIntervalMs = null,
+  fetchUrl = null,
   nextCallId
 }) {
   const DEFAULT_FALLBACK_PROFILE = {
@@ -304,7 +305,8 @@ function createToolRegistry({
     runSingleToolCore,
     now,
     sleep,
-    subcallMinIntervalMs
+    subcallMinIntervalMs,
+    fetchUrl
   };
 
   TOOLS = ALL_TOOL_SPECS.map(spec => ({
