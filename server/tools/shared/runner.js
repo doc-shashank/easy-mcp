@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
-const { buildSafeChildEnv, codedError } = require('../../security');
+const { buildSafeChildEnv, codedError, normalizePresetSpec } = require('../../security');
 const { stripAnsi, sliceCommandOutput, formatWrappedCommandOutput, redactProjectRoot } = require('./output');
 
 const MAX_FINISHED_JOBS = 20;
@@ -518,7 +518,7 @@ function createProcessRunner({
         forceTimer = setTimeout(() => {
           try { child.stdout?.destroy(); } catch {}
           try { child.stderr?.destroy(); } catch {}
-          done({ exitCode: -1, output: out.trim() });
+          done({ exitCode: -1, timedOut: true, output: out.trim() });
         }, 2500);
         forceTimer.unref();
       }, timeoutMs);
@@ -711,7 +711,7 @@ function createProcessRunner({
     };
   }
 
-  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null, force = false } = {}) {
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null, force = false, disableAutoDetach = false } = {}) {
     if (!Array.isArray(argv) || !argv.length) {
       throw new Error('Preset argv must be a non-empty array');
     }
@@ -828,12 +828,12 @@ function createProcessRunner({
         forceTimer = setTimeout(() => {
           try { child.stdout?.destroy(); } catch {}
           try { child.stderr?.destroy(); } catch {}
-          done({ exitCode: -1, output: out.trim() });
+          done({ exitCode: -1, timedOut: true, output: out.trim() });
         }, 2500);
         forceTimer.unref();
       }, timeoutMs);
-      const effDetachMs = clampDetachAfterMs(detachAfterMs);
-      if (effDetachMs > 0 && effDetachMs < timeoutMs) {
+      const effDetachMs = disableAutoDetach ? 0 : clampDetachAfterMs(detachAfterMs);
+      if (!disableAutoDetach && effDetachMs > 0 && effDetachMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
           const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
@@ -910,13 +910,37 @@ function createProcessRunner({
     });
   }
 
-  function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
+  async function runPreset(presetName, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
     const presets = loadPresets();
     const names = Object.keys(presets);
     if (!names.length) throw new Error('No presets configured in ~/.easy-mcp/config.json');
-    const argv = presets[presetName];
-    if (!argv) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
-    return runPresetArgv(argv, timeoutMs, detachAfterMs, `preset:${presetName} (${argv.join(' ')})`, keepTimeoutAfterDetach, { signal, presetName, appendLiveOutput, onDetachedJob, force });
+    const rawEntry = presets[presetName];
+    if (!rawEntry) throw new Error(`Unknown preset "${presetName}". Available presets: ${names.join(', ')}`);
+    const entry = normalizePresetSpec(rawEntry);
+    if (!entry.argv.length) throw new Error(`Preset "${presetName}" has an empty command`);
+    let resolvedCwd = null;
+    if (entry.cwd) {
+      resolvedCwd = pathGuard.resolveInProject(entry.cwd);
+      let st;
+      try {
+        st = await fs.promises.stat(resolvedCwd);
+      } catch {
+        throw codedError('INVALID_PRESET', `Preset "${presetName}" working directory not found: ${entry.cwd}`);
+      }
+      if (!st.isDirectory()) {
+        throw codedError('INVALID_PRESET', `Preset "${presetName}" working directory is not a folder: ${entry.cwd}`);
+      }
+    }
+    const labelCwd = entry.cwd ? ` [${entry.cwd}]` : '';
+    const r = await runPresetArgv(entry.argv, timeoutMs, detachAfterMs, `preset:${presetName}${labelCwd} (${entry.argv.join(' ')})`, keepTimeoutAfterDetach, {
+      signal,
+      presetName,
+      appendLiveOutput,
+      onDetachedJob,
+      cwd: resolvedCwd,
+      force
+    });
+    return { ...r, presetCwd: entry.cwd || '', presetReadOnly: !!entry.readOnly };
   }
 
   function runGit(gitArgs, timeoutMs = 30000, cwd = getProjectRoot()) {

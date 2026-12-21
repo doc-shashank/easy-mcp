@@ -146,14 +146,54 @@ describe('createTunnelManager lifecycle', () => {
   });
 
   it('reports error state cleanly when Tailscale CLI is unavailable', async (t) => {
-    const execFileFn = (_file, _args, _opts, cb) => cb(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), '', '');
+    const execFileFn = (_file, _args, _opts, cb) => cb(Object.assign(new Error('spawn tailscale ENOENT'), { code: 'ENOENT' }), '', '');
     const { mgr } = makeTunnelHarness(t, { execFileFn, env: { EASY_MCP_TUNNEL: 'none' } });
 
     await mgr.startTunnel('funnel');
     const st = mgr.getProviderState('funnel');
+    assert.equal(st.active, false);
     assert.equal(st.url, '');
     assert.equal(st.severity, 'error');
-    assert.ok(st.error.length > 0);
+    assert.equal(st.errorCode, 'TAILSCALE_NOT_INSTALLED');
+    assert.match(st.error, /Tailscale is not installed/i);
+    assert.equal(st.error.includes('ENOENT'), false);
+  });
+
+  it('findSystemTailscale ignores binaries inside projectRoot and accepts safe PATH binaries', (t) => {
+    const safeBinDir = createTempDir(t, 'emcp-ts-safepath-');
+    const projDir = createTempDir(t, 'emcp-ts-proj-');
+    const exeName = process.platform === 'win32' ? 'tailscale.exe' : 'tailscale';
+    const safeBin = path.join(safeBinDir, exeName);
+    const hijackBin = path.join(projDir, exeName);
+    fs.writeFileSync(safeBin, 'stub');
+    fs.writeFileSync(hijackBin, 'stub');
+
+    const homeDir = createTempDir(t, 'emcp-ts-home-');
+    const mgr = createTunnelManager({
+      easyMcpHome: homeDir,
+      pidFile: path.join(homeDir, 'server.pid'),
+      port: 9494,
+      loadConfig: () => ({}),
+      saveConfig: () => {},
+      getProjectRoot: () => projDir,
+      realpathOrAncestor: (p) => p,
+      getToken: () => 'persistent_token_123456',
+      getTokenSource: () => 'saved',
+      getTokenExplicitOverride: () => false,
+      restorePersistentToken: () => {},
+      rotateMasterToken: () => {},
+      getCloudflareRotateToken: () => false,
+      isDefaultWorkspaceCloudflare: () => true,
+      getIncludeTokenInLink: () => false,
+      pushServerLog: () => {},
+      origConsoleWarn: () => {},
+      origConsoleError: () => {},
+      env: { EASY_MCP_TUNNEL: 'none', PATH: `${projDir}${path.delimiter}${safeBinDir}` }
+    });
+    t.after(() => mgr.stopTunnel());
+
+    const found = mgr.findSystemTailscale();
+    assert.equal(fs.realpathSync(found).toLowerCase(), fs.realpathSync(safeBin).toLowerCase());
   });
 
   it('extractCloudflaredSha256 parses GitHub release asset digests and release-body checksums', () => {

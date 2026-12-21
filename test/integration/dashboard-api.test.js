@@ -241,4 +241,140 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
 
     assert.equal((await app.admin('/api/presets/delete', { method: 'POST', body: { scope: 'global', name: 'echo_secret' } })).status, 200);
   });
+
+  it('supports Option A workspace presets (cwd/@alias, description, readOnly under Read-Only Mode, shell-binary confirmation, silent migration, test without detach), Tailscale unavailable guard, and Default Workspace rename-lock + reset', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-optA-home-');
+    const primaryDir = createTempDir(t, 'emcp-optA-prim-');
+    const subDir = path.join(primaryDir, 'subpkg');
+    const extraDir = createTempDir(t, 'emcp-optA-extra-');
+    fs.mkdirSync(subDir, { recursive: true });
+    writeFiles(primaryDir, { 'package.json': JSON.stringify({ name: 'root-pkg', scripts: { lint: 'echo lint' } }) });
+    writeFiles(subDir, { 'marker.txt': 'IN_SUBPKG\n' });
+    writeFiles(extraDir, {
+      'marker.txt': 'IN_EXTRA_ROOT\n',
+      'package.json': JSON.stringify({ name: 'extra-pkg', scripts: { typecheck: 'echo tc' } })
+    });
+
+    // Seed legacy projectPresets in config.json BEFORE boot to test silent auto-migration
+    const legacyKey = process.platform === 'win32' ? fs.realpathSync(primaryDir).toLowerCase() : fs.realpathSync(primaryDir);
+    fs.writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify({
+      projectPresets: {
+        [legacyKey]: {
+          legacy_migrated: [process.execPath, '-e', "console.log('MIGRATED_OK')"]
+        }
+      }
+    }, null, 2));
+
+    const app = await startTestServer(t, {
+      easyMcpHome: homeDir,
+      projectRoot: primaryDir,
+      enableShell: false,
+      tailscaleBinFn: () => '' // simulate Tailscale not installed
+    });
+
+    // 1. Default Workspace name is locked and cannot be renamed
+    const dash0 = (await app.admin('/api/dashboard')).data;
+    assert.equal(dash0.workspaceName, 'Default Workspace');
+    assert.equal(dash0.tailscaleInstalled, false);
+    const renameDef = await app.admin('/api/workspaces/rename', { method: 'POST', body: { workspaceId: 'default', name: 'Hacked Name' } });
+    assert.equal(renameDef.status, 400);
+
+    // 2. Attempting to switch to Tailscale when not installed keeps current tunnel mode & returns TAILSCALE_NOT_INSTALLED
+    const tsAttempt = await app.admin('/api/set-tunnel', { method: 'POST', body: { mode: 'funnel', workspaceId: 'default' } });
+    assert.equal(tsAttempt.status, 200);
+    assert.equal(tsAttempt.data.success, false);
+    assert.equal(tsAttempt.data.code, 'TAILSCALE_NOT_INSTALLED');
+    assert.equal(tsAttempt.data.workspaceTunnelMode, 'none');
+
+    // 3. Legacy projectPresets were silently auto-migrated into Default Workspace
+    assert.ok(dash0.workspacePresets.legacy_migrated);
+    const migRun = await app.callTool('run_preset', { name: 'legacy_migrated' });
+    assert.match(migRun.data.result, /MIGRATED_OK/);
+
+    // 4. Mount extra root @web and confirm preset suggestions scan extra roots & mark readOnly lint/typecheck
+    await app.admin('/api/workspaces/roots/add', { method: 'POST', body: { workspaceId: 'default', alias: 'web', path: extraDir } });
+    const sugg = (await app.admin('/api/presets/suggestions')).data.suggestions;
+    assert.ok(sugg.some(s => s.name === 'lint' && s.readOnly === true));
+    assert.ok(sugg.some(s => s.name === 'web:typecheck' && s.cwd === '@web' && s.readOnly === true));
+
+    // 5. Shell-binary guardrail rejects unconfirmed bash/cmd and accepts allowShellBinary: true
+    const shRej = await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'workspace', name: 'bad_sh', argv: ['bash', '-c', 'echo hi'] }
+    });
+    assert.equal(shRej.status, 400);
+    assert.equal(shRej.data.code, 'SHELL_BINARY_UNCONFIRMED');
+
+    const shOk = await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'workspace', name: 'ok_sh', argv: ['bash', '-c', 'echo hi'], allowShellBinary: true }
+    });
+    assert.equal(shOk.status, 200);
+    await app.admin('/api/presets/delete', { method: 'POST', body: { scope: 'workspace', name: 'ok_sh' } });
+
+    // 6. Save workspace presets with cwd (subdir & @alias), description, and readOnly flag
+    await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: {
+        scope: 'workspace',
+        name: 'check_web',
+        argv: [process.execPath, '-e', "console.log(require('fs').readFileSync('marker.txt','utf8').trim())"],
+        description: 'Inspect extra root marker',
+        cwd: '@web',
+        readOnly: true
+      }
+    });
+    await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: {
+        scope: 'workspace',
+        name: 'write_sub',
+        argv: [process.execPath, '-e', "console.log(require('fs').readFileSync('marker.txt','utf8').trim())"],
+        description: 'Runs in subpkg',
+        cwd: 'subpkg',
+        readOnly: false
+      }
+    });
+
+    // Execute both with correct cwd resolution
+    assert.match((await app.callTool('run_preset', { name: 'check_web' })).data.result, /IN_EXTRA_ROOT/);
+    assert.match((await app.callTool('run_preset', { name: 'write_sub' })).data.result, /IN_SUBPKG/);
+
+    // /api/presets/test respects cwd and completes cleanly with exitCode 0
+    const tWeb = (await app.admin('/api/presets/test', { method: 'POST', body: { scope: 'workspace', name: 'check_web' } })).data;
+    assert.equal(tWeb.exitCode, 0);
+    assert.equal(tWeb.timedOut, false);
+    assert.match(tWeb.output, /IN_EXTRA_ROOT/);
+
+    // 7. Read-Only Mode allows readOnly:true preset, blocks readOnly:false preset, and exposes only readOnly presets in tools/list
+    await app.admin('/api/settings', { method: 'POST', body: { readOnly: true } });
+    const listRo = await app.mcp('tools/list');
+    const presetToolRo = listRo.data.result.tools.find(x => x.name === 'run_preset');
+    assert.ok(presetToolRo, 'run_preset should stay visible when at least one readOnly preset exists');
+    assert.match(presetToolRo.description, /check_web/);
+    assert.match(presetToolRo.description, /Inspect extra root marker/);
+    assert.equal(presetToolRo.description.includes('write_sub'), false);
+
+    assert.match((await app.callTool('run_preset', { name: 'check_web', force: true })).data.result, /IN_EXTRA_ROOT/);
+    const blockedMut = await app.callTool('run_preset', { name: 'write_sub', force: true });
+    assert.equal(blockedMut.status, 400);
+    assert.match(blockedMut.data.error, /read-only/i);
+
+    // OAuth mcp:read token STILL cannot run readOnly presets (requires mcp:shell)
+    const { token: roOAuth } = await app.obtainOAuthToken({ scope: 'mcp:read' });
+    const oauthCall = await app.callTool('run_preset', { name: 'check_web', force: true }, { bearer: roOAuth.access_token });
+    assert.equal(oauthCall.status, 403);
+
+    // 8. Reset Default Workspace clears folders, OAuth clients, readOnly toggle, and workspace presets while keeping /mcp alive
+    const rst = await app.admin('/api/workspaces/reset', { method: 'POST', body: { workspaceId: 'default' } });
+    assert.equal(rst.status, 200);
+    assert.equal(rst.data.name, 'Default Workspace');
+    const dashAfter = (await app.admin('/api/dashboard')).data;
+    assert.equal(dashAfter.workspaceName, 'Default Workspace');
+    assert.equal(dashAfter.project, '');
+    assert.deepEqual(dashAfter.extraRoots, []);
+    assert.equal(dashAfter.readOnly, false);
+    assert.equal(dashAfter.oauthApprovedClients, 0);
+    assert.deepEqual(dashAfter.workspacePresets, {});
+  });
 });

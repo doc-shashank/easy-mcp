@@ -11,6 +11,7 @@ const { createToolRegistry, formatCallSummary } = require('./tools');
 
 const WORKSPACES_SCHEMA_VERSION = 1;
 const DEFAULT_WORKSPACE_ID = 'default';
+const DEFAULT_WORKSPACE_NAME = 'Default Workspace';
 const VALID_WORKSPACE_ID_RE = /^(?:default|ws_[a-f0-9]{6,12})$/;
 const MAX_WORKSPACES = 20;
 const MAX_EXTRA_ROOTS = 12;
@@ -730,7 +731,7 @@ function createWorkspaceManager({
       getDisabledTools: () => ws.disabledTools,
       getActiveProfile: () => ws.getActiveProfile(),
       loadPresets: () => {
-        const detailed = loadPresetsDetailedForRoot(ws.projectRoot);
+        const detailed = loadPresetsDetailedForRoot(ws.projectRoot, ws.id);
         return (detailed && detailed.effectivePresets) ? detailed.effectivePresets : {};
       },
       redactSecrets: redactLogSecrets,
@@ -767,7 +768,7 @@ function createWorkspaceManager({
 
     const persistedList = (raw && Array.isArray(raw.workspaces)) ? raw.workspaces : [];
     const savedDefault = persistedList.find(item => item && typeof item === 'object' && item.id === DEFAULT_WORKSPACE_ID) || null;
-    let needsSave = !fileExists || !raw || !savedDefault;
+    let needsSave = !fileExists || !raw || !savedDefault || savedDefault.name !== DEFAULT_WORKSPACE_NAME;
 
     // 1. Always ensure 'default' exists first.
     const fallbackDefaultRoot = path.resolve(String(initialProjectRoot || process.cwd()));
@@ -780,7 +781,7 @@ function createWorkspaceManager({
 
     const defaultCfg = {
       id: DEFAULT_WORKSPACE_ID,
-      name: sanitizePersistedName(savedDefault?.name, defaultRoot ? folderBaseName(defaultRoot, 'Default') : 'Default'),
+      name: DEFAULT_WORKSPACE_NAME,
       primaryRoot: defaultRoot,
       extraRoots: defaultRoot ? sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot) : [],
       profileId: resolveValidProfileId(savedDefault ? savedDefault.profileId : defaultProfileSeed, 'default'),
@@ -1050,9 +1051,35 @@ function createWorkspaceManager({
 
   function renameWorkspace(id, name) {
     const ws = requireWorkspace(id);
+    if (ws.id === DEFAULT_WORKSPACE_ID) {
+      throw new HttpError(400, 'Cannot rename the default workspace', 'DEFAULT_WORKSPACE_PROTECTED');
+    }
     const cleanName = validateWorkspaceName(name);
     ws.name = cleanName;
     save();
+    scheduleDashboardPush('workspaces');
+    return ws;
+  }
+
+  function resetWorkspace(id) {
+    const ws = requireWorkspace(id);
+    ws.softRestart();
+    if (ws.isDefault) ws.name = DEFAULT_WORKSPACE_NAME;
+    ws.projectRoot = '';
+    ws.rootMissing = false;
+    ws.extraRoots = [];
+    ws.profileId = 'default';
+    ws.readOnly = false;
+    ws.disableShell = true;
+    ws.skipJail = false;
+    ws.protectSecrets = true;
+    ws.disabledTools.clear();
+    if (ws.toolRegistry && typeof ws.toolRegistry.clearCommandDedupCache === 'function') {
+      ws.toolRegistry.clearCommandDedupCache();
+    }
+    save();
+    ws.broadcastToolsListChanged();
+    pushServerLog('info', 'server', `Reset workspace "${ws.name}" (${ws.id}) to clean defaults`, { workspaceId: ws.id });
     scheduleDashboardPush('workspaces');
     return ws;
   }
@@ -1309,6 +1336,7 @@ function createWorkspaceManager({
     hasWorkspace,
     createWorkspace,
     renameWorkspace,
+    resetWorkspace,
     deleteWorkspace,
     rotateWorkspaceToken,
     addExtraRoot,
@@ -1325,6 +1353,7 @@ function createWorkspaceManager({
 module.exports = {
   WORKSPACES_SCHEMA_VERSION,
   DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_NAME,
   VALID_WORKSPACE_ID_RE,
   MAX_WORKSPACES,
   MAX_EXTRA_ROOTS,

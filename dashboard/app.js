@@ -236,6 +236,8 @@ function renderMcpDraftState(){
     if (tc) tc.classList.toggle('active', draftWsTunnelMode === 'cloudflare');
     if (tf) tf.classList.toggle('active', draftWsTunnelMode === 'funnel');
     if (tn) tn.classList.toggle('active', draftWsTunnelMode === 'none');
+    const cfProtoRow = document.getElementById('cfProtoRow');
+    if (cfProtoRow) cfProtoRow.style.display = draftWsTunnelMode === 'cloudflare' ? '' : 'none';
     const te = document.getElementById('tunError');
     if (te) te.textContent = '';
     const rb = document.getElementById('tunReconnectBtn');
@@ -1596,7 +1598,7 @@ async function revertCall(id){
 }
 function syncBodyScrollLock(){
   const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #oauthDrawer.open, #presetsDrawer.open');
-  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'releaseNotesOverlay'].some(id => {
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'workspaceModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
   });
@@ -2182,6 +2184,8 @@ if (typeof document !== 'undefined') {
     if (isOverlayVisible('oauthApprovalOverlay')) return;
     if (isOverlayVisible('revertModalOverlay')) { closeRevertModal(); return; }
     if (isOverlayVisible('rotateTokenOverlay')) { closeRotateModal(); return; }
+    if (isOverlayVisible('tailscaleMissingOverlay')) { closeTailscaleMissingModal(); return; }
+    if (isOverlayVisible('deleteWorkspaceOverlay')) { closeDeleteWorkspaceModal(); return; }
     if (isOverlayVisible('workspaceModalOverlay')) { closeWorkspaceModal(); return; }
     if (isOverlayVisible('releaseNotesOverlay')) { closeReleaseNotesModal(); return; }
     if (isOverlayVisible('introOverlay')) { closeIntro(); return; }
@@ -2299,10 +2303,31 @@ function timeAgo(iso){
   return Math.floor(s / 86400) + 'd ago';
 }
 
+function computeDisplayedEndpoint(d){
+  const wsTunMode = (d && (d.workspaceTunnelMode || d.tunnelMode)) || 'none';
+  if (wsTunMode === 'none') {
+    const val = (d && (d.includeTokenInLink ? d.localMcpUrl : d.localMcpBaseUrl)) || '';
+    if (val) return { value: val, copyable: true };
+    return { value: '(local-only)', copyable: false };
+  }
+  const url = (d && (d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl)) || '';
+  if (url) return { value: url, copyable: true };
+  if (d && d.tunnelError && d.tunnelErrorSeverity !== 'warn') {
+    return { value: '(tunnel unavailable — see Tunnel & Server)', copyable: false };
+  }
+  return { value: '(tunnel starting...)', copyable: false };
+}
+
 function copyEl(id, btn){
   const el = document.getElementById(id);
+  if (!el) return;
+  const val = String(el.value || '').trim();
+  if (!val || (id === 'mcpUrl' && !/^https?:\/\//i.test(val))) {
+    showToast('No endpoint URL is ready to copy yet.', 'err');
+    return;
+  }
   el.select();
-  navigator.clipboard.writeText(el.value).then(() => {
+  navigator.clipboard.writeText(val).then(() => {
     const orig = btn.innerHTML;
     btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg> Copied!';
     setTimeout(() => { btn.innerHTML = orig; }, 1400);
@@ -2445,17 +2470,47 @@ function quotePresetArg(a){
   return s;
 }
 
-let presetFormScope = 'project';
+const PRESET_SHELL_BINS = new Set([
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+  'bash', 'bash.exe', 'sh', 'sh.exe', 'zsh', 'fish',
+  'wsl', 'wsl.exe', 'wscript', 'wscript.exe', 'cscript', 'cscript.exe', 'mshta', 'mshta.exe'
+]);
+
+function isPresetShellBinary(bin){
+  const raw = String(bin || '').trim();
+  if (!raw) return false;
+  const parts = raw.replace(/\\/g, '/').split('/');
+  const base = (parts[parts.length - 1] || '').toLowerCase();
+  return PRESET_SHELL_BINS.has(base);
+}
+
+function normalizePresetItem(raw){
+  if (Array.isArray(raw)) {
+    return { argv: raw, description: '', cwd: '', readOnly: false, allowShellBinary: false };
+  }
+  if (raw && typeof raw === 'object') {
+    return {
+      argv: Array.isArray(raw.argv) ? raw.argv : [],
+      description: typeof raw.description === 'string' ? raw.description : '',
+      cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+      readOnly: !!raw.readOnly,
+      allowShellBinary: !!raw.allowShellBinary
+    };
+  }
+  return { argv: [], description: '', cwd: '', readOnly: false, allowShellBinary: false };
+}
+
+let presetFormScope = 'workspace';
 let presetEditingOrig = null;
 let prevPresetsKey = '';
 let lastPresetsProject = '';
 let lastPresetSuggestions = [];
 
 function setPresetFormScope(scope){
-  presetFormScope = scope === 'global' ? 'global' : 'project';
-  const bp = document.getElementById('presetScopeProject');
+  presetFormScope = scope === 'global' ? 'global' : (scope === 'project' ? 'project' : 'workspace');
+  const bw = document.getElementById('presetScopeWorkspace');
   const bg = document.getElementById('presetScopeGlobal');
-  if (bp) bp.classList.toggle('active', presetFormScope === 'project');
+  if (bw) bw.classList.toggle('active', presetFormScope !== 'global');
   if (bg) bg.classList.toggle('active', presetFormScope === 'global');
 }
 
@@ -2469,16 +2524,29 @@ function setPresetFormMsg(text, isOk){
 function updatePresetPreview(){
   const inp = document.getElementById('presetCmdInput');
   const prev = document.getElementById('presetPreview');
+  const warnBox = document.getElementById('presetShellWarnBox');
+  const warnBin = document.getElementById('presetShellBinName');
+  const allowCb = document.getElementById('presetAllowShellCb');
   if (!inp || !prev) return;
   const raw = inp.value.trim();
-  if (!raw) { prev.innerHTML = ''; return; }
+  if (!raw) {
+    prev.innerHTML = '';
+    if (warnBox) warnBox.style.display = 'none';
+    if (allowCb) allowCb.checked = false;
+    return;
+  }
   try {
     const argv = parsePresetCommand(raw);
     prev.innerHTML = '<div class="preset-argv-chips">' +
       argv.map((tok, i) => '<span class="preset-chip' + (i === 0 ? ' bin' : '') + '">' + esc(tok) + '</span>').join('') +
       '</div>';
+    const isShell = isPresetShellBinary(argv[0]);
+    if (warnBox) warnBox.style.display = isShell ? 'block' : 'none';
+    if (warnBin && isShell) warnBin.textContent = argv[0];
+    if (!isShell && allowCb) allowCb.checked = false;
   } catch (e) {
     prev.innerHTML = '<div class="preset-preview-err">' + esc(e.message) + '</div>';
+    if (warnBox) warnBox.style.display = 'none';
   }
 }
 
@@ -2489,63 +2557,91 @@ function resetPresetForm(){
   const saveBtn = document.getElementById('presetSaveBtn');
   const nameEl = document.getElementById('presetNameInput');
   const cmdEl = document.getElementById('presetCmdInput');
+  const descEl = document.getElementById('presetDescInput');
+  const cwdEl = document.getElementById('presetCwdInput');
+  const roCb = document.getElementById('presetReadOnlyCb');
+  const allowCb = document.getElementById('presetAllowShellCb');
+  const warnBox = document.getElementById('presetShellWarnBox');
   if (title) title.textContent = 'Add Preset';
   if (cancelBtn) cancelBtn.style.display = 'none';
   if (saveBtn) saveBtn.textContent = 'Save Preset';
   if (nameEl) nameEl.value = '';
   if (cmdEl) cmdEl.value = '';
-  setPresetFormScope('project');
+  if (descEl) descEl.value = '';
+  if (cwdEl) cwdEl.value = '';
+  if (roCb) roCb.checked = false;
+  if (allowCb) allowCb.checked = false;
+  if (warnBox) warnBox.style.display = 'none';
+  setPresetFormScope('workspace');
   setPresetFormMsg('');
   updatePresetPreview();
 }
 
 function renderPresetsDrawer(d){
   if (!d) return;
+  const wsMap = d.workspacePresets || {};
   const proj = d.projectPresets || {};
   const glob = d.globalPresets || {};
   const effCount = Object.keys(d.effectivePresets || {}).length;
-  const curProject = String(d.project || '');
-  if (lastPresetsProject && curProject && curProject !== lastPresetsProject) {
-    lastPresetsProject = curProject;
+  const curWsKey = String(d.workspaceId || 'default') + '|' + String(d.project || '');
+  if (lastPresetsProject && curWsKey !== lastPresetsProject) {
+    lastPresetsProject = curWsKey;
     resetPresetForm();
     loadPresetSuggestions();
-  } else if (curProject) {
-    lastPresetsProject = curProject;
+  } else {
+    lastPresetsProject = curWsKey;
   }
-  const key = JSON.stringify([curProject, proj, glob]);
+
+  const cwdListEl = document.getElementById('presetCwdRootsList');
+  if (cwdListEl) {
+    const extras = Array.isArray(d.extraRoots) ? d.extraRoots.filter(r => r && r.alias && !r.missing) : [];
+    cwdListEl.innerHTML = '<option value="."></option>' + extras.map(r => '<option value="@' + esc(r.alias) + '"></option>').join('');
+  }
+
+  const key = JSON.stringify([curWsKey, wsMap, proj, glob]);
   if (key === prevPresetsKey) return;
   prevPresetsKey = key;
 
+  const wsCount = Object.keys(wsMap).length + Object.keys(proj).length;
   const metaEl = document.getElementById('presetsDrawerMeta');
-  if (metaEl) metaEl.textContent = effCount + ' active (' + Object.keys(proj).length + ' project · ' + Object.keys(glob).length + ' global)';
+  if (metaEl) metaEl.textContent = effCount + ' active (' + wsCount + ' workspace · ' + Object.keys(glob).length + ' global)';
 
   const listEl = document.getElementById('presetsList');
   if (!listEl) return;
   const rows = [];
+  for (const name of Object.keys(wsMap).sort()) {
+    rows.push({ scope: 'workspace', name, spec: normalizePresetItem(wsMap[name]), shadowed: false });
+  }
   for (const name of Object.keys(proj).sort()) {
-    rows.push({ scope: 'project', name, argv: proj[name], shadowed: false });
+    rows.push({ scope: 'project', name, spec: normalizePresetItem(proj[name]), shadowed: Object.prototype.hasOwnProperty.call(wsMap, name) });
   }
   for (const name of Object.keys(glob).sort()) {
-    rows.push({ scope: 'global', name, argv: glob[name], shadowed: Object.prototype.hasOwnProperty.call(proj, name) });
+    const shadowed = Object.prototype.hasOwnProperty.call(wsMap, name) || Object.prototype.hasOwnProperty.call(proj, name);
+    rows.push({ scope: 'global', name, spec: normalizePresetItem(glob[name]), shadowed });
   }
   if (!rows.length) {
     listEl.innerHTML = '<div class="muted" style="font-size:12px;">No presets configured yet. Add one below or pick a suggestion from your project manifests.</div>';
     return;
   }
   listEl.innerHTML = rows.map(r => {
-    const scopePill = r.scope === 'project'
-      ? '<span class="pill ok">This Project</span>'
-      : '<span class="pill info">Global</span>';
-    const shadowPill = r.shadowed ? '<span class="pill err" title="Overridden by a project preset with the same name">shadowed</span>' : '';
-    const chips = (r.argv || []).map((a, idx) => '<span class="preset-chip' + (idx === 0 ? ' bin' : '') + '">' + esc(a) + '</span>').join('');
+    const scopePill = r.scope === 'global'
+      ? '<span class="pill info">Global</span>'
+      : '<span class="pill ok">This Workspace</span>';
+    const roPill = r.spec.readOnly ? '<span class="pill custom" title="Allowed when Read-Only Mode is ON">Read-Only</span>' : '';
+    const shadowPill = r.shadowed ? '<span class="pill err" title="Overridden by a higher-precedence workspace preset">shadowed</span>' : '';
+    const cwdHtml = r.spec.cwd ? '<div class="preset-meta-row"><span>Folder:</span><span class="preset-cwd-chip">' + esc(r.spec.cwd) + '</span></div>' : '';
+    const descHtml = r.spec.description ? '<div class="preset-card-desc">' + esc(r.spec.description) + '</div>' : '';
+    const chips = (r.spec.argv || []).map((a, idx) => '<span class="preset-chip' + (idx === 0 ? ' bin' : '') + '">' + esc(a) + '</span>').join('');
     return '<div class="preset-card' + (r.shadowed ? ' shadowed' : '') + '">' +
       '<div class="preset-card-head">' +
-      '<div class="preset-card-title"><span>' + esc(r.name) + '</span>' + scopePill + shadowPill + '</div>' +
+      '<div class="preset-card-title"><span>' + esc(r.name) + '</span>' + scopePill + roPill + shadowPill + '</div>' +
       '<div class="preset-card-actions">' +
       '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-preset-test="' + esc(r.scope) + ':' + esc(r.name) + '">Test</button>' +
       '<button type="button" class="btn" style="padding:3px 9px;font-size:11px;" data-preset-edit="' + esc(r.scope) + ':' + esc(r.name) + '">Edit</button>' +
       '<button type="button" class="btn btn-danger-ghost" style="padding:3px 9px;font-size:11px;" data-preset-delete="' + esc(r.scope) + ':' + esc(r.name) + '">Delete</button>' +
       '</div></div>' +
+      descHtml +
+      cwdHtml +
       '<div class="preset-argv-chips">' + chips + '</div>' +
       '</div>';
   }).join('');
@@ -2561,16 +2657,18 @@ async function loadPresetSuggestions(){
     if (!res.ok || !d.success) throw new Error(d.error || 'Failed to scan');
     lastPresetSuggestions = Array.isArray(d.suggestions) ? d.suggestions : [];
     if (!lastPresetSuggestions.length) {
-      box.innerHTML = '<div class="muted" style="font-size:11.5px;">No scripts or test targets detected in this folder.</div>';
+      box.innerHTML = '<div class="muted" style="font-size:11.5px;">No scripts or test targets detected in this workspace.</div>';
       return;
     }
     const eff = (lastDashboard && lastDashboard.effectivePresets) || {};
     box.innerHTML = lastPresetSuggestions.map((s, idx) => {
       const cmdStr = (s.argv || []).map(quotePresetArg).join(' ');
       const exists = Object.prototype.hasOwnProperty.call(eff, s.name);
+      const cwdTag = s.cwd ? '<span class="preset-cwd-chip">' + esc(s.cwd) + '</span>' : '';
+      const roTag = s.readOnly ? '<span class="pill custom">Read-Only</span>' : '';
       return '<div class="preset-sugg-row">' +
         '<div class="preset-sugg-meta">' +
-        '<div class="preset-sugg-name"><span>' + esc(s.name) + '</span><span class="pill info">' + esc(s.source) + '</span>' + (exists ? '<span class="pill ok">added</span>' : '') + '</div>' +
+        '<div class="preset-sugg-name"><span>' + esc(s.name) + '</span><span class="pill info">' + esc(s.source) + '</span>' + cwdTag + roTag + (exists ? '<span class="pill ok">added</span>' : '') + '</div>' +
         '<div class="preset-sugg-cmd" title="' + esc(cmdStr) + '">' + esc(cmdStr) + '</div>' +
         '</div>' +
         '<button type="button" class="btn" style="padding:4px 10px;font-size:11px;flex-shrink:0;" data-preset-suggest="' + idx + '">' + (exists ? 'Update' : '+ Add') + '</button>' +
@@ -3925,8 +4023,16 @@ async function resetSelectedProfile(btn){
 async function savePresetForm(btn){
   const nameEl = document.getElementById('presetNameInput');
   const cmdEl = document.getElementById('presetCmdInput');
+  const descEl = document.getElementById('presetDescInput');
+  const cwdEl = document.getElementById('presetCwdInput');
+  const roCb = document.getElementById('presetReadOnlyCb');
+  const allowCb = document.getElementById('presetAllowShellCb');
   const name = (nameEl?.value || '').trim();
   const command = (cmdEl?.value || '').trim();
+  const description = (descEl?.value || '').trim();
+  const cwd = (cwdEl?.value || '').trim();
+  const readOnly = !!(roCb && roCb.checked);
+  const allowShellBinary = !!(allowCb && allowCb.checked);
   if (!name) return setPresetFormMsg('Enter a preset name first.');
   let argv;
   try {
@@ -3934,15 +4040,27 @@ async function savePresetForm(btn){
   } catch (e) {
     return setPresetFormMsg(e.message);
   }
+  if (isPresetShellBinary(argv[0]) && !allowShellBinary) {
+    const warnBox = document.getElementById('presetShellWarnBox');
+    const warnBin = document.getElementById('presetShellBinName');
+    if (warnBox) warnBox.style.display = 'block';
+    if (warnBin) warnBin.textContent = argv[0];
+    return setPresetFormMsg('Confirm the shell interpreter warning checkbox before saving this preset.');
+  }
   if (btn) btn.disabled = true;
   setPresetFormMsg('');
   try {
+    const scope = presetFormScope === 'global' ? 'global' : (presetFormScope === 'project' ? 'project' : 'workspace');
     const payload = {
       workspaceId: selectedWorkspaceId,
-      scope: presetFormScope,
+      scope,
       name,
       argv,
-      ...(presetEditingOrig && presetEditingOrig.scope === presetFormScope ? { originalName: presetEditingOrig.name } : {})
+      ...(description ? { description } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
+      ...(allowShellBinary ? { allowShellBinary: true } : {}),
+      ...(presetEditingOrig && presetEditingOrig.scope === scope ? { originalName: presetEditingOrig.name } : {})
     };
     const res = await fetch('/api/presets/save', {
       method: 'POST',
@@ -3950,10 +4068,16 @@ async function savePresetForm(btn){
       body: JSON.stringify(payload)
     });
     const d = await res.json();
-    if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to save preset');
-    const savedName = d.saved ? d.saved.name : name;
+    if (!res.ok || !d.success) {
+      if (d && d.code === 'SHELL_BINARY_UNCONFIRMED') {
+        const warnBox = document.getElementById('presetShellWarnBox');
+        if (warnBox) warnBox.style.display = 'block';
+      }
+      return setPresetFormMsg(d.error || 'Failed to save preset');
+    }
+    const savedName = (d.saved && d.saved.name) || name;
     resetPresetForm();
-    setPresetFormMsg('Saved "' + savedName + '" (' + payload.scope + ').', true);
+    setPresetFormMsg('Saved "' + savedName + '" (' + (scope === 'global' ? 'Global' : 'This Workspace') + ').', true);
     prevPresetsKey = '';
     await tick();
     loadPresetSuggestions();
@@ -3966,23 +4090,35 @@ async function savePresetForm(btn){
 
 function editPreset(scope, name){
   if (!lastDashboard) return;
-  const map = scope === 'global' ? (lastDashboard.globalPresets || {}) : (lastDashboard.projectPresets || {});
-  const argv = map[name];
-  if (!argv) return;
+  const map = scope === 'global'
+    ? (lastDashboard.globalPresets || {})
+    : (scope === 'workspace' ? (lastDashboard.workspacePresets || {}) : (lastDashboard.projectPresets || {}));
+  const raw = map[name];
+  if (!raw) return;
+  const spec = normalizePresetItem(raw);
   presetEditingOrig = { scope, name };
   setPresetFormScope(scope);
   const nameEl = document.getElementById('presetNameInput');
   const cmdEl = document.getElementById('presetCmdInput');
+  const descEl = document.getElementById('presetDescInput');
+  const cwdEl = document.getElementById('presetCwdInput');
+  const roCb = document.getElementById('presetReadOnlyCb');
+  const allowCb = document.getElementById('presetAllowShellCb');
   const title = document.getElementById('presetFormTitle');
   const cancelBtn = document.getElementById('presetCancelEditBtn');
   const saveBtn = document.getElementById('presetSaveBtn');
   if (nameEl) nameEl.value = name;
-  if (cmdEl) cmdEl.value = argv.map(quotePresetArg).join(' ');
+  if (cmdEl) cmdEl.value = spec.argv.map(quotePresetArg).join(' ');
+  if (descEl) descEl.value = spec.description || '';
+  if (cwdEl) cwdEl.value = spec.cwd || '';
+  if (roCb) roCb.checked = !!spec.readOnly;
+  if (allowCb) allowCb.checked = !!spec.allowShellBinary;
   if (title) title.textContent = 'Edit Preset';
   if (cancelBtn) cancelBtn.style.display = 'inline-flex';
   if (saveBtn) saveBtn.textContent = 'Update Preset';
   setPresetFormMsg('');
   updatePresetPreview();
+  if (allowCb && spec.allowShellBinary) allowCb.checked = true;
 }
 
 async function deletePreset(scope, name, btn){
@@ -4025,11 +4161,12 @@ async function testPreset(scope, name, btn){
       if (box) box.innerHTML = '<div class="preset-test-out"><div class="preset-test-head"><span class="pill err">Failed</span></div><pre class="preset-test-pre">' + esc(d.error || 'Test failed') + '</pre></div>';
       return;
     }
-    const ok = d.exitCode === 0;
+    const ok = !d.timedOut && d.exitCode === 0;
+    const statusLabel = d.timedOut ? 'Timed Out' : ('Exit ' + (d.exitCode != null ? d.exitCode : '?'));
     if (box) {
       box.innerHTML = '<div class="preset-test-out">' +
         '<div class="preset-test-head"><span><strong>' + esc(d.name) + '</strong> · ' + d.ms + ' ms</span>' +
-        '<span class="pill ' + (ok ? 'ok' : 'err') + '">Exit ' + esc(d.exitCode) + '</span></div>' +
+        '<span class="pill ' + (ok ? 'ok' : 'err') + '">' + esc(statusLabel) + '</span></div>' +
         '<pre class="preset-test-pre">' + esc(d.output || '(no output)') + '</pre></div>';
     }
   } catch (e) {
@@ -4047,11 +4184,18 @@ async function addSuggestedPreset(idx, btn){
     const res = await fetch('/api/presets/save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId, scope: 'project', name: s.name, argv: s.argv })
+      body: JSON.stringify({
+        workspaceId: selectedWorkspaceId,
+        scope: 'workspace',
+        name: s.name,
+        argv: s.argv,
+        ...(s.cwd ? { cwd: s.cwd } : {}),
+        ...(s.readOnly ? { readOnly: true } : {})
+      })
     });
     const d = await res.json();
     if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to add suggestion');
-    setPresetFormMsg('Added "' + s.name + '" to This Project.', true);
+    setPresetFormMsg('Added "' + s.name + '" to This Workspace.', true);
     prevPresetsKey = '';
     await tick();
     loadPresetSuggestions();
@@ -4390,7 +4534,23 @@ async function decideOAuth(decision, btn){
   }
 }
 
+function openTailscaleMissingModal(){
+  const ov = document.getElementById('tailscaleMissingOverlay');
+  if (ov) ov.style.display = 'flex';
+  syncBodyScrollLock();
+}
+
+function closeTailscaleMissingModal(){
+  const ov = document.getElementById('tailscaleMissingOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+
 async function setTunnel(mode, opts){
+  if (mode === 'funnel' && lastDashboard && lastDashboard.tailscaleInstalled === false) {
+    openTailscaleMissingModal();
+    return;
+  }
   if (isNewWorkspaceDraft) {
     if (['cloudflare', 'funnel', 'none'].includes(mode)) {
       draftWsTunnelMode = mode;
@@ -4399,16 +4559,26 @@ async function setTunnel(mode, opts){
     return;
   }
   const urlEl = document.getElementById('mcpUrl');
+  const prevUrlVal = urlEl ? urlEl.value : '';
   if (urlEl) urlEl.value = mode === 'none' ? '(switching to local-only...)' : '(switching tunnel...)';
   const te = document.getElementById('tunError');
   const rb = document.getElementById('tunReconnectBtn');
   if (te) te.textContent = '';
   if (rb) rb.style.display = 'none';
-  await fetch('/api/set-tunnel', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-    body: JSON.stringify({ mode, reconnect: !!(opts && opts.reconnect), workspaceId: selectedWorkspaceId })
-  });
+  try {
+    const res = await fetch('/api/set-tunnel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
+      body: JSON.stringify({ mode, reconnect: !!(opts && opts.reconnect), workspaceId: selectedWorkspaceId })
+    });
+    const d = await res.json().catch(() => null);
+    if (d && d.code === 'TAILSCALE_NOT_INSTALLED') {
+      if (urlEl) urlEl.value = prevUrlVal;
+      openTailscaleMissingModal();
+      tick();
+      return;
+    }
+  } catch {}
   tick();
 }
 
@@ -4516,6 +4686,11 @@ async function saveSetting(key, value){
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
       body: JSON.stringify(body)
     });
+    if (key === 'cloudflareProtocol') {
+      const label = value === 'http2' ? 'HTTP/2 (TCP)' : 'Auto (QUIC)';
+      const wsMode = lastDashboard && (lastDashboard.workspaceTunnelMode || lastDashboard.tunnelMode);
+      showToast('Cloudflare transport set to ' + label + (wsMode === 'cloudflare' ? ' — reconnecting tunnel…' : '.'), 'ok');
+    }
     tick();
   } catch (e) {
     console.error('Settings update failed', e);
@@ -4699,6 +4874,7 @@ function renderLandingWorkspaces(d){
   ]));
   if (key !== prevWorkspacesKey) {
     prevWorkspacesKey = key;
+    const delSvg = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
     listEl.innerHTML = list.map(ws => {
       const displayName = ws.name || ws.id;
       const fCount = Number.isFinite(ws.foldersCount)
@@ -4718,7 +4894,7 @@ function renderLandingWorkspaces(d){
         tunTag = '<span class="' + cls + '">' + lbl + '</span>';
       }
 
-      return '<button type="button" role="listitem" class="landing-ws-btn" data-ws-id="' + esc(ws.id) + '" title="' + esc(displayName + ' · ' + subText) + '">' +
+      const mainBtn = '<button type="button" class="landing-ws-btn" data-ws-id="' + esc(ws.id) + '" title="' + esc(displayName + ' · ' + subText) + '">' +
         '<div class="landing-ws-main">' +
           '<div class="landing-ws-name-row">' +
             (liveCnt > 0 ? '<span class="ws-tab-live-dot" title="' + liveCnt + ' call(s) running"></span>' : '') +
@@ -4733,13 +4909,23 @@ function renderLandingWorkspaces(d){
           '<svg class="landing-ws-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>' +
         '</div>' +
       '</button>';
+      const delBtnHtml = ws.isDefault
+        ? ''
+        : '<button type="button" class="landing-ws-del" data-ws-delete="' + esc(ws.id) + '" title="Delete ' + esc(displayName) + '" aria-label="Delete ' + esc(displayName) + '">' + delSvg + '</button>';
+      return '<div class="landing-ws-row" role="listitem">' + mainBtn + delBtnHtml + '</div>';
     }).join('');
   }
+  const isDef = !!(d && d.isDefaultWorkspace);
+  const renameBtn = document.getElementById('wsRenameBtn');
+  if (renameBtn) renameBtn.style.display = isDef ? 'none' : 'inline-flex';
+  const resetBtn = document.getElementById('wsResetBtn');
+  if (resetBtn) resetBtn.style.display = isDef ? 'inline-flex' : 'none';
   const delBtn = document.getElementById('wsDeleteBtn');
-  if (delBtn) delBtn.style.display = (d && !d.isDefaultWorkspace) ? 'inline-flex' : 'none';
+  if (delBtn) delBtn.style.display = isDef ? 'none' : 'inline-flex';
 }
 
 function openRenameWorkspaceModal(){
+  if (lastDashboard && lastDashboard.isDefaultWorkspace) return;
   const nameInp = document.getElementById('wsModalName');
   const msgEl = document.getElementById('wsModalMsg');
   const subBtn = document.getElementById('wsModalSubmitBtn');
@@ -4790,33 +4976,101 @@ async function submitWorkspaceModal(btn){
   }
 }
 
-async function deleteActiveWorkspace(btn){
-  if (!lastDashboard || lastDashboard.isDefaultWorkspace) return;
-  const wsName = lastDashboard.workspaceName || selectedWorkspaceId;
-  if (!confirm('Delete workspace "' + wsName + '"?\n\nIts MCP endpoint token, OAuth clients, and session history will be removed. Project files on disk are NOT deleted.')) return;
-  if (btn) btn.disabled = true;
+let pendingWorkspaceDangerAction = null; // { workspaceId, mode: 'delete'|'reset', name }
+
+function openDeleteOrResetWorkspaceModal(wsId, mode){
+  const targetId = String(wsId || selectedWorkspaceId || 'default');
+  const wsList = (lastDashboard && Array.isArray(lastDashboard.workspaces)) ? lastDashboard.workspaces : [];
+  const match = wsList.find(w => w.id === targetId);
+  const isReset = mode === 'reset' || targetId === 'default' || (match && match.isDefault);
+  const wsName = (match && match.name)
+    || ((lastDashboard && lastDashboard.workspaceId === targetId && lastDashboard.workspaceName) ? lastDashboard.workspaceName : (isReset ? 'Default Workspace' : targetId));
+
+  pendingWorkspaceDangerAction = { workspaceId: targetId, mode: isReset ? 'reset' : 'delete', name: wsName };
+  const titleEl = document.getElementById('deleteWsModalTitle');
+  const metaEl = document.getElementById('deleteWsTargetMeta');
+  const warnEl = document.getElementById('deleteWsModalWarn');
+  const msgEl = document.getElementById('deleteWsModalMsg');
+  const confirmBtn = document.getElementById('deleteWsConfirmBtn');
+  if (titleEl) titleEl.textContent = isReset ? 'Reset Default Workspace?' : 'Delete Workspace?';
+  if (metaEl) {
+    metaEl.innerHTML = isReset
+      ? 'You are about to reset <strong>' + esc(wsName) + '</strong> back to clean defaults.'
+      : 'You are about to permanently delete <strong>' + esc(wsName) + '</strong> (<code>' + esc(targetId) + '</code>).';
+  }
+  if (warnEl) {
+    warnEl.innerHTML = isReset
+      ? '<strong>Warning:</strong> All mounted folders, approved OAuth clients, active sessions, running jobs/REPLs, call history, and workspace presets will be cleared, and security toggles will reset to safe defaults. <strong>Your project files on disk will NOT be deleted.</strong>'
+      : '<strong>Warning:</strong> This workspace\'s MCP endpoint token, approved OAuth clients, active sessions, running jobs/REPLs, and workspace presets will be permanently removed. <strong>Your project files on disk will NOT be deleted.</strong>';
+  }
+  if (msgEl) msgEl.textContent = '';
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = isReset ? 'Reset Workspace' : 'Delete Workspace';
+  }
+  const ov = document.getElementById('deleteWorkspaceOverlay');
+  if (ov) ov.style.display = 'flex';
+  syncBodyScrollLock();
+}
+
+function closeDeleteWorkspaceModal(){
+  pendingWorkspaceDangerAction = null;
+  const ov = document.getElementById('deleteWorkspaceOverlay');
+  if (ov) ov.style.display = 'none';
+  syncBodyScrollLock();
+}
+
+async function confirmDeleteOrResetWorkspace(btn){
+  if (!pendingWorkspaceDangerAction) return;
+  const { workspaceId, mode, name } = pendingWorkspaceDangerAction;
+  const msgEl = document.getElementById('deleteWsModalMsg');
+  const isReset = mode === 'reset';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = isReset ? 'Resetting…' : 'Deleting…';
+  }
+  if (msgEl) msgEl.textContent = '';
   try {
-    const res = await fetch('/api/workspaces/delete', {
+    const endpoint = isReset ? '/api/workspaces/reset' : '/api/workspaces/delete';
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
-      body: JSON.stringify({ workspaceId: selectedWorkspaceId })
+      body: JSON.stringify({ workspaceId })
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
-      showToast('Delete failed: ' + (d.error || 'Unknown error'), 'err');
+      if (msgEl) msgEl.textContent = d.error || (isReset ? 'Failed to reset workspace.' : 'Failed to delete workspace.');
       return;
     }
-    showToast('Deleted workspace "' + wsName + '".', 'ok');
-    selectedWorkspaceId = 'default';
-    resetTransientWorkspaceState();
+    closeDeleteWorkspaceModal();
     prevWorkspacesKey = '';
-    showLandingView();
+    prevFoldersKey = '';
+    prevPresetsKey = '';
+    if (isReset) {
+      resetTransientWorkspaceState();
+      showToast('Reset "' + name + '" to clean defaults.', 'ok');
+    } else {
+      showToast('Deleted workspace "' + name + '".', 'ok');
+      if (selectedWorkspaceId === workspaceId) {
+        selectedWorkspaceId = 'default';
+        resetTransientWorkspaceState();
+        showLandingView();
+      }
+    }
     tick();
   } catch (e) {
-    showToast('Delete failed: ' + e.message, 'err');
+    if (msgEl) msgEl.textContent = 'Error: ' + e.message;
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = isReset ? 'Reset Workspace' : 'Delete Workspace';
+    }
   }
+}
+
+function deleteActiveWorkspace(){
+  if (!lastDashboard || lastDashboard.isDefaultWorkspace) return;
+  openDeleteOrResetWorkspaceModal(selectedWorkspaceId, 'delete');
 }
 
 function buildFoldersArray(d){
@@ -4992,6 +5246,12 @@ if (typeof document !== 'undefined') {
   const landingWsEl = document.getElementById('landingWorkspaceList');
   if (landingWsEl) {
     landingWsEl.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('button[data-ws-delete]');
+      if (delBtn) {
+        e.stopPropagation();
+        openDeleteOrResetWorkspaceModal(delBtn.dataset.wsDelete, 'delete');
+        return;
+      }
       const btn = e.target.closest('button[data-ws-id]');
       if (btn) enterWorkspaceView(btn.dataset.wsId, 'mcp');
     });
@@ -6307,10 +6567,10 @@ async function tick(){
     const psEl = document.getElementById('presetsSummary');
     if (psEl) {
       const gCnt = Object.keys(d.globalPresets || {}).length;
-      const pCnt = Object.keys(d.projectPresets || {}).length;
+      const wCnt = Object.keys(d.workspacePresets || {}).length + Object.keys(d.projectPresets || {}).length;
       const effCnt = d.presetsCount ?? Object.keys(d.effectivePresets || {}).length;
       psEl.textContent = effCnt
-        ? effCnt + ' active (' + pCnt + ' project · ' + gCnt + ' global) · runs with shell: false'
+        ? effCnt + ' active (' + wCnt + ' workspace · ' + gCnt + ' global) · runs with shell: false'
         : '0 configured · runs allowlisted commands without a shell';
     }
     const pDrawer = document.getElementById('presetsDrawer');
@@ -6355,13 +6615,10 @@ async function tick(){
       if (oauthDrawerEl && oauthDrawerEl.classList.contains('open')) renderOAuthDrawer(d);
     }
 
-    let displayedEndpoint = '';
-    if (wsTunMode === 'none') {
-      displayedEndpoint = (d.includeTokenInLink ? d.localMcpUrl : d.localMcpBaseUrl) || '(local-only)';
-    } else {
-      displayedEndpoint = (d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl) || '(tunnel starting...)';
-    }
-    document.getElementById('mcpUrl').value = displayedEndpoint;
+    const ep = computeDisplayedEndpoint(d);
+    document.getElementById('mcpUrl').value = ep.value;
+    const copyBtn = document.getElementById('copyLinkBtn');
+    if (copyBtn) copyBtn.disabled = !ep.copyable;
     const lmUrl = document.getElementById('linkModeUrlOnly'), lmTok = document.getElementById('linkModeWithToken');
     if (lmUrl && lmTok) {
       lmUrl.classList.toggle('active', !d.includeTokenInLink);
@@ -6373,6 +6630,8 @@ async function tick(){
       tf.classList.toggle('active', wsTunMode === 'funnel');
       if (tn) tn.classList.toggle('active', wsTunMode === 'none');
     }
+    const cfProtoRow = document.getElementById('cfProtoRow');
+    if (cfProtoRow) cfProtoRow.style.display = wsTunMode === 'cloudflare' ? '' : 'none';
     const te = document.getElementById('tunError');
     if (te) {
       te.textContent = (wsTunMode !== 'none' && d.tunnelError) ? d.tunnelError : '';
@@ -6680,6 +6939,8 @@ if (typeof module !== 'undefined' && module.exports) {
     renderToolResult,
     filterRecentCalls,
     parsePresetCommand,
+    isPresetShellBinary,
+    computeDisplayedEndpoint,
     computeDashboardTitle,
     sanitizeMountAlias,
     renderReleaseNotesMarkdown

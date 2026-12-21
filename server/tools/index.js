@@ -1,6 +1,6 @@
 'use strict';
 
-const { ScopeError, NO_ACTIVE_FOLDER_ERROR, codedError } = require('../security');
+const { ScopeError, NO_ACTIVE_FOLDER_ERROR, codedError, normalizePresetSpec } = require('../security');
 const { scopeAllowsShell } = require('../oauth');
 const { createCliRunner } = require('../cli-runner');
 
@@ -190,6 +190,40 @@ function createToolRegistry({
       .map(t => t.name);
   }
 
+  function getVisiblePresetEntries(effReadOnly) {
+    const rawMap = loadPresets() || {};
+    const out = [];
+    for (const [name, raw] of Object.entries(rawMap)) {
+      const spec = normalizePresetSpec(raw);
+      if (!spec.argv.length) continue;
+      if (effReadOnly && !spec.readOnly) continue;
+      out.push({ name, ...spec });
+    }
+    return out;
+  }
+
+  function formatPresetsListForDescription(entries) {
+    if (!entries.length) return '';
+    const parts = [];
+    let totalLen = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const tags = [];
+      if (e.readOnly) tags.push('read-only');
+      if (e.cwd) tags.push(`cwd: ${e.cwd}`);
+      const tagStr = tags.length ? ` [${tags.join(', ')}]` : '';
+      const descStr = e.description ? ` (${e.description.slice(0, 80)})` : '';
+      const item = `${e.name}${tagStr}${descStr}`;
+      if (totalLen + item.length > 900 && parts.length > 0) {
+        parts.push(`+${entries.length - i} more`);
+        break;
+      }
+      parts.push(item);
+      totalLen += item.length + 2;
+    }
+    return parts.join(', ');
+  }
+
   function validateToolInvocation(name, toolArgs, authCtx = null, opts = {}) {
     const argFieldPrefix = opts.argFieldPrefix || 'arguments';
     if (opts.disallowBatch && (name === 'batch' || name === 'read_batch')) {
@@ -218,10 +252,20 @@ function createToolRegistry({
     if (getDisabledTools().has(name)) throw codedError('TOOL_DISABLED', `Tool "${name}" is currently disabled in the Easy MCP dashboard`);
     if (name === 'set_project' && !isSkipJail()) throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
     if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
-      if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
-        throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
+      let allowReadOnlyPreset = false;
+      if (tool.preset && name === 'run_preset' && toolArgs && typeof toolArgs === 'object' && typeof toolArgs.name === 'string') {
+        const rawMap = loadPresets() || {};
+        const rawEntry = rawMap[toolArgs.name.trim()];
+        if (rawEntry && normalizePresetSpec(rawEntry).readOnly) {
+          allowReadOnlyPreset = true;
+        }
       }
-      throw codedError('READ_ONLY', 'Server is read-only (file writes and command execution are blocked)');
+      if (!allowReadOnlyPreset) {
+        if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
+          throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
+        }
+        throw codedError('READ_ONLY', 'Server is read-only (file writes and command execution are blocked)');
+      }
     }
     if (effDisableShell && tool.shell) {
       if (profile.shellPolicy === 'disabled') {
@@ -332,24 +376,26 @@ function createToolRegistry({
     }));
   }
 
-  function hasDetachableToolsActive(profile, presetNames, disabledTools) {
-    if (presetNames.length > 0) {
+  function hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly = false) {
+    if (visiblePresets.length > 0) {
       const presetTool = TOOLS.find(x => x.name === 'run_preset');
       if (presetTool && !isToolBlockedByProfile(presetTool, profile) && !disabledTools.has('run_preset')) {
         return true;
       }
     }
+    if (effReadOnly) return false;
     return TOOLS.some(x => x.profileExec && !isToolBlockedByProfile(x, profile) && !disabledTools.has(x.name));
   }
 
-  function isToolVisibleInProfile(t, { profile, effReadOnly, effDisableShell, disabledTools, skipJail, presetNames, scopes }) {
+  function isToolVisibleInProfile(t, { profile, effReadOnly, effDisableShell, disabledTools, skipJail, visiblePresets, scopes }) {
     if (isToolBlockedByProfile(t, profile)) return false;
     if (!skipJail && t.name === 'set_project') return false;
-    if (effReadOnly && (t.write || t.shell || t.preset || t.profileExec)) return false;
+    if (effReadOnly && (t.write || t.shell || t.profileExec)) return false;
+    if (effReadOnly && t.preset && visiblePresets.length === 0) return false;
     if (effDisableShell && t.shell) return false;
-    const hasDetachable = hasDetachableToolsActive(profile, presetNames, disabledTools);
-    if (t.name === 'background_job' && (effReadOnly ? runner.jobs.size === 0 : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) return false;
-    if (t.name === 'run_preset' && presetNames.length === 0) return false;
+    const hasDetachable = hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly);
+    if (t.name === 'background_job' && (effReadOnly ? (runner.jobs.size === 0 && !hasDetachable) : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) return false;
+    if (t.name === 'run_preset' && visiblePresets.length === 0) return false;
     if (disabledTools.has(t.name)) return false;
     if (scopes && !isToolAllowedByScope(t, scopes)) return false;
     return true;
@@ -357,20 +403,20 @@ function createToolRegistry({
 
   function getToolVisibility(t) {
     const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
+    const visiblePresets = getVisiblePresetEntries(effReadOnly);
     const profileReason = isToolBlockedByProfile(t, profile);
     const profileShellBlocked = !profileReason && profile.shellPolicy === 'disabled' && !!t.shell;
-    const profileReadOnlyBlocked = !profileReason && profile.readOnlyOverride === 'force_read_only' && !!(t.write || t.shell || t.preset || t.profileExec);
+    const profileReadOnlyBlocked = !profileReason && profile.readOnlyOverride === 'force_read_only' && (!!(t.write || t.shell || t.profileExec) || (!!t.preset && visiblePresets.length === 0));
     const profileBlocked = !!(profileReason || profileShellBlocked || profileReadOnlyBlocked);
     const skipJail = isSkipJail();
-    const presetNames = Object.keys(loadPresets());
     const disabledTools = getDisabledTools();
-    const hasDetachable = hasDetachableToolsActive(profile, presetNames, disabledTools);
+    const hasDetachable = hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly);
     const policyHidden = !profileBlocked && (
       (!skipJail && t.name === 'set_project') ||
-      (effReadOnly && !!(t.write || t.shell || t.preset || t.profileExec)) ||
+      (effReadOnly && (!!(t.write || t.shell || t.profileExec) || (!!t.preset && visiblePresets.length === 0))) ||
       (effDisableShell && !!t.shell) ||
-      (t.name === 'background_job' && (effReadOnly ? runner.jobs.size === 0 : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) ||
-      (t.name === 'run_preset' && presetNames.length === 0)
+      (t.name === 'background_job' && (effReadOnly ? (runner.jobs.size === 0 && !hasDetachable) : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) ||
+      (t.name === 'run_preset' && visiblePresets.length === 0)
     );
     return {
       profileBlocked,
@@ -382,10 +428,10 @@ function createToolRegistry({
   }
 
   function toolList(authCtx = null) {
-    const presetNames = Object.keys(loadPresets());
     const disabledTools = getDisabledTools();
     const skipJail = isSkipJail();
     const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
+    const visiblePresets = getVisiblePresetEntries(effReadOnly);
     const scopes = authCtx && authCtx.scopes ? authCtx.scopes : null;
     return TOOLS.filter(t => isToolVisibleInProfile(t, {
       profile,
@@ -393,13 +439,13 @@ function createToolRegistry({
       effDisableShell,
       disabledTools,
       skipJail,
-      presetNames,
+      visiblePresets,
       scopes
     })).map(t => ({
       name: t.name,
       title: FRIENDLY_TOOL_NAMES[t.name] || t.name,
       description: t.name === 'run_preset'
-        ? `${t.description} Available presets: ${presetNames.join(', ')}.`
+        ? `${t.description} Available presets: ${formatPresetsListForDescription(visiblePresets)}.`
         : t.description,
       inputSchema: t.inputSchema,
       annotations: t.annotations ? { ...t.annotations } : (

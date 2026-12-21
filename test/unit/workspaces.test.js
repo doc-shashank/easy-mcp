@@ -31,7 +31,9 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(defWs.isDefault, true);
 
     assertThrowsCode(() => mgr1.deleteWorkspace('default'), 'DEFAULT_WORKSPACE_PROTECTED');
+    assertThrowsCode(() => mgr1.renameWorkspace('default', 'Custom Default'), 'DEFAULT_WORKSPACE_PROTECTED');
     assertThrowsCode(() => mgr1.rotateWorkspaceToken('default'), 'DEFAULT_WORKSPACE_PROTECTED');
+    assert.equal(mgr1.getDefaultWorkspace().name, 'Default Workspace');
 
     const wsB = mgr1.createWorkspace({
       name: 'Project Beta',
@@ -156,7 +158,7 @@ describe('createWorkspaceManager unit behavior', () => {
     const all = mgr1.listWorkspaces();
     assert.equal(all.length, 3);
     const def = mgr1.getDefaultWorkspace();
-    assert.equal(def.name, 'active-project');
+    assert.equal(def.name, 'Default Workspace');
     assert.equal(def.tunnelMode, 'funnel');
     assert.equal(def.includeTokenInLink, true);
 
@@ -201,5 +203,31 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.ok(reloaded);
     assert.equal(reloaded.projectRoot, '');
     assert.equal(reloaded.hasActiveFolder(), false);
+  });
+
+  it('resetWorkspace clears folders, extra roots, and settings back to safe defaults while preserving Default Workspace name', (t) => {
+    const homeDir = createTempDir(t, 'emcp-rst-home-');
+    const primary = createTempDir(t, 'emcp-rst-prim-');
+    const extra = createTempDir(t, 'emcp-rst-ext-');
+
+    const mgr = createWorkspaceManager({
+      easyMcpHome: homeDir,
+      initialProjectRoot: primary,
+      initialReadOnly: true,
+      initialDisableShell: false,
+      initialProtectSecrets: false
+    });
+    t.after(() => mgr.stopAll());
+
+    mgr.addExtraRoot('default', { alias: 'docs', path: extra, readOnly: true });
+    const reset = mgr.resetWorkspace('default');
+    assert.equal(reset.name, 'Default Workspace');
+    assert.equal(reset.projectRoot, '');
+    assert.deepEqual(reset.extraRoots, []);
+    assert.equal(reset.readOnly, false);
+    assert.equal(reset.disableShell, true);
+    assert.equal(reset.skipJail, false);
+    assert.equal(reset.protectSecrets, true);
+    assert.equal(reset.profileId, 'default');
   });
 });

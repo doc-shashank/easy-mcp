@@ -240,19 +240,23 @@ const tools = [
           force: !!force
         });
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
+        const extraMeta = {
+          ...(r.presetCwd ? { cwd: r.presetCwd } : {}),
+          ...(r.presetReadOnly ? { readOnly: true } : {})
+        };
         if (r.coalesced && r.running) {
           const prefix = r.jobId
             ? `[Coalesced: preset "${name}" is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
             : `[Coalesced: preset "${name}" is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
           const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
-          return { text, meta: { name, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
+          return { text, meta: { name, ...extraMeta, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
         }
         if (r.coalesced && r.cached) {
           const prefix = `[Deduplicated: preset "${name}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
           const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output)', deps.redactSecrets);
           return {
             text,
-            meta: { name, coalesced: true, cached: true, exitCode: r.exitCode },
+            meta: { name, ...extraMeta, coalesced: true, cached: true, exitCode: r.exitCode },
             isError: r.exitCode !== 0,
             error: r.exitCode !== 0 ? text : ''
           };
@@ -262,13 +266,13 @@ const tools = [
           const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
           return {
             text,
-            meta: { name, detached: true, jobId: r.jobId, pid: r.pid }
+            meta: { name, ...extraMeta, detached: true, jobId: r.jobId, pid: r.pid }
           };
         }
         const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, effMaxOut, '(no output)', deps.redactSecrets);
         return {
           text,
-          meta: { name, exitCode: r.exitCode },
+          meta: { name, ...extraMeta, exitCode: r.exitCode },
           isError: r.exitCode !== 0,
           error: r.exitCode !== 0 ? text : ''
         };

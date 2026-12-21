@@ -325,6 +325,37 @@
     border: 1px dashed var(--border);
     border-radius: var(--radius-sm);
   }
+  .landing-ws-row {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .landing-ws-row .landing-ws-btn {
+    flex: 1;
+    min-width: 0;
+  }
+  .landing-ws-del {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    flex-shrink: 0;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted);
+    cursor: pointer;
+    transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+  }
+  .landing-ws-del:hover {
+    border-color: rgba(239, 68, 68, 0.55);
+    color: var(--err);
+    background: rgba(239, 68, 68, 0.1);
+  }
+  .landing-ws-del:focus-visible {
+    outline: 2px solid var(--err);
+    outline-offset: 2px;
+  }
   .landing-ws-btn {
     width: 100%;
     display: flex;
@@ -885,9 +916,16 @@
     .logo-mk { font-size: 32px; letter-spacing: 0.12em; }
     .oauth-clients-list { min-height: 0; }
   }
-  .workspace-card, .security-card {
+  .workspace-card, .security-card, .oauth-card {
     display: flex;
     flex-direction: column;
+  }
+  .oauth-card .oauth-clients-list {
+    flex: 1 1 auto;
+  }
+  .oauth-lifetimes-footer {
+    margin-top: auto;
+    padding-top: 4px;
   }
 
   /* Cards */
@@ -1925,7 +1963,7 @@
     }
   }
 
-  #oauthApprovalOverlay, #rotateTokenOverlay, #revertModalOverlay, #workspaceModalOverlay, #releaseNotesOverlay {
+  #oauthApprovalOverlay, #rotateTokenOverlay, #revertModalOverlay, #workspaceModalOverlay, #releaseNotesOverlay, #tailscaleMissingOverlay, #deleteWorkspaceOverlay {
     position: fixed; inset: 0; z-index: 2500;
     background: rgba(0,0,0,.65); display: none; align-items: center; justify-content: center; padding: 16px;
   }
@@ -2130,6 +2168,11 @@
     word-break: break-all;
   }
   .preset-chip.bin { border-color: rgba(245,158,11,.4); color: var(--gold); }
+  .preset-card-desc { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+  .preset-meta-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 10.5px; color: var(--muted); }
+  .preset-cwd-chip { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: var(--card); border: 1px solid var(--border); color: var(--muted); }
+  .preset-options-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .preset-shell-warn { margin-bottom: 0; font-size: 11.5px; }
   .preset-form-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
   .preset-form-row .input-text { flex: 1; min-width: 150px; }
   .preset-form-row .tun-btn { padding: 6px 11px; font-size: 11.5px; }

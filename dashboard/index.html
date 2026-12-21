@@ -210,7 +210,8 @@
             </div>
             <div class="workspace-actions" id="wsHeaderActions">
               <button type="button" class="btn ws-action-btn" id="wsRenameBtn" onclick="openRenameWorkspaceModal()" title="Rename active workspace">Rename</button>
-              <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsDeleteBtn" onclick="deleteActiveWorkspace(this)" style="display:none;" title="Delete active workspace">Delete</button>
+              <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsResetBtn" onclick="openDeleteOrResetWorkspaceModal('default', 'reset')" style="display:none;" title="Reset Default Workspace folders, OAuth clients, and settings">Reset</button>
+              <button type="button" class="btn btn-danger-ghost ws-action-btn" id="wsDeleteBtn" onclick="openDeleteOrResetWorkspaceModal(selectedWorkspaceId, 'delete')" style="display:none;" title="Delete active workspace">Delete</button>
             </div>
           </div>
 
@@ -253,11 +254,11 @@
             </div>
             <div id="tunError" style="font-size:12px; color:#e5484d; min-height:0;"></div>
 
-            <div class="sec-control-row">
-              <span class="sec-control-label">CF Proto</span>
+            <div class="sec-control-row" id="cfProtoRow">
+              <span class="sec-control-label" title="Cloudflare tunnel transport protocol. Auto (QUIC) uses UDP for lower latency; switch to HTTP/2 (TCP) if your VPN or firewall blocks UDP. Changing this reconnects Cloudflare with a new URL.">CF Transport</span>
               <div class="tun-group">
-                <button type="button" id="cfProtoAuto" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'auto')">Auto (QUIC)</button>
-                <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')">HTTP/2 (TCP)</button>
+                <button type="button" id="cfProtoAuto" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'auto')" title="Use QUIC over UDP (lower latency, auto-falls back to HTTP/2 if UDP is blocked). Switching reconnects with a new URL.">Auto (QUIC)</button>
+                <button type="button" id="cfProtoHttp2" class="tun-btn" onclick="saveSetting('cloudflareProtocol', 'http2')" title="Force HTTP/2 over TCP port 443 — best for VPNs or corporate firewalls that block UDP. Switching reconnects with a new URL.">HTTP/2 (TCP)</button>
               </div>
             </div>
 
@@ -498,7 +499,7 @@
         </div>
 
         <!-- Card: OAuth Access & Consent -->
-        <div class="card">
+        <div class="card oauth-card">
           <div class="card-header">
             <div class="card-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -518,36 +519,38 @@
           </div>
           <div id="oauthClientsList" class="oauth-clients-list"></div>
 
-          <div class="sec-inline-divider"></div>
-          <div class="sec-title"><span>Token Lifetimes</span></div>
-          <div class="lifetime-grid">
-            <div class="lifetime-tile">
-              <span class="lifetime-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-              </span>
-              <div class="lifetime-name">Master</div>
-              <div class="lifetime-sub">Persistent until rotated</div>
-            </div>
-            <div class="lifetime-tile">
-              <span class="lifetime-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-              </span>
-              <div class="lifetime-name">OAuth Access</div>
-              <div class="lifetime-sub">24 hours</div>
-            </div>
-            <div class="lifetime-tile">
-              <span class="lifetime-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-              </span>
-              <div class="lifetime-name">OAuth Refresh</div>
-              <div class="lifetime-sub">Persisted until revoked</div>
-            </div>
-            <div class="lifetime-tile">
-              <span class="lifetime-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-              </span>
-              <div class="lifetime-name">SSE Session</div>
-              <div class="lifetime-sub">Ephemeral per stream</div>
+          <div class="oauth-lifetimes-footer">
+            <div class="sec-inline-divider"></div>
+            <div class="sec-title"><span>Token Lifetimes</span></div>
+            <div class="lifetime-grid">
+              <div class="lifetime-tile">
+                <span class="lifetime-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                </span>
+                <div class="lifetime-name">Master</div>
+                <div class="lifetime-sub">Persistent until rotated</div>
+              </div>
+              <div class="lifetime-tile">
+                <span class="lifetime-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                </span>
+                <div class="lifetime-name">OAuth Access</div>
+                <div class="lifetime-sub">24 hours</div>
+              </div>
+              <div class="lifetime-tile">
+                <span class="lifetime-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                </span>
+                <div class="lifetime-name">OAuth Refresh</div>
+                <div class="lifetime-sub">Persisted until revoked</div>
+              </div>
+              <div class="lifetime-tile">
+                <span class="lifetime-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                </span>
+                <div class="lifetime-name">SSE Session</div>
+                <div class="lifetime-sub">Ephemeral per stream</div>
+              </div>
             </div>
           </div>
         </div>
@@ -814,12 +817,30 @@
       <div class="preset-form-row">
         <input type="text" class="input-text" id="presetNameInput" maxlength="64" placeholder="Preset name (e.g. test, lint, build)">
         <div class="tun-group" title="Where this preset is active">
-          <button type="button" id="presetScopeProject" class="tun-btn active" onclick="setPresetFormScope('project')">This Project</button>
+          <button type="button" id="presetScopeWorkspace" class="tun-btn active" onclick="setPresetFormScope('workspace')">This Workspace</button>
           <button type="button" id="presetScopeGlobal" class="tun-btn" onclick="setPresetFormScope('global')">Global</button>
         </div>
       </div>
       <input type="text" class="input-text" id="presetCmdInput" placeholder="Command (e.g. npm test or node --test)" oninput="updatePresetPreview()" onkeydown="if(event.key==='Enter'){event.preventDefault();savePresetForm();}">
       <div id="presetPreview" class="preset-preview"></div>
+      <div class="preset-form-row">
+        <input type="text" class="input-text" id="presetDescInput" maxlength="200" placeholder="Description for AI (optional, e.g. Run unit test suite)">
+        <input type="text" class="input-text" id="presetCwdInput" maxlength="300" list="presetCwdRootsList" placeholder="Working folder (optional, e.g. packages/web or @alias)" title="Relative folder inside primary root or mounted @alias root. Leave empty for primary root.">
+        <datalist id="presetCwdRootsList"></datalist>
+      </div>
+      <div class="preset-options-row">
+        <label class="check-pill" style="font-size:11.5px;color:var(--text);">
+          <input type="checkbox" id="presetReadOnlyCb">
+          <span>Safe for Read-Only Mode <span class="muted">(e.g. lint, typecheck — still requires <code>mcp:shell</code> scope)</span></span>
+        </label>
+      </div>
+      <div id="presetShellWarnBox" class="modal-warn preset-shell-warn" style="display:none;">
+        <div><strong>Shell Interpreter Detected:</strong> Running <code id="presetShellBinName">shell</code> can bypass <code>shell: false</code> restrictions.</div>
+        <label class="check-pill" style="margin-top:6px;font-size:11.5px;color:var(--text);">
+          <input type="checkbox" id="presetAllowShellCb">
+          <span>I understand and explicitly allow this shell binary in this preset</span>
+        </label>
+      </div>
       <div class="key-form-foot">
         <span class="muted" style="font-size:11px;">Parsed as argv array (no <code>&amp;&amp;</code>, <code>|</code>, <code>;</code>)</span>
         <button type="button" class="btn btn-primary" id="presetSaveBtn" style="padding:8px 16px;font-size:12px;" onclick="savePresetForm(this)">Save Preset</button>
@@ -940,6 +961,33 @@
       <button type="button" class="btn" style="flex:1;" onclick="closeRevertModal()">Cancel</button>
       <button type="button" class="btn btn-danger-ghost" id="revertModalConfirmBtn" style="flex:1;background:rgba(239,68,68,.16);" onclick="submitRevertModal(false, this)">Revert Selected</button>
       <button type="button" class="btn btn-danger-ghost" id="revertModalForceBtn" style="flex:1;display:none;background:rgba(239,68,68,.24);" onclick="submitRevertModal(true, this)">Force Revert</button>
+    </div>
+  </div>
+</div>
+
+<div id="tailscaleMissingOverlay" onclick="if(event.target===this) closeTailscaleMissingModal()">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tailscaleMissingTitle">
+    <h2 id="tailscaleMissingTitle">Tailscale Is Not Installed</h2>
+    <div class="modal-warn">
+      <strong>Tailscale CLI not found:</strong> Easy MCP needs the Tailscale app and <code>tailscale</code> CLI installed on this machine to expose a persistent Funnel URL.
+    </div>
+    <p>Your current tunnel mode was kept active so your endpoint wasn't interrupted. Install Tailscale, sign in, and enable Funnel — or continue using <strong>Cloudflare</strong> or <strong>Local Only</strong>.</p>
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button type="button" class="btn" style="flex:1;" onclick="closeTailscaleMissingModal()">Close</button>
+      <a class="btn btn-primary" id="tailscaleDownloadLink" href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer" style="flex:1;justify-content:center;text-decoration:none;">Download Tailscale ↗</a>
+    </div>
+  </div>
+</div>
+
+<div id="deleteWorkspaceOverlay" onclick="if(event.target===this) closeDeleteWorkspaceModal()">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="deleteWsModalTitle">
+    <h2 id="deleteWsModalTitle" style="color:var(--err);">Delete Workspace?</h2>
+    <p id="deleteWsTargetMeta"></p>
+    <div class="modal-warn" id="deleteWsModalWarn"></div>
+    <div id="deleteWsModalMsg" class="ws-modal-msg"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button type="button" class="btn" style="flex:1;" onclick="closeDeleteWorkspaceModal()">Cancel</button>
+      <button type="button" class="btn btn-danger-ghost" id="deleteWsConfirmBtn" style="flex:1;background:rgba(239,68,68,.16);" onclick="confirmDeleteOrResetWorkspace(this)">Delete Workspace</button>
     </div>
   </div>
 </div>

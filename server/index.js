@@ -63,7 +63,8 @@ const {
   isLocalAdminRequest,
   hostAllowed,
   parsePresetCommand,
-  validatePresetEntry
+  validatePresetEntry,
+  normalizePresetSpec
 } = require('./security');
 const { createTunnelManager } = require('./tunnel');
 const { pickFolderNative, pickFileNative } = require('./folder-picker');
@@ -397,6 +398,7 @@ let projectRoot = options.projectRoot !== undefined
 
 const MAX_GLOBAL_PRESETS = 100;
 const MAX_PROJECT_PRESETS = 100;
+const MAX_WORKSPACE_PRESETS = 100;
 const MAX_PRESET_PROJECTS = 200;
 
 function defaultProjectRootPath() {
@@ -409,6 +411,17 @@ function presetProjectKey(dir) {
   return process.platform === 'win32' ? canon.toLowerCase() : canon;
 }
 
+function serializePresetForDisk(clean) {
+  const hasMeta = !!(clean.description || clean.cwd || clean.readOnly || clean.allowShellBinary);
+  if (!hasMeta) return clean.argv;
+  const out = { argv: clean.argv };
+  if (clean.description) out.description = clean.description;
+  if (clean.cwd) out.cwd = clean.cwd;
+  if (clean.readOnly) out.readOnly = true;
+  if (clean.allowShellBinary) out.allowShellBinary = true;
+  return out;
+}
+
 function normalizePresetMap(raw, limit = 100) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
@@ -417,42 +430,61 @@ function normalizePresetMap(raw, limit = 100) {
     if (count >= limit) break;
     try {
       const clean = validatePresetEntry(k, v);
-      out[clean.name] = clean.argv;
+      out[clean.name] = normalizePresetSpec(clean);
       count++;
     } catch {}
   }
   return out;
 }
 
-function loadPresetsDetailed(dir) {
+function serializePresetMapForDisk(normMap) {
+  const out = {};
+  for (const [name, spec] of Object.entries(normMap || {})) {
+    out[name] = serializePresetForDisk(spec);
+  }
+  return out;
+}
+
+function loadPresetsDetailed(dir, wsId = '') {
   const targetDir = (dir === undefined) ? defaultProjectRootPath() : dir;
   const cfg = loadConfig();
   const globalPresets = normalizePresetMap(cfg.presets, MAX_GLOBAL_PRESETS);
-  if (!targetDir || typeof targetDir !== 'string' || !targetDir.trim()) {
-    return { globalPresets, projectPresets: {}, effectivePresets: { ...globalPresets }, projectKey: '' };
-  }
-  const projectKey = presetProjectKey(targetDir);
-  const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
-    ? cfg.projectPresets
+  const rawAllWs = (cfg.workspacePresets && typeof cfg.workspacePresets === 'object' && !Array.isArray(cfg.workspacePresets))
+    ? cfg.workspacePresets
     : {};
-  let rawProj = rawAllProj[projectKey];
-  if (!rawProj && process.platform === 'win32') {
-    for (const [k, v] of Object.entries(rawAllProj)) {
-      if (k.toLowerCase() === projectKey) { rawProj = v; break; }
+  const resolvedWsId = typeof wsId === 'string' && wsId.trim() ? wsId.trim() : '';
+  const workspacePresets = resolvedWsId ? normalizePresetMap(rawAllWs[resolvedWsId], MAX_WORKSPACE_PRESETS) : {};
+
+  let projectKey = '';
+  let projectPresets = {};
+  if (targetDir && typeof targetDir === 'string' && targetDir.trim()) {
+    projectKey = presetProjectKey(targetDir);
+    const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
+      ? cfg.projectPresets
+      : {};
+    let rawProj = rawAllProj[projectKey];
+    if (!rawProj && process.platform === 'win32') {
+      for (const [k, v] of Object.entries(rawAllProj)) {
+        if (k.toLowerCase() === projectKey) { rawProj = v; break; }
+      }
     }
+    projectPresets = normalizePresetMap(rawProj, MAX_PROJECT_PRESETS);
   }
-  const projectPresets = normalizePresetMap(rawProj, MAX_PROJECT_PRESETS);
-  const effectivePresets = { ...globalPresets, ...projectPresets };
-  return { globalPresets, projectPresets, effectivePresets, projectKey };
+  const effectivePresets = { ...globalPresets, ...projectPresets, ...workspacePresets };
+  return { globalPresets, projectPresets, workspacePresets, effectivePresets, projectKey, workspaceId: resolvedWsId };
 }
 
-function loadPresets(dir) {
-  return loadPresetsDetailed(dir).effectivePresets;
+function loadPresets(dir, wsId = '') {
+  return loadPresetsDetailed(dir, wsId).effectivePresets;
 }
 
 function broadcastPresetsChanged(scope, key, targetWs) {
   if (scope === 'global') {
     for (const w of workspaceManager.listWorkspaces()) w.broadcastToolsListChanged();
+    return;
+  }
+  if (scope === 'workspace') {
+    if (targetWs) targetWs.broadcastToolsListChanged();
     return;
   }
   let matched = false;
@@ -465,19 +497,32 @@ function broadcastPresetsChanged(scope, key, targetWs) {
   if (!matched && targetWs) targetWs.broadcastToolsListChanged();
 }
 
-function saveScopedPreset({ scope, name, originalName, argv, ws }) {
-  if (scope !== 'global' && scope !== 'project') {
-    throw new HttpError(400, 'scope must be "project" or "global"');
+function saveScopedPreset({ scope, name, originalName, argv, description, cwd, readOnly, allowShellBinary, ws }) {
+  if (scope !== 'global' && scope !== 'project' && scope !== 'workspace') {
+    throw new HttpError(400, 'scope must be "workspace", "project", or "global"');
   }
   const targetWs = ws || workspaceManager.getDefaultWorkspace();
   if (scope === 'project' && !targetWs.projectRoot) {
-    throw new HttpError(400, 'Add an active folder to this workspace before saving project-scoped presets (or use Global scope).');
+    throw new HttpError(400, 'Add an active folder to this workspace before saving project-scoped presets (or use Workspace/Global scope).');
   }
   let clean;
   try {
-    clean = validatePresetEntry(name, argv);
+    clean = validatePresetEntry(name, {
+      argv,
+      description,
+      cwd,
+      readOnly: !!readOnly,
+      allowShellBinary: !!allowShellBinary
+    }, { strict: true });
   } catch (err) {
-    throw new HttpError(400, err.message);
+    throw new HttpError(400, err.message, err.code || '');
+  }
+  if (clean.cwd && targetWs.projectRoot) {
+    try {
+      targetWs.pathGuard.resolveInProject(clean.cwd);
+    } catch (err) {
+      throw new HttpError(400, `Invalid preset cwd "${clean.cwd}": ${err.message}`, err.code || 'INVALID_PRESET');
+    }
   }
   const cfg = loadConfig();
   const orig = typeof originalName === 'string' ? originalName.trim() : '';
@@ -489,8 +534,20 @@ function saveScopedPreset({ scope, name, originalName, argv, ws }) {
     if (!Object.prototype.hasOwnProperty.call(next, clean.name) && Object.keys(next).length >= MAX_GLOBAL_PRESETS) {
       throw new HttpError(400, `Maximum of ${MAX_GLOBAL_PRESETS} global presets reached`);
     }
-    next[clean.name] = clean.argv;
-    saveConfig({ presets: next });
+    next[clean.name] = normalizePresetSpec(clean);
+    saveConfig({ presets: serializePresetMapForDisk(next) });
+  } else if (scope === 'workspace') {
+    const rawAllWs = (cfg.workspacePresets && typeof cfg.workspacePresets === 'object' && !Array.isArray(cfg.workspacePresets))
+      ? { ...cfg.workspacePresets }
+      : {};
+    const cur = normalizePresetMap(rawAllWs[targetWs.id], MAX_WORKSPACE_PRESETS);
+    if (orig && orig !== clean.name) delete cur[orig];
+    if (!Object.prototype.hasOwnProperty.call(cur, clean.name) && Object.keys(cur).length >= MAX_WORKSPACE_PRESETS) {
+      throw new HttpError(400, `Maximum of ${MAX_WORKSPACE_PRESETS} presets per workspace reached`);
+    }
+    cur[clean.name] = normalizePresetSpec(clean);
+    rawAllWs[targetWs.id] = serializePresetMapForDisk(cur);
+    saveConfig({ workspacePresets: rawAllWs });
   } else {
     const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
       ? { ...cfg.projectPresets }
@@ -512,18 +569,19 @@ function saveScopedPreset({ scope, name, originalName, argv, ws }) {
     if (!Object.prototype.hasOwnProperty.call(rawAllProj, key) && Object.keys(rawAllProj).length >= MAX_PRESET_PROJECTS) {
       throw new HttpError(400, `Maximum of ${MAX_PRESET_PROJECTS} project preset workspaces reached`);
     }
-    rawAllProj[key] = cur;
-    cur[clean.name] = clean.argv;
+    cur[clean.name] = normalizePresetSpec(clean);
+    rawAllProj[key] = serializePresetMapForDisk(cur);
     saveConfig({ projectPresets: rawAllProj });
   }
   broadcastPresetsChanged(scope, key, targetWs);
+  scheduleDashboardPush('presets');
   pushServerLog('info', 'server', `Preset saved (${scope}): ${clean.name} -> ${clean.argv.join(' ')}`, { workspaceId: targetWs.id });
-  return { ...loadPresetsDetailed(targetWs.projectRoot), saved: clean };
+  return { ...loadPresetsDetailed(targetWs.projectRoot, targetWs.id), saved: normalizePresetSpec(clean) };
 }
 
 function deleteScopedPreset({ scope, name, ws }) {
-  if (scope !== 'global' && scope !== 'project') {
-    throw new HttpError(400, 'scope must be "project" or "global"');
+  if (scope !== 'global' && scope !== 'project' && scope !== 'workspace') {
+    throw new HttpError(400, 'scope must be "workspace", "project", or "global"');
   }
   const targetWs = ws || workspaceManager.getDefaultWorkspace();
   if (scope === 'project' && !targetWs.projectRoot) {
@@ -540,7 +598,19 @@ function deleteScopedPreset({ scope, name, ws }) {
     if (Object.prototype.hasOwnProperty.call(next, targetName)) {
       delete next[targetName];
       removed = true;
-      saveConfig({ presets: next });
+      saveConfig({ presets: serializePresetMapForDisk(next) });
+    }
+  } else if (scope === 'workspace') {
+    const rawAllWs = (cfg.workspacePresets && typeof cfg.workspacePresets === 'object' && !Array.isArray(cfg.workspacePresets))
+      ? { ...cfg.workspacePresets }
+      : {};
+    const cur = normalizePresetMap(rawAllWs[targetWs.id], MAX_WORKSPACE_PRESETS);
+    if (Object.prototype.hasOwnProperty.call(cur, targetName)) {
+      delete cur[targetName];
+      removed = true;
+      if (Object.keys(cur).length === 0) delete rawAllWs[targetWs.id];
+      else rawAllWs[targetWs.id] = serializePresetMapForDisk(cur);
+      saveConfig({ workspacePresets: rawAllWs });
     }
   } else {
     const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
@@ -560,27 +630,93 @@ function deleteScopedPreset({ scope, name, ws }) {
       delete cur[targetName];
       removed = true;
       if (Object.keys(cur).length === 0) delete rawAllProj[key];
-      else rawAllProj[key] = cur;
+      else rawAllProj[key] = serializePresetMapForDisk(cur);
       saveConfig({ projectPresets: rawAllProj });
     }
   }
   if (!removed) throw new HttpError(404, `Preset "${targetName}" not found in ${scope} scope`);
   broadcastPresetsChanged(scope, key, targetWs);
+  scheduleDashboardPush('presets');
   pushServerLog('info', 'server', `Preset deleted (${scope}): ${targetName}`, { workspaceId: targetWs.id });
-  return loadPresetsDetailed(targetWs.projectRoot);
+  return loadPresetsDetailed(targetWs.projectRoot, targetWs.id);
 }
 
-async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
+function deleteAllWorkspacePresets(wsId) {
+  if (!wsId) return;
+  const cfg = loadConfig();
+  const rawAllWs = (cfg.workspacePresets && typeof cfg.workspacePresets === 'object' && !Array.isArray(cfg.workspacePresets))
+    ? { ...cfg.workspacePresets }
+    : {};
+  if (!Object.prototype.hasOwnProperty.call(rawAllWs, wsId)) return;
+  delete rawAllWs[wsId];
+  saveConfig({ workspacePresets: rawAllWs });
+}
+
+function migrateLegacyProjectPresetsOnce() {
+  const cfg = loadConfig();
+  if (cfg.presetsMigratedToWorkspaces) return;
+  const rawAllProj = (cfg.projectPresets && typeof cfg.projectPresets === 'object' && !Array.isArray(cfg.projectPresets))
+    ? cfg.projectPresets
+    : null;
+  if (!rawAllProj || Object.keys(rawAllProj).length === 0) return;
+
+  const rawAllWs = (cfg.workspacePresets && typeof cfg.workspacePresets === 'object' && !Array.isArray(cfg.workspacePresets))
+    ? { ...cfg.workspacePresets }
+    : {};
+  const wsByRootKey = new Map();
+  for (const w of workspaceManager.listWorkspaces()) {
+    if (w.projectRoot) {
+      const k = presetProjectKey(w.projectRoot);
+      if (!wsByRootKey.has(k)) wsByRootKey.set(k, w.id);
+    }
+  }
+
+  let migratedCount = 0;
+  for (const [projKey, bucket] of Object.entries(rawAllProj)) {
+    const normKey = process.platform === 'win32' ? projKey.toLowerCase() : projKey;
+    const targetWsId = wsByRootKey.get(normKey) || 'default';
+    const existing = normalizePresetMap(rawAllWs[targetWsId], MAX_WORKSPACE_PRESETS);
+    const incoming = normalizePresetMap(bucket, MAX_PROJECT_PRESETS);
+    for (const [pName, pSpec] of Object.entries(incoming)) {
+      if (!Object.prototype.hasOwnProperty.call(existing, pName) && Object.keys(existing).length < MAX_WORKSPACE_PRESETS) {
+        existing[pName] = pSpec;
+        migratedCount++;
+      }
+    }
+    if (Object.keys(existing).length > 0) {
+      rawAllWs[targetWsId] = serializePresetMapForDisk(existing);
+    }
+  }
+  try {
+    saveConfig({ workspacePresets: rawAllWs, projectPresets: {}, presetsMigratedToWorkspaces: true });
+    if (migratedCount > 0) {
+      pushServerLog('info', 'server', `Migrated ${migratedCount} legacy folder preset(s) into workspace presets`);
+    }
+  } catch {}
+}
+
+function isLikelyReadOnlyScriptName(name) {
+  return /^(?:lint|typecheck|check|verify|validate|fmt:check|format:check|audit)$/i.test(String(name || '').trim());
+}
+
+async function detectPresetSuggestionsForSingleDirAsync(rootDir, { cwd = '', prefix = '' } = {}) {
   if (!rootDir || typeof rootDir !== 'string' || !rootDir.trim()) return [];
   const suggestions = [];
   const seenNames = new Set();
-  const addSuggestion = (name, argv, source) => {
-    const cleanName = String(name || '').trim().replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '');
-    if (!cleanName || seenNames.has(cleanName)) return;
+  const addSuggestion = (name, argv, source, { readOnly = false } = {}) => {
+    const baseName = String(name || '').trim().replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '');
+    const cleanName = prefix ? `${prefix}:${baseName}` : baseName;
+    if (!baseName || seenNames.has(cleanName)) return;
     try {
-      const valid = validatePresetEntry(cleanName, argv);
+      const valid = validatePresetEntry(cleanName, { argv, cwd, readOnly });
       seenNames.add(valid.name);
-      suggestions.push({ name: valid.name, argv: valid.argv, source });
+      suggestions.push({
+        name: valid.name,
+        argv: valid.argv,
+        source: prefix ? `${prefix}/${source}` : source,
+        ...(valid.cwd ? { cwd: valid.cwd } : {}),
+        ...(valid.readOnly ? { readOnly: true } : {})
+      });
     } catch {}
   };
 
@@ -594,7 +730,7 @@ async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
     }
     for (const s of scripts.slice(0, 12)) {
       const argv = (pm === 'npm' && (s === 'test' || s === 'start')) ? ['npm', s] : [pm, 'run', s];
-      addSuggestion(s, argv, `package.json (${pm})`);
+      addSuggestion(s, argv, `package.json (${pm})`, { readOnly: isLikelyReadOnlyScriptName(s) });
     }
   } catch {}
 
@@ -610,6 +746,7 @@ async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
 
   try {
     await fs.promises.access(path.join(rootDir, 'Cargo.toml'));
+    addSuggestion('cargo-check', ['cargo', 'check'], 'Cargo.toml', { readOnly: true });
     addSuggestion('cargo-test', ['cargo', 'test'], 'Cargo.toml');
     addSuggestion('cargo-build', ['cargo', 'build'], 'Cargo.toml');
   } catch {}
@@ -623,7 +760,7 @@ async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
     const mk = (await fs.promises.readFile(path.join(rootDir, 'Makefile'), 'utf8')).slice(0, 16384);
     const targets = [...mk.matchAll(/^([A-Za-z0-9_.-]+)\s*:/gm)].map(m => m[1]).filter(t => !t.startsWith('.')).slice(0, 8);
     for (const t of targets) {
-      addSuggestion(t, ['make', t], 'Makefile');
+      addSuggestion(t, ['make', t], 'Makefile', { readOnly: isLikelyReadOnlyScriptName(t) });
     }
   } catch {}
 
@@ -634,7 +771,7 @@ async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
     if (dotnetFile) {
       addSuggestion('dotnet-build', ['dotnet', 'build', '--nologo', '-v', 'minimal'], dotnetFile);
       addSuggestion('dotnet-test', ['dotnet', 'test', '--nologo'], dotnetFile);
-      addSuggestion('dotnet-format', ['dotnet', 'format', '--verify-no-changes'], dotnetFile);
+      addSuggestion('dotnet-format', ['dotnet', 'format', '--verify-no-changes'], dotnetFile, { readOnly: true });
     }
     if (names.includes('pom.xml')) {
       addSuggestion('mvn-test', ['mvn', 'test'], 'pom.xml');
@@ -652,6 +789,23 @@ async function detectPresetSuggestionsAsync(rootDir = projectRoot) {
   } catch {}
 
   return suggestions;
+}
+
+async function detectPresetSuggestionsAsync(rootDir = projectRoot, extraRoots = []) {
+  const out = await detectPresetSuggestionsForSingleDirAsync(rootDir);
+  const seen = new Set(out.map(s => s.name));
+  if (Array.isArray(extraRoots)) {
+    for (const r of extraRoots) {
+      if (!r || !r.alias || !r.path || r.missing) continue;
+      const sub = await detectPresetSuggestionsForSingleDirAsync(r.path, { cwd: '@' + r.alias, prefix: r.alias });
+      for (const item of sub) {
+        if (seen.has(item.name)) continue;
+        seen.add(item.name);
+        out.push(item);
+      }
+    }
+  }
+  return out;
 }
 
 function loadDisabledTools() {
@@ -754,6 +908,8 @@ workspaceManager = createWorkspaceManager({
   nextCallId: () => ++callSeq
 });
 
+migrateLegacyProjectPresetsOnce();
+
 function removeRecentProject(p) {
   const target = String(p || '');
   if (!target) throw new Error('Missing workspace path');
@@ -854,6 +1010,7 @@ const tunnel = createTunnelManager({
   origConsoleWarn,
   origConsoleError,
   onStateChanged: () => scheduleDashboardPush('tunnel'),
+  tailscaleBinFn: typeof options.tailscaleBinFn === 'function' ? options.tailscaleBinFn : null,
   env
 });
 
@@ -1196,7 +1353,8 @@ function dashboardData(wsId = 'default') {
   const activeProviders = tunnel.getActiveProviders();
   const tunnelError = wsProviderState.error || '';
   const tunnelErrorSeverity = wsProviderState.severity || '';
-  const presetsInfo = loadPresetsDetailed(ws.projectRoot);
+  const tunnelErrorCode = wsProviderState.errorCode || '';
+  const presetsInfo = loadPresetsDetailed(ws.projectRoot, ws.id);
   const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
   const profilesSummary = profileManager.getSummary(ws.projectRoot, {
     replRunningCount: replSessions.length,
@@ -1249,6 +1407,7 @@ function dashboardData(wsId = 'default') {
     replSessions,
     globalPresets: presetsInfo.globalPresets,
     projectPresets: presetsInfo.projectPresets,
+    workspacePresets: presetsInfo.workspacePresets,
     effectivePresets: presetsInfo.effectivePresets,
     presetsCount: Object.keys(presetsInfo.effectivePresets).length,
     toolsCount: exposedTools.length,
@@ -1308,9 +1467,11 @@ function dashboardData(wsId = 'default') {
     },
     workspaceTunnelMode: ws.tunnelMode,
     tunnelExposed: wsTunnelExposed,
+    tailscaleInstalled: tunnel.isTailscaleAvailable().available,
     cloudflareProtocol: tunnel.getCloudflareProtocol(),
     tunnelError: tunnelError || null,
     tunnelErrorSeverity: tunnelError ? (tunnelErrorSeverity || 'error') : null,
+    tunnelErrorCode: tunnelError ? (tunnelErrorCode || null) : null,
     mcpBaseUrl: exposedPublicBase,
     mcpUrl: exposedPublicUrl,
     localMcpBaseUrl: `${localOrigin}${mcpPath}`,
@@ -1372,7 +1533,7 @@ async function handleRpc(ws, msg, sessionId, source, userAgent, authCtx, signal 
       if (typeof pv !== 'string' || !SUPPORTED_PROTOCOL_VERSIONS.has(pv)) {
         return fail(-32602, `Unsupported protocolVersion ${JSON.stringify(pv)}. Supported: ${[...SUPPORTED_PROTOCOL_VERSIONS].join(', ')}`);
       }
-      const presetNames = Object.keys(loadPresetsDetailed(ws.projectRoot).effectivePresets);
+      const presetNames = Object.keys(loadPresetsDetailed(ws.projectRoot, ws.id).effectivePresets);
       const { profile: activeProfile, effReadOnly, effDisableShell } = ws.toolRegistry.getEffectivePolicy();
       const policyNotes = [`Active profile: ${activeProfile.name}`];
       if (activeProfile.kind === 'csharp') {
@@ -2018,6 +2179,18 @@ const server = http.createServer(async (req, res) => {
         if (!['cloudflare', 'funnel', 'none'].includes(mode)) {
           throw new Error('Unknown tunnel mode: ' + mode);
         }
+        if (mode === 'funnel' && !tunnel.isTailscaleAvailable().available) {
+          return sendJson(res, 200, {
+            success: false,
+            code: 'TAILSCALE_NOT_INSTALLED',
+            workspaceId: ws.id,
+            workspaceTunnelMode: ws.tunnelMode,
+            tunnelMode: tunnel.getTunnelMode(),
+            activeTunnels: tunnel.getActiveProviders(),
+            publicUrl: ws.tunnelMode === 'none' ? null : (tunnel.getProviderState(ws.tunnelMode).url || null),
+            error: 'Tailscale is not installed on this machine. Install it from https://tailscale.com/download.'
+          });
+        }
         ws.updateSettings({ tunnelMode: mode });
         if (reconnect && (mode === 'cloudflare' || mode === 'funnel')) {
           await tunnel.reconnectProvider(mode);
@@ -2165,7 +2338,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/presets/suggestions') {
       const ws = resolveAdminWorkspace(url);
-      const suggestions = await detectPresetSuggestionsAsync(ws.projectRoot);
+      const suggestions = await detectPresetSuggestionsAsync(ws.projectRoot, ws.getExtraRootsWithStatus().filter(r => !r.missing));
       return sendJson(res, 200, { success: true, suggestions });
     }
     if (req.method === 'POST' && url.pathname === '/api/presets/save') {
@@ -2174,60 +2347,81 @@ const server = http.createServer(async (req, res) => {
       try {
         const argv = Array.isArray(body.argv) ? body.argv : parsePresetCommand(body.command);
         const result = saveScopedPreset({
-          scope: body.scope || 'project',
+          scope: body.scope || 'workspace',
           name: body.name,
           originalName: body.originalName,
           argv,
+          description: body.description,
+          cwd: body.cwd,
+          readOnly: !!body.readOnly,
+          allowShellBinary: !!body.allowShellBinary,
           ws
         });
         return sendJson(res, 200, {
           success: true,
           saved: result.saved,
+          workspacePresets: result.workspacePresets,
           globalPresets: result.globalPresets,
           projectPresets: result.projectPresets,
           effectivePresets: result.effectivePresets
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, error: err.message });
+        return sendJson(res, code, { success: false, ...(err.code ? { code: err.code } : {}), error: err.message });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/presets/delete') {
       const body = await readJsonBody(req);
       const ws = resolveAdminWorkspace(url, body);
       try {
-        const result = deleteScopedPreset({ scope: body.scope || 'project', name: body.name, ws });
+        const result = deleteScopedPreset({ scope: body.scope || 'workspace', name: body.name, ws });
         return sendJson(res, 200, {
           success: true,
+          workspacePresets: result.workspacePresets,
           globalPresets: result.globalPresets,
           projectPresets: result.projectPresets,
           effectivePresets: result.effectivePresets
         });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, error: err.message });
+        return sendJson(res, code, { success: false, ...(err.code ? { code: err.code } : {}), error: err.message });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/presets/test') {
       const body = await readJsonBody(req);
       const ws = resolveAdminWorkspace(url, body);
       try {
-        const info = loadPresetsDetailed(ws.projectRoot);
+        const info = loadPresetsDetailed(ws.projectRoot, ws.id);
         const name = String(body.name || '').trim();
-        let argv = null;
-        if (body.scope === 'global') argv = info.globalPresets[name];
-        else if (body.scope === 'project') argv = info.projectPresets[name];
-        else if (name) argv = info.effectivePresets[name];
-        if (!argv) return sendJson(res, 404, { success: false, error: `Unknown preset: ${name || '(empty)'}` });
+        let entry = null;
+        if (body.scope === 'global') entry = info.globalPresets[name];
+        else if (body.scope === 'workspace') entry = info.workspacePresets[name];
+        else if (body.scope === 'project') entry = info.projectPresets[name];
+        else if (name) entry = info.effectivePresets[name];
+        if (!entry) return sendJson(res, 404, { success: false, error: `Unknown preset: ${name || '(empty)'}` });
         if (!ws.projectRoot) return sendJson(res, 400, { success: false, error: NO_ACTIVE_FOLDER_ERROR });
+        const spec = normalizePresetSpec(entry);
+        let effCwd = null;
+        if (spec.cwd) {
+          effCwd = ws.pathGuard.resolveInProject(spec.cwd);
+          const st = await fs.promises.stat(effCwd).catch(() => null);
+          if (!st || !st.isDirectory()) {
+            return sendJson(res, 400, { success: false, error: `Working directory not found: ${spec.cwd}` });
+          }
+        }
         const t0 = Date.now();
-        const r = await ws.toolRegistry.runPresetDirect(argv, 30000);
+        const r = await ws.toolRegistry.runPresetDirect(spec.argv, 30000, 30000, `test:${name}`, false, {
+          cwd: effCwd,
+          force: true,
+          disableAutoDetach: true
+        });
         const ms = Date.now() - t0;
         const cleanOut = redactLogSecrets(String(r.output || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, ''));
         return sendJson(res, 200, {
           success: true,
           name,
           exitCode: r.exitCode,
+          timedOut: !!r.timedOut,
           output: cleanOut.slice(0, 15000),
           ms
         });
@@ -2541,14 +2735,31 @@ const server = http.createServer(async (req, res) => {
         if (!targetId) throw new HttpError(400, 'workspaceId is required');
         const ws = workspaceManager.getWorkspace(targetId);
         if (!ws) throw new HttpError(404, `Unknown workspace: ${targetId}`);
-        if (ws.isDefault) throw new HttpError(400, 'Cannot delete the default workspace');
+        if (ws.isDefault) throw new HttpError(400, 'Cannot delete the default workspace', 'DEFAULT_WORKSPACE_PROTECTED');
         oauth.revokeWorkspaceOAuthState(ws.id);
+        deleteAllWorkspacePresets(ws.id);
         workspaceManager.deleteWorkspace(ws.id);
         await syncActiveTunnels().catch(() => {});
         return sendJson(res, 200, { success: true, deletedId: ws.id });
       } catch (err) {
         const code = err instanceof HttpError ? err.statusCode : 400;
-        return sendJson(res, code, { success: false, error: err.message });
+        return sendJson(res, code, { success: false, ...(err.code ? { code: err.code } : {}), error: err.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/workspaces/reset') {
+      const body = await readJsonBody(req);
+      try {
+        const targetId = String(body.workspaceId || 'default').trim();
+        const ws = workspaceManager.getWorkspace(targetId);
+        if (!ws) throw new HttpError(404, `Unknown workspace: ${targetId}`);
+        oauth.revokeWorkspaceOAuthState(ws.id);
+        deleteAllWorkspacePresets(ws.id);
+        workspaceManager.resetWorkspace(ws.id);
+        await syncActiveTunnels().catch(() => {});
+        return sendJson(res, 200, { success: true, workspaceId: ws.id, name: ws.name });
+      } catch (err) {
+        const code = err instanceof HttpError ? err.statusCode : 400;
+        return sendJson(res, code, { success: false, ...(err.code ? { code: err.code } : {}), error: err.message });
       }
     }
     if (req.method === 'POST' && url.pathname === '/api/workspaces/rotate-token') {

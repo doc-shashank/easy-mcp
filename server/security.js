@@ -785,6 +785,18 @@ function hostAllowed(req, port, publicUrls) {
 // ---------------------------------------------------------------------------
 
 const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const PRESET_SHELL_BINARY_BASENAMES = new Set([
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+  'bash', 'bash.exe', 'sh', 'sh.exe', 'zsh', 'fish',
+  'wsl', 'wsl.exe', 'wscript', 'wscript.exe', 'cscript', 'cscript.exe', 'mshta', 'mshta.exe'
+]);
+
+function isShellBinaryCommand(bin) {
+  const raw = String(bin || '').trim();
+  if (!raw) return false;
+  const base = path.basename(raw.replace(/\\/g, '/')).toLowerCase();
+  return PRESET_SHELL_BINARY_BASENAMES.has(base);
+}
 
 /**
  * Returns a copy of process.env with all EASY_MCP_* internal variables removed
@@ -867,11 +879,29 @@ function parsePresetCommand(raw) {
   return tokens;
 }
 
-function validatePresetEntry(name, argv) {
+function normalizePresetSpec(rawSpec) {
+  if (Array.isArray(rawSpec)) {
+    return { argv: rawSpec, description: '', cwd: '', readOnly: false, allowShellBinary: false };
+  }
+  if (rawSpec && typeof rawSpec === 'object') {
+    return {
+      argv: Array.isArray(rawSpec.argv) ? rawSpec.argv : [],
+      description: typeof rawSpec.description === 'string' ? rawSpec.description.trim() : '',
+      cwd: typeof rawSpec.cwd === 'string' ? rawSpec.cwd.trim() : '',
+      readOnly: !!rawSpec.readOnly,
+      allowShellBinary: !!rawSpec.allowShellBinary
+    };
+  }
+  return { argv: [], description: '', cwd: '', readOnly: false, allowShellBinary: false };
+}
+
+function validatePresetEntry(name, rawSpec, { strict = false } = {}) {
   const cleanName = String(name || '').trim();
   if (!PRESET_NAME_RE.test(cleanName)) {
     throw codedError('INVALID_PRESET', 'Preset name must be 1–64 chars (letters, digits, ., _, :, -)');
   }
+  const isObj = rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec);
+  const argv = isObj ? rawSpec.argv : rawSpec;
   if (!Array.isArray(argv) || argv.length === 0 || argv.length > 64) {
     throw codedError('INVALID_PRESET', 'Preset command must contain 1 to 64 arguments');
   }
@@ -881,7 +911,39 @@ function validatePresetEntry(name, argv) {
     }
     return a;
   });
-  return { name: cleanName, argv: cleanArgv };
+  let description = '';
+  let cwd = '';
+  let readOnly = false;
+  let allowShellBinary = false;
+  if (isObj) {
+    if (rawSpec.description !== undefined && rawSpec.description !== null) {
+      if (typeof rawSpec.description !== 'string' || /[\r\n\0]/.test(rawSpec.description) || rawSpec.description.trim().length > 200) {
+        throw codedError('INVALID_PRESET', 'Preset description must be a single-line string (<= 200 chars)');
+      }
+      description = rawSpec.description.trim();
+    }
+    if (rawSpec.cwd !== undefined && rawSpec.cwd !== null) {
+      if (typeof rawSpec.cwd !== 'string' || /[\r\n\0]/.test(rawSpec.cwd) || rawSpec.cwd.trim().length > 300) {
+        throw codedError('INVALID_PRESET', 'Preset working directory (cwd) must be a single-line path (<= 300 chars)');
+      }
+      cwd = rawSpec.cwd.trim();
+    }
+    readOnly = !!rawSpec.readOnly;
+    allowShellBinary = !!rawSpec.allowShellBinary;
+  }
+  if (strict && isShellBinaryCommand(cleanArgv[0]) && !allowShellBinary) {
+    const base = path.basename(cleanArgv[0].replace(/\\/g, '/'));
+    throw codedError(
+      'SHELL_BINARY_UNCONFIRMED',
+      `Preset "${cleanName}" invokes shell interpreter "${base}", which can bypass shell: false restrictions. Confirm allowShellBinary to explicitly allow it.`
+    );
+  }
+  const out = { name: cleanName, argv: cleanArgv };
+  if (description) out.description = description;
+  if (cwd) out.cwd = cwd;
+  if (readOnly) out.readOnly = true;
+  if (allowShellBinary) out.allowShellBinary = true;
+  return out;
 }
 
 module.exports = {
@@ -916,6 +978,9 @@ module.exports = {
   isLocalAdminRequest,
   hostAllowed,
   PRESET_NAME_RE,
+  PRESET_SHELL_BINARY_BASENAMES,
+  isShellBinaryCommand,
+  normalizePresetSpec,
   buildSafeChildEnv,
   parsePresetCommand,
   validatePresetEntry

@@ -191,10 +191,31 @@ describe('dashboard pure UI helper functions', () => {
     assert.ok(alias.length <= 32);
     assert.match(alias, /^[a-z0-9][a-z0-9_-]{0,31}$/);
 
-    // Preset command parser
+    // Preset command parser & shell binary detection
     assert.deepEqual(ui.parsePresetCommand('npm run "build:all"'), ['npm', 'run', 'build:all']);
     assert.throws(() => ui.parsePresetCommand('npm test && rm -rf /'));
     assert.throws(() => ui.parsePresetCommand('echo $(whoami)'));
+    assert.equal(ui.isPresetShellBinary('bash'), true);
+    assert.equal(ui.isPresetShellBinary('C:\\Windows\\System32\\cmd.exe'), true);
+    assert.equal(ui.isPresetShellBinary('npm'), false);
+
+    // Endpoint display helper handles fatal tunnel errors without getting stuck on "(tunnel starting...)"
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'funnel', mcpBaseUrl: null, tunnelError: 'Tailscale not installed', tunnelErrorSeverity: 'error' }), {
+      value: '(tunnel unavailable — see Tunnel & Server)',
+      copyable: false
+    });
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'cloudflare', mcpBaseUrl: null, tunnelError: null }), {
+      value: '(tunnel starting...)',
+      copyable: false
+    });
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'cloudflare', mcpBaseUrl: 'https://demo.trycloudflare.com/mcp' }), {
+      value: 'https://demo.trycloudflare.com/mcp',
+      copyable: true
+    });
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'none', localMcpBaseUrl: 'http://127.0.0.1:9494/mcp' }), {
+      value: 'http://127.0.0.1:9494/mcp',
+      copyable: true
+    });
 
     // Release notes markdown escapes raw HTML
     const rnHtml = ui.renderReleaseNotesMarkdown('# Release\n\n## New\n- Added **Dual Tunnels** with `cloudflared` and <script>alert(1)</script>');
@@ -215,11 +236,12 @@ describe('dashboard pure UI helper functions', () => {
       'workspaceView', 'wsTopbar', 'topbarVersionBtn', 'topbarLogoBtn',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
-      'mcpUrl', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
+      'mcpUrl', 'cfProtoRow', 'wsResetBtn', 'wsDeleteBtn', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
       'profilesAvailableCard', 'profileDetailPane', 'profSaveBtn', 'profResetBtn',
-      'revertModalOverlay', 'releaseNotesOverlay', 'toastStack'
+      'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
+      'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'toastStack'
     ];
     for (const id of requiredIds) {
       assert.ok(dom.getElementById(id), `Missing required element #${id} in dashboard/index.html`);

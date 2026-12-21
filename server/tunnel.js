@@ -138,6 +138,7 @@ function createTunnelManager({
   spawnSyncFn = spawnSync,
   execFileFn = execFile,
   ensureCloudflaredFn = null,
+  tailscaleBinFn = null,
   env = process.env
 }) {
   const runExecFileAsync = (file, fargs, opts = {}) => new Promise((resolve, reject) => {
@@ -167,6 +168,7 @@ function createTunnelManager({
       proc: null,
       error: '',
       severity: '',
+      errorCode: '',
       gen: 0
     },
     funnel: {
@@ -175,6 +177,7 @@ function createTunnelManager({
       proc: null,
       error: '',
       severity: '',
+      errorCode: '',
       gen: 0
     }
   };
@@ -188,11 +191,12 @@ function createTunnelManager({
 
   let cloudflaredDownloadPromise = null;
 
-  function setProviderStatus(provider, msg, severity = 'error') {
+  function setProviderStatus(provider, msg, severity = 'error', errorCode = '') {
     const slot = providers[provider];
     if (!slot) return;
     slot.error = msg ? String(msg) : '';
     slot.severity = slot.error ? (severity === 'warn' ? 'warn' : 'error') : '';
+    slot.errorCode = slot.error ? String(errorCode || '') : '';
     try { onStateChanged('tunnel'); } catch {}
   }
 
@@ -262,6 +266,74 @@ function createTunnelManager({
       } catch {}
     }
     return '';
+  }
+
+  function findSystemTailscale() {
+    const pathEnv = env.PATH || env.Path || process.env.PATH || process.env.Path || '';
+    const exeName = process.platform === 'win32' ? 'tailscale.exe' : 'tailscale';
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const blockedDirs = [];
+    for (const d of [process.cwd(), getProjectRoot()]) {
+      if (!d) continue;
+      try {
+        const rp = realpathOrAncestor(path.resolve(d));
+        blockedDirs.push(norm(rp));
+      } catch {}
+    }
+    const isBlocked = (dir) => {
+      const nd = norm(dir);
+      return blockedDirs.some(b => nd === b || nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep));
+    };
+    const seen = new Set();
+    const candidates = [];
+    if (pathEnv) {
+      for (const rawEntry of pathEnv.split(path.delimiter)) {
+        const entry = rawEntry.trim().replace(/^"|"$/g, '');
+        if (!entry || !path.isAbsolute(entry)) continue;
+        let dirReal;
+        try { dirReal = fs.realpathSync(entry); } catch { continue; }
+        const key = norm(dirReal);
+        if (seen.has(key) || isBlocked(dirReal)) continue;
+        seen.add(key);
+        candidates.push(path.join(dirReal, exeName));
+      }
+    }
+    if (process.platform === 'win32') {
+      const pf = env.ProgramFiles || process.env.ProgramFiles || 'C:\\Program Files';
+      const pf86 = env['ProgramFiles(x86)'] || process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+      candidates.push(
+        path.join(pf, 'Tailscale', 'tailscale.exe'),
+        path.join(pf86, 'Tailscale', 'tailscale.exe')
+      );
+    } else if (process.platform === 'darwin') {
+      candidates.push(
+        '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+        '/opt/homebrew/bin/tailscale',
+        '/usr/local/bin/tailscale'
+      );
+    }
+    for (const candidate of candidates) {
+      try {
+        const st = fs.statSync(candidate);
+        if (!st.isFile()) continue;
+        const binReal = fs.realpathSync(candidate);
+        if (isBlocked(path.dirname(binReal))) continue;
+        return binReal;
+      } catch {}
+    }
+    return '';
+  }
+
+  function resolveTailscaleBin() {
+    if (typeof tailscaleBinFn === 'function') return String(tailscaleBinFn() || '');
+    if (execFileFn !== execFile) return 'tailscale';
+    return findSystemTailscale();
+  }
+
+  function isTailscaleAvailable() {
+    if (overrideFunnelUrl) return { available: true, bin: 'tailscale' };
+    const bin = resolveTailscaleBin();
+    return { available: !!bin, bin };
   }
 
   function ensureCloudflared() {
@@ -413,12 +485,13 @@ function createTunnelManager({
   }
 
   async function disableTailscaleFunnel() {
+    const tsBin = resolveTailscaleBin() || 'tailscale';
     try {
-      await runExecFileAsync('tailscale', ['funnel', '--https=443', 'off'], { timeout: 15000, windowsHide: true });
+      await runExecFileAsync(tsBin, ['funnel', '--https=443', 'off'], { timeout: 15000, windowsHide: true });
       return '';
     } catch {
       try {
-        await runExecFileAsync('tailscale', ['funnel', 'off'], { timeout: 15000, windowsHide: true });
+        await runExecFileAsync(tsBin, ['funnel', 'off'], { timeout: 15000, windowsHide: true });
         return '';
       } catch {
         const msg = `Could not disable Tailscale Funnel automatically — port ${port} may still be publicly routed. Run "tailscale funnel off" manually.`;
@@ -476,27 +549,37 @@ function createTunnelManager({
         restorePersistentToken();
       }
       pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${port}...`);
+      const tsBin = resolveTailscaleBin() || 'tailscale';
       let funnelStartErr = '';
+      let funnelNotInstalled = false;
       try {
-        await runExecFileAsync('tailscale', ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
+        await runExecFileAsync(tsBin, ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
       } catch (err) {
+        if (err && err.code === 'ENOENT') funnelNotInstalled = true;
         funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0];
         pushServerLog('warn', 'tunnel', `tailscale funnel --bg ${port} failed: ${funnelStartErr}`);
         origConsoleWarn(`Tailscale Funnel warning: ${funnelStartErr}`);
       }
       if (gen !== slot.gen || !slot.active) return;
       let dnsName = '';
-      try {
-        const { stdout } = await runExecFileAsync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
-        dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
-      } catch {}
+      if (!funnelNotInstalled) {
+        try {
+          const { stdout } = await runExecFileAsync(tsBin, ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+          dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
+        } catch (err) {
+          if (err && err.code === 'ENOENT') funnelNotInstalled = true;
+        }
+      }
       if (gen !== slot.gen || !slot.active) return;
       dnsName = dnsName || env.EASY_MCP_FUNNEL_HOST || '';
       if (!dnsName) {
-        const msg = funnelStartErr
-          ? `Tailscale Funnel failed: ${funnelStartErr}`
-          : 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
-        setProviderStatus('funnel', msg, 'error');
+        slot.active = false;
+        const msg = funnelNotInstalled
+          ? 'Tailscale is not installed on this machine. Install it from https://tailscale.com/download or switch to Cloudflare / Local Only.'
+          : (funnelStartErr
+            ? `Tailscale Funnel failed: ${funnelStartErr}`
+            : 'Tailscale not found or not signed in. Install: https://tailscale.com/download');
+        setProviderStatus('funnel', msg, 'error', funnelNotInstalled ? 'TAILSCALE_NOT_INSTALLED' : '');
         pushServerLog('error', 'tunnel', msg);
         origConsoleError(msg);
         return;
@@ -719,12 +802,13 @@ function createTunnelManager({
 
   function getProviderState(provider) {
     const slot = providers[provider];
-    if (!slot) return { active: false, url: '', error: '', severity: '' };
+    if (!slot) return { active: false, url: '', error: '', severity: '', errorCode: '' };
     return {
       active: !!slot.active,
       url: slot.url || '',
       error: slot.error || '',
-      severity: slot.severity || ''
+      severity: slot.severity || '',
+      errorCode: slot.errorCode || ''
     };
   }
 
@@ -803,7 +887,9 @@ function createTunnelManager({
     startTunnel,
     stopTunnel,
     setTunnel,
-    findSystemCloudflared
+    findSystemCloudflared,
+    findSystemTailscale,
+    isTailscaleAvailable
   };
 }
 

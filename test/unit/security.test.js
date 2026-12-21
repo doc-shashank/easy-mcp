@@ -205,10 +205,22 @@ describe('security primitives', () => {
     }
   });
 
-  it('validatePresetEntry validates preset names and argv bounds with INVALID_PRESET', () => {
+  it('validatePresetEntry validates preset names, metadata, shell-binary confirmation, and argv bounds', () => {
     assert.deepEqual(validatePresetEntry('test:unit', ['node', '--test']), { name: 'test:unit', argv: ['node', '--test'] });
+    assert.deepEqual(
+      validatePresetEntry('lint', { argv: ['npm', 'run', 'lint'], description: 'Run ESLint', cwd: '@web/app', readOnly: true }, { strict: true }),
+      { name: 'lint', argv: ['npm', 'run', 'lint'], description: 'Run ESLint', cwd: '@web/app', readOnly: true }
+    );
     assertThrowsCode(() => validatePresetEntry('bad name!', ['node']), 'INVALID_PRESET');
     assertThrowsCode(() => validatePresetEntry('ok', []), 'INVALID_PRESET');
     assertThrowsCode(() => validatePresetEntry('ok', ['line1\nline2']), 'INVALID_PRESET');
+    assertThrowsCode(() => validatePresetEntry('bad-desc', { argv: ['node', '-v'], description: 'a\nb' }), 'INVALID_PRESET');
+    assertThrowsCode(() => validatePresetEntry('bad-cwd', { argv: ['node', '-v'], cwd: 'a\nb' }), 'INVALID_PRESET');
+    assertThrowsCode(() => validatePresetEntry('sh-unconfirmed', { argv: ['bash', '-c', 'echo hi'] }, { strict: true }), 'SHELL_BINARY_UNCONFIRMED');
+    assertThrowsCode(() => validatePresetEntry('ps-unconfirmed', { argv: ['powershell.exe', '-Command', 'Get-Date'] }, { strict: true }), 'SHELL_BINARY_UNCONFIRMED');
+    assert.deepEqual(
+      validatePresetEntry('sh-confirmed', { argv: ['bash', '-c', 'echo hi'], allowShellBinary: true }, { strict: true }),
+      { name: 'sh-confirmed', argv: ['bash', '-c', 'echo hi'], allowShellBinary: true }
+    );
   });
 });

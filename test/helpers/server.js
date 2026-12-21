@@ -56,6 +56,7 @@ async function startTestServer(t, options = {}) {
     cloudflareUrl: options.cloudflareUrl,
     funnelUrl: options.funnelUrl,
     publicUrl: options.publicUrl,
+    tailscaleBinFn: options.tailscaleBinFn,
     enableShell: options.enableShell ?? false,
     readOnly: options.readOnly,
     skipJail: options.skipJail,

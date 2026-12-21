@@ -396,4 +396,71 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(keyCalls[2].body.id, 'key_old');
     assert.equal(keyCalls[3].body.saveToActiveKey, true);
   });
+
+  it('guards Tailscale selection with warning modal when unavailable, hides CF Proto unless Cloudflare, disables Copy Link on tunnel error, and drives Workspace Delete/Reset modals', async (t) => {
+    const apiPosts = [];
+    let currentDash = sampleDashboardPayload({
+      workspaceTunnelMode: 'cloudflare',
+      tunnelMode: 'cloudflare',
+      tailscaleInstalled: false,
+      mcpBaseUrl: null,
+      tunnelError: 'Cloudflare tunnel error',
+      tunnelErrorSeverity: 'error'
+    });
+
+    const app = loadDashboardApp({
+      fetchHandler: (url, opts) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: currentDash };
+        if (opts && opts.method === 'POST') {
+          apiPosts.push({ url, body: JSON.parse(opts.body || '{}') });
+          return { status: 200, json: { success: true } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    // Fatal tunnel error shows "(tunnel unavailable...)" and disables Copy Link; CF Proto visible on Cloudflare
+    assert.equal(app.document.getElementById('mcpUrl').value, '(tunnel unavailable — see Tunnel & Server)');
+    assert.equal(app.document.getElementById('copyLinkBtn').disabled, true);
+    assert.equal(app.document.getElementById('cfProtoRow').style.display, '');
+
+    // Default Workspace hides Rename & Delete and shows Reset
+    assert.equal(app.document.getElementById('wsRenameBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('wsDeleteBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('wsResetBtn').style.display, 'inline-flex');
+
+    // Clicking Tailscale when tailscaleInstalled=false opens warning modal and does NOT call /api/set-tunnel
+    await app.eval("setTunnel('funnel')");
+    assert.equal(app.document.getElementById('tailscaleMissingOverlay').style.display, 'flex');
+    assert.equal(apiPosts.some(p => p.url === '/api/set-tunnel'), false);
+    app.eval('closeTailscaleMissingModal()');
+    assert.equal(app.document.getElementById('tailscaleMissingOverlay').style.display, 'none');
+
+    // Switching to Local Only hides CF Proto row
+    currentDash = sampleDashboardPayload({ workspaceTunnelMode: 'none', tunnelMode: 'none', tailscaleInstalled: false });
+    await app.eval('tick()');
+    await app.flush();
+    assert.equal(app.document.getElementById('cfProtoRow').style.display, 'none');
+    assert.equal(app.document.getElementById('copyLinkBtn').disabled, false);
+
+    // Landing page renders delete button only for non-default workspace; opening modal + confirming calls /api/workspaces/delete
+    const landingHtml = app.document.getElementById('landingWorkspaceList').innerHTML;
+    assert.match(landingHtml, /data-ws-delete="ws_112233"/);
+    assert.equal(landingHtml.includes('data-ws-delete="default"'), false);
+
+    app.eval("openDeleteOrResetWorkspaceModal('ws_112233', 'delete')");
+    assert.equal(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
+    await app.eval('confirmDeleteOrResetWorkspace(null)');
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/delete' && p.body.workspaceId === 'ws_112233'));
+
+    // Default workspace reset modal calls /api/workspaces/reset
+    app.eval("openDeleteOrResetWorkspaceModal('default', 'reset')");
+    assert.equal(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
+    await app.eval('confirmDeleteOrResetWorkspace(null)');
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/reset' && p.body.workspaceId === 'default'));
+  });
 });
