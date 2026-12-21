@@ -1,0 +1,186 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+const { ScopeError } = require('../../server/security');
+const { createTestRegistry, createTempDir } = require('../helpers/workspace');
+const { writeMockToolBinary } = require('../helpers/fixtures');
+const { assertRejectsCode } = require('../helpers/assertions');
+
+describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
+  it('enforces profile gating, Read-Only precedence, OAuth scopes, and profile-aware run-and-fix prompts', async (t) => {
+    const { state, registry, profileManager } = createTestRegistry(t, {
+      withProfiles: true,
+      disableShell: false,
+      files: {
+        'src/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>\n',
+        'src/Program.cs': 'Console.WriteLine("hi");\n'
+      }
+    });
+
+    // Default profile exposes execute_command and blocks dotnet_build
+    const defNames = new Set(registry.toolList().map(x => x.name));
+    assert.equal(defNames.has('execute_command'), true);
+    assert.equal(defNames.has('dotnet_build'), false);
+    await assertRejectsCode(() => registry.callToolDetailed('dotnet_build', {}), 'PROFILE_BLOCKED');
+
+    // C# profile forces execute_command OFF even when global shell is ON
+    profileManager.activateProfile('csharp');
+    const csNames = new Set(registry.toolList().map(x => x.name));
+    assert.equal(csNames.has('dotnet_build'), true);
+    assert.equal(csNames.has('execute_command'), false);
+    await assertRejectsCode(() => registry.callToolDetailed('execute_command', { command: 'echo no' }), 'PROFILE_BLOCKED');
+    await assertRejectsCode(() => registry.callToolDetailed('batch', { calls: [{ tool: 'execute_command', arguments: { command: 'echo no' } }] }), 'PROFILE_BLOCKED');
+
+    // OAuth scope check on profile exec tools (requires mcp:shell)
+    const readAuth = { scope: 'mcp:read', scopes: new Set(['mcp:read']) };
+    await assertRejectsCode(
+      () => registry.callToolDetailed('dotnet_build', {}, '', 'MCP', '', readAuth),
+      'INSUFFICIENT_SCOPE',
+      (err) => { assert.ok(err instanceof ScopeError); assert.equal(err.requiredScope, 'mcp:shell'); }
+    );
+    assert.equal(registry.toolList(readAuth).some(x => x.name === 'dotnet_build'), false);
+
+    // Global Read-Only blocks profile exec tools
+    state.readOnly = true;
+    assert.equal(registry.toolList().some(x => x.name === 'dotnet_build'), false);
+    await assertRejectsCode(() => registry.callToolDetailed('dotnet_build', {}), 'READ_ONLY');
+    state.readOnly = false;
+
+    // Profile force_read_only blocks writes even when global readOnly is false
+    profileManager.saveProfile({
+      id: 'strict-ro',
+      name: 'Strict RO',
+      kind: 'custom',
+      shellPolicy: 'inherit',
+      readOnlyOverride: 'force_read_only',
+      toolPolicy: { mode: 'allowlist', tools: ['read_file', 'write_file'] }
+    });
+    profileManager.activateProfile('strict-ro');
+    await assertRejectsCode(() => registry.callToolDetailed('write_file', { path: 'x.txt', content: 'no' }), 'READ_ONLY');
+    await assertRejectsCode(() => registry.callToolDetailed('search_files', { query: 'hi' }), 'PROFILE_BLOCKED');
+
+    // Profile-aware run-and-fix prompts
+    for (const [profId, expectedTool] of [['csharp', 'dotnet_test'], ['rust', 'cargo_test'], ['node', 'node_test'], ['python', 'python_test'], ['cli-sandbox', 'available_paths'], ['default', 'execute_command']]) {
+      profileManager.activateProfile(profId);
+      const prompt = await registry.getPrompt('run-and-fix');
+      assert.match(prompt.messages[0].content.text, new RegExp(expectedTool));
+    }
+  });
+
+  it('executes dotnet_* via mock binary and rejects path traversal, flag injection, and missing executables', async (t) => {
+    const binDir = createTempDir(t, 'emcp-mock-dotnet-');
+    const mockDotnet = writeMockToolBinary(binDir, 'mock-dotnet', 'MOCK_DOTNET');
+
+    const { registry, profileManager } = createTestRegistry(t, {
+      withProfiles: true,
+      disableShell: false,
+      files: {
+        'src/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>\n',
+        'src/Program.cs': 'Console.WriteLine("hi");\n'
+      }
+    });
+
+    profileManager.saveProfile({
+      ...profileManager.getProfile('csharp'),
+      csharpConfig: { dotnetPath: mockDotnet, defaultConfiguration: 'Release', defaultTarget: 'src/App.csproj' }
+    });
+    profileManager.activateProfile('csharp');
+
+    const buildRes = await registry.callToolDetailed('dotnet_build', { no_restore: true });
+    assert.equal(buildRes.isError, false);
+    assert.match(buildRes.text, /MOCK_DOTNET:\["build","src\/App\.csproj","--nologo","-c","Release","-v","minimal","--no-restore"\]/);
+
+    const testRes = await registry.callToolDetailed('dotnet_test', { filter: 'Category=Fast', blame_hang_timeout: '15s', no_build: true });
+    assert.equal(testRes.isError, false);
+    assert.match(testRes.text, /"--filter","Category=Fast","--blame-hang-timeout","15s"/);
+
+    const fmtRes = await registry.callToolDetailed('dotnet_format', { verify_no_changes: true, severity: 'error', include: ['src/Program.cs'] });
+    assert.equal(fmtRes.isError, false);
+    assert.match(fmtRes.text, /"--verify-no-changes","--severity","error","--include","src\/Program\.cs"/);
+
+    const infoRes = await registry.callToolDetailed('dotnet_project', { action: 'info' });
+    assert.equal(infoRes.isError, false);
+    assert.match(infoRes.text, /MOCK_DOTNET:\["--info"\]/);
+
+    // Security & validation guards
+    await assert.rejects(() => registry.callToolDetailed('dotnet_build', { target: '../outside.csproj' }), /outside|escapes/i);
+    await assert.rejects(() => registry.callToolDetailed('dotnet_build', { target: '-p:PreBuildEvent=evil' }), /must not start with "-"/i);
+    await assert.rejects(() => registry.callToolDetailed('dotnet_project', { action: 'clean', outdated: true }), /outdated is only supported/i);
+
+    profileManager.saveProfile({
+      ...profileManager.getProfile('csharp'),
+      csharpConfig: { dotnetPath: path.join(binDir, 'missing-dotnet.exe'), defaultConfiguration: 'Debug', defaultTarget: '' }
+    });
+    await assert.rejects(() => registry.callToolDetailed('dotnet_build', {}), /dotnet executable not found/i);
+  });
+
+  it('executes cargo_*, node_*, and python_* via mock binaries and enforces input/allowlist guards', async (t) => {
+    const binDir = createTempDir(t, 'emcp-mock-eco-');
+    const mockCargo = writeMockToolBinary(binDir, 'mock-cargo', 'MOCK_CARGO');
+    const mockPython = writeMockToolBinary(binDir, 'mock-python', 'MOCK_PY');
+
+    const { registry, profileManager } = createTestRegistry(t, {
+      withProfiles: true,
+      disableShell: false,
+      files: {
+        'Cargo.toml': '[package]\nname = "demo"\nversion = "0.1.0"\n',
+        'package.json': JSON.stringify({ name: 'eco-demo', scripts: { hello: 'node -e "console.log(123)"', test: 'node --test' } }),
+        'tests/test_app.py': 'def test_ok(): assert True\n',
+        'src/app.py': 'x = 1\n'
+      }
+    });
+
+    // Rust / Cargo execution & path-escape guard
+    profileManager.saveProfile({
+      ...profileManager.getProfile('rust'),
+      rustConfig: { cargoPath: mockCargo, defaultManifestPath: 'Cargo.toml' }
+    });
+    profileManager.activateProfile('rust');
+
+    const cargoCheck = await registry.callToolDetailed('cargo_check', { package: 'demo', release: true });
+    assert.equal(cargoCheck.isError, false);
+    assert.match(cargoCheck.text, /MOCK_CARGO:\["check","--manifest-path","Cargo\.toml","-p","demo","--release"\]/);
+
+    const cargoLint = await registry.callToolDetailed('cargo_lint', { action: 'clippy', deny_warnings: true });
+    assert.equal(cargoLint.isError, false);
+    assert.match(cargoLint.text, /"clippy".*"-D","warnings"/);
+
+    await assert.rejects(() => registry.callToolDetailed('cargo_check', { manifest_path: '../outside/Cargo.toml' }), /outside|escapes/i);
+    await assert.rejects(() => registry.callToolDetailed('cargo_check', { package: '--evil-flag' }), /invalid|package/i);
+
+    // Node.js / TS package.json script allowlist
+    profileManager.activateProfile('node');
+    const listScripts = await registry.callToolDetailed('node_script', { list_only: true });
+    assert.equal(listScripts.isError, false);
+    assert.match(listScripts.text, /hello:/);
+
+    await assert.rejects(
+      () => registry.callToolDetailed('node_script', { script: 'rm_rf_unlisted' }),
+      /not defined in package\.json/i
+    );
+
+    // Python execution & path-escape / flag-injection guards
+    profileManager.saveProfile({
+      ...profileManager.getProfile('python'),
+      pythonConfig: { pythonPath: mockPython, defaultTestPath: 'tests', typechecker: 'mypy' }
+    });
+    profileManager.activateProfile('python');
+
+    const pyTest = await registry.callToolDetailed('python_test', { k_expr: 'auth', verbose: true, maxfail: 2 });
+    assert.equal(pyTest.isError, false);
+    assert.match(pyTest.text, /MOCK_PY:\["-m","pytest","-v","-k","auth","--maxfail=2","tests"\]/);
+
+    const pyLint = await registry.callToolDetailed('python_lint', { action: 'format_check', paths: ['src'] });
+    assert.equal(pyLint.isError, false);
+    assert.match(pyLint.text, /MOCK_PY:\["-m","ruff","format","--check","src"\]/);
+
+    const pyType = await registry.callToolDetailed('python_typecheck', { tool: 'mypy', paths: ['src'] });
+    assert.equal(pyType.isError, false);
+    assert.match(pyType.text, /MOCK_PY:\["-m","mypy","src"\]/);
+
+    await assert.rejects(() => registry.callToolDetailed('python_test', { paths: ['../outside'] }), /outside|escapes/i);
+  });
+});

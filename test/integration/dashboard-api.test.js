@@ -1,0 +1,244 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { startTestServer } = require('../helpers/server');
+const { createTempDir, writeFiles } = require('../helpers/workspace');
+const { writeCliFixtures } = require('../helpers/fixtures');
+const { assertNoSecretLeak } = require('../helpers/assertions');
+const { hasNpm } = require('../helpers/capabilities');
+
+describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and presets (in-process)', () => {
+  it('omits result bloat in /api/dashboard, stores full results & large-diff truncation in /api/call-details, and enforces locked tool toggles', async (t) => {
+    const bigInitial = Array.from({ length: 450 }, (_, i) => `const line_${i} = "padding_value_${i}_abcdef";`).join('\n');
+    const bigUpdated = Array.from({ length: 450 }, (_, i) => `const updated_${i} = "new_padding_value_${i}_ghijkl";`).join('\n');
+
+    const app = await startTestServer(t, {
+      enableShell: true,
+      files: { 'big.js': bigInitial + '\n', 'sample.txt': 'hello ui\n' }
+    });
+
+    await app.callTool('execute_command', { command: 'echo cmd_output_marker' });
+    await app.callTool('project_summary', {});
+    await app.callTool('list_directory', { path: '.' });
+    await app.callTool('find_files', { pattern: '*.txt' });
+    await app.callTool('get_file_info', { path: 'sample.txt' });
+    await app.callTool('background_job', { action: 'stop', id: 'missing-job' });
+    await app.callTool('edit_file', { path: 'big.js', old_text: bigInitial, new_text: bigUpdated });
+    await app.callTool('batch', {
+      calls: [
+        { id: 'r1', tool: 'read_file', arguments: { path: 'sample.txt' } },
+        { id: 'e1', tool: 'edit_file', arguments: { path: 'sample.txt', old_text: 'hello ui', new_text: 'hello batch ui' } }
+      ]
+    });
+    await app.callTool('background_job', { action: 'start', command: `"${process.execPath}" -e "setTimeout(()=>{}, 1500)"` });
+    await app.callTool('background_job', { action: 'stop', id: 'job#1' });
+
+    const dash = (await app.admin('/api/dashboard')).data;
+    for (const rc of dash.recentCalls) assert.equal(rc.resultFull, undefined);
+    assert.equal(dash.jobs.length, 1);
+    assert.equal(dash.jobs[0].id, 'job#1');
+    assert.ok('pid' in dash.jobs[0] && 'exitCode' in dash.jobs[0] && 'finishedAt' in dash.jobs[0]);
+
+    const byTool = new Map(dash.recentCalls.map(c => [`${c.tool}:${c.ok}`, c]));
+    for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'get_file_info', 'batch']) {
+      const rec = byTool.get(`${toolName}:true`);
+      assert.ok(rec, `Missing recentCall for ${toolName}`);
+      if (toolName === 'batch') {
+        assert.equal(rec.meta.steps, undefined);
+        assert.equal(rec.meta.stepSummaries.length, 2);
+        assert.equal(rec.canRevert, true);
+      }
+      const det = (await app.admin(`/api/call-details?id=${rec.id}`)).data;
+      assert.ok(det.result && det.result.length > 0);
+      if (toolName === 'batch') assert.equal(det.meta.steps.length, 2);
+    }
+
+    const bigEditDet = (await app.admin(`/api/call-details?id=${byTool.get('edit_file:true').id}`)).data;
+    assert.equal(bigEditDet.meta.edits[0].removedTruncated, true);
+    assert.equal(bigEditDet.meta.edits[0].insertedTruncated, true);
+
+    // Policy-hidden & profile-blocked tools reject manual toggle (400) and unlock automatically on profile activation
+    const setProj = dash.allTools.find(x => x.name === 'set_project');
+    const dotnetBuild = dash.allTools.find(x => x.name === 'dotnet_build');
+    assert.equal(setProj.policyHidden, true);
+    assert.equal(dotnetBuild.profileBlocked, true);
+    assert.equal((await app.admin('/api/tools', { method: 'POST', body: { name: 'set_project', enabled: true } })).status, 400);
+    assert.equal((await app.admin('/api/tools', { method: 'POST', body: { name: 'dotnet_build', enabled: true } })).status, 400);
+
+    await app.admin('/api/profiles/activate', { method: 'POST', body: { id: 'csharp' } });
+    const dashCs = (await app.admin('/api/dashboard')).data;
+    const dotnetAfter = dashCs.allTools.find(x => x.name === 'dotnet_build');
+    assert.equal(dotnetAfter.profileBlocked, false);
+    assert.equal(dotnetAfter.hidden, false);
+  });
+
+  it('pushes authenticated /api/events SSE ready & dirty frames, serves /api/release-notes, and supports granular batch revert & REPL log redaction', async (t) => {
+    const fixDir = createTempDir(t, 'emcp-dash-fix-');
+    const { replScript } = writeCliFixtures(fixDir);
+    const app = await startTestServer(t, {
+      enableShell: true,
+      files: { 'g1.txt': 'orig-1\n', 'g2.txt': 'orig-2\n', 'move-src.txt': 'move-orig\n' }
+    });
+
+    // Unauthenticated requests rejected
+    assert.equal((await fetch(`${app.baseUrl}/api/events`)).status, 401);
+    assert.equal((await fetch(`${app.baseUrl}/api/release-notes`)).status, 401);
+
+    const notes = await app.admin('/api/release-notes');
+    assert.equal(notes.status, 200);
+    assert.match(notes.data.version, /^\d+\.\d+\.\d+/);
+    assert.match(notes.data.markdown, /Easy MCP Release Notes/);
+
+    // SSE ready + coalesced dirty push
+    const sse = await app.openSse('/api/events', { adminAuth: true });
+    const ready = await sse.nextEvent('ready');
+    assert.equal(typeof ready.json.seq, 'number');
+
+    await app.callTool('read_file', { path: 'g1.txt' });
+    const dirty = await sse.nextEvent('dirty');
+    assert.ok(Array.isArray(dirty.json.reasons));
+    sse.close();
+
+    // Granular partial batch revert (1-of-2, then 2-of-2) + atomic move guard
+    await app.callTool('batch', {
+      mode: 'sequential',
+      calls: [
+        { tool: 'write_file', arguments: { path: 'g1.txt', content: 'changed-1\n' } },
+        { tool: 'write_file', arguments: { path: 'g2.txt', content: 'changed-2\n' } }
+      ]
+    });
+    const batchCall = (await app.admin('/api/dashboard')).data.recentCalls.find(c => c.tool === 'batch' && c.canRevert);
+    assert.ok(batchCall);
+
+    const detBefore = (await app.admin(`/api/call-details?id=${batchCall.id}`)).data;
+    assert.equal(detBefore.canPartialRevert, true);
+    assert.equal(detBefore.entries.length, 2);
+
+    const part1 = (await app.admin('/api/revert-call', { method: 'POST', body: { id: batchCall.id, entryIndices: [0] } })).data;
+    assert.equal(part1.partial, true);
+    assert.equal(fs.readFileSync(path.join(app.workDir, 'g1.txt'), 'utf8'), 'orig-1\n');
+    assert.equal(fs.readFileSync(path.join(app.workDir, 'g2.txt'), 'utf8'), 'changed-2\n');
+
+    const part2 = (await app.admin('/api/revert-call', { method: 'POST', body: { id: batchCall.id, entryIndices: [1] } })).data;
+    assert.equal(part2.partial, false);
+    assert.equal(fs.readFileSync(path.join(app.workDir, 'g2.txt'), 'utf8'), 'orig-2\n');
+
+    // Move + write batch forbids partial revert
+    await app.callTool('batch', {
+      mode: 'sequential',
+      calls: [
+        { tool: 'move_file', arguments: { from: 'move-src.txt', to: 'move-dst.txt' } },
+        { tool: 'write_file', arguments: { path: 'g1.txt', content: 'after-move\n' } }
+      ]
+    });
+    const moveBatch = (await app.admin('/api/dashboard')).data.recentCalls[0];
+    assert.equal((await app.admin(`/api/call-details?id=${moveBatch.id}`)).data.canPartialRevert, false);
+    assert.equal((await app.admin('/api/revert-call', { method: 'POST', body: { id: moveBatch.id, entryIndices: [1] } })).status, 400);
+
+    // Active REPL live transcript via /api/cli/repl-logs with master-token redaction
+    await app.admin('/api/profiles/save', {
+      method: 'POST',
+      body: {
+        profile: {
+          id: 'repl-test', name: 'REPL Test', kind: 'cli_restricted', shellPolicy: 'disabled',
+          readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] },
+          cliTools: [{ identifier: 'minirepl', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, noOutputSettleMs: 500, exitCommand: 'exit', enabled: true }]
+        }
+      }
+    });
+    await app.admin('/api/profiles/activate', { method: 'POST', body: { id: 'repl-test' } });
+    await app.callTool('execute', { identifier: 'minirepl', command: 'hello-world' });
+    await app.callTool('execute', { identifier: 'minirepl', command: `secret ${app.masterToken}` });
+
+    const replKey = 'repl-test::minirepl';
+    const logs = (await app.admin(`/api/cli/repl-logs?key=${encodeURIComponent(replKey)}`)).data;
+    assert.equal(logs.success, true);
+    assert.match(logs.log, /ECHO:hello-world/);
+    assertNoSecretLeak(logs.log, [app.masterToken]);
+
+    await app.admin('/api/cli/repl-stop', { method: 'POST', body: { key: replKey } });
+    assert.equal((await app.admin(`/api/cli/repl-logs?key=${encodeURIComponent(replKey)}`)).status, 404);
+  });
+
+  it('enforces presets API, scrubs EASY_MCP_* env vars, and redacts master tokens across presets, shell, and jobs', async (t) => {
+    const workA = createTempDir(t, 'emcp-pres-a-');
+    const workB = createTempDir(t, 'emcp-pres-b-');
+    writeFiles(workA, { 'package.json': JSON.stringify({ name: 'proj-a', scripts: { test: 'node --version' } }) });
+    writeFiles(workB, { 'Cargo.toml': '[package]\nname = "proj_b"\n' });
+
+    const app = await startTestServer(t, { projectRoot: workA, enableShell: false });
+
+    // Auth & tunnel header gating
+    assert.equal((await fetch(`${app.baseUrl}/api/presets/save`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', name: 'x', command: 'node --version' })
+    })).status, 401);
+    assert.equal((await app.admin('/api/presets/suggestions', { headers: { 'cf-connecting-ip': '203.0.113.9' } })).status, 404);
+
+    const sugg = (await app.admin('/api/presets/suggestions')).data;
+    assert.ok(sugg.suggestions.some(s => s.name === 'test' && s.argv[0] === 'npm'));
+
+    // Save global & project presets while shell is OFF
+    await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'global', name: 'envcheck', argv: [process.execPath, '-e', "console.log('GLOBAL:' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(','))"] }
+    });
+    await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'project', name: 'envcheck', argv: [process.execPath, '-e', "console.log('PROJECT:' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(','))"] }
+    });
+    await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'global', name: 'echo_secret', argv: [process.execPath, '-e', `console.log(${JSON.stringify(app.masterToken)})`] }
+    });
+
+    // Project overrides global & scrubs EASY_MCP_*
+    const pRun = await app.callTool('run_preset', { name: 'envcheck' });
+    assert.match(pRun.data.result, /PROJECT:$/m);
+
+    // Master token redacted in preset output
+    const pRed = await app.callTool('run_preset', { name: 'echo_secret' });
+    assertNoSecretLeak(pRed.data.result, [app.masterToken]);
+    assert.match(pRed.data.result, /<redacted>/);
+
+    const pTest = (await app.admin('/api/presets/test', { method: 'POST', body: { scope: 'project', name: 'envcheck' } })).data;
+    assert.equal(pTest.exitCode, 0);
+    assert.match(pTest.output, /^PROJECT:$/);
+
+    if (process.platform === 'win32' && hasNpm().available) {
+      await app.admin('/api/presets/save', { method: 'POST', body: { scope: 'project', name: 'npmver', command: 'npm --version' } });
+      assert.match((await app.callTool('run_preset', { name: 'npmver' })).data.result, /Exit code: 0/);
+    }
+
+    // Switch project -> falls back to global preset
+    await app.admin('/api/set-project', { method: 'POST', body: { path: workB } });
+    assert.match((await app.callTool('run_preset', { name: 'envcheck' })).data.result, /GLOBAL:$/m);
+
+    // Enable shell -> execute_command & background_job also scrub EASY_MCP_* and redact master token
+    await app.admin('/api/settings', { method: 'POST', body: { disableShell: false } });
+    const cmdOut = (await app.callTool('execute_command', {
+      command: `"${process.execPath}" -e "console.log('KEYS=' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(',')); console.log('${app.masterToken}')"`
+    })).data.result;
+    assert.match(cmdOut, /KEYS=$/m);
+    assertNoSecretLeak(cmdOut, [app.masterToken]);
+    assert.match(cmdOut, /<redacted>/);
+
+    const jobStart = await app.callTool('background_job', {
+      action: 'start',
+      command: `"${process.execPath}" -e "console.log('JOB_KEYS=' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(',')); console.log('${app.masterToken}'); setTimeout(()=>{}, 800)"`
+    });
+    const jobId = jobStart.data.result.match(/Started (job#\d+)/)?.[1];
+    assert.ok(jobId);
+    await new Promise(r => setTimeout(r, 250));
+    const jStat = (await app.callTool('background_job', { action: 'status', id: jobId })).data.result;
+    assert.match(jStat, /JOB_KEYS=$/m);
+    assertNoSecretLeak(jStat, [app.masterToken]);
+    await app.callTool('background_job', { action: 'stop', id: jobId });
+
+    assert.equal((await app.admin('/api/presets/delete', { method: 'POST', body: { scope: 'global', name: 'echo_secret' } })).status, 200);
+  });
+});

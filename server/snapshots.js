@@ -263,7 +263,7 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
         }
       }
       if (conflicts.length) {
-        const err = new HttpError(409, `File(s) modified after call #${callId}: ${conflicts.join(', ')}. Force revert?`);
+        const err = new HttpError(409, `File(s) modified after call #${callId}: ${conflicts.join(', ')}. Force revert?`, 'SNAPSHOT_CONFLICT');
         err.conflict = true;
         err.conflicts = conflicts;
         throw err;

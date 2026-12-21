@@ -131,17 +131,32 @@ function createTunnelManager({
   isDefaultWorkspaceCloudflare = () => true,
   getIncludeTokenInLink,
   pushServerLog,
-  origConsoleWarn,
-  origConsoleError,
-  onStateChanged = () => {}
+  origConsoleWarn = console.warn.bind(console),
+  origConsoleError = console.error.bind(console),
+  onStateChanged = () => {},
+  spawnFn = spawn,
+  execFileFn = execFile,
+  ensureCloudflaredFn = null,
+  env = process.env
 }) {
-  const overridePublicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').trim().replace(/\/+$/, '');
-  const overrideCloudflareUrl = (process.env.EASY_MCP_CLOUDFLARE_URL || '').trim().replace(/\/+$/, '');
-  const overrideFunnelUrl = (process.env.EASY_MCP_FUNNEL_URL || '').trim().replace(/\/+$/, '');
+  const runExecFileAsync = (file, fargs, opts = {}) => new Promise((resolve, reject) => {
+    execFileFn(file, fargs, opts, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return reject(err);
+      }
+      resolve({ stdout, stderr });
+    });
+  });
 
-  let initialMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
+  const overridePublicUrl = (env.EASY_MCP_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  const overrideCloudflareUrl = (env.EASY_MCP_CLOUDFLARE_URL || '').trim().replace(/\/+$/, '');
+  const overrideFunnelUrl = (env.EASY_MCP_FUNNEL_URL || '').trim().replace(/\/+$/, '');
+
+  let initialMode = env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
   if (!['cloudflare', 'funnel', 'none', 'both'].includes(initialMode)) initialMode = 'cloudflare';
-  let cloudflareProtocol = process.env.EASY_MCP_CF_PROTOCOL || loadConfig().cloudflareProtocol || 'auto';
+  let cloudflareProtocol = env.EASY_MCP_CF_PROTOCOL || loadConfig().cloudflareProtocol || 'auto';
   if (cloudflareProtocol !== 'auto' && cloudflareProtocol !== 'http2') cloudflareProtocol = 'auto';
 
   const providers = {
@@ -164,7 +179,7 @@ function createTunnelManager({
   };
 
   if (!providers.funnel.url) {
-    const cachedHost = String(process.env.EASY_MCP_FUNNEL_HOST || loadConfig().lastFunnelHost || '').trim().replace(/\.$/, '');
+    const cachedHost = String(env.EASY_MCP_FUNNEL_HOST || loadConfig().lastFunnelHost || '').trim().replace(/\.$/, '');
     if (cachedHost && (initialMode === 'funnel' || initialMode === 'both')) {
       providers.funnel.url = 'https://' + cachedHost;
     }
@@ -377,8 +392,8 @@ function createTunnelManager({
     slot.proc = null;
     if (proc) {
       try {
-        if (process.platform === 'win32' && proc.pid) {
-          execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true }, () => {});
+        if (process.platform === 'win32' && proc.pid && spawnFn === spawn && execFileFn === execFile) {
+          execFileFn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true }, () => {});
         } else {
           proc.kill();
         }
@@ -398,11 +413,11 @@ function createTunnelManager({
 
   async function disableTailscaleFunnel() {
     try {
-      await execFileAsync('tailscale', ['funnel', '--https=443', 'off'], { timeout: 15000, windowsHide: true });
+      await runExecFileAsync('tailscale', ['funnel', '--https=443', 'off'], { timeout: 15000, windowsHide: true });
       return '';
     } catch {
       try {
-        await execFileAsync('tailscale', ['funnel', 'off'], { timeout: 15000, windowsHide: true });
+        await runExecFileAsync('tailscale', ['funnel', 'off'], { timeout: 15000, windowsHide: true });
         return '';
       } catch {
         const msg = `Could not disable Tailscale Funnel automatically — port ${port} may still be publicly routed. Run "tailscale funnel off" manually.`;
@@ -462,7 +477,7 @@ function createTunnelManager({
       pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${port}...`);
       let funnelStartErr = '';
       try {
-        await execFileAsync('tailscale', ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
+        await runExecFileAsync('tailscale', ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
       } catch (err) {
         funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0];
         pushServerLog('warn', 'tunnel', `tailscale funnel --bg ${port} failed: ${funnelStartErr}`);
@@ -471,11 +486,11 @@ function createTunnelManager({
       if (gen !== slot.gen || !slot.active) return;
       let dnsName = '';
       try {
-        const { stdout } = await execFileAsync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+        const { stdout } = await runExecFileAsync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
         dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
       } catch {}
       if (gen !== slot.gen || !slot.active) return;
-      dnsName = dnsName || process.env.EASY_MCP_FUNNEL_HOST || '';
+      dnsName = dnsName || env.EASY_MCP_FUNNEL_HOST || '';
       if (!dnsName) {
         const msg = funnelStartErr
           ? `Tailscale Funnel failed: ${funnelStartErr}`
@@ -516,9 +531,9 @@ function createTunnelManager({
     if (effectiveProtocol === 'http2') cfArgs.push('--protocol', 'http2');
     cfArgs.push('--url', `http://127.0.0.1:${port}`);
     pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel (${effectiveProtocol.toUpperCase()}) to 127.0.0.1:${port}...`);
-    const bin = await ensureCloudflared();
+    const bin = ensureCloudflaredFn ? await ensureCloudflaredFn() : await ensureCloudflared();
     if (gen !== slot.gen || !slot.active) return;
-    const proc = spawn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const proc = spawnFn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     slot.proc = proc;
     writePidFile();
     let outputBuf = '';

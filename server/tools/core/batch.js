@@ -1,7 +1,7 @@
 'use strict';
 
 const path = require('path');
-const { ScopeError } = require('../../security');
+const { ScopeError, codedError } = require('../../security');
 const { sleepAbortable } = require('../shared/runner');
 const { safePrefix, redactProjectRoot } = require('../shared/output');
 
@@ -160,16 +160,19 @@ const tools = [
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 60000;
         const projectRoot = deps.getProjectRoot();
         const canonicalRoot = deps.pathGuard.realpathOrAncestor(projectRoot);
-        const batchT0 = Date.now();
+        const nowFn = typeof deps.now === 'function' ? deps.now : Date.now;
+        const sleepFn = typeof deps.sleep === 'function' ? deps.sleep : sleepAbortable;
+        const minIntervalMs = typeof deps.subcallMinIntervalMs === 'number' ? deps.subcallMinIntervalMs : BATCH_SUBCALL_MIN_INTERVAL_MS;
+        const batchT0 = nowFn();
 
         // Pass 1: Fail-fast check on unknown/nested tools & OAuth scopes before schema validation
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i] || {};
           const stepToolName = String(rawStep.tool || '').trim();
-          if (!stepToolName) throw new Error(`Invalid calls[${i}].tool: must be a non-empty string`);
-          if (stepToolName === 'batch' || stepToolName === 'read_batch') throw new Error(`Nested batch calls are not allowed (calls[${i}])`);
+          if (!stepToolName) throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].tool: must be a non-empty string`);
+          if (stepToolName === 'batch' || stepToolName === 'read_batch') throw codedError('NESTED_BATCH', `Nested batch calls are not allowed (calls[${i}])`);
           const target = deps.getTools().find(t => t.name === stepToolName);
-          if (!target) throw new Error(`Unknown tool in calls[${i}]: ${stepToolName}`);
+          if (!target) throw codedError('UNKNOWN_TOOL', `Unknown tool in calls[${i}]: ${stepToolName}`);
           if (ctx?.authCtx && ctx.authCtx.scopes && !deps.isToolAllowedByScope(target, ctx.authCtx.scopes)) {
             const reqScope = deps.requiredScopeForTool(target);
             throw new ScopeError(
@@ -318,15 +321,15 @@ const tools = [
         async function waitForBatchSubcallSlot() {
           const slotPromise = pacerChain.then(async () => {
             if (ctx?.signal?.aborted) return false;
-            if (lastSubcallMarkAt > 0) {
+            if (lastSubcallMarkAt > 0 && minIntervalMs > 0) {
               while (true) {
-                const rem = (lastSubcallMarkAt + BATCH_SUBCALL_MIN_INTERVAL_MS) - Date.now();
+                const rem = (lastSubcallMarkAt + minIntervalMs) - nowFn();
                 if (rem <= 0) break;
-                const ok = await sleepAbortable(rem, ctx?.signal || null);
+                const ok = await sleepFn(rem, ctx?.signal || null);
                 if (!ok || ctx?.signal?.aborted) return false;
               }
             }
-            lastSubcallMarkAt = Date.now();
+            lastSubcallMarkAt = nowFn();
             return true;
           });
           pacerChain = slotPromise.then(() => {}, () => {});
@@ -393,7 +396,7 @@ const tools = [
           if (ctx?.appendLiveOutput) {
             ctx.appendLiveOutput(`[${stepNum}/${totalCount}] Starting ${label}...\n`);
           }
-          const stT0 = Date.now();
+          const stT0 = nowFn();
           const offsetMs = stT0 - batchT0;
           lastSubcallMarkAt = Math.max(lastSubcallMarkAt, stT0);
           let detachedJobId = null;
@@ -422,7 +425,7 @@ const tools = [
             const curRoot = deps.getProjectRoot();
             const curCanonRoot = deps.pathGuard.realpathOrAncestor(curRoot);
             const res = await deps.runSingleToolCore(st.toolObj, st.args, subCtx, curRoot, curCanonRoot);
-            const ms = Date.now() - stT0;
+            const ms = nowFn() - stT0;
             const ok = !res.isError;
             const stepMeta = res.meta || null;
             if (st.toolObj.write || snapCollector.hasData()) hasWrites = true;
@@ -458,7 +461,7 @@ const tools = [
             if (!ok && stopOnError) stoppedByError = true;
           } catch (err) {
             if (err instanceof ScopeError) throw err;
-            const ms = Date.now() - stT0;
+            const ms = nowFn() - stT0;
             const curRoot = deps.getProjectRoot();
             const curCanonRoot = deps.pathGuard.realpathOrAncestor(curRoot);
             const safeMsg = deps.redactSecrets(redactProjectRoot(err && err.message ? err.message : String(err), curRoot, curCanonRoot, deps.fs.getExtraRootsForRedaction()));
@@ -514,7 +517,7 @@ const tools = [
                   continue;
                 }
                 await runStep(st);
-                lastSubcallMarkAt = Math.max(lastSubcallMarkAt, Date.now());
+                lastSubcallMarkAt = Math.max(lastSubcallMarkAt, nowFn());
               }
             } else {
               let cursor = 0;
@@ -564,7 +567,7 @@ const tools = [
           else failedCount++;
         }
 
-        const totalMs = Date.now() - batchT0;
+        const totalMs = nowFn() - batchT0;
         const batchLabel = (ctx && ctx._batchLabel) ? ctx._batchLabel : 'batch';
         const headerLine = `${batchLabel}: ${okCount}/${totalCount} succeeded (${failedCount} failed, ${skippedCount} skipped) in ${totalMs}ms`;
 
@@ -700,9 +703,9 @@ const tools = [
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i] || {};
           const stepToolName = String(rawStep.tool || '').trim();
-          if (!stepToolName) throw new Error(`Invalid calls[${i}].tool: must be a non-empty string`);
+          if (!stepToolName) throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].tool: must be a non-empty string`);
           if (stepToolName === 'batch' || stepToolName === 'read_batch') {
-            throw new Error(`Nested batch calls are not allowed (calls[${i}])`);
+            throw codedError('NESTED_BATCH', `Nested batch calls are not allowed (calls[${i}])`);
           }
           const { normalizedArgs } = deps.validateToolInvocation(
             stepToolName,
@@ -711,7 +714,7 @@ const tools = [
             { argFieldPrefix: `calls[${i}].arguments`, disallowBatch: true }
           );
           if (!isStepReadOnly(deps, stepToolName, normalizedArgs)) {
-            throw new Error(`Tool "${stepToolName}" is not read-only and cannot be used inside read_batch (calls[${i}]); use batch instead.`);
+            throw codedError('BATCH_NON_READONLY', `Tool "${stepToolName}" is not read-only and cannot be used inside read_batch (calls[${i}]); use batch instead.`);
           }
         }
         const batchTool = deps.getTools().find(t => t.name === 'batch');

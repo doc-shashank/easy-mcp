@@ -562,7 +562,9 @@ function createWorkspaceManager({
       const nextKey = canonicalDirKey(abs);
       const collidingExtra = ws.extraRoots.find(r => canonicalDirKey(r.path) === nextKey);
       if (collidingExtra) {
-        throw new Error(`Folder is already mounted as extra root "@${collidingExtra.alias}". Unmount "@${collidingExtra.alias}" before setting it as the primary workspace folder.`);
+        const err = new Error(`Folder is already mounted as extra root "@${collidingExtra.alias}". Unmount "@${collidingExtra.alias}" before setting it as the primary workspace folder.`);
+        err.code = 'ROOT_COLLISION';
+        throw err;
       }
       const prevRoot = ws.projectRoot;
       const changed = abs !== prevRoot;
@@ -1058,7 +1060,7 @@ function createWorkspaceManager({
   function deleteWorkspace(id) {
     const ws = requireWorkspace(id);
     if (ws.id === DEFAULT_WORKSPACE_ID) {
-      throw new HttpError(400, 'Cannot delete the default workspace');
+      throw new HttpError(400, 'Cannot delete the default workspace', 'DEFAULT_WORKSPACE_PROTECTED');
     }
     ws.dispose();
     workspaces.delete(ws.id);
@@ -1071,7 +1073,7 @@ function createWorkspaceManager({
   function rotateWorkspaceToken(id) {
     const ws = requireWorkspace(id);
     if (ws.id === DEFAULT_WORKSPACE_ID) {
-      throw new HttpError(400, 'Cannot rotate instant token for the default workspace');
+      throw new HttpError(400, 'Cannot rotate instant token for the default workspace', 'DEFAULT_WORKSPACE_PROTECTED');
     }
     const fresh = generateInstantToken();
     ws.instantToken = fresh;
@@ -1326,5 +1328,6 @@ module.exports = {
   VALID_WORKSPACE_ID_RE,
   MAX_WORKSPACES,
   MAX_EXTRA_ROOTS,
+  RESULT_PREVIEW_TOOLS,
   createWorkspaceManager
 };

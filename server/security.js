@@ -5,16 +5,33 @@ const path = require('path');
 const net = require('net');
 const crypto = require('crypto');
 
+class DomainError extends Error {
+  constructor(code, message, extra = null) {
+    super(message);
+    this.name = 'DomainError';
+    this.code = code;
+    if (extra && typeof extra === 'object') Object.assign(this, extra);
+  }
+}
+
+function codedError(code, message, extra = null) {
+  const err = new Error(message);
+  err.code = code;
+  if (extra && typeof extra === 'object') Object.assign(err, extra);
+  return err;
+}
+
 class HttpError extends Error {
-  constructor(statusCode, message) {
+  constructor(statusCode, message, code = '') {
     super(message);
     this.statusCode = statusCode;
+    if (code) this.code = code;
   }
 }
 
 class ScopeError extends HttpError {
   constructor(requiredScope, message) {
-    super(403, message);
+    super(403, message, 'INSUFFICIENT_SCOPE');
     this.name = 'ScopeError';
     this.requiredScope = requiredScope || 'mcp';
   }
@@ -157,12 +174,12 @@ function assertSafeWin32Path(candidate, raw) {
   if (process.platform !== 'win32') return;
   const afterRoot = candidate.slice(path.parse(candidate).root.length);
   if (afterRoot.includes(':')) {
-    throw new Error('Invalid path: alternate data streams are not allowed');
+    throw codedError('INVALID_PATH', 'Invalid path: alternate data streams are not allowed');
   }
   const rawSegs = raw.replace(/^[a-zA-Z]:/, '').split(/[\\/]+/).filter(Boolean);
   for (const seg of rawSegs) {
     if (seg !== '.' && seg !== '..' && /[. ]+$/.test(seg)) {
-      throw new Error('Invalid path: trailing dots or spaces are not allowed on Windows');
+      throw codedError('INVALID_PATH', 'Invalid path: trailing dots or spaces are not allowed on Windows');
     }
   }
 }
@@ -174,13 +191,13 @@ const NO_ACTIVE_FOLDER_ERROR =
 
 function validateRootAlias(raw) {
   const clean = String(raw ?? '').trim();
-  if (!clean) throw new Error('Root alias cannot be empty');
+  if (!clean) throw codedError('INVALID_ALIAS', 'Root alias cannot be empty');
   if (!VALID_ROOT_ALIAS_RE.test(clean)) {
-    throw new Error('Root alias must be 1–32 characters (letters, digits, _, -), starting with a letter or digit');
+    throw codedError('INVALID_ALIAS', 'Root alias must be 1–32 characters (letters, digits, _, -), starting with a letter or digit');
   }
   const lower = clean.toLowerCase();
   if (RESERVED_ROOT_ALIASES.has(lower)) {
-    throw new Error(`Root alias "${clean}" is reserved`);
+    throw codedError('INVALID_ALIAS', `Root alias "${clean}" is reserved`);
   }
   return lower;
 }
@@ -293,7 +310,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
   function assertWritable(abs) {
     const entry = rootOf(abs);
     if (entry && !entry.isPrimary && entry.readOnly) {
-      throw new Error(`Access denied: mounted root "@${entry.alias}" is read-only.`);
+      throw codedError('READ_ONLY', `Access denied: mounted root "@${entry.alias}" is read-only.`, { alias: entry.alias });
     }
   }
 
@@ -334,11 +351,11 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
   function resolveInProject(p, opts = {}) {
     const raw = String(p || '.');
-    if (raw.includes('\0')) throw new Error('Invalid path');
+    if (raw.includes('\0')) throw codedError('INVALID_PATH', 'Invalid path');
     const roots = getMountedRoots();
     const primary = roots[0];
     if (!primary || primary.unset) {
-      throw new Error(NO_ACTIVE_FOLDER_ERROR);
+      throw codedError('NO_ACTIVE_FOLDER', NO_ACTIVE_FOLDER_ERROR);
     }
     const extraRoots = roots.slice(1);
     const skipJail = isSkipJail();
@@ -349,16 +366,16 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
       const matched = extraRoots.find(r => r.alias === aliasKey);
       if (matched) {
         if (matched.missing) {
-          throw new Error(`Mounted root "@${matched.alias}" is unavailable (folder does not exist on disk).`);
+          throw codedError('ROOT_UNAVAILABLE', `Mounted root "@${matched.alias}" is unavailable (folder does not exist on disk).`, { alias: matched.alias });
         }
         const sub = aliasMatch[2] || '.';
         if (path.isAbsolute(sub) || (process.platform === 'win32' && /^[a-zA-Z]:/.test(sub))) {
-          throw new Error(`Invalid path inside mounted root "@${matched.alias}": ${p}`);
+          throw codedError('INVALID_PATH', `Invalid path inside mounted root "@${matched.alias}": ${p}`, { alias: matched.alias });
         }
         if (skipJail) {
           const res = path.resolve(matched.canonicalPath, sub);
           if (opts && opts.write && matched.readOnly) {
-            throw new Error(`Access denied: mounted root "@${matched.alias}" is read-only.`);
+            throw codedError('READ_ONLY', `Access denied: mounted root "@${matched.alias}" is read-only.`, { alias: matched.alias });
           }
           if (opts && opts.write) assertWritable(res);
           return res;
@@ -367,10 +384,10 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
         assertSafeWin32Path(candidate, sub);
         const canonical = resolveCanonicalPath(candidate);
         if (isOutsideRoot(matched.canonicalPath, canonical)) {
-          throw new Error(`Path escapes mounted root "@${matched.alias}": ${p}`);
+          throw codedError('PATH_ESCAPE', `Path escapes mounted root "@${matched.alias}": ${p}`, { alias: matched.alias });
         }
         if (opts && opts.write && matched.readOnly) {
-          throw new Error(`Access denied: mounted root "@${matched.alias}" is read-only.`);
+          throw codedError('READ_ONLY', `Access denied: mounted root "@${matched.alias}" is read-only.`, { alias: matched.alias });
         }
         if (opts && opts.write) assertWritable(canonical);
         return canonical;
@@ -379,7 +396,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
     if (skipJail) {
       if (primary.missing && !path.isAbsolute(raw)) {
-        throw new Error('Workspace primary folder is unavailable (folder does not exist on disk).');
+        throw codedError('ROOT_UNAVAILABLE', 'Workspace primary folder is unavailable (folder does not exist on disk).');
       }
       const res = path.resolve(primary.path, raw);
       if (opts && opts.write) assertWritable(res);
@@ -396,7 +413,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
           return canonical;
         }
       }
-      throw new Error('Workspace primary folder is unavailable (folder does not exist on disk).');
+      throw codedError('ROOT_UNAVAILABLE', 'Workspace primary folder is unavailable (folder does not exist on disk).');
     }
     const root = primary.canonicalPath;
     // Resolve relative paths against canonical root (fixes symlinked projectRoot
@@ -412,22 +429,22 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
           return canonical;
         }
       }
-      throw new Error(`Path escapes project folder: ${p}`);
+      throw codedError('PATH_ESCAPE', `Path escapes project folder: ${p}`);
     }
     if (opts && opts.write) assertWritable(canonical);
     return canonical;
   }
 
   function resolveGitPath(p) {
-    if (String(p).includes('\0')) throw new Error('Invalid path');
+    if (String(p).includes('\0')) throw codedError('INVALID_PATH', 'Invalid path');
     const abs = resolveInProject(p);
     const projectRoot = getProjectRoot();
-    if (!projectRoot) throw new Error(NO_ACTIVE_FOLDER_ERROR);
+    if (!projectRoot) throw codedError('NO_ACTIVE_FOLDER', NO_ACTIVE_FOLDER_ERROR);
     const root = realpathOrAncestor(projectRoot);
     const rel = path.relative(root, abs).split(path.sep).join('/');
     if (rel === '' || rel === '.') return '.';
     if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) || rel.startsWith(':')) {
-      throw new Error(`Path escapes project folder: ${p}`);
+      throw codedError('PATH_ESCAPE', `Path escapes project folder: ${p}`);
     }
     return rel;
   }
@@ -446,7 +463,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
   }
 
   function secretGuardError(relLabel) {
-    return new Error(`Access to sensitive file "${relLabel}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+    return codedError('SECRET_GUARD', `Access to sensitive file "${relLabel}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`, { path: relLabel });
   }
 
   function assertNotSensitive(abs) {
@@ -468,18 +485,18 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
     async function walk(cur, depth) {
       if (depth > maxDepth) {
-        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: directory exceeds depth limit (${maxDepth}) for secret inspection`);
+        throw codedError('SECRET_GUARD', `Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: directory exceeds depth limit (${maxDepth}) for secret inspection`);
       }
       let entries;
       try {
         entries = await fs.promises.readdir(cur, { withFileTypes: true });
       } catch (err) {
         if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return;
-        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: could not inspect directory (${err?.code || 'error'})`);
+        throw codedError('SECRET_GUARD', `Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: could not inspect directory (${err?.code || 'error'})`);
       }
       for (const e of entries) {
         if (++seen > maxEntries) {
-          throw new Error(`Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: directory exceeds entry limit (${maxEntries}) for secret inspection`);
+          throw codedError('SECRET_GUARD', `Moving directory "${relOf(dirAbs)}" blocked by Secret Guard: directory exceeds entry limit (${maxEntries}) for secret inspection`);
         }
         const full = path.join(cur, e.name);
         const relPosix = path.relative(root, full).split(path.sep).join('/');
@@ -502,7 +519,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
     const canonical = resolveCanonicalPath(abs);
     const relCanonical = path.relative(root, canonical).split(path.sep).join('/');
     if (hasGitInternalSegment(relInput) || hasGitInternalSegment(relCanonical)) {
-      throw new Error('Writing git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+      throw codedError('GIT_INTERNALS', 'Writing git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
     }
   }
 
@@ -513,22 +530,22 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
     async function walk(cur, depth) {
       if (depth > maxDepth) {
-        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked: directory exceeds depth limit (${maxDepth}) for .git inspection`);
+        throw codedError('GIT_INTERNALS', `Moving directory "${relOf(dirAbs)}" blocked: directory exceeds depth limit (${maxDepth}) for .git inspection`);
       }
       let entries;
       try {
         entries = await fs.promises.readdir(cur, { withFileTypes: true });
       } catch (err) {
         if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return;
-        throw new Error(`Moving directory "${relOf(dirAbs)}" blocked: could not inspect directory for .git internals (${err?.code || 'error'})`);
+        throw codedError('GIT_INTERNALS', `Moving directory "${relOf(dirAbs)}" blocked: could not inspect directory for .git internals (${err?.code || 'error'})`);
       }
       for (const e of entries) {
         if (++seen > maxEntries) {
-          throw new Error(`Moving directory "${relOf(dirAbs)}" blocked: directory exceeds entry limit (${maxEntries}) for .git inspection`);
+          throw codedError('GIT_INTERNALS', `Moving directory "${relOf(dirAbs)}" blocked: directory exceeds entry limit (${maxEntries}) for .git inspection`);
         }
         const full = path.join(cur, e.name);
         if (hasGitInternalSegment(e.name)) {
-          throw new Error('Moving a directory containing .git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+          throw codedError('GIT_INTERNALS', 'Moving a directory containing .git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
         }
         assertNotGitInternal(full, { forceBlock });
         if (e.isDirectory()) {
@@ -654,7 +671,7 @@ function getClientRateKey(req) {
  * Sliding-window rate limiter tracking both per-key and global buckets so
  * rotating spoofed X-Forwarded-For headers cannot bypass global protection.
  */
-function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, maxKeys = 1000 } = {}) {
+function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, maxKeys = 1000, now: nowFn = Date.now } = {}) {
   const buckets = new Map(); // key -> number[]
   const globalHits = [];
 
@@ -669,7 +686,7 @@ function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, m
     return Math.max(1, Math.ceil(waitMs / 1000));
   }
 
-  function prune(now = Date.now()) {
+  function prune(now = nowFn()) {
     const cutoff = now - windowMs;
     pruneHits(globalHits, cutoff);
     for (const [k, arr] of buckets.entries()) {
@@ -678,7 +695,7 @@ function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, m
     }
   }
 
-  function check(key, now = Date.now()) {
+  function check(key, now = nowFn()) {
     const k = String(key || 'unknown');
     const cutoff = now - windowMs;
     pruneHits(globalHits, cutoff);
@@ -710,7 +727,7 @@ function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, m
     globalHits.push(now);
   }
 
-  function record(key, now = Date.now()) {
+  function record(key, now = nowFn()) {
     const cutoff = now - windowMs;
     pruneHits(globalHits, cutoff);
     const existing = buckets.get(String(key || 'unknown'));
@@ -719,7 +736,7 @@ function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, m
     return check(key, now);
   }
 
-  function consume(key, now = Date.now()) {
+  function consume(key, now = nowFn()) {
     const pre = check(key, now);
     if (!pre.allowed) return pre;
     appendHit(key, now);
@@ -789,8 +806,8 @@ function buildSafeChildEnv(baseEnv = process.env) {
  */
 function parsePresetCommand(raw) {
   const src = String(raw ?? '').trim();
-  if (!src) throw new Error('Command cannot be empty');
-  if (/[\r\n\0]/.test(src)) throw new Error('Preset commands must be a single line');
+  if (!src) throw codedError('INVALID_PRESET', 'Command cannot be empty');
+  if (/[\r\n\0]/.test(src)) throw codedError('INVALID_PRESET', 'Preset commands must be a single line');
 
   const tokens = [];
   let cur = '';
@@ -830,22 +847,22 @@ function parsePresetCommand(raw) {
       continue;
     }
     if (ch === ';' || ch === '|' || ch === '&' || ch === '>' || ch === '<' || ch === '`') {
-      throw new Error('Shell operators (&&, ||, ;, |, >, <, `) are not allowed because presets run without a shell (shell: false).');
+      throw codedError('INVALID_PRESET', 'Shell operators (&&, ||, ;, |, >, <, `) are not allowed because presets run without a shell (shell: false).');
     }
     if (ch === '$' && src[i + 1] === '(') {
-      throw new Error('Command substitution $() is not allowed because presets run without a shell (shell: false).');
+      throw codedError('INVALID_PRESET', 'Command substitution $() is not allowed because presets run without a shell (shell: false).');
     }
     cur += ch;
     hasToken = true;
   }
 
   if (inSingle || inDouble) {
-    throw new Error('Unclosed quote in preset command');
+    throw codedError('INVALID_PRESET', 'Unclosed quote in preset command');
   }
   if (hasToken) tokens.push(cur);
-  if (!tokens.length) throw new Error('Command cannot be empty');
+  if (!tokens.length) throw codedError('INVALID_PRESET', 'Command cannot be empty');
   if (tokens.some(t => !t.length)) {
-    throw new Error('Preset arguments cannot be empty strings');
+    throw codedError('INVALID_PRESET', 'Preset arguments cannot be empty strings');
   }
   return tokens;
 }
@@ -853,14 +870,14 @@ function parsePresetCommand(raw) {
 function validatePresetEntry(name, argv) {
   const cleanName = String(name || '').trim();
   if (!PRESET_NAME_RE.test(cleanName)) {
-    throw new Error('Preset name must be 1–64 chars (letters, digits, ., _, :, -)');
+    throw codedError('INVALID_PRESET', 'Preset name must be 1–64 chars (letters, digits, ., _, :, -)');
   }
   if (!Array.isArray(argv) || argv.length === 0 || argv.length > 64) {
-    throw new Error('Preset command must contain 1 to 64 arguments');
+    throw codedError('INVALID_PRESET', 'Preset command must contain 1 to 64 arguments');
   }
   const cleanArgv = argv.map(a => {
     if (typeof a !== 'string' || !a.length || a.length > 1024 || /[\r\n\0]/.test(a)) {
-      throw new Error('Each preset argument must be a non-empty single-line string (<= 1024 chars)');
+      throw codedError('INVALID_PRESET', 'Each preset argument must be a non-empty single-line string (<= 1024 chars)');
     }
     return a;
   });
@@ -868,6 +885,8 @@ function validatePresetEntry(name, argv) {
 }
 
 module.exports = {
+  DomainError,
+  codedError,
   HttpError,
   ScopeError,
   sha256hex,

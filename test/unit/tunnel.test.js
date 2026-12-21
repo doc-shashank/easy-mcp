@@ -1,0 +1,156 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+
+const {
+  isCloudflareQuicUdpError,
+  friendlyCloudflareMessage,
+  createTunnelManager
+} = require('../../server/tunnel');
+const { createTempDir } = require('../helpers/workspace');
+
+function makeMockProc(pid = 4242) {
+  const proc = new EventEmitter();
+  proc.pid = pid;
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.killed = false;
+  proc.kill = () => { proc.killed = true; };
+  return proc;
+}
+
+function makeTunnelHarness(t, opts = {}) {
+  const homeDir = createTempDir(t, 'emcp-tun-unit-');
+  const pidFile = path.join(homeDir, 'server.pid');
+  let config = { ...(opts.config || {}) };
+  const logs = [];
+  const stateChanges = [];
+  let token = 'persistent_token_123456';
+  let tokenSource = 'saved';
+  let rotatedCount = 0;
+
+  const mgr = createTunnelManager({
+    easyMcpHome: homeDir,
+    pidFile,
+    port: 9494,
+    loadConfig: () => config,
+    saveConfig: (patch) => { config = { ...config, ...patch }; },
+    getProjectRoot: () => homeDir,
+    realpathOrAncestor: (p) => p,
+    getToken: () => token,
+    getTokenSource: () => tokenSource,
+    getTokenExplicitOverride: () => false,
+    restorePersistentToken: () => { token = 'persistent_token_123456'; tokenSource = 'saved'; },
+    rotateMasterToken: ({ ephemeral }) => {
+      rotatedCount++;
+      token = `ephemeral_token_${rotatedCount}`;
+      tokenSource = ephemeral ? 'ephemeral' : 'saved';
+    },
+    getCloudflareRotateToken: () => !!opts.rotateToken,
+    isDefaultWorkspaceCloudflare: () => true,
+    getIncludeTokenInLink: () => false,
+    pushServerLog: (lvl, src, msg) => logs.push({ lvl, src, msg }),
+    origConsoleWarn: () => {},
+    origConsoleError: () => {},
+    onStateChanged: (reason) => stateChanges.push(reason),
+    spawnFn: opts.spawnFn,
+    execFileFn: opts.execFileFn || ((_f, _a, _o, cb) => cb(Object.assign(new Error('mock execFile not configured'), { code: 'ENOENT' }), '', '')),
+    ensureCloudflaredFn: opts.ensureCloudflaredFn || (async () => '/mock/cloudflared'),
+    env: opts.env || {}
+  });
+
+  t.after(() => mgr.stopTunnel());
+  return { mgr, homeDir, pidFile, logs, stateChanges, getConfig: () => config, getToken: () => token, getRotatedCount: () => rotatedCount };
+}
+
+describe('tunnel error classification', () => {
+  it('classifies QUIC/UDP failures and formats actionable messages', () => {
+    assert.equal(isCloudflareQuicUdpError('ERR Serve tunnel error error="timeout: no recent network activity"'), true);
+    assert.equal(isCloudflareQuicUdpError('ERR Failed to dial a quic connection error="failed to dial to edge with quic"'), true);
+    assert.equal(isCloudflareQuicUdpError('failed to dial to edge with quic: wsasendto: unreachable network'), true);
+    assert.equal(isCloudflareQuicUdpError('Registered tunnel connection connIndex=0'), false);
+
+    assert.match(friendlyCloudflareMessage('Failed to dial a quic connection'), /HTTP\/2 protocol/);
+    assert.match(friendlyCloudflareMessage('wsasendto: unreachable network'), /HTTP\/2 protocol/);
+    assert.match(friendlyCloudflareMessage('Serve tunnel error'), /HTTP\/2 protocol/);
+    assert.match(friendlyCloudflareMessage('dial tcp 198.41.192.1:7844: i/o timeout'), /internet or firewall/);
+  });
+});
+
+describe('createTunnelManager lifecycle', () => {
+  it('captures Cloudflare quick-tunnel URL from stderr, writes PID file, and falls back from QUIC to HTTP/2', async (t) => {
+    const spawned = [];
+    const spawnFn = (bin, args) => {
+      const proc = makeMockProc(5000 + spawned.length);
+      spawned.push({ bin, args, proc });
+      return proc;
+    };
+
+    const { mgr, pidFile } = makeTunnelHarness(t, { spawnFn, env: { EASY_MCP_TUNNEL: 'cloudflare' } });
+    await mgr.startTunnel('cloudflare');
+
+    assert.equal(spawned.length, 1);
+    assert.deepEqual(spawned[0].args, ['tunnel', '--url', 'http://127.0.0.1:9494']);
+    assert.ok(fs.existsSync(pidFile));
+    const pidRec = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    assert.equal(pidRec.tunnelPid, 5000);
+
+    // Emit two QUIC/UDP failures before URL acquisition -> triggers automatic HTTP/2 retry
+    spawned[0].proc.stderr.emit('data', 'ERR Failed to dial a quic connection\n');
+    spawned[0].proc.stderr.emit('data', 'ERR Serve tunnel error error="timeout"\n');
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+
+    assert.equal(spawned[0].proc.killed, true);
+    assert.equal(spawned.length, 2);
+    assert.ok(spawned[1].args.includes('--protocol') && spawned[1].args.includes('http2'));
+
+    // Second process emits the trycloudflare.com URL
+    spawned[1].proc.stderr.emit('data', 'INF |  https://demo-unit-123.trycloudflare.com  |\n');
+    assert.equal(mgr.getPublicUrl('cloudflare'), 'https://demo-unit-123.trycloudflare.com');
+    assert.equal(mgr.getProviderState('cloudflare').active, true);
+
+    mgr.stopTunnel();
+    assert.equal(spawned[1].proc.killed, true);
+    mgr.clearPidFile();
+    assert.equal(fs.existsSync(pidFile), false);
+  });
+
+  it('starts Tailscale Funnel using execFileFn and persists lastFunnelHost', async (t) => {
+    const calls = [];
+    const execFileFn = (file, args, _opts, cb) => {
+      calls.push({ file, args });
+      if (args[0] === 'funnel' && args[1] === '--bg') return cb(null, '', '');
+      if (args[0] === 'status' && args[1] === '--json') {
+        return cb(null, JSON.stringify({ Self: { DNSName: 'mybox.tailnet.ts.net.' } }), '');
+      }
+      if (args[0] === 'funnel' && args.includes('off')) return cb(null, '', '');
+      return cb(new Error('unexpected call'));
+    };
+
+    const { mgr, getConfig } = makeTunnelHarness(t, { execFileFn, env: { EASY_MCP_TUNNEL: 'funnel' } });
+    await mgr.startTunnel('funnel');
+
+    assert.equal(mgr.getPublicUrl('funnel'), 'https://mybox.tailnet.ts.net');
+    assert.equal(getConfig().lastFunnelHost, 'mybox.tailnet.ts.net');
+
+    await mgr.setTunnel('none');
+    assert.equal(mgr.getProviderState('funnel').active, false);
+    assert.ok(calls.some(c => c.file === 'tailscale' && c.args.includes('off')));
+  });
+
+  it('reports error state cleanly when Tailscale CLI is unavailable', async (t) => {
+    const execFileFn = (_file, _args, _opts, cb) => cb(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), '', '');
+    const { mgr } = makeTunnelHarness(t, { execFileFn, env: { EASY_MCP_TUNNEL: 'none' } });
+
+    await mgr.startTunnel('funnel');
+    const st = mgr.getProviderState('funnel');
+    assert.equal(st.url, '');
+    assert.equal(st.severity, 'error');
+    assert.ok(st.error.length > 0);
+  });
+});

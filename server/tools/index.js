@@ -1,6 +1,6 @@
 'use strict';
 
-const { ScopeError, NO_ACTIVE_FOLDER_ERROR } = require('../security');
+const { ScopeError, NO_ACTIVE_FOLDER_ERROR, codedError } = require('../security');
 const { scopeAllowsShell } = require('../oauth');
 const { createCliRunner } = require('../cli-runner');
 
@@ -104,6 +104,9 @@ function createToolRegistry({
   onJobActivity = null,
   onReplStateChanged = () => {},
   cliRunner: externalCliRunner = null,
+  now = Date.now,
+  sleep = null,
+  subcallMinIntervalMs = null,
   nextCallId
 }) {
   const DEFAULT_FALLBACK_PROFILE = {
@@ -189,10 +192,10 @@ function createToolRegistry({
   function validateToolInvocation(name, toolArgs, authCtx = null, opts = {}) {
     const argFieldPrefix = opts.argFieldPrefix || 'arguments';
     if (opts.disallowBatch && (name === 'batch' || name === 'read_batch')) {
-      throw new Error('Nested batch calls are not allowed');
+      throw codedError('NESTED_BATCH', 'Nested batch calls are not allowed');
     }
     const tool = TOOLS.find(t => t.name === name);
-    if (!tool) throw new Error(`Unknown tool: ${name}`);
+    if (!tool) throw codedError('UNKNOWN_TOOL', `Unknown tool: ${name}`);
     if (authCtx && authCtx.scopes && !isToolAllowedByScope(tool, authCtx.scopes)) {
       const reqScope = requiredScopeForTool(tool);
       throw new ScopeError(
@@ -202,30 +205,30 @@ function createToolRegistry({
     }
     const activeRoot = getProjectRoot();
     if (!activeRoot || !String(activeRoot).trim()) {
-      throw new Error(NO_ACTIVE_FOLDER_ERROR);
+      throw codedError('NO_ACTIVE_FOLDER', NO_ACTIVE_FOLDER_ERROR);
     }
     const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
     const profileBlockReason = isToolBlockedByProfile(tool, profile);
     if (profileBlockReason) {
       const execAlt = name === 'execute_command' ? permittedProfileExecTools(profile) : [];
       const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
-      throw new Error(`Tool "${name}" is not enabled in the active profile "${profile.name}".${hint}`);
+      throw codedError('PROFILE_BLOCKED', `Tool "${name}" is not enabled in the active profile "${profile.name}".${hint}`);
     }
-    if (getDisabledTools().has(name)) throw new Error(`Tool "${name}" is currently disabled in the Easy MCP dashboard`);
-    if (name === 'set_project' && !isSkipJail()) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+    if (getDisabledTools().has(name)) throw codedError('TOOL_DISABLED', `Tool "${name}" is currently disabled in the Easy MCP dashboard`);
+    if (name === 'set_project' && !isSkipJail()) throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
     if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
       if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
-        throw new Error(`Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
+        throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
       }
-      throw new Error('Server is read-only (file writes and command execution are blocked)');
+      throw codedError('READ_ONLY', 'Server is read-only (file writes and command execution are blocked)');
     }
     if (effDisableShell && tool.shell) {
       if (profile.shellPolicy === 'disabled') {
         const execAlt = permittedProfileExecTools(profile);
         const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
-        throw new Error(`Tool "${name}" is disabled by the active profile "${profile.name}".${hint}`);
+        throw codedError('PROFILE_BLOCKED', `Tool "${name}" is disabled by the active profile "${profile.name}".${hint}`);
       }
-      throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+      throw codedError('SHELL_DISABLED', 'Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
     }
     const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
     validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
@@ -239,17 +242,17 @@ function createToolRegistry({
       }
       if ((act === 'start' || act === 'stop') && effReadOnly) {
         if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
-          throw new Error(`Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
+          throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
         }
-        throw new Error('Server is read-only (file writes and command execution are blocked)');
+        throw codedError('READ_ONLY', 'Server is read-only (file writes and command execution are blocked)');
       }
       if (act === 'start' && effDisableShell) {
         if (profile.shellPolicy === 'disabled') {
           const execAlt = permittedProfileExecTools(profile);
           const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
-          throw new Error(`Tool "background_job" action "start" is disabled by the active profile "${profile.name}".${hint}`);
+          throw codedError('PROFILE_BLOCKED', `Tool "background_job" action "start" is disabled by the active profile "${profile.name}".${hint}`);
         }
-        throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+        throw codedError('SHELL_DISABLED', 'Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
       }
     }
     return { tool, normalizedArgs };
@@ -298,7 +301,10 @@ function createToolRegistry({
     formatCallSummary,
     getTools: () => TOOLS,
     validateToolInvocation,
-    runSingleToolCore
+    runSingleToolCore,
+    now,
+    sleep,
+    subcallMinIntervalMs
   };
 
   TOOLS = ALL_TOOL_SPECS.map(spec => ({
@@ -475,7 +481,14 @@ function createToolRegistry({
       const safeMsg = redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot, fsHelpers.getExtraRootsForRedaction());
       onCallCompleted(name, false, Date.now() - t0, { id, ts, args: toolArgs, error: safeMsg, sessionId, source, userAgent });
       if (err instanceof ScopeError) throw err;
-      throw new Error(safeMsg);
+      const wrapped = new Error(safeMsg);
+      if (err && typeof err === 'object') {
+        if (err.code) wrapped.code = err.code;
+        if (err.statusCode !== undefined) wrapped.statusCode = err.statusCode;
+        if (err.conflict !== undefined) wrapped.conflict = err.conflict;
+        if (err.field !== undefined) wrapped.field = err.field;
+      }
+      throw wrapped;
     }
   }
 

@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { codedError } = require('./security');
 
 const PROFILES_SCHEMA_VERSION = 1;
 const DEFAULT_PROFILE_ID = 'default';
@@ -145,7 +146,8 @@ function normalizeCliTool(raw, { strict = false } = {}) {
 
   if (strict && isShellBinaryPath(executablePath) && !allowShellBinary) {
     const base = path.basename(executablePath.replace(/\\/g, '/'));
-    throw new Error(
+    throw codedError(
+      'SHELL_BINARY_UNCONFIRMED',
       `CLI tool "${identifier}" points to shell interpreter "${base}", which bypasses CLI Sandbox restrictions. Confirm allowShellBinary: true to explicitly allow it.`
     );
   }
@@ -860,7 +862,7 @@ function createProfileManager({
       throw new Error(`Unknown profile: ${id || '(empty)'}`);
     }
     if (Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, targetId) || state.profiles[targetId].builtIn) {
-      throw new Error(`Built-in profile "${targetId}" cannot be deleted (use Reset instead)`);
+      throw codedError('BUILTIN_PROFILE_PROTECTED', `Built-in profile "${targetId}" cannot be deleted (use Reset instead)`);
     }
     delete state.profiles[targetId];
     for (const [projKey, profId] of Object.entries(state.projectDefaults)) {

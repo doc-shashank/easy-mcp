@@ -82,11 +82,10 @@ function checkForUpdate() {
   req.on('timeout', () => req.destroy());
 }
 
-const args = process.argv.slice(2);
 const VALUE_FLAGS = new Set(['--port', '--token']);
-function argValue(name, fallback) {
-  const i = args.indexOf(name);
-  if (i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--')) return args[i + 1];
+function argValueFrom(argv, name, fallback) {
+  const i = argv.indexOf(name);
+  if (i >= 0 && i + 1 < argv.length && !argv[i + 1].startsWith('--')) return argv[i + 1];
   return fallback;
 }
 function findPositionalArg(argv) {
@@ -102,12 +101,51 @@ function findPositionalArg(argv) {
   return '';
 }
 
-const rawPort = argValue('--port', '9494');
-let PORT = Number(rawPort);
-if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  console.error(`Invalid --port value: ${rawPort}`);
-  process.exit(1);
+function parseCliArgs(argv, cwd = process.cwd()) {
+  const list = Array.isArray(argv) ? argv : [];
+  const rawPort = argValueFrom(list, '--port', '9494');
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    const err = new Error(`Invalid --port value: ${rawPort}`);
+    err.code = 'INVALID_PORT';
+    throw err;
+  }
+  const noTunnel = list.includes('--no-tunnel');
+  const tunnelMode = noTunnel ? 'none' : list.includes('--funnel') ? 'funnel' : list.includes('--cloudflare') ? 'cloudflare' : '';
+  const skipJail = list.includes('--dangerously-skip-jail');
+  const projectArg = findPositionalArg(list);
+  const projectDir = path.resolve(cwd, projectArg || (skipJail ? path.parse(cwd).root : '.'));
+  return {
+    port,
+    token: argValueFrom(list, '--token', ''),
+    rotateToken: list.includes('--rotate-token'),
+    noTunnel,
+    tunnelMode,
+    noOpen: list.includes('--no-open'),
+    readOnly: list.includes('--read-only'),
+    enableShell: list.includes('--enable-shell'),
+    disableShell: list.includes('--disable-shell'),
+    allowSecrets: list.includes('--allow-secrets'),
+    skipJail,
+    projectArg,
+    projectDir
+  };
 }
+
+const args = process.argv.slice(2);
+function argValue(name, fallback) {
+  return argValueFrom(args, name, fallback);
+}
+
+let PORT = 9494;
+let TOKEN = '';
+let TOKEN_EXPLICIT = false;
+let NO_TUNNEL = false;
+let TUNNEL_MODE = '';
+let NO_OPEN = false;
+let projectArg = '';
+let SKIP_JAIL = false;
+let projectDir = process.cwd();
 
 const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
 
@@ -174,13 +212,19 @@ function loadToken() {
   }
   return { token: fresh, explicit: false };
 }
-const { token: TOKEN, explicit: TOKEN_EXPLICIT } = loadToken();
-const NO_TUNNEL = args.includes('--no-tunnel');
-const TUNNEL_MODE = NO_TUNNEL ? 'none' : args.includes('--funnel') ? 'funnel' : args.includes('--cloudflare') ? 'cloudflare' : '';
-const NO_OPEN = args.includes('--no-open');
-const projectArg = findPositionalArg(args);
-const SKIP_JAIL = args.includes('--dangerously-skip-jail');
-const projectDir = path.resolve(projectArg || (SKIP_JAIL ? path.parse(process.cwd()).root : process.cwd()));
+function initCliState() {
+  const parsed = parseCliArgs(args, process.cwd());
+  PORT = parsed.port;
+  NO_TUNNEL = parsed.noTunnel;
+  TUNNEL_MODE = parsed.tunnelMode;
+  NO_OPEN = parsed.noOpen;
+  projectArg = parsed.projectArg;
+  SKIP_JAIL = parsed.skipJail;
+  projectDir = parsed.projectDir;
+  const loaded = loadToken();
+  TOKEN = loaded.token;
+  TOKEN_EXPLICIT = loaded.explicit;
+}
 
 function openBrowser(url) {
   if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url)) return;
@@ -298,6 +342,7 @@ function buildRestartArgs(origArgs, resolvedPort) {
 }
 
 async function main() {
+  initCliState();
   const oldPids = killOldInstances();
   await waitForPidsExit(oldPids, 2500);
   PORT = await findFreePort(PORT);
@@ -365,4 +410,15 @@ async function main() {
   server.on('exit', (code) => process.exit(code ?? 0));
 }
 
-main().catch(err => { console.error(err.message); process.exit(1); });
+if (require.main === module) {
+  main().catch(err => { console.error(err.message); process.exit(1); });
+}
+
+module.exports = {
+  VALUE_FLAGS,
+  isNewerSemver,
+  findPositionalArg,
+  parseCliArgs,
+  buildRestartArgs,
+  loadToken
+};

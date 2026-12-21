@@ -89,24 +89,41 @@ const DASHBOARD_HTML = fs.readFileSync(path.join(dashboardDir, 'index.html'), 'u
 const DASHBOARD_CSS = fs.readFileSync(path.join(dashboardDir, 'style.css'), 'utf8');
 const DASHBOARD_JS = fs.readFileSync(path.join(dashboardDir, 'app.js'), 'utf8');
 
-// ---------------------------------------------------------------------------
-// Live server/tool shell console ring buffer (surfaced in dashboard drawer)
-// ---------------------------------------------------------------------------
 const MAX_SERVER_LOGS = 300;
-let logSeq = 0;
-const serverLogs = [];
-const REDACT_SECRETS = [];
-let shuttingDown = false;
-
-// ---------------------------------------------------------------------------
-// Dashboard SSE push broadcaster (coalesced "dirty" notifications)
-// ---------------------------------------------------------------------------
 const MAX_DASHBOARD_SSE = 8;
-const dashboardSseClients = new Set(); // Set<{ res, keepAlive }>
-let dashboardPushSeq = 0;
-let dashboardPushTimer = null;
-const pendingDashboardPushReasons = new Set();
-let isBroadcastingDashboard = false;
+const VALUE_FLAGS = new Set(['--port', '--token']);
+const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
+const MAX_SAVED_KEYS = 50;
+
+function createServer(options = {}) {
+  const args = Array.isArray(options.argv) ? options.argv : [];
+  const baseEnv = options.env || {};
+  const env = {
+    ...baseEnv,
+    ...(options.tunnelMode !== undefined ? { EASY_MCP_TUNNEL: options.tunnelMode } : {}),
+    ...(options.noTunnel ? { EASY_MCP_TUNNEL: 'none' } : {}),
+    ...(options.cloudflareUrl !== undefined ? { EASY_MCP_CLOUDFLARE_URL: options.cloudflareUrl } : {}),
+    ...(options.funnelUrl !== undefined ? { EASY_MCP_FUNNEL_URL: options.funnelUrl } : {}),
+    ...(options.publicUrl !== undefined ? { EASY_MCP_PUBLIC_URL: options.publicUrl } : {})
+  };
+  const interceptConsole = !!options.interceptConsole;
+  const registerSignalHandlers = !!options.registerSignalHandlers;
+  const shouldWritePidFile = !!options.writePidFile;
+  const scrubBootstrapEnv = !!options.scrubBootstrapEnv;
+
+  let logSeq = 0;
+  const serverLogs = [];
+  const REDACT_SECRETS = [];
+  let shuttingDown = false;
+
+  // ---------------------------------------------------------------------------
+  // Dashboard SSE push broadcaster (coalesced "dirty" notifications)
+  // ---------------------------------------------------------------------------
+  const dashboardSseClients = new Set(); // Set<{ res, keepAlive }>
+  let dashboardPushSeq = 0;
+  let dashboardPushTimer = null;
+  const pendingDashboardPushReasons = new Set();
+  let isBroadcastingDashboard = false;
 
 function closeDashboardSseClient(client) {
   if (!client) return;
@@ -197,15 +214,15 @@ const origConsoleError = console.error.bind(console);
 function formatConsoleArgs(parts) {
   return parts.map(p => (typeof p === 'string' ? p : (() => { try { return JSON.stringify(p); } catch { return String(p); } })())).join(' ');
 }
-console.log = (...parts) => { origConsoleLog(...parts); pushServerLog('info', 'server', formatConsoleArgs(parts)); };
-console.warn = (...parts) => { origConsoleWarn(...parts); pushServerLog('warn', 'server', formatConsoleArgs(parts)); };
-console.error = (...parts) => { origConsoleError(...parts); pushServerLog('error', 'server', formatConsoleArgs(parts)); };
+if (interceptConsole) {
+  console.log = (...parts) => { origConsoleLog(...parts); pushServerLog('info', 'server', formatConsoleArgs(parts)); };
+  console.warn = (...parts) => { origConsoleWarn(...parts); pushServerLog('warn', 'server', formatConsoleArgs(parts)); };
+  console.error = (...parts) => { origConsoleError(...parts); pushServerLog('error', 'server', formatConsoleArgs(parts)); };
+}
 
 // ---------------------------------------------------------------------------
 // Config, CLI flags, keystore & runtime settings
 // ---------------------------------------------------------------------------
-const args = process.argv.slice(2);
-const VALUE_FLAGS = new Set(['--port', '--token']);
 function argValue(name, fallback) {
   const i = args.indexOf(name);
   if (i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--')) return args[i + 1];
@@ -224,17 +241,20 @@ function findPositionalArg(argv) {
   return '';
 }
 
-const rawPort = process.env.EASY_MCP_PORT || argValue('--port', '9494');
+const rawPort = options.port !== undefined ? String(options.port) : (env.EASY_MCP_PORT || argValue('--port', '9494'));
 const PORT = Number(rawPort);
 let boundPort = PORT;
 if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
-  console.error(`Invalid port: ${rawPort}`);
-  process.exit(1);
+  const err = new Error(`Invalid port: ${rawPort}`);
+  err.code = 'INVALID_PORT';
+  if (registerSignalHandlers) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  throw err;
 }
 
-const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
-const MAX_SAVED_KEYS = 50;
-const easyMcpHome = process.env.EASY_MCP_HOME || path.join(os.homedir(), '.easy-mcp');
+const easyMcpHome = options.easyMcpHome || env.EASY_MCP_HOME || path.join(os.homedir(), '.easy-mcp');
 const configFile = path.join(easyMcpHome, 'config.json');
 const pidFile = path.join(easyMcpHome, 'server.pid');
 const keysFile = path.join(easyMcpHome, 'keys.json');
@@ -268,8 +288,10 @@ function registerRedactSecret(secret) {
   }
 }
 
-const TOKEN_EXPLICIT_OVERRIDE = process.env.EASY_MCP_TOKEN_EXPLICIT === '1' || !!argValue('--token', '');
-let TOKEN = process.env.EASY_MCP_TOKEN || argValue('--token', '');
+const TOKEN_EXPLICIT_OVERRIDE = options.tokenExplicit !== undefined
+  ? !!options.tokenExplicit
+  : (options.token !== undefined ? true : (env.EASY_MCP_TOKEN_EXPLICIT === '1' || !!argValue('--token', '')));
+let TOKEN = options.token !== undefined ? String(options.token) : (env.EASY_MCP_TOKEN || argValue('--token', ''));
 let keyStore = { activeKeyId: null, keys: [] };
 let tokenSource = 'saved'; // 'saved' | 'ephemeral' | 'cli'
 let activeKeyId = null;
@@ -340,10 +362,12 @@ if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
   restorePersistentToken();
 }
 
-// Scrub internal bootstrap secrets from server process.env so child shells never inherit them
-delete process.env.EASY_MCP_TOKEN;
-delete process.env.EASY_MCP_TOKEN_EXPLICIT;
-delete process.env.EASY_MCP_LAUNCH_CMD;
+if (scrubBootstrapEnv) {
+  // Scrub internal bootstrap secrets from server process.env so child shells never inherit them
+  delete process.env.EASY_MCP_TOKEN;
+  delete process.env.EASY_MCP_TOKEN_EXPLICIT;
+  delete process.env.EASY_MCP_LAUNCH_CMD;
+}
 
 // Per-process secret for the local dashboard control plane (/api/*).
 const ADMIN_SECRET = crypto.randomBytes(32).toString('hex');
@@ -352,14 +376,24 @@ registerRedactSecret(ADMIN_SECRET);
 let INCLUDE_TOKEN_IN_LINK = loadConfig().includeTokenInLink === true;
 let CLOUDFLARE_ROTATE_TOKEN = loadConfig().cloudflareRotateToken === true;
 
-const HAS_READ_ONLY_OVERRIDE = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY !== undefined;
-const HAS_PROTECT_SECRETS_OVERRIDE = args.includes('--allow-secrets') || process.env.EASY_MCP_PROTECT_SECRETS !== undefined;
-let DISABLE_SHELL = !args.includes('--enable-shell') && process.env.EASY_MCP_ENABLE_SHELL !== '1';
-let READ_ONLY = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY === '1';
-let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP_SKIP_JAIL === '1';
-let PROTECT_SECRETS = !args.includes('--allow-secrets') && process.env.EASY_MCP_PROTECT_SECRETS !== '0';
-const HAS_EXPLICIT_PROJECT_ROOT = Boolean(process.env.EASY_MCP_PROJECT || findPositionalArg(args));
-let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || findPositionalArg(args) || process.cwd());
+const HAS_READ_ONLY_OVERRIDE = options.readOnly !== undefined || args.includes('--read-only') || env.EASY_MCP_READ_ONLY !== undefined;
+const HAS_PROTECT_SECRETS_OVERRIDE = options.allowSecrets !== undefined || args.includes('--allow-secrets') || env.EASY_MCP_PROTECT_SECRETS !== undefined;
+let DISABLE_SHELL = options.enableShell !== undefined
+  ? !options.enableShell
+  : (!args.includes('--enable-shell') && env.EASY_MCP_ENABLE_SHELL !== '1');
+let READ_ONLY = options.readOnly !== undefined
+  ? !!options.readOnly
+  : (args.includes('--read-only') || env.EASY_MCP_READ_ONLY === '1');
+let SKIP_JAIL = options.skipJail !== undefined
+  ? !!options.skipJail
+  : (args.includes('--dangerously-skip-jail') || env.EASY_MCP_SKIP_JAIL === '1');
+let PROTECT_SECRETS = options.allowSecrets !== undefined
+  ? !options.allowSecrets
+  : (!args.includes('--allow-secrets') && env.EASY_MCP_PROTECT_SECRETS !== '0');
+const HAS_EXPLICIT_PROJECT_ROOT = Boolean(options.projectRoot !== undefined || env.EASY_MCP_PROJECT || findPositionalArg(args));
+let projectRoot = options.projectRoot !== undefined
+  ? (options.projectRoot ? path.resolve(options.projectRoot) : '')
+  : path.resolve(env.EASY_MCP_PROJECT || findPositionalArg(args) || process.cwd());
 
 const MAX_GLOBAL_PRESETS = 100;
 const MAX_PROJECT_PRESETS = 100;
@@ -645,7 +679,7 @@ function saveRecents() {
 const legacyRecentFolders = loadRecents();
 const recentProjects = [...new Set([projectRoot, ...legacyRecentFolders])].slice(0, 12);
 const initialTunnelModeSeed = (() => {
-  const raw = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
+  const raw = env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
   return ['cloudflare', 'funnel', 'none'].includes(raw) ? raw : 'cloudflare';
 })();
 
@@ -819,7 +853,8 @@ const tunnel = createTunnelManager({
   pushServerLog,
   origConsoleWarn,
   origConsoleError,
-  onStateChanged: () => scheduleDashboardPush('tunnel')
+  onStateChanged: () => scheduleDashboardPush('tunnel'),
+  env
 });
 
 function getDesiredTunnelProviders() {
@@ -3019,46 +3054,132 @@ const cleanupTimer = setInterval(() => {
 }, 60000);
 cleanupTimer.unref();
 
-function shutdown(signal) {
+let sigintHandler = null;
+let sigtermHandler = null;
+
+async function close({ exitProcess = false, signal = '' } = {}) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`Easy MCP shutting down (${signal})…`);
+  if (signal) origConsoleLog(`Easy MCP shutting down (${signal})…`);
   clearInterval(cleanupTimer);
+  if (sigintHandler) { process.removeListener('SIGINT', sigintHandler); sigintHandler = null; }
+  if (sigtermHandler) { process.removeListener('SIGTERM', sigtermHandler); sigtermHandler = null; }
+  if (interceptConsole) {
+    console.log = origConsoleLog;
+    console.warn = origConsoleWarn;
+    console.error = origConsoleError;
+  }
   try { tunnel.stopTunnel(); } catch {}
-  tunnel.clearPidFile();
+  if (shouldWritePidFile) tunnel.clearPidFile();
   workspaceManager.stopAll();
   closeAllDashboardSse();
   oauth.saveOAuthSync();
-  try {
-    server.close(() => process.exit(0));
-    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-  } catch { process.exit(0); }
-  setTimeout(() => process.exit(0), 1000).unref();
+  await new Promise((resolve) => {
+    const forceTimer = setTimeout(() => {
+      if (exitProcess) process.exit(0);
+      resolve();
+    }, 1000);
+    forceTimer.unref();
+    try {
+      server.close(() => {
+        clearTimeout(forceTimer);
+        if (exitProcess) process.exit(0);
+        resolve();
+      });
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    } catch {
+      clearTimeout(forceTimer);
+      if (exitProcess) process.exit(0);
+      resolve();
+    }
+  });
 }
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`Port ${PORT} is already in use — Easy MCP may already be running. Stop the old instance or use --port <n>.`);
-    process.exit(1);
-  }
-  throw err;
-});
+function shutdown(signal) {
+  close({ exitProcess: true, signal });
+}
+
+if (registerSignalHandlers) {
+  sigintHandler = () => shutdown('SIGINT');
+  sigtermHandler = () => shutdown('SIGTERM');
+  process.on('SIGINT', sigintHandler);
+  process.on('SIGTERM', sigtermHandler);
+}
+
 server.requestTimeout = 0;
 server.keepAliveTimeout = 65000;
-server.listen(PORT, '127.0.0.1', () => {
-  const actualPort = server.address()?.port || PORT;
-  boundPort = actualPort;
-  tunnel.writePidFile();
-  console.log(`Easy MCP server on http://127.0.0.1:${actualPort} — project: ${workspaceManager.getDefaultWorkspace().projectRoot || '(no active folder)'}`);
-  const noTunnelBoot = args.includes('--no-tunnel') || process.env.EASY_MCP_TUNNEL === 'none';
-  if (noTunnelBoot) {
-    pushServerLog('info', 'tunnel', 'Tunnel disabled at startup (--no-tunnel / local only)');
-  } else {
-    syncActiveTunnels().catch(err => {
-      console.error(`Tunnel startup failed: ${err.message}`);
+
+function start() {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      if (registerSignalHandlers && err.code === 'EADDRINUSE') {
+        console.error(`Port ${PORT} is already in use — Easy MCP may already be running. Stop the old instance or use --port <n>.`);
+        process.exit(1);
+      }
+      reject(err);
+    };
+    server.once('error', onError);
+    server.listen(PORT, '127.0.0.1', () => {
+      server.removeListener('error', onError);
+      const actualPort = server.address()?.port || PORT;
+      boundPort = actualPort;
+      if (shouldWritePidFile) tunnel.writePidFile();
+      const baseUrl = `http://127.0.0.1:${actualPort}`;
+      if (interceptConsole || registerSignalHandlers) {
+        console.log(`Easy MCP server on ${baseUrl} — project: ${workspaceManager.getDefaultWorkspace().projectRoot || '(no active folder)'}`);
+      }
+      const noTunnelBoot = !!options.noTunnel || args.includes('--no-tunnel') || env.EASY_MCP_TUNNEL === 'none';
+      if (noTunnelBoot) {
+        pushServerLog('info', 'tunnel', 'Tunnel disabled at startup (--no-tunnel / local only)');
+      } else {
+        syncActiveTunnels().catch(err => {
+          origConsoleError(`Tunnel startup failed: ${err.message}`);
+        });
+      }
+      if ((interceptConsole || registerSignalHandlers) && workspaceManager.getDefaultWorkspace().skipJail) {
+        console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
+      }
+      resolve({ port: actualPort, baseUrl });
     });
-  }
-  if (workspaceManager.getDefaultWorkspace().skipJail) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
-});
+  });
+}
+
+return {
+  server,
+  start,
+  close,
+  getPort: () => boundPort,
+  getBaseUrl: () => `http://127.0.0.1:${boundPort}`,
+  getAdminSecret: () => ADMIN_SECRET,
+  getMasterToken: () => TOKEN,
+  workspaceManager,
+  profileManager,
+  oauth,
+  tunnel
+};
+}
+
+function startFromCli() {
+  const instance = createServer({
+    argv: process.argv.slice(2),
+    env: process.env,
+    interceptConsole: true,
+    registerSignalHandlers: true,
+    writePidFile: true,
+    scrubBootstrapEnv: true
+  });
+  instance.start().catch((err) => {
+    console.error(err && err.message ? err.message : String(err));
+    process.exit(1);
+  });
+  return instance;
+}
+
+if (require.main === module) {
+  startFromCli();
+}
+
+module.exports = {
+  createServer,
+  startFromCli
+};

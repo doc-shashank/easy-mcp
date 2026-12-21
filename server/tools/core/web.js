@@ -3,7 +3,7 @@
 const https = require('https');
 const net = require('net');
 const dns = require('dns');
-const { isPrivateHost } = require('../../security');
+const { isPrivateHost, codedError } = require('../../security');
 const { safePrefix } = require('../shared/output');
 
 function decodeHtmlEntities(str) {
@@ -47,28 +47,31 @@ function htmlToReadableText(html) {
   return out.join('\n').trim();
 }
 
-function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 30000, deadlineMs = 0) {
+function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 30000, deadlineMs = 0, ioDeps = {}) {
+  const lookupFn = ioDeps.lookup || dns.promises.lookup;
+  const httpsGetFn = ioDeps.httpsGet || https.get;
+  const nowFn = ioDeps.now || Date.now;
   return new Promise((resolve, reject) => {
-    if (!/^https:\/\//.test(url)) return reject(new Error('Only https:// URLs are allowed'));
+    if (!/^https:\/\//.test(url)) return reject(codedError('INVALID_URL', 'Only https:// URLs are allowed'));
     let parsedUrl;
-    try { parsedUrl = new URL(url); } catch { return reject(new Error('Invalid URL')); }
+    try { parsedUrl = new URL(url); } catch { return reject(codedError('INVALID_URL', 'Invalid URL')); }
     if (parsedUrl.username || parsedUrl.password) {
-      return reject(new Error('Blocked: URLs with embedded credentials (username/password) are not allowed'));
+      return reject(codedError('EMBEDDED_CREDENTIALS', 'Blocked: URLs with embedded credentials (username/password) are not allowed'));
     }
     const cleanUrl = parsedUrl.toString();
     const host = parsedUrl.hostname.replace(/^\[|\]$/g, '');
-    if (isPrivateHost(host)) return reject(new Error('Blocked: private/loopback addresses are not allowed'));
-    if (hops > 5) return reject(new Error('Too many redirects (limit 5)'));
+    if (isPrivateHost(host)) return reject(codedError('SSRF_BLOCKED', 'Blocked: private/loopback addresses are not allowed'));
+    if (hops > 5) return reject(codedError('REDIRECT_LIMIT', 'Too many redirects (limit 5)'));
 
-    const effectiveDeadline = deadlineMs || (Date.now() + totalTimeoutMs);
-    const remainingMs = effectiveDeadline - Date.now();
-    if (remainingMs <= 0) return reject(new Error('Request exceeded total timeout'));
+    const effectiveDeadline = deadlineMs || (nowFn() + totalTimeoutMs);
+    const remainingMs = effectiveDeadline - nowFn();
+    if (remainingMs <= 0) return reject(codedError('FETCH_TIMEOUT', 'Request exceeded total timeout'));
 
     let settled = false;
     let activeReq = null;
     const totalTimer = setTimeout(() => {
       try { activeReq?.destroy(); } catch {}
-      finish(new Error('Request exceeded total timeout'));
+      finish(codedError('FETCH_TIMEOUT', 'Request exceeded total timeout'));
     }, remainingMs);
     const finish = (err, value) => {
       if (settled) return;
@@ -80,13 +83,13 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 300
 
     const resolveTarget = net.isIP(host)
       ? Promise.resolve([{ address: host, family: net.isIP(host) }])
-      : dns.promises.lookup(host, { all: true });
+      : lookupFn(host, { all: true });
 
     resolveTarget.then(addrs => {
       if (settled) return;
-      if (!addrs || !addrs.length) return finish(new Error('DNS lookup returned no addresses'));
+      if (!addrs || !addrs.length) return finish(codedError('DNS_LOOKUP_FAILED', 'DNS lookup returned no addresses'));
       if (addrs.some(a => isPrivateHost(a.address))) {
-        return finish(new Error('Blocked: host resolves to a private/loopback address'));
+        return finish(codedError('SSRF_BLOCKED', 'Blocked: host resolves to a private/loopback address'));
       }
       const validatedAddrs = addrs.map(a => ({ address: a.address, family: a.family }));
       const pinnedLookup = (_hostname, options, cb) => {
@@ -94,9 +97,9 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 300
         if (options && options.all) return cb(null, validatedAddrs);
         return cb(null, validatedAddrs[0].address, validatedAddrs[0].family);
       };
-      const req = https.get(cleanUrl, {
+      const req = httpsGetFn(cleanUrl, {
         headers: { 'User-Agent': 'easy-mcp' },
-        timeout: Math.min(20000, Math.max(1, effectiveDeadline - Date.now())),
+        timeout: Math.min(20000, Math.max(1, effectiveDeadline - nowFn())),
         lookup: pinnedLookup,
         autoSelectFamily: true
       }, (res) => {
@@ -104,12 +107,12 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 300
           res.resume();
           let nextUrlObj;
           try { nextUrlObj = new URL(res.headers.location, cleanUrl); }
-          catch { return finish(new Error('Invalid redirect URL')); }
+          catch { return finish(codedError('INVALID_URL', 'Invalid redirect URL')); }
           if (nextUrlObj.username || nextUrlObj.password) {
-            return finish(new Error('Blocked: redirect target contains embedded credentials'));
+            return finish(codedError('EMBEDDED_CREDENTIALS', 'Blocked: redirect target contains embedded credentials'));
           }
           clearTimeout(totalTimer);
-          return fetchUrl(nextUrlObj.toString(), hops + 1, maxDownloadBytes, totalTimeoutMs, effectiveDeadline).then(v => finish(null, v), e => finish(e));
+          return fetchUrl(nextUrlObj.toString(), hops + 1, maxDownloadBytes, totalTimeoutMs, effectiveDeadline, ioDeps).then(v => finish(null, v), e => finish(e));
         }
         const statusCode = res.statusCode || 0;
         const contentType = String(res.headers['content-type'] || '').split(';')[0].trim();
@@ -133,9 +136,9 @@ function fetchUrl(url, hops = 0, maxDownloadBytes = 500000, totalTimeoutMs = 300
         res.on('error', err => finish(err));
       });
       activeReq = req;
-      req.on('timeout', () => { req.destroy(); finish(new Error('Request timed out')); });
+      req.on('timeout', () => { req.destroy(); finish(codedError('FETCH_TIMEOUT', 'Request timed out')); });
       req.on('error', err => finish(err));
-    }).catch(err => finish(new Error(`DNS lookup failed: ${err.message}`)));
+    }).catch(err => finish(codedError('DNS_LOOKUP_FAILED', `DNS lookup failed: ${err.message}`)));
   });
 }
 

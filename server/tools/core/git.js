@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isSensitiveRelPath } = require('../../security');
+const { isSensitiveRelPath, codedError } = require('../../security');
 const { LOCKFILE_EXCLUDES } = require('../shared/fs-helpers');
 const { stripAnsi, safePrefix } = require('../shared/output');
 
@@ -170,7 +170,7 @@ const tools = [
           if (resolvedP) {
             deps.pathGuard.assertNotSensitive(resolvedP.abs);
             if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
-              throw new Error(`Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+              throw codedError('SECRET_GUARD', `Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
             }
           }
           const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
@@ -245,11 +245,11 @@ const tools = [
               const normPath = rawPath.replace(/^(\.\/|\/)+/, '');
               const projNorm = normPath ? deps.pathGuard.relOf(path.resolve(repoAbs, normPath)) : '';
               if (normPath && (isSensitiveRelPath(normPath) || (projNorm && isSensitiveRelPath(projNorm)))) {
-                throw new Error(`Access to sensitive file "${normPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+                throw codedError('SECRET_GUARD', `Access to sensitive file "${normPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
               }
             }
             if ((objType === 'blob' || objType === 'tree') && !hasExplicitPath) {
-              throw new Error(`Viewing raw git ${objType} object "${rev}" without a path is blocked by Secret Guard.`);
+              throw codedError('SECRET_GUARD', `Viewing raw git ${objType} object "${rev}" without a path is blocked by Secret Guard.`);
             }
             if (objType === 'tree') {
               const treeRes = await deps.runner.runGit(['ls-tree', '-r', '--name-only', '-z', rev], 30000, repoAbs);
@@ -260,7 +260,7 @@ const tools = [
                   const fullRel = basePrefix ? `${basePrefix}/${entry}` : entry;
                   const projRel = deps.pathGuard.relOf(path.resolve(repoAbs, fullRel));
                   if (isSensitiveRelPath(fullRel) || isSensitiveRelPath(projRel)) {
-                    throw new Error(`Viewing git tree "${rev}" containing protected secret file "${fullRel}" is blocked by Secret Guard.`);
+                    throw codedError('SECRET_GUARD', `Viewing git tree "${rev}" containing protected secret file "${fullRel}" is blocked by Secret Guard.`);
                   }
                 }
               }

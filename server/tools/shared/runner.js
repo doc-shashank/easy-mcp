@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
-const { buildSafeChildEnv } = require('../../security');
+const { buildSafeChildEnv, codedError } = require('../../security');
 const { stripAnsi, sliceCommandOutput, formatWrappedCommandOutput, redactProjectRoot } = require('./output');
 
 const MAX_FINISHED_JOBS = 20;
@@ -165,7 +165,7 @@ function createProcessRunner({
     if (latestAny && latestAny.cmdNorm !== cmdNorm) {
       const elapsed = now - latestAny.startedAt;
       if (elapsed < 500) {
-        throw new Error(`Rate limited: another command ("${String(latestAny.rawCmd || '').slice(0, 60)}") started ${elapsed}ms ago and is still running. Wait ${500 - elapsed}ms before starting a new command.`);
+        throw codedError('RATE_LIMITED', `Rate limited: another command ("${String(latestAny.rawCmd || '').slice(0, 60)}") started ${elapsed}ms ago and is still running. Wait ${500 - elapsed}ms before starting a new command.`);
       }
     }
     const runId = ++shellRunSeq;

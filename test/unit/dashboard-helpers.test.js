@@ -1,0 +1,239 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const ui = require('../../dashboard/app.js');
+const { parseDashboardHtml } = require('../helpers/dom-stub');
+
+describe('dashboard pure UI helper functions', () => {
+  it('formats per-tool call table summaries with basenames and diff counts', () => {
+    const sRead = ui.formatCallTableSummaryHtml({ tool: 'read_file', ok: true, meta: { path: 'src/nested/a.js', startLine: 1, endLine: 4, ranged: true } });
+    assert.match(sRead, />Read<\/span>.*a\.js.*#1 - #4/);
+    assert.equal(sRead.includes('src/nested'), false);
+
+    const sReadFiles = ui.formatCallTableSummaryHtml({
+      tool: 'read_files',
+      ok: true,
+      meta: { files: [{ path: 'dir/a.js', startLine: 1, endLine: 4, ranged: true }, { path: 'dir/b.js', startLine: 1, endLine: 10, ranged: false }] }
+    });
+    assert.match(sReadFiles, /Read 2 files/);
+    assert.match(sReadFiles, /a\.js.*#1 - #4/);
+    assert.equal(sReadFiles.includes('#1 - #10'), false);
+
+    const sEdit = ui.formatCallTableSummaryHtml({ tool: 'edit_file', ok: true, meta: { path: 'server/tools.js', addedLines: 5, removedLines: 0 } });
+    assert.match(sEdit, />Edited<\/span>.*tools\.js.*\+5/);
+    assert.equal(sEdit.includes('server/'), false);
+
+    const sBatch = ui.formatCallTableSummaryHtml({
+      tool: 'batch',
+      ok: true,
+      meta: { totalCount: 3, tools: ['read_file', 'edit_file', 'write_file'], addedLines: 5, removedLines: 2, hasWrites: true }
+    });
+    assert.match(sBatch, />Batch<\/span>.*3 calls.*\+5.*-2/);
+
+    const sReadBatch = ui.formatCallTableSummaryHtml({
+      tool: 'read_batch',
+      ok: true,
+      meta: { totalCount: 2, tools: ['read_file', 'search_files'] }
+    });
+    assert.match(sReadBatch, />Read Batch<\/span>.*2 calls/);
+
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'dotnet_build', ok: true, meta: { target: 'src/App.csproj', configuration: 'Release' } }), /dotnet build.*App\.csproj · Release/);
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'cargo_check', ok: true, meta: { package: 'core', release: true } }), /cargo check.*core · release/);
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'node_script', ok: true, meta: { packageManager: 'pnpm', script: 'build' } }), /pnpm run.*build/);
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'python_test', ok: true, meta: { kExpr: 'test_api' } }), /pytest.*-k test_api/);
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'available_paths', ok: true, meta: { count: 2 } }), /Listed CLI paths.*\(2\)/);
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'execute', ok: true, args: JSON.stringify({ identifier: 'myrepl', command: 'get x' }), meta: { identifier: 'myrepl', mode: 'repl' } }), /CLI myrepl.*\[REPL\]: get x/);
+    assert.match(ui.formatCallTableSummaryHtml({ tool: 'background_job', ok: false, error: 'Unknown job: job#9' }), /Unknown job: job#9/);
+  });
+
+  it('renders structured args, diffs, batch step accordions, and tool results safely', () => {
+    const batchDetail = ui.renderStructuredArgs('batch', { mode: 'parallel_reads', calls: [] }, {
+      mode: 'parallel_reads',
+      stopOnError: true,
+      totalCount: 2,
+      okCount: 2,
+      failedCount: 0,
+      skippedCount: 0,
+      steps: [
+        {
+          index: 1, id: 'e1', tool: 'edit_file', ok: true, skipped: false, ms: 4,
+          summary: 'Edited a.js +1 -1',
+          args: { path: 'src/a.js' },
+          meta: { path: 'src/a.js', edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] }
+        },
+        {
+          index: 2, id: 'w1', tool: 'write_file', ok: true, skipped: false, ms: 3,
+          summary: 'Created b.js +2',
+          args: { path: 'src/b.js', content: 'line1\nline2' },
+          meta: { path: 'src/b.js', lines: 2 }
+        }
+      ]
+    });
+    assert.match(batchDetail, /batch-step-card/);
+    assert.match(batchDetail, /data-step-index="1"/);
+    assert.match(batchDetail, /src\/a\.js/);
+    assert.match(batchDetail, /diff-block/);
+
+    const liveBatchCell = ui.renderBatchCallCellHtml({
+      id: 77,
+      tool: 'batch',
+      elapsedMs: 420,
+      totalSteps: 3,
+      liveSteps: [
+        { index: 1, tool: 'read_file', status: 'ok', running: false, ok: true, meta: { path: 'src/a.js' } },
+        { index: 2, tool: 'execute_command', status: 'running', running: true, ok: true, argsObj: { command: 'npm test' } }
+      ]
+    }, true);
+    assert.equal(/\btitle="/.test(liveBatchCell), false, 'Batch cells must not emit native title tooltips');
+    assert.match(liveBatchCell, /is-live-shimmer/);
+    assert.match(liveBatchCell, /1\/3 done/);
+    assert.match(liveBatchCell, /data-step-index="2"/);
+    assert.match(liveBatchCell, /data-live-elapsed="77"/);
+
+    const bigOld = Array.from({ length: 500 }, (_, i) => `old line ${i}`).join('\n');
+    const bigNew = Array.from({ length: 500 }, (_, i) => `new line ${i}`).join('\n');
+    const bigDiff = ui.renderDiffBlock('Big Edit', bigOld, bigNew, { removedTruncated: true, insertedTruncated: true });
+    assert.match(bigDiff, /diff-lines-rest/);
+    assert.match(bigDiff, /Show all \d+ lines/);
+    assert.match(bigDiff, /Preview truncated at 16,000 chars/);
+
+    assert.equal(ui.computeLineDiff('', 'line 1\nline 2').adds, 2);
+    assert.equal(ui.computeLineDiff('line 1\nline 2', '').dels, 2);
+
+    assert.equal(ui.renderToolResult({ ok: false, tool: 'execute_command', result: 'hidden' }), '');
+    const infoRes = ui.renderToolResult({
+      ok: true,
+      tool: 'get_file_info',
+      result: JSON.stringify({ path: 'a.js', type: 'file', size: 2048 })
+    });
+    assert.match(infoRes, /2\.0 KB \(2,048 bytes\)/);
+  });
+
+  it('hides raw JSON for trivial default args and keeps it for meaningful parameters', () => {
+    assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'status' }, '{"action":"status"}'), false);
+    assert.equal(ui.shouldShowRawJsonArgs('project_summary', {}, '{}'), false);
+    assert.equal(ui.shouldShowRawJsonArgs('list_directory', { path: '.' }, '{"path":"."}'), false);
+    assert.equal(ui.shouldShowRawJsonArgs('list_directory', { path: 'src', depth: 2 }, '{"path":"src","depth":2}'), true);
+    assert.equal(ui.shouldShowRawJsonArgs('git', { action: 'diff', path: '.', staged: true }, '{"action":"diff","path":".","staged":true}'), true);
+    assert.equal(ui.shouldShowRawJsonArgs('read_file', { path: 'app.js' }, '{"path":"app.js"}'), true);
+  });
+
+  it('computes command shimmer, shell lock state, tool/call filters, duration, title, mount alias, preset parsing, and escaped release notes', () => {
+    // Shimmer helper
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { exitCode: 0 } }), 'row-finish-ok');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'python_test', ok: false, meta: { exitCode: 2 } }), 'row-finish-err');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'execute', ok: true, meta: { action: 'session_status' } }), '');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { detached: true } }), '');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'read_file', ok: true, meta: { path: 'a.js' } }), '');
+
+    // Disable shell lock state under profile
+    const locked = ui.getDisableShellControlState({
+      disableShell: false,
+      profilesSummary: { activeProfileName: 'C# / .NET', activeProfileShellDisabled: true }
+    });
+    assert.deepEqual(
+      { forcedOff: locked.forcedOff, checked: locked.checked, disabled: locked.disabled, badgeText: locked.badgeText },
+      { forcedOff: true, checked: true, disabled: true, badgeText: 'FORCE OFF' }
+    );
+    assert.match(locked.tip, /C# \/ \.NET/);
+
+    const normal = ui.getDisableShellControlState({
+      disableShell: false,
+      profilesSummary: { activeProfileName: 'Default', activeProfileShellDisabled: false }
+    });
+    assert.equal(normal.forcedOff, false);
+    assert.equal(normal.disabled, false);
+
+    // Locked-off & tool filtering
+    assert.equal(ui.isToolLockedOff({ name: 'dotnet_build', profileBlocked: true, policyHidden: false, hidden: true, disabled: false }), true);
+    assert.equal(ui.isToolLockedOff({ name: 'set_project', profileBlocked: false, policyHidden: true, hidden: true, disabled: false }), true);
+    assert.equal(ui.isToolLockedOff({ name: 'read_file', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }), false);
+
+    const sampleTools = [
+      { name: 'read_file', category: 'File Read', summary: 'Read a text file', profileBlocked: false, policyHidden: false, hidden: false, disabled: false },
+      { name: 'dotnet_build', category: 'C# / .NET', summary: 'Build .NET project', profileBlocked: true, policyHidden: false, hidden: true, disabled: false },
+      { name: 'edit_file', category: 'File Write', summary: 'Edit file contents', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }
+    ];
+    const labels = { read_file: 'Read Single File', dotnet_build: '.NET Build', edit_file: 'Edit File' };
+    assert.deepEqual(ui.filterToolsList(sampleTools, labels, '', true).map(t => t.name), ['read_file', 'edit_file']);
+    assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', false).map(t => t.name), ['dotnet_build']);
+    assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', true).map(t => t.name), []);
+
+    // Call filter
+    const sampleCalls = [
+      { id: 1, tool: 'read_file', ok: true, summary: 'Read app.js' },
+      { id: 2, tool: 'edit_file', ok: true, summary: 'Edited tools.js +3' },
+      { id: 3, tool: 'execute_command', ok: false, error: 'Exit code: 1' },
+      { id: 4, tool: 'batch', ok: true, summary: 'Batch', meta: { hasWrites: true } }
+    ];
+    assert.equal(ui.filterRecentCalls(sampleCalls, 'all', '').length, 4);
+    assert.equal(ui.filterRecentCalls(sampleCalls, 'writes', '').length, 2);
+    assert.equal(ui.filterRecentCalls(sampleCalls, 'errors', '').length, 1);
+    assert.equal(ui.filterRecentCalls(sampleCalls, 'all', 'tools.js').length, 1);
+
+    // Duration & relative time (deterministic relative timestamp)
+    assert.equal(ui.formatDurationShort(142), '142 ms');
+    assert.equal(ui.formatDurationShort(2340), '2.3s');
+    assert.equal(ui.formatDurationShort(65000), '1m 5s');
+    const twoMinsAgo = new Date(Date.now() - 125_000).toISOString();
+    assert.match(ui.formatCallTime(twoMinsAgo), /\(2m ago\)$/);
+
+    // Dashboard title formatting
+    assert.equal(ui.computeDashboardTitle({ isDefaultWorkspace: true, workspaceName: 'Default', project: '/home/dev/repo', localPort: 3456 }, {}), 'Easy MCP · Default [3456]');
+    assert.equal(ui.computeDashboardTitle({ isDefaultWorkspace: true, project: 'C:\\Work\\alpha-app\\', localPort: 8080 }, {}), 'Easy MCP · alpha-app [8080]');
+    assert.equal(ui.computeDashboardTitle({ isDefaultWorkspace: false, workspaceName: 'Docs' }, { port: '5123' }), 'Easy MCP · Docs [5123]');
+    assert.equal(ui.computeDashboardTitle({}, {}), 'Easy MCP');
+
+    // Mount alias sanitizer obeys server 32-char & leading-alnum rules
+    const alias = ui.sanitizeMountAlias('---My Very Long Folder Name That Exceeds Thirty Two Characters---');
+    assert.ok(alias.length <= 32);
+    assert.match(alias, /^[a-z0-9][a-z0-9_-]{0,31}$/);
+
+    // Preset command parser
+    assert.deepEqual(ui.parsePresetCommand('npm run "build:all"'), ['npm', 'run', 'build:all']);
+    assert.throws(() => ui.parsePresetCommand('npm test && rm -rf /'));
+    assert.throws(() => ui.parsePresetCommand('echo $(whoami)'));
+
+    // Release notes markdown escapes raw HTML
+    const rnHtml = ui.renderReleaseNotesMarkdown('# Release\n\n## New\n- Added **Dual Tunnels** with `cloudflared` and <script>alert(1)</script>');
+    assert.match(rnHtml, /<h1>Release<\/h1>/);
+    assert.match(rnHtml, /<h2>New<\/h2>/);
+    assert.match(rnHtml, /<strong>Dual Tunnels<\/strong>/);
+    assert.match(rnHtml, /<code>cloudflared<\/code>/);
+    assert.equal(rnHtml.includes('<script>'), false);
+  });
+
+  it('dashboard/index.html has unique element IDs and required multi-view landmarks', () => {
+    const dom = parseDashboardHtml();
+    assert.deepEqual(dom.duplicateIds, [], `Duplicate IDs in dashboard/index.html: ${dom.duplicateIds.join(', ')}`);
+
+    // Required top-level views, nav tabs, and drawers/modals
+    const requiredIds = [
+      'landingView', 'landingWorkspaceList', 'landingNewWsBtn', 'landingVersionText', 'landingWhatsNewBtn',
+      'workspaceView', 'wsTopbar', 'topbarVersionBtn', 'topbarLogoBtn',
+      'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
+      'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
+      'mcpUrl', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
+      'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
+      'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
+      'profilesAvailableCard', 'profileDetailPane', 'profSaveBtn', 'profResetBtn',
+      'revertModalOverlay', 'releaseNotesOverlay', 'toastStack'
+    ];
+    for (const id of requiredIds) {
+      assert.ok(dom.getElementById(id), `Missing required element #${id} in dashboard/index.html`);
+    }
+
+    // Tool drawer search controls sit outside #toolDrawerBody so ticks never wipe input focus
+    const toolBody = dom.getElementById('toolDrawerBody');
+    assert.equal(toolBody.contains(dom.getElementById('toolSearchInput')), false);
+    assert.equal(toolBody.contains(dom.getElementById('toolHideLockedCb')), false);
+
+    // Removed legacy views/modals must not exist
+    assert.equal(dom.getElementById('setupView'), null);
+    assert.equal(dom.getElementById('mountRootOverlay'), null);
+    assert.equal(dom.getElementById('profilesDrawer'), null);
+    assert.equal(dom.getElementById('securityDrawer'), null);
+  });
+});

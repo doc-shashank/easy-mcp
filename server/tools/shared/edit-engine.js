@@ -1,5 +1,7 @@
 'use strict';
 
+const { codedError } = require('../../security');
+
 function countLineDiff(oldStr, newStr) {
   const normOld = oldStr == null ? '' : String(oldStr).replace(/\r\n/g, '\n');
   const normNew = newStr == null ? '' : String(newStr).replace(/\r\n/g, '\n');
@@ -426,13 +428,15 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
 
   const closest = findClosestRegion(normText, normOld);
   if (closest) {
-    throw new Error(
+    throw codedError(
+      'EDIT_NOT_FOUND',
       `${prefix}old_text not found in ${relPath} (${fileLines.length} lines). Closest region on disk (lines ${closest.startLine}–${closest.endLine}):\n` +
       `${closest.snippet}${newAlreadyNote}\n` +
       `Hint: The file may have changed or never been written. Call read_file to inspect the current content, or retry edit_file using the exact lines above.`
     );
   }
-  throw new Error(
+  throw codedError(
+    'EDIT_NOT_FOUND',
     `${prefix}old_text not found in ${relPath} (${fileLines.length} lines).${newAlreadyNote}\n` +
     `Hint: The file may have changed or never been written. Call read_file to inspect the current content before retrying edit_file.`
   );
@@ -454,13 +458,13 @@ function parseLineRangeItem(lines, item, prefix, relPath) {
   const hasStart = item.start_line !== undefined && item.start_line !== null;
   const hasEnd = item.end_line !== undefined && item.end_line !== null;
   if (hasInsertAfter && (hasStart || hasEnd)) {
-    throw new Error(`${prefix}Cannot combine insert_after_line with start_line or end_line.`);
+    throw codedError('VALIDATION_ERROR', `${prefix}Cannot combine insert_after_line with start_line or end_line.`);
   }
   if (!hasInsertAfter && !hasStart) {
-    throw new Error(`${prefix}Provide either old_text + new_text (search/replace mode) OR start_line[/end_line] or insert_after_line + new_text (line-range mode).`);
+    throw codedError('VALIDATION_ERROR', `${prefix}Provide either old_text + new_text (search/replace mode) OR start_line[/end_line] or insert_after_line + new_text (line-range mode).`);
   }
   if (typeof item.new_text !== 'string') {
-    throw new Error(`${prefix}new_text must be a string`);
+    throw codedError('VALIDATION_ERROR', `${prefix}new_text must be a string`);
   }
   const expectedStart = item.expected_start !== undefined && item.expected_start !== null ? String(item.expected_start).trim() : '';
   const expectedEnd = item.expected_end !== undefined && item.expected_end !== null ? String(item.expected_end).trim() : '';
@@ -474,12 +478,12 @@ function parseLineRangeItem(lines, item, prefix, relPath) {
       if (after === 0) {
         const firstLine = lines[0] ?? '';
         if (firstLine.trim() !== expectedStart && !firstLine.trim().includes(expectedStart)) {
-          throw new Error(`${prefix}expected_start mismatch at top of ${relPath}:\nExpected: ${expectedStart}\nActual:\n${formatLineContext(lines, 1, 2)}`);
+          throw codedError('EDIT_ANCHOR_MISMATCH', `${prefix}expected_start mismatch at top of ${relPath}:\nExpected: ${expectedStart}\nActual:\n${formatLineContext(lines, 1, 2)}`);
         }
       } else {
         const anchor = lines[after - 1] ?? '';
         if (anchor.trim() !== expectedStart && !anchor.trim().includes(expectedStart)) {
-          throw new Error(`${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
+          throw codedError('EDIT_ANCHOR_MISMATCH', `${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
         }
       }
     }
@@ -509,12 +513,12 @@ function parseLineRangeItem(lines, item, prefix, relPath) {
       if (after === 0) {
         const firstLine = lines[0] ?? '';
         if (firstLine.trim() !== expectedStart && !firstLine.trim().includes(expectedStart)) {
-          throw new Error(`${prefix}expected_start mismatch at top of ${relPath}:\nExpected: ${expectedStart}\nActual:\n${formatLineContext(lines, 1, 2)}`);
+          throw codedError('EDIT_ANCHOR_MISMATCH', `${prefix}expected_start mismatch at top of ${relPath}:\nExpected: ${expectedStart}\nActual:\n${formatLineContext(lines, 1, 2)}`);
         }
       } else {
         const anchor = lines[after - 1] ?? '';
         if (anchor.trim() !== expectedStart && !anchor.trim().includes(expectedStart)) {
-          throw new Error(`${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
+          throw codedError('EDIT_ANCHOR_MISMATCH', `${prefix}expected_start mismatch at line ${after} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, after, after)}`);
         }
       }
     }
@@ -535,13 +539,13 @@ function parseLineRangeItem(lines, item, prefix, relPath) {
   if (expectedStart) {
     const actualStart = lines[start - 1] ?? '';
     if (actualStart.trim() !== expectedStart && !actualStart.trim().includes(expectedStart)) {
-      throw new Error(`${prefix}expected_start mismatch at line ${start} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, start, end)}`);
+      throw codedError('EDIT_ANCHOR_MISMATCH', `${prefix}expected_start mismatch at line ${start} of ${relPath}:\nExpected: ${expectedStart}\nActual context:\n${formatLineContext(lines, start, end)}`);
     }
   }
   if (expectedEnd) {
     const actualEnd = lines[end - 1] ?? '';
     if (actualEnd.trim() !== expectedEnd && !actualEnd.trim().includes(expectedEnd)) {
-      throw new Error(`${prefix}expected_end mismatch at line ${end} of ${relPath}:\nExpected: ${expectedEnd}\nActual context:\n${formatLineContext(lines, start, end)}`);
+      throw codedError('EDIT_ANCHOR_MISMATCH', `${prefix}expected_end mismatch at line ${end} of ${relPath}:\nExpected: ${expectedEnd}\nActual context:\n${formatLineContext(lines, start, end)}`);
     }
   }
   return {
@@ -774,7 +778,7 @@ function applyFileEditBatch(origText, items, relPath, {
           overlap = ins.afterLine >= rng.rangeStart && ins.afterLine < rng.rangeEnd;
         }
         if (overlap) {
-          throw new Error(`Overlapping line edits detected between ${parsed[i].label} and ${parsed[j].label} in ${relPath}. Combine them or use non-overlapping ranges.`);
+          throw codedError('EDIT_OVERLAP', `Overlapping line edits detected between ${parsed[i].label} and ${parsed[j].label} in ${relPath}. Combine them or use non-overlapping ranges.`);
         }
       }
     }
@@ -947,7 +951,7 @@ function applyFileEditBatch(origText, items, relPath, {
           const curDesc = isInsertAfter
             ? `insert after line ${origAfter}`
             : (origStart === origEnd ? `line ${origStart}` : `lines ${origStart}–${origEnd}`);
-          throw new Error(`Overlapping edits detected between ${h.editLabel} (original ${formatHunkOrigSpan(h)}) and ${editLabel} (original ${curDesc}) in ${relPath}. Combine them or use non-overlapping ranges.`);
+          throw codedError('EDIT_OVERLAP', `Overlapping edits detected between ${h.editLabel} (original ${formatHunkOrigSpan(h)}) and ${editLabel} (original ${curDesc}) in ${relPath}. Combine them or use non-overlapping ranges.`);
         }
       }
 
@@ -977,7 +981,7 @@ function applyFileEditBatch(origText, items, relPath, {
           const isEndErr = emsg.includes('expected_end mismatch');
           const origTarget = isEndErr ? origEnd : (isInsertAfter ? origAfter : origStart);
           const shiftedTarget = origTarget + shift;
-          throw new Error(`${emsg}\n(Note: original target line ${origTarget} auto-shifted by ${signedShift} to line ${shiftedTarget})`);
+          throw codedError(err?.code || 'EDIT_ANCHOR_MISMATCH', `${emsg}\n(Note: original target line ${origTarget} auto-shifted by ${signedShift} to line ${shiftedTarget})`);
         }
         throw err;
       }

@@ -5,8 +5,6 @@ const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 
-let activePicker = null;
-
 const WIN32_MODERN_PICKER_PS = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -259,59 +257,114 @@ public static class EasyMcpModernFilePicker {
 }
 `;
 
-function runNativePicker(candidates, initDir, logTag, { signal, timeoutMs = 90000 } = {}) {
-  if (activePicker) return Promise.resolve({ status: 'busy', path: null });
-  return new Promise((resolve) => {
-    const pickerEnv = { ...process.env, EASY_MCP_PICK_INIT: initDir };
-    let settled = false, timedOut = false, aborted = false;
-    let currentChild = null;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (activePicker === currentChild) activePicker = null;
-      resolve(result);
-    };
-    const killChild = () => { try { currentChild?.kill(); } catch {} };
-    const onAbort = () => { aborted = true; killChild(); finish({ status: 'cancelled', path: null }); };
-    if (signal) {
-      if (signal.aborted) return onAbort();
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    const timer = setTimeout(() => { timedOut = true; killChild(); finish({ status: 'timeout', path: null }); }, timeoutMs);
+function createFolderPicker({ spawnFn = spawn, platform = process.platform, env = process.env } = {}) {
+  let activePicker = null;
 
-    const launchCandidate = (idx) => {
-      if (settled) return;
-      const spec = candidates[idx];
-      const child = spawn(spec.file, spec.args, { windowsHide: true, env: pickerEnv, stdio: ['ignore', 'pipe', 'pipe'] });
-      currentChild = child;
-      activePicker = child;
-      let out = '', err = '';
-      child.stdout.on('data', d => { out += d.toString('utf8'); });
-      child.stderr.on('data', d => { if (err.length < 8192) err += d.toString('utf8'); });
-      child.on('error', e => {
-        if (e && e.code === 'ENOENT' && idx + 1 < candidates.length) {
-          return launchCandidate(idx + 1);
-        }
-        finish({ status: 'error', path: null, error: e.message });
+  function runNativePicker(candidates, initDir, logTag, { signal, timeoutMs = 90000 } = {}) {
+    if (activePicker) return Promise.resolve({ status: 'busy', path: null });
+    return new Promise((resolve) => {
+      const pickerEnv = { ...env, EASY_MCP_PICK_INIT: initDir };
+      let settled = false, timedOut = false, aborted = false;
+      let currentChild = null;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (activePicker === currentChild) activePicker = null;
+        resolve(result);
+      };
+      const killChild = () => { try { currentChild?.kill(); } catch {} };
+      const onAbort = () => { aborted = true; killChild(); finish({ status: 'cancelled', path: null }); };
+      if (signal) {
+        if (signal.aborted) return onAbort();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      const timer = setTimeout(() => { timedOut = true; killChild(); finish({ status: 'timeout', path: null }); }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      const launchCandidate = (idx) => {
+        if (settled) return;
+        const spec = candidates[idx];
+        const child = spawnFn(spec.file, spec.args, { windowsHide: true, env: pickerEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+        currentChild = child;
+        activePicker = child;
+        let out = '', err = '';
+        child.stdout.on('data', d => { out += d.toString('utf8'); });
+        child.stderr.on('data', d => { if (err.length < 8192) err += d.toString('utf8'); });
+        child.on('error', e => {
+          if (e && e.code === 'ENOENT' && idx + 1 < candidates.length) {
+            return launchCandidate(idx + 1);
+          }
+          finish({ status: 'error', path: null, error: e.message });
+        });
+        child.on('close', (code) => {
+          if (timedOut || aborted || currentChild !== child) return;
+          const picked = out.trim();
+          if (code === 0 && picked) return finish({ status: 'ok', path: picked });
+          const isCancel =
+            (platform === 'win32' && (code === 2 || (code === 0 && !picked && !err.trim()))) ||
+            (platform === 'darwin' && code === 1 && err.includes('-128')) ||
+            (platform !== 'win32' && platform !== 'darwin' && code === 1);
+          if (isCancel) return finish({ status: 'cancelled', path: null });
+          const detail = err.trim() || `Picker exited with code ${code}`;
+          console.error(`[${logTag}] failed:`, detail);
+          finish({ status: 'error', path: null, error: detail });
+        });
+      };
+      launchCandidate(0);
+    });
+  }
+
+  function pickFolderNative(initialRoot, { signal, timeoutMs = 90000 } = {}) {
+    const initDir = resolvePickerInitialDir(initialRoot);
+    const candidates = [];
+    if (platform === 'win32') {
+      const sysRoot = env.SystemRoot || 'C:\\Windows';
+      const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const encoded = Buffer.from(WIN32_MODERN_PICKER_PS, 'utf16le').toString('base64');
+      candidates.push({
+        file: psExe,
+        args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-STA', '-EncodedCommand', encoded]
       });
-      child.on('close', (code) => {
-        if (timedOut || aborted || currentChild !== child) return;
-        const picked = out.trim();
-        if (code === 0 && picked) return finish({ status: 'ok', path: picked });
-        const isCancel =
-          (process.platform === 'win32' && (code === 2 || (code === 0 && !picked && !err.trim()))) ||
-          (process.platform === 'darwin' && code === 1 && err.includes('-128')) ||
-          (process.platform !== 'win32' && process.platform !== 'darwin' && code === 1);
-        if (isCancel) return finish({ status: 'cancelled', path: null });
-        const detail = err.trim() || `Picker exited with code ${code}`;
-        console.error(`[${logTag}] failed:`, detail);
-        finish({ status: 'error', path: null, error: detail });
+    } else if (platform === 'darwin') {
+      candidates.push({
+        file: 'osascript',
+        args: ['-e', 'set initPath to system attribute "EASY_MCP_PICK_INIT"\ntry\nPOSIX path of (choose folder with prompt "Select project folder" default location (POSIX file initPath))\non error number -128\nerror number -128\non error\nPOSIX path of (choose folder with prompt "Select project folder")\nend try']
       });
-    };
-    launchCandidate(0);
-  });
+    } else {
+      const initSlash = initDir.endsWith('/') ? initDir : initDir + '/';
+      candidates.push({ file: 'zenity', args: ['--file-selection', '--directory', '--title=Select project folder', `--filename=${initSlash}`] });
+      candidates.push({ file: 'kdialog', args: ['--getexistingdirectory', initDir, '--title', 'Select project folder'] });
+    }
+    return runNativePicker(candidates, initDir, 'pick-folder', { signal, timeoutMs });
+  }
+
+  function pickFileNative(initialRoot, { signal, timeoutMs = 90000 } = {}) {
+    const initDir = resolvePickerInitialDir(initialRoot);
+    const candidates = [];
+    if (platform === 'win32') {
+      const sysRoot = env.SystemRoot || 'C:\\Windows';
+      const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const encoded = Buffer.from(WIN32_MODERN_FILE_PICKER_PS, 'utf16le').toString('base64');
+      candidates.push({
+        file: psExe,
+        args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-STA', '-EncodedCommand', encoded]
+      });
+    } else if (platform === 'darwin') {
+      candidates.push({
+        file: 'osascript',
+        args: ['-e', 'set initPath to system attribute "EASY_MCP_PICK_INIT"\ntry\nPOSIX path of (choose file with prompt "Select CLI executable" default location (POSIX file initPath))\non error number -128\nerror number -128\non error\nPOSIX path of (choose file with prompt "Select CLI executable")\nend try']
+      });
+    } else {
+      const initSlash = initDir.endsWith('/') ? initDir : initDir + '/';
+      candidates.push({ file: 'zenity', args: ['--file-selection', '--title=Select CLI executable', `--filename=${initSlash}`] });
+      candidates.push({ file: 'kdialog', args: ['--getopenfilename', initDir, '--title', 'Select CLI executable'] });
+    }
+    return runNativePicker(candidates, initDir, 'pick-file', { signal, timeoutMs });
+  }
+
+  return { pickFolderNative, pickFileNative };
 }
 
 function resolvePickerInitialDir(initialRoot) {
@@ -325,55 +378,11 @@ function resolvePickerInitialDir(initialRoot) {
   return os.homedir();
 }
 
-function pickFolderNative(initialRoot, { signal, timeoutMs = 90000 } = {}) {
-  const initDir = resolvePickerInitialDir(initialRoot);
-  const candidates = [];
-  if (process.platform === 'win32') {
-    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-    const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const encoded = Buffer.from(WIN32_MODERN_PICKER_PS, 'utf16le').toString('base64');
-    candidates.push({
-      file: psExe,
-      args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-STA', '-EncodedCommand', encoded]
-    });
-  } else if (process.platform === 'darwin') {
-    candidates.push({
-      file: 'osascript',
-      args: ['-e', 'set initPath to system attribute "EASY_MCP_PICK_INIT"\ntry\nPOSIX path of (choose folder with prompt "Select project folder" default location (POSIX file initPath))\non error number -128\nerror number -128\non error\nPOSIX path of (choose folder with prompt "Select project folder")\nend try']
-    });
-  } else {
-    const initSlash = initDir.endsWith('/') ? initDir : initDir + '/';
-    candidates.push({ file: 'zenity', args: ['--file-selection', '--directory', '--title=Select project folder', `--filename=${initSlash}`] });
-    candidates.push({ file: 'kdialog', args: ['--getexistingdirectory', initDir, '--title', 'Select project folder'] });
-  }
-  return runNativePicker(candidates, initDir, 'pick-folder', { signal, timeoutMs });
-}
-
-function pickFileNative(initialRoot, { signal, timeoutMs = 90000 } = {}) {
-  const initDir = resolvePickerInitialDir(initialRoot);
-  const candidates = [];
-  if (process.platform === 'win32') {
-    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-    const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const encoded = Buffer.from(WIN32_MODERN_FILE_PICKER_PS, 'utf16le').toString('base64');
-    candidates.push({
-      file: psExe,
-      args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-STA', '-EncodedCommand', encoded]
-    });
-  } else if (process.platform === 'darwin') {
-    candidates.push({
-      file: 'osascript',
-      args: ['-e', 'set initPath to system attribute "EASY_MCP_PICK_INIT"\ntry\nPOSIX path of (choose file with prompt "Select CLI executable" default location (POSIX file initPath))\non error number -128\nerror number -128\non error\nPOSIX path of (choose file with prompt "Select CLI executable")\nend try']
-    });
-  } else {
-    const initSlash = initDir.endsWith('/') ? initDir : initDir + '/';
-    candidates.push({ file: 'zenity', args: ['--file-selection', '--title=Select CLI executable', `--filename=${initSlash}`] });
-    candidates.push({ file: 'kdialog', args: ['--getopenfilename', initDir, '--title', 'Select CLI executable'] });
-  }
-  return runNativePicker(candidates, initDir, 'pick-file', { signal, timeoutMs });
-}
+const defaultPicker = createFolderPicker();
 
 module.exports = {
-  pickFolderNative,
-  pickFileNative
+  createFolderPicker,
+  resolvePickerInitialDir,
+  pickFolderNative: defaultPicker.pickFolderNative,
+  pickFileNative: defaultPicker.pickFileNative
 };
