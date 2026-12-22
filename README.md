@@ -12,13 +12,13 @@ Connect a local project folder to **Claude Web**, **ChatGPT**, or **Gemini** ove
 
 ---
 
-## Quickstart (3 Steps)
+## Quickstart
 
 Requires **Node.js 18+**.
 
 ### 1. Start Easy MCP on your project folder
 
-**Latest stable (`v2.7.1`, recommended):**
+**For v2.7.1 Release:**
 
 ```bash
 npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz
@@ -26,12 +26,12 @@ npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz
 npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz /path/to/your/project
 ```
 
-**Unstable pre-release (`v3.0.0-alpha.2`, testing & feedback only):**
+**For v3.0.0-alpha.3 Pre-Release:**
 
 ```bash
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v3.0.0-alpha.2.tar.gz
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v3.0.0-alpha.3.tar.gz
 # or pass a target folder:
-npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v3.0.0-alpha.2.tar.gz /path/to/your/project
+npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v3.0.0-alpha.3.tar.gz /path/to/your/project
 ```
 
 Or run from a local clone (on Windows you can also double-click `easy-mcp.bat`):
@@ -73,23 +73,24 @@ Switchable live per workspace from the **MCP** tab (saved in `~/.easy-mcp/worksp
 
 ## Upcoming Features (`v3.0.0`)
 
-> **Note:** Previewed in **`v3.0.0-alpha.2` (unstable pre-release)**. Expect rough edges and breaking changes before `v3.0.0` reaches general availability. Stay on **[v2.7.1](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use.
+> **Note:** Previewed in **`v3.0.0-alpha.3` (unstable pre-release)**. Expect rough edges and breaking changes before `v3.0.0` reaches general availability. Stay on **[v2.7.1](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use.
 
-- **Multi-Workspace & Multi-Root Support** — Run multiple isolated workspaces (`/mcp` for `Default Workspace` and `/w/ws_<6-hex>/mcp` for additional workspaces, plus matching `/sse`, `/messages`, and `/call` routes) from one server with immutable IDs, isolated context state, workspace-scoped OAuth 2.1 issuers (RFC 8414 / 9728 / 9207), rotatable instant tokens, and cross-workspace auth isolation. Manage folders via a unified **Workspace Folders** list (**Add Folder** picker, hover delete, primary promotion), mount extra roots as `@alias/path` with optional per-root Read-Only locks and `all_roots` search/find fan-out, or run folder-less workspaces that prompt the AI to ask you to add a folder. Existing pre-v3.0.0 active folders and `recent-projects.json` entries migrate automatically on first run (with local-only defaults for migrated recents).
-- **Concurrent Dual Tunnels** — Run **Cloudflare Quick Tunnel** and **Tailscale Funnel** side by side with multi-host validation, per-workspace `tunnelMode` and `includeTokenInLink` persistence, Tailscale CLI availability detection, and clean error states instead of stuck `(tunnel starting...)` placeholders.
-- **Redesigned MCP-First Dashboard** — Split Landing Page with workspace switcher, version badge, GitHub link, in-app **Release Notes** modal (`GET /api/release-notes`), and Landing-only workspace deletion modal. Inside a workspace, a sticky top strip houses the far-left hover-expanding **Console** button (left-side drawer), centered inline-rename workspace title, and dedicated **MCP**, **Tool Calls**, **Security**, and **Profiles** tabs with browser Back/Forward history, topmost-only Escape handling, light-mode contrast polish, and keyboard-accessible Tool Hover Cards.
-- **Overhauled Profiles Studio** — Built-in profiles are now immutable (`BUILTIN_PROFILE_IMMUTABLE`) with a **Modify** fork flow (stock CLI Sandbox cannot be activated directly), legacy modification migration, unique `ctm<hh><mm><ss><ms>` custom IDs with no 50-profile cap, and a stationary desktop split-pane layout (**Built In / Custom** switch + scrollable selector card alongside a scrolling config card). Includes a flat grouped tool grid with **All Eligible** checkbox, category chips, search filter, **Clear**, auto-save on **Activate**, unsaved-edit navigation guards, and a right-hand slide-out **Add/Edit CLI Tool** panel.
+- **Multi-Workspace & Multi-Root Support** — Run multiple isolated workspaces (`/mcp` for `Default Workspace` and `/w/ws_<6-hex>/mcp` for additional workspaces, plus matching `/sse`, `/messages`, and `/call` routes) from one server with immutable IDs, isolated context state, workspace-scoped OAuth 2.1 issuers (RFC 8414 / 9728 / 9207), rotatable instant tokens (clearing tracked sessions on rotation), and cross-workspace auth isolation. Manage folders via a unified **Workspace Folders** list (**Add Folder** picker, hover delete, primary promotion preserving `readOnly` locks), persist saved `Default Workspace` folders across restarts, mount extra roots as `@alias/path` with optional per-root Read-Only locks and `all_roots` search/find fan-out, or run folder-less workspaces that prompt the AI to ask you to add a folder. Existing pre-v3.0.0 active folders and `recent-projects.json` entries migrate automatically on first run (with local-only defaults for migrated recents).
+- **Concurrent Dual Tunnels** — Run **Cloudflare Quick Tunnel** and **Tailscale Funnel** side by side with multi-host validation, per-workspace `tunnelMode` and `includeTokenInLink` persistence, Tailscale CLI availability detection, fail-closed Tailscale Funnel startup, and clean error states instead of stuck `(tunnel starting...)` placeholders.
+- **Redesigned MCP-First Dashboard** — Split Landing Page with workspace switcher, version badge, GitHub link, bundled **Release Notes** modal (`GET /api/release-notes`), and Landing-only workspace deletion modal. Inside a workspace, a sticky top strip houses the far-left hover-expanding **Console** button (marking errors seen when opened, with benign `cloudflared` error code 0 disconnects downgraded to `info`), centered inline-rename workspace title, and dedicated **MCP**, **Tool Calls**, **Security**, and **Profiles** tabs. Includes green/red Jobs table completion shimmer, `Dispatched to Job#<N>` detached-call indicators, smooth **SHELL EXECUTION IS ON** banner animations, chronologically ordered Markdown audit log exports, browser Back/Forward history, topmost-only Escape handling, light-mode contrast polish, and keyboard-accessible Tool Hover Cards.
+- **Overhauled Profiles Studio & Ecosystem `@alias` Support** — Built-in profiles are immutable (`BUILTIN_PROFILE_IMMUTABLE`) with a **Modify** fork flow (stock CLI Sandbox is read-only and cannot be activated directly), legacy modification migration, unique `ctm<hh><mm><ss><ms>` custom IDs with no 50-profile cap, and a stationary desktop split-pane layout (**Built In / Custom** switch + scrollable selector and config cards with scroll-edge blur overlays). Includes a flat grouped tool grid with **All Eligible** checkbox, category chips, search filter, **Clear**, auto-save on **Activate**, unsaved-edit navigation guards, a slide-out **Add/Edit CLI Tool** panel, `@alias` extra-root path resolution across `dotnet_*`/`cargo_*`/`node_*`/`python_*` tools, and serialized CLI Sandbox REPL/auto-mode spawns.
 - **Upgraded Allowlisted Presets (`run_preset`)** — Workspace-scoped storage (one-time migration from legacy `projectPresets`), optional `@alias/subdir` `cwd`, descriptions, human-flagged `readOnly` execution under Read-Only Mode (still requiring the `mcp:shell` OAuth scope), shell-binary confirmation guardrails, extra-root manifest suggestions, and non-detaching `/api/presets/test` execution.
-- **Security & Reliability Hardening** — Fail-closed missing-root jail checks, `GIT_CEILING_DIRECTORIES` clamped to the owning mounted root, extra-root path redaction in errors, `EXDEV` cross-drive fallback for moves/reverts, `assertWritable` checks on mutating profile tool paths, `Disable Workspace Jail` moved above Allowlisted Presets, masked token display (`type="text"`) with inline `eye | rotate | copy` controls, `Token Lifetimes` 4-icon tile grid, and removal of custom master-token CRUD APIs (`/api/keys/add|select|delete`, keeping `/api/keys/rotate`) and Workspace Reset (`/api/workspaces/reset`). Non-default workspaces always boot with `disableShell: true` and `skipJail: false`.
-- **Batch Tools (`batch_read` & `batch_search`)** — Renamed `read_batch` to `batch_read` for consistent `batch` / `batch_read` / `batch_search` naming, and added a dedicated read-only `batch_search` workflow tool (`search_files` / `find_files`, up to 15 parallel calls) recommended for multi-search turns.
-- **Tiered Zero-Dependency Test Suite, Modular Dashboard & Agent Guide** — Decomposed `dashboard/app.js` into manifest-ordered modules under `dashboard/js/` (`core/` and `views/`), extracted in-process `createServer(options)` with injectable clock/I/O/process seams, stable machine-readable `err.code` values across core modules, a 3-tier `node:test` suite (`test/unit/`, `test/integration/`, `test/e2e/`) with a `node:vm` fake-DOM dashboard harness, expanded security/OAuth/tool/control-plane coverage, and `AGENTS.md`.
-- **Refined Batch Tools & Modular Dashboard (`alpha.2`)** — Added a dedicated read-only **`batch_search`** tool (`search_files` / `find_files`, up to 15 parallel calls), renamed `read_batch` to **`batch_read`** across the server, dashboard, docs, and tests, added green/red Jobs table completion shimmer with `Dispatched to Job#<number>` detached-call indicators and a smooth **SHELL EXECUTION IS ON** banner, downgraded benign `cloudflared` error code 0 disconnects from `error` to `info`, and decomposed `dashboard/app.js` into manifest-ordered modules under `dashboard/js/`.
+- **Long-Lived Sessions & Smarter Command Runner** — Extended active MCP session idle timeout to **8 hours** (keeping 0-call probes at 15 minutes) with open SSE stream protection and keepalive activity sync. Command execution settles duplicate coalesced calls immediately on `promoteNow()`, caches completed detached job outputs for 8s, invalidates in-flight coalescing after workspace writes (`STALE_COMMAND_RUNNING`), warns/promotes overlapping foreground commands, and provides Windows PowerShell 5.1 `&&` fallback hints.
+- **5-Pass Edit Engine & Rich Multi-Edit Diagnostics** — Added Pass 5 tab-vs-space indentation normalization (2- and 4-space widths), 3-line disambiguation snippets on multi-match errors, majority-EOL preservation, aggregated `EDIT_NOT_FOUND` diagnostics across multi-edit `edit_file` and `edit_files` batches, upfront idempotency pre-checks preventing duplicate `insert_after_line` retries, bounded post-edit hunk snippets, and automatic UTF-8 BOM stripping on reads, outlines, and edits.
+- **Batch Tools (`batch_read` & `batch_search`) & Faster Local Reads** — Renamed `read_batch` to **`batch_read`** and added a dedicated read-only **`batch_search`** tool (`search_files` / `find_files`, up to 15 parallel calls) for consistent `batch` / `batch_read` / `batch_search` naming, skipped the 100ms sub-call pacing delay on parallel local read-only waves, unified water-filling output budgeting across `read_files` and `batch`, and aligned `read_files` line-range validation with `read_file`.
+- **Security & Reliability Hardening** — Extended Secret Guard coverage to discovery tools (`get_file_info`, `list_directory`, `find_files`, `project_summary`), added live OAuth SSE sync across open dashboards, fail-closed missing-root jail checks, `GIT_CEILING_DIRECTORIES` clamped to the owning mounted root, extra-root path redaction in errors, `EXDEV` cross-drive fallback for moves/reverts, `assertWritable` checks on mutating profile tool paths, masked token display (`type="text"`) with inline `eye | rotate | copy` controls, and a `Token Lifetimes` 4-icon tile grid. Non-default workspaces always boot with `disableShell: true` and `skipJail: false`.
+- **Modular Server & Dashboard Architecture + Tiered Test Suite** — Decomposed `server/index.js` into focused modules (`server/presets.js`, `server/routes/admin.js`, `server/routes/mcp.js`), split `dashboard/app.js` into manifest-ordered modules under `dashboard/js/` with a shared `summary-tokens.js` formatter, extracted in-process `createServer(options)` with injectable clock/I/O/process seams and stable machine-readable `err.code` values, and built a 3-tier zero-dependency `node:test` suite (`test/unit/`, `test/integration/`, `test/e2e/`) with a `node:vm` fake-DOM dashboard harness and `AGENTS.md`.
 
 ---
 
 ## Reference Documentation
 
-- [Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md) — `v3.0.0-alpha.2` pre-release notice, upcoming `v3.0.0` features, and latest stable `v2.7.1` highlights.
+- [Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md) — `v3.0.0-alpha.3` pre-release notice, upcoming `v3.0.0` features, and latest stable `v2.7.1` highlights.
 - [Tools Reference (`docs/TOOLS.md`)](docs/TOOLS.md) — full 40-tool catalog, MCP annotations, batching, and editing capabilities.
 - [Profiles, CLI Sandbox & Dashboard (`docs/PROFILES.md`)](docs/PROFILES.md) — ecosystem profiles, 3-mode CLI runner, and dashboard controls.
 - [Security Model (`docs/SECURITY.md`)](docs/SECURITY.md) — OAuth 2.1 scopes, Folder Jail, Secret Guard, and SSRF protection.
