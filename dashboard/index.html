@@ -18,6 +18,10 @@
 <main id="onboardingStage" class="onboarding-stage">
   <!-- View 1: Landing Page -->
   <section id="landingView" class="stage-view is-active" aria-label="Easy MCP Landing">
+    <div id="landingDisconnectBanner" class="landing-disconnect-banner" role="alert" style="display:none;">
+      <span class="status-dot"></span>
+      <span>Server disconnected — retrying connection…</span>
+    </div>
     <div class="landing-stack">
       <div class="landing-shell">
         <div class="landing-brand">
@@ -42,10 +46,6 @@
         <div class="landing-sep" aria-hidden="true"></div>
 
         <div class="landing-panel">
-          <div id="landingDisconnectBanner" class="landing-disconnect-banner" role="alert" style="display:none;">
-            <span class="status-dot"></span>
-            <span>Server disconnected — retrying connection…</span>
-          </div>
           <div class="landing-panel-head">
             <span class="landing-panel-eyebrow landing-card-title">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
@@ -106,7 +106,6 @@
             <span class="landing-rail-expand">
               <span class="landing-rail-expand-inner">
                 <span class="landing-rail-label">Console</span>
-                <span class="shell-badge" id="consoleBadge" style="display:none;"></span>
               </span>
             </span>
           </button>
@@ -220,7 +219,9 @@
                   <button class="btn btn-icon btn-danger-ghost" type="button" id="globalRotateMasterBtn" aria-label="Rotate Master Token" title="Rotate Master Token" onclick="openRotateModal(true)">
                     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
                   </button>
-                  <button class="btn" type="button" id="globalCopyMasterBtn" style="padding:8px 12px;font-size:11.5px;" onclick="copyGlobalMasterToken(this)">Copy</button>
+                  <button class="btn btn-icon" type="button" id="globalCopyMasterBtn" aria-label="Copy master token" title="Copy master token" onclick="copyGlobalMasterToken(this)">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
                 </div>
               </div>
 
@@ -291,7 +292,9 @@
         <nav class="ws-nav" role="tablist" aria-label="Workspace Sections">
           <button type="button" role="tab" id="navMcp" class="ws-nav-btn active" aria-selected="true" data-ws-tab="mcp" onclick="setWorkspaceTab('mcp')">
             <span>MCP</span>
-            <span class="ws-nav-warn-dot" id="navMcpWarnDot" style="display:none;" aria-hidden="true"></span>
+            <span class="ws-nav-warn-icon" id="navMcpWarnIcon" aria-hidden="true" title="Workspace folder or tunnel requires attention">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            </span>
           </button>
           <button type="button" role="tab" id="navToolCalls" class="ws-nav-btn" aria-selected="false" data-ws-tab="tool-calls" onclick="setWorkspaceTab('tool-calls')">
             <span>Tool Calls</span>
@@ -361,10 +364,15 @@
               <h2>New Workspace</h2>
               <p class="muted">Configure your workspace name, folders, tunnel exposure, and MCP link type below.</p>
             </div>
+            <div class="new-ws-draft-head-actions">
+              <button type="button" class="btn" onclick="cancelNewWorkspaceDraft()">Cancel</button>
+              <button type="button" class="btn btn-primary" id="createWsSubmitBtn" onclick="submitNewWorkspaceDraft(this)">Create</button>
+            </div>
           </div>
           <div class="new-ws-name-field">
             <label class="profile-field-label" for="newWsName">Workspace Name</label>
             <input type="text" class="input-text" id="newWsName" maxlength="40" placeholder="e.g. Backend API, Frontend, Docs" oninput="syncDraftWsName(this.value)" onkeydown="if(event.key==='Enter') submitNewWorkspaceDraft(document.getElementById('createWsSubmitBtn'))">
+            <div id="newWsFormMsg" class="ws-modal-msg"></div>
           </div>
         </div>
 
@@ -466,14 +474,6 @@
               <button type="button" class="btn" id="wsManageTunnelsBtn" style="padding:4px 9px;font-size:11px;display:none;" onclick="navigateToGlobalTunnelManagement()">Manage Tunnels</button>
             </div>
           </div>
-
-          <div class="new-ws-draft-foot" id="newWsDraftFoot" style="display:none;">
-            <div id="newWsFormMsg" class="ws-modal-msg"></div>
-            <div class="new-ws-draft-foot-actions">
-              <button type="button" class="btn" onclick="cancelNewWorkspaceDraft()">Cancel</button>
-              <button type="button" class="btn btn-primary" id="createWsSubmitBtn" onclick="submitNewWorkspaceDraft(this)">Create</button>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -518,7 +518,12 @@
           <div class="card-header calls-card-header">
             <div class="card-title">Recent Tool Calls <span class="muted mono" id="callsCount">(0)</span></div>
             <div class="calls-toolbar">
-              <input type="search" id="callsSearch" class="calls-search" placeholder="Filter by file, tool, or error…" oninput="setCallsSearch(this.value)">
+              <div class="search-input-wrap">
+                <input type="search" id="callsSearch" class="calls-search" placeholder="Filter by file, tool, or error…" oninput="setCallsSearch(this.value)">
+                <button type="button" id="callsSearchClearBtn" class="search-clear-btn" aria-label="Clear filter" title="Clear filter" style="display:none;" onclick="clearCallsSearch()">
+                  <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
               <div class="calls-filters" id="callsFilters">
                 <button type="button" class="term-filter active" data-call-filter="all" onclick="setCallsFilter('all')">All</button>
                 <button type="button" class="term-filter" data-call-filter="writes" onclick="setCallsFilter('writes')">Writes</button>
@@ -715,7 +720,9 @@
               <button class="btn btn-icon btn-danger-ghost" type="button" id="secRotateTokenBtn" aria-label="Rotate Token" title="Rotate Token" onclick="openRotateModal()">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
-              <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
+              <button class="btn btn-icon" type="button" id="secCopyTokenBtn" aria-label="Copy token" title="Copy token" onclick="copyMasterToken(this)">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
             </div>
           </div>
 
@@ -732,7 +739,7 @@
             <div class="toggle-item" style="padding-top:0;border-bottom:none;">
               <div class="toggle-meta">
                 <div class="t-title">Approved Clients</div>
-                <div class="t-desc" id="oauthSummary"><div>0 approved clients</div><div>0 access · 0 refresh</div></div>
+                <div class="t-desc" id="oauthSummary">0 Approved Clients</div>
               </div>
               <button type="button" class="btn" id="wsSeeAllOAuthBtn" style="padding:5px 11px;font-size:11.5px;flex-shrink:0;margin-left:14px;" onclick="openOAuthDrawer('', { scope: 'workspace' })">See All</button>
             </div>
@@ -816,10 +823,12 @@
                 <button type="button" class="btn btn-activate" id="profActivateBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="activateSelectedProfile(this)">Activate</button>
                 <button type="button" class="btn btn-primary" id="profModifyBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="startForkBuiltInProfile()">Modify</button>
                 <button type="button" class="btn" id="profCancelForkBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="cancelForkBuiltInProfile()">Cancel</button>
-                <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
-                <button type="button" class="btn btn-icon-sm prof-discard-btn is-slot-hidden" id="profDiscardBtn" style="display:none;" aria-label="Discard unsaved changes" aria-hidden="true" tabindex="-1" disabled title="Discard unsaved changes and restore saved profile" onclick="discardCurrentProfileDraft()">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                </button>
+                <span class="prof-save-group" id="profSaveGroup" style="display:none;">
+                  <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
+                  <button type="button" class="btn btn-icon-sm prof-discard-btn is-slot-hidden" id="profDiscardBtn" style="display:none;" aria-label="Discard unsaved changes" aria-hidden="true" tabindex="-1" disabled title="Discard unsaved changes and restore saved profile" onclick="discardCurrentProfileDraft()">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                  </button>
+                </span>
                 <button type="button" class="btn btn-icon-sm" id="profDuplicateBtn" style="display:none;" aria-label="Duplicate profile" title="Duplicate this custom profile" onclick="duplicateSelectedCustomProfile()">
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 </button>
@@ -921,7 +930,12 @@
     <button class="btn" type="button" onclick="closeToolList()">Close</button>
   </div>
   <div class="tool-drawer-controls">
-    <input type="search" id="toolSearchInput" class="calls-search tool-drawer-search" placeholder="Filter tools by name, category, or description…" oninput="setToolDrawerSearch(this.value)">
+    <div class="search-input-wrap tool-drawer-search-wrap">
+      <input type="search" id="toolSearchInput" class="calls-search tool-drawer-search" placeholder="Filter tools by name, category, or description…" oninput="setToolDrawerSearch(this.value)">
+      <button type="button" id="toolSearchClearBtn" class="search-clear-btn" aria-label="Clear tool filter" title="Clear filter" style="display:none;" onclick="clearToolDrawerSearch()">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
     <label class="check-pill" style="font-size:11px;flex-shrink:0;" title="Hide tools blocked by the active profile or hidden by current dashboard policies">
       <input type="checkbox" id="toolHideLockedCb" onchange="setToolDrawerHideLocked(this.checked)">
       <span>Hide Blocked / Hidden</span>

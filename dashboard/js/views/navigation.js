@@ -112,21 +112,20 @@ function renderMcpDraftState(){
   const draftBanner = document.getElementById('newWsDraftBanner');
   const epCard = document.getElementById('mcpEndpointCard');
   const tunErrRow = document.getElementById('tunErrorRow');
-  const draftFoot = document.getElementById('newWsDraftFoot');
 
   if (draftBanner) draftBanner.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
   if (epCard) epCard.style.display = isNewWorkspaceDraft ? 'none' : '';
   if (tunErrRow && isNewWorkspaceDraft) tunErrRow.style.display = 'none';
-  if (draftFoot) draftFoot.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
 
   if (isNewWorkspaceDraft) {
     if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
     if (typeof closeWorkspaceSwitcher === 'function') closeWorkspaceSwitcher();
-    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn', 'navMcpWarnDot'];
+    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn'];
     for (const wid of warnIds) {
       const el = document.getElementById(wid);
       if (el) el.style.display = 'none';
     }
+    if (typeof setMcpWarnVisible === 'function') setMcpWarnVisible(false);
     setShellWarnVisible(false);
     const pill = document.getElementById('topbarWsBadge');
     if (pill) {
@@ -475,6 +474,9 @@ function closeReleaseNotesModal(){
 function renderLandingWorkspaces(d){
   const listEl = document.getElementById('landingWorkspaceList');
   if (!listEl) return;
+  if (deletingWorkspaceIds.size > 0 && [...listEl.children].some(el => el && el.dataset && deletingWorkspaceIds.has(el.dataset.wsRow))) {
+    return;
+  }
   const list = Array.isArray(d && d.workspaces) && d.workspaces.length ? d.workspaces : [{
     id: (d && d.workspaceId) || 'default',
     name: (d && d.workspaceName) || 'Default',
@@ -536,8 +538,12 @@ function renderLandingWorkspaces(d){
       const delBtnHtml = ws.isDefault
         ? ''
         : '<button type="button" class="landing-ws-del" data-ws-delete="' + esc(ws.id) + '" title="Delete ' + esc(displayName) + '" aria-label="Delete ' + esc(displayName) + '">' + delSvg + '</button>';
-      return '<div class="landing-ws-row" role="listitem">' + mainBtn + delBtnHtml + '</div>';
+      return '<div class="landing-ws-row" data-ws-row="' + esc(ws.id) + '" role="listitem">' + mainBtn + delBtnHtml + '</div>';
     }).join('');
+    if (typeof syncScrollBlurEl === 'function') {
+      syncScrollBlurEl(listEl);
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => syncScrollBlurEl(listEl));
+    }
   }
 }
 
@@ -808,7 +814,22 @@ async function confirmDeleteOrResetWorkspace(btn){
       resetTransientWorkspaceState();
       showLandingView({ force: true });
     }
-    tick();
+    const listEl = typeof document !== 'undefined' ? document.getElementById('landingWorkspaceList') : null;
+    const rowEl = listEl ? [...listEl.children].find(el => el && el.dataset && el.dataset.wsRow === workspaceId) : null;
+    const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (rowEl && currentView === 'landing' && !reducedMotion) {
+      deletingWorkspaceIds.add(workspaceId);
+      rowEl.classList.add('is-deleting');
+      setTimeout(() => {
+        deletingWorkspaceIds.delete(workspaceId);
+        prevWorkspacesKey = '';
+        if (lastDashboard) renderLandingWorkspaces(lastDashboard);
+        tick();
+      }, 200);
+    } else {
+      tick();
+    }
   } catch (e) {
     if (msgEl) msgEl.textContent = 'Error: ' + e.message;
   } finally {

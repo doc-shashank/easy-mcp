@@ -374,6 +374,7 @@ function syncProfileHeaderButtons(d){
   const actBtn = document.getElementById('profActivateBtn');
   const modBtn = document.getElementById('profModifyBtn');
   const cancelForkBtn = document.getElementById('profCancelForkBtn');
+  const saveGroup = document.getElementById('profSaveGroup');
   const discardBtn = document.getElementById('profDiscardBtn');
   const saveBtn = document.getElementById('profSaveBtn');
   const dupBtn = document.getElementById('profDuplicateBtn');
@@ -384,6 +385,7 @@ function syncProfileHeaderButtons(d){
     if (actBtn) { actBtn.style.display = 'none'; actBtn.disabled = false; }
     if (modBtn) modBtn.style.display = 'none';
     if (cancelForkBtn) cancelForkBtn.style.display = 'none';
+    if (saveGroup) saveGroup.style.display = 'none';
     if (discardBtn) {
       discardBtn.style.display = 'none';
       discardBtn.classList.add('is-slot-hidden');
@@ -408,6 +410,7 @@ function syncProfileHeaderButtons(d){
     }
     if (modBtn) modBtn.style.display = 'none';
     if (cancelForkBtn) cancelForkBtn.style.display = 'inline-flex';
+    if (saveGroup) saveGroup.style.display = 'inline-flex';
     if (discardBtn) {
       discardBtn.style.display = 'none';
       discardBtn.classList.add('is-slot-hidden');
@@ -445,6 +448,7 @@ function syncProfileHeaderButtons(d){
     modBtn.title = 'Create an editable custom fork from this built-in profile';
   }
   if (cancelForkBtn) cancelForkBtn.style.display = 'none';
+  if (saveGroup) saveGroup.style.display = isBuiltIn ? 'none' : 'inline-flex';
   if (saveBtn) {
     saveBtn.style.display = isBuiltIn ? 'none' : 'inline-flex';
     saveBtn.textContent = 'Save';
@@ -826,11 +830,8 @@ function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
 
   const labels = (d && d.toolLabels) || {};
   const friendlyOf = (t) => (t && (t.friendlyName || labels[t.name])) || '';
-  const q = String(profileToolSearch || '').trim().toLowerCase();
-  const isMatch = (t) => !q ||
-    String(t.name || '').toLowerCase().includes(q) ||
-    String(friendlyOf(t)).toLowerCase().includes(q) ||
-    String(t.category || '').toLowerCase().includes(q);
+  const q = String(profileToolSearch || '').trim();
+  const isMatch = (t) => !q || matchesToolSearch(t, friendlyOf(t), q);
   const ordered = q
     ? [...eligible.filter(isMatch), ...eligible.filter(t => !isMatch(t))]
     : eligible;
@@ -844,10 +845,10 @@ function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
     const roBlocked = forceReadOnly && !!(t.write || t.shell || t.profileExec);
     const shellBlocked = draft.shellPolicy === 'disabled' && (t.name === 'execute_command' || (t.name === 'background_job' && !hasDetachableTool));
     const statusBadge = t.disabled
-      ? ' <span class="pill err" title="Currently disabled globally in Registered Tools">global off</span>'
+      ? '<span class="pill err" title="Currently disabled globally in Registered Tools">global off</span>'
       : (roBlocked
-        ? ' <span class="pill muted-pill" title="Blocked by Force Read-Only Mode">read-only</span>'
-        : (shellBlocked ? ' <span class="pill muted-pill" title="Blocked by Force General Shell OFF">shell off</span>' : ''));
+        ? '<span class="pill muted-pill" title="Blocked by Force Read-Only Mode">read-only</span>'
+        : (shellBlocked ? '<span class="pill muted-pill" title="Blocked by Force General Shell OFF">shell off</span>' : ''));
     const itemCls = 'profile-tool-item' +
       (isChecked ? ' is-checked' : '') +
       (t.disabled ? ' is-disabled' : '') +
@@ -859,18 +860,34 @@ function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
     const tip = fn ? (fn + (t.summary ? ' — ' + t.summary : '')) : (t.summary ? (t.name + ' — ' + t.summary) : t.name);
     return '<label class="' + itemCls + '" title="' + esc(tip) + '">' +
       '<span class="profile-tool-item-left">' +
-        '<input type="checkbox" data-prof-matrix-tool="' + esc(t.name) + '"' + (isChecked ? ' checked' : '') + disAttr + '>' +
-        '<span class="profile-tool-item-ico">' + toolIconSvg(t.name) + '</span>' +
+        toolIconSvg(t.name) +
         '<span class="profile-tool-item-text">' +
           '<span class="profile-tool-item-title">' + esc(primaryLabel) + '</span>' +
           (showRawSub ? '<span class="profile-tool-item-name">' + esc(t.name) + '</span>' : '') +
         '</span>' +
       '</span>' +
-      statusBadge +
+      '<span class="profile-tool-item-right">' +
+        statusBadge +
+        '<input type="checkbox" data-prof-matrix-tool="' + esc(t.name) + '"' + (isChecked ? ' checked' : '') + disAttr + '>' +
+      '</span>' +
       '</label>';
   }).join('') + '</div>';
 
   return chipsHtml + gridHtml;
+}
+
+function clearProfileToolSearch(){
+  profileToolSearch = '';
+  if (typeof document !== 'undefined') {
+    const inp = document.getElementById('profToolSearchInput');
+    if (inp) {
+      inp.value = '';
+      if (typeof inp.focus === 'function') inp.focus();
+    }
+    const clearBtn = document.getElementById('profToolSearchClearBtn');
+    if (clearBtn) clearBtn.style.display = 'none';
+  }
+  refreshProfileToolMatrixOnly();
 }
 
 function renderProfileToolMatrixHtml(draft, d, isReadOnly){
@@ -878,6 +895,7 @@ function renderProfileToolMatrixHtml(draft, d, isReadOnly){
   const readOnly = !!isReadOnly;
   const disAttr = readOnly ? ' disabled' : '';
   const allEligibleChecked = mode !== 'allowlist';
+  const hasSearch = !!String(profileToolSearch || '').length;
 
   return '<div class="tool-access-toolbar">' +
       '<div class="tool-access-toolbar-left">' +
@@ -890,7 +908,12 @@ function renderProfileToolMatrixHtml(draft, d, isReadOnly){
           : '') +
       '</div>' +
       '<div class="tool-access-toolbar-right">' +
-        '<input type="search" id="profToolSearchInput" class="input-text tool-access-search" placeholder="Filter tools…" value="' + esc(profileToolSearch) + '">' +
+        '<div class="search-input-wrap">' +
+          '<input type="search" id="profToolSearchInput" class="input-text tool-access-search" placeholder="Filter tools…" value="' + esc(profileToolSearch) + '">' +
+          '<button type="button" id="profToolSearchClearBtn" class="search-clear-btn" aria-label="Clear tool filter" title="Clear filter" style="display:' + (hasSearch ? 'inline-flex' : 'none') + ';" onclick="clearProfileToolSearch()">' +
+            '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>' +
+          '</button>' +
+        '</div>' +
       '</div>' +
     '</div>' +
     '<div id="profToolMatrixInner">' + renderProfileToolMatrixGridHtml(draft, d, readOnly) + '</div>';

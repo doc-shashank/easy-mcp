@@ -201,6 +201,15 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(ui.filterRecentCalls(sampleCalls, 'writes', '').length, 2);
     assert.equal(ui.filterRecentCalls(sampleCalls, 'errors', '').length, 1);
     assert.equal(ui.filterRecentCalls(sampleCalls, 'all', 'tools.js').length, 1);
+    assert.equal(ui.filterRecentCalls(sampleCalls, 'all', 'read file').length, 1, 'Lenient search matches "read file" against read_file');
+    assert.equal(ui.filterRecentCalls(sampleCalls, 'all', 'execute command').length, 1, 'Lenient search matches "execute command" against execute_command');
+    assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'read file', false).map(t => t.name), ['read_file']);
+    assert.equal(ui.matchesSearchQuery(['read_file', 'Read Single File'], 'read file'), true);
+    assert.equal(ui.matchesToolSearch({ name: 'read_files', friendlyName: 'Read Multiple Files', category: 'File Read' }, 'Read Multiple Files', 'read files'), true);
+    assert.equal(ui.matchesToolSearch({ name: 'list_directory', friendlyName: 'List Directory', category: 'File Read', summary: 'List files and folders' }, 'List Directory', 'read files'), false);
+    assert.equal(ui.matchesToolSearch({ name: 'search_files', friendlyName: 'Search Files', category: 'File Read' }, 'Search Files', 'read files'), false);
+    assert.equal(ui.matchesToolSearch({ name: 'list_directory', friendlyName: 'List Directory', category: 'File Read' }, 'List Directory', 'read file'), false);
+    assert.equal(ui.matchesToolSearch({ name: 'list_directory', friendlyName: 'List Directory', category: 'File Read' }, 'List Directory', 'file read'), true);
 
     // Duration & relative time (deterministic relative timestamp)
     assert.equal(ui.formatDurationShort(142), '142 ms');
@@ -289,7 +298,7 @@ describe('dashboard pure UI helper functions', () => {
     // Required top-level views, Landing global control plane, nav tabs, and drawers/modals
     const requiredIds = [
       'landingView', 'landingWorkspaceList', 'landingNewWsBtn', 'landingVersionText', 'landingWhatsNewBtn',
-      'landingGlobalArea', 'landingRailLinks', 'landingRailSecurity', 'landingRailServer', 'landingRailConsole', 'consoleErrDot', 'consoleBadge',
+      'landingGlobalArea', 'landingRailLinks', 'landingRailSecurity', 'landingRailServer', 'landingRailConsole', 'consoleErrDot',
       'landingPanelLinks', 'landingPanelSecurity', 'landingPanelServer',
       'globalCfUrl', 'globalCfRetryBtn', 'globalCfCopyBtn', 'globalCfSettingsBtn', 'globalCfSettingsMenu', 'globalCfEnableTog', 'cfProtoAuto', 'cfProtoHttp2',
       'globalTsUrl', 'globalTsRetryBtn', 'globalTsCopyBtn', 'globalTsDownloadBtn', 'globalTsSettingsBtn', 'globalTsSettingsMenu', 'globalTsEnableTog', 'globalTsSettingsStatus',
@@ -297,18 +306,18 @@ describe('dashboard pure UI helper functions', () => {
       'globalServerAddr', 'restartQuickBtn', 'restartFullBtn',
       'workspaceView', 'wsTopbar', 'topbarLogoBtn',
       'topbarWsSwitcher', 'topbarWsBadge', 'statusLine', 'wsSwitcherChevron', 'wsInlineRenameBtn', 'wsNameInput', 'wsStatusFlags', 'wsSwitcherMenu',
-      'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
+      'navMcp', 'navMcpWarnIcon', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
       'errorsCell', 'profileCell', 'stActiveProfile',
       'mcpUrl', 'workspaceFoldersList', 'addFolderBtn', 'tunErrorRow', 'wsManageTunnelsBtn',
-      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'wsSeeAllOAuthBtn', 'revokeOAuthBtn',
+      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'secCopyTokenBtn', 'wsSeeAllOAuthBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'shellWarnCollapse', 'shellWarn',
       'callDrawer', 'callDrawerTitle', 'callDrawerHeadActions', 'callDrawerWideBtn', 'callDrawerHeaderMeta', 'callDrawerBody',
-      'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
+      'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolSearchClearBtn', 'toolHideLockedCb', 'callsSearchClearBtn',
       'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
       'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesListWrap', 'profilesSelectorFoot', 'newProfileBtn',
-      'profileDetailPane', 'profileDetailScrollWrap', 'profileDetailContent', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profDiscardBtn', 'profSaveBtn', 'profDuplicateBtn', 'profDeleteBtn',
+      'profileDetailPane', 'profileDetailScrollWrap', 'profileDetailContent', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profSaveGroup', 'profDiscardBtn', 'profSaveBtn', 'profDuplicateBtn', 'profDeleteBtn',
       'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
       'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'confirmModalOverlay', 'toastStack'
     ];
@@ -345,6 +354,14 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(dom.getElementById('profDiscardBtn').textContent.trim(), '', 'Discard button should be icon-only');
     assert.ok(dom.getElementById('profDeleteBtn').querySelector('svg'), 'Delete button should render a trash SVG icon');
     assert.equal(dom.getElementById('profDeleteBtn').textContent.trim(), '', 'Delete button should be trash icon-only');
+    assert.ok(dom.getElementById('secCopyTokenBtn').querySelector('svg'), 'Security token copy button should render an icon');
+    assert.equal(dom.getElementById('secCopyTokenBtn').textContent.trim(), '', 'Security token copy button should be icon-only');
+    assert.equal(dom.getElementById('navMcpWarnDot'), null, 'MCP tab should use animated warning icon instead of dot');
+    assert.ok(dom.getElementById('navMcpWarnIcon').querySelector('svg'), 'MCP tab warning icon should render warning SVG');
+    assert.equal(dom.getElementById('newWsDraftFoot'), null, 'Draft Cancel/Create buttons should live in top New Workspace card');
+    assert.equal(dom.getElementById('newWsDraftBanner').contains(dom.getElementById('createWsSubmitBtn')), true, 'Create button must sit inside #newWsDraftBanner');
+    assert.equal(dom.getElementById('consoleBadge'), null, 'Landing console rail button should only show Console label + red dot without error count text');
+    assert.equal(dom.getElementById('oauthSummary').textContent.trim(), '0 Approved Clients');
     assert.match(html, /An AI client is requesting access to Easy MCP server\. Please confirm the details and that the verification code matches the one on your browser tab\./);
     assert.equal(dom.getElementById('releaseNotesSubtitle').textContent.trim(), 'Release Notes');
     assert.ok(
@@ -415,7 +432,10 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(css, /\.ws-folder-primary\s*\{[^}]*opacity:\s*0;/);
     assert.match(css, /\.ws-folder-item:hover \.ws-folder-primary[^{]*\{[^}]*opacity:\s*1;/);
     assert.match(css, /\.profile-tool-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-    assert.match(css, /\.prof-discard-btn\.is-slot-hidden\s*\{[^}]*visibility:\s*hidden;/);
+    assert.match(css, /\.prof-discard-btn\.is-slot-hidden\s*\{[^}]*width:\s*0;/);
+    assert.match(css, /\.landing-ws-list\.fade-both\s*\{[^}]*mask-image:/);
+    assert.match(css, /\.landing-ws-row\.is-deleting\s*\{[^}]*translateX\(/);
+    assert.match(css, /\.landing-disconnect-banner\s*\{[^}]*position:\s*fixed;/);
 
     // No native browser confirm() calls remain in dashboard scripts
     const jsDir = path.join(__dirname, '..', '..', 'dashboard', 'js');

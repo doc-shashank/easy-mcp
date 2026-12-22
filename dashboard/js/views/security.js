@@ -19,6 +19,17 @@ function setShellWarnVisible(visible){
   }
 }
 
+function setMcpWarnVisible(visible, titleText){
+  if (typeof document === 'undefined') return;
+  const show = !!visible;
+  const navWarn = document.getElementById('navMcpWarnIcon');
+  if (navWarn) {
+    navWarn.classList.toggle('is-visible', show);
+    navWarn.setAttribute('aria-hidden', show ? 'false' : 'true');
+    if (titleText) navWarn.title = titleText;
+  }
+}
+
 function maskTokenDisplay(tok){
   const len = Math.min(36, Math.max(16, String(tok || '').length));
   return '•'.repeat(len);
@@ -430,7 +441,15 @@ async function copyMasterToken(btn, forceMaster = false){
   }
   try {
     await navigator.clipboard.writeText(tok);
-    flashButtonLabel(btn, 'Copied!', 1400, false);
+    if (btn && btn.classList && btn.classList.contains('btn-icon')) {
+      const checkSvg = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+      flashButtonLabel(btn, checkSvg, 1400, true);
+      btn.classList.add('is-copied');
+      setTimeout(() => btn.classList.remove('is-copied'), 1400);
+    } else {
+      flashButtonLabel(btn, 'Copied!', 1400, false);
+    }
+    showToast(forceMaster ? 'Master token copied.' : 'Workspace token copied.', 'ok', { durationMs: 2000 });
   } catch (e) {
     showToast('Copy failed — clipboard permission denied.', 'err');
   }

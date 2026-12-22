@@ -184,8 +184,11 @@ async function tick(){
       flagsEl.innerHTML = flagPills.join('');
       flagsEl.style.display = flagPills.length ? 'inline-flex' : 'none';
     }
-    const mcpDot = document.getElementById('navMcpWarnDot');
-    if (mcpDot) mcpDot.style.display = (d.rootMissing || !!(wsTunMode !== 'none' && d.tunnelError)) ? 'inline-block' : 'none';
+    const showMcpWarn = !!(d.rootMissing || (wsTunMode !== 'none' && d.tunnelError));
+    const mcpWarnTitle = d.rootMissing
+      ? 'Workspace primary folder is missing'
+      : (wsTunMode !== 'none' && d.tunnelError ? 'Workspace tunnel requires attention' : 'Workspace attention required');
+    if (typeof setMcpWarnVisible === 'function') setMcpWarnVisible(showMcpWarn, mcpWarnTitle);
 
     document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
     setShellWarnVisible(!effDisableShell);
@@ -221,9 +224,7 @@ async function tick(){
     const osEl = document.getElementById('oauthSummary');
     if (osEl) {
       const oc = Number(d.oauthApprovedClients) || 0;
-      const at = Number(d.oauthActiveAccessTokens) || 0;
-      const rt = Number(d.oauthActiveRefreshTokens) || 0;
-      osEl.innerHTML = '<div>' + oc + ' approved client' + (oc === 1 ? '' : 's') + '</div><div>' + at + ' access · ' + rt + ' refresh</div>';
+      osEl.textContent = oc + ' Approved Client' + (oc === 1 ? '' : 's');
     }
     const clientsList = d.oauthClients || [];
     const oauthKey = JSON.stringify([d.oauthApprovedClients || 0, d.oauthActiveAccessTokens ?? 0, d.oauthActiveRefreshTokens ?? 0, clientsList]);
@@ -671,7 +672,7 @@ if (typeof document !== 'undefined') {
   document.addEventListener('scroll', (e) => {
     if (e.target && e.target.id === 'toolDrawer') hideToolHoverCard();
     if (e.target && e.target.classList && e.target.classList.contains('scroll-box')) syncScrollFades(e.target);
-    if (e.target && (e.target.id === 'profilesList' || e.target.id === 'profileDetailContent')) syncProfileScrollBlurs(e.target);
+    if (e.target && (e.target.id === 'profilesList' || e.target.id === 'profileDetailContent' || e.target.id === 'landingWorkspaceList')) syncProfileScrollBlurs(e.target);
   }, true);
   window.addEventListener('resize', () => {
     syncScrollFades();
@@ -1134,6 +1135,8 @@ if (typeof document !== 'undefined') {
     }
     if (e.target && e.target.id === 'profToolSearchInput') {
       profileToolSearch = e.target.value || '';
+      const clearBtn = document.getElementById('profToolSearchClearBtn');
+      if (clearBtn) clearBtn.style.display = profileToolSearch.length ? 'inline-flex' : 'none';
       refreshProfileToolMatrixOnly();
     } else if (e.target && e.target.closest && e.target.closest('#profileEditorBody') && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       if (typeof syncProfileDirtyUi === 'function') syncProfileDirtyUi();

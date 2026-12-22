@@ -70,20 +70,34 @@ function isToolLockedOff(t){
 
 function filterToolsList(tools, labels, query, hideLocked){
   const list = Array.isArray(tools) ? tools : [];
-  const q = String(query || '').trim().toLowerCase();
+  const q = String(query || '').trim();
   const lbls = (labels && typeof labels === 'object') ? labels : {};
   return list.filter(t => {
     if (hideLocked && isToolLockedOff(t)) return false;
     if (!q) return true;
-    const hay = [t.name, lbls[t.name], t.category, t.summary, t.description].filter(Boolean).join(' ').toLowerCase();
-    return hay.includes(q);
+    return matchesToolSearch(t, t.friendlyName || lbls[t.name], q, { includeSummary: true });
   });
 }
 
 function setToolDrawerSearch(val){
   toolDrawerSearch = String(val || '');
+  if (typeof document !== 'undefined') {
+    const clearBtn = document.getElementById('toolSearchClearBtn');
+    if (clearBtn) clearBtn.style.display = toolDrawerSearch.length ? 'inline-flex' : 'none';
+  }
   hideToolHoverCard();
   if (lastDashboard) renderToolList(lastDashboard);
+}
+
+function clearToolDrawerSearch(){
+  if (typeof document !== 'undefined') {
+    const inp = document.getElementById('toolSearchInput');
+    if (inp) {
+      inp.value = '';
+      if (typeof inp.focus === 'function') inp.focus();
+    }
+  }
+  setToolDrawerSearch('');
 }
 
 function setToolDrawerHideLocked(checked){
@@ -338,24 +352,10 @@ function renderConsole(d){
     }
   }
   const unseenErrCount = isOpen ? 0 : (unseenIdErrs + Math.max(0, anonErrs - consoleSeenAnonErrCount));
-  const badge = document.getElementById('consoleBadge');
-  if (badge) {
-    if (unseenErrCount > 0) {
-      badge.textContent = unseenErrCount + ' err';
-      badge.classList.add('has-err');
-      badge.style.display = '';
-    } else {
-      badge.textContent = '';
-      badge.classList.remove('has-err');
-      badge.style.display = 'none';
-    }
-  }
   const fab = document.getElementById('landingRailConsole') || document.getElementById('consoleFab');
   if (fab) {
     fab.classList.toggle('has-err', unseenErrCount > 0);
-    fab.title = unseenErrCount > 0
-      ? ('Console (' + unseenErrCount + ' unread error' + (unseenErrCount === 1 ? '' : 's') + ')')
-      : 'Console';
+    fab.title = 'Console';
   }
   if (!isOpen) return;
   const filtered = filterConsoleEntries(logs);

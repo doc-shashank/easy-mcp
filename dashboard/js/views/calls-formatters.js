@@ -1641,15 +1641,16 @@ const WRITE_TOOL_NAMES = new Set(['write_file', 'write_files', 'edit_file', 'edi
 
 function filterRecentCalls(calls, mode, query){
   const list = Array.isArray(calls) ? calls : [];
-  const q = String(query || '').trim().toLowerCase();
+  const q = String(query || '').trim();
+  const labels = (typeof lastDashboard !== 'undefined' && lastDashboard && lastDashboard.toolLabels) || {};
   return list.filter(c => {
     if (mode === 'errors' && c.ok !== false) return false;
     if (mode === 'writes' && !WRITE_TOOL_NAMES.has(c.tool) && !(c.tool === 'batch' && c.meta && c.meta.hasWrites)) return false;
     if (!q) return true;
     const subSteps = Array.isArray(c.meta?.stepSummaries) ? c.meta.stepSummaries : (Array.isArray(c.liveSteps) ? c.liveSteps : []);
-    const subText = subSteps.map(s => [s.tool, s.summary, s.error].filter(Boolean).join(' ')).join(' ');
-    const hay = [c.tool, c.summary, c.error, c.args, c.source, subText].filter(Boolean).join(' ').toLowerCase();
-    return hay.includes(q);
+    const subText = subSteps.map(s => [s.tool, labels[s.tool], s.summary, s.error, s.meta?.path].filter(Boolean).join(' ')).join(' ');
+    const metaFiles = Array.isArray(c.meta?.files) ? c.meta.files.map(f => f && f.path).filter(Boolean).join(' ') : '';
+    return matchesSearchQuery([c.tool, labels[c.tool], c.summary, c.error, c.args, c.source, c.meta?.path, metaFiles, subText], q);
   });
 }
 

@@ -314,6 +314,67 @@ function syncScrollBlurEl(scrollEl){
   scrollEl.classList.toggle('fade-both', top && bottom);
 }
 
+function normalizeSearchText(str){
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[_\-\\/.,:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchesSingleFieldTokens(fieldVal, rawQ, normQ, tokens){
+  if (!fieldVal) return false;
+  const raw = String(fieldVal).toLowerCase();
+  if (raw.includes(rawQ)) return true;
+  const norm = normalizeSearchText(raw);
+  if (normQ && norm.includes(normQ)) return true;
+  if (!tokens.length) return true;
+  return tokens.every(tok => {
+    if (raw.includes(tok)) return true;
+    const normTok = normalizeSearchText(tok);
+    return normTok ? norm.includes(normTok) : true;
+  });
+}
+
+function matchesToolSearch(tool, friendlyName, query, opts){
+  const rawQ = String(query || '').trim().toLowerCase();
+  if (!rawQ) return true;
+  if (!tool) return false;
+  const normQ = normalizeSearchText(rawQ);
+  const tokens = rawQ.split(/\s+/).filter(Boolean);
+  if (matchesSingleFieldTokens(tool.name, rawQ, normQ, tokens)) return true;
+  if (matchesSingleFieldTokens(friendlyName, rawQ, normQ, tokens)) return true;
+  if (tool.category) {
+    const rawCat = String(tool.category).toLowerCase();
+    const normCat = normalizeSearchText(rawCat);
+    if (rawCat.includes(rawQ) || (normQ && normCat.includes(normQ))) return true;
+  }
+  if (opts && opts.includeSummary) {
+    for (const txt of [tool.summary, tool.description]) {
+      if (!txt) continue;
+      const rawTxt = String(txt).toLowerCase();
+      if (rawTxt.includes(rawQ) || (normQ && normalizeSearchText(rawTxt).includes(normQ))) return true;
+    }
+  }
+  return false;
+}
+
+function matchesSearchQuery(parts, query){
+  const rawQ = String(query || '').trim().toLowerCase();
+  if (!rawQ) return true;
+  const list = Array.isArray(parts) ? parts : [parts];
+  const rawHay = list.filter(Boolean).join(' ').toLowerCase();
+  if (rawHay.includes(rawQ)) return true;
+  const normHay = normalizeSearchText(rawHay);
+  const tokens = rawQ.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  return tokens.every(tok => {
+    if (rawHay.includes(tok)) return true;
+    const normTok = normalizeSearchText(tok);
+    return normTok ? normHay.includes(normTok) : true;
+  });
+}
+
 function syncProfileScrollBlurs(targetEl){
   if (typeof document === 'undefined') return;
   if (targetEl) {
@@ -322,8 +383,10 @@ function syncProfileScrollBlurs(targetEl){
   }
   const listEl = document.getElementById('profilesList');
   const detailEl = document.getElementById('profileDetailContent');
+  const landingWsEl = document.getElementById('landingWorkspaceList');
   if (listEl) syncScrollBlurEl(listEl);
   if (detailEl) syncScrollBlurEl(detailEl);
+  if (landingWsEl) syncScrollBlurEl(landingWsEl);
 }
 
 function isOverlayVisible(id){

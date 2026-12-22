@@ -666,9 +666,24 @@ function jumpToErrorCalls(){
 
 function setCallsSearch(val){
   callsSearchQuery = String(val || '');
+  if (typeof document !== 'undefined') {
+    const clearBtn = document.getElementById('callsSearchClearBtn');
+    if (clearBtn) clearBtn.style.display = callsSearchQuery.length ? 'inline-flex' : 'none';
+  }
   prevCallsKey = '';
   if (lastDashboard) renderCallsTable(lastDashboard);
   if (typeof syncScrollFades === 'function') syncScrollFades();
+}
+
+function clearCallsSearch(){
+  if (typeof document !== 'undefined') {
+    const inp = document.getElementById('callsSearch');
+    if (inp) {
+      inp.value = '';
+      if (typeof inp.focus === 'function') inp.focus();
+    }
+  }
+  setCallsSearch('');
 }
 
 function formatAuditLogMarkdown(calls, { project = '', filterMode = 'all', exportedAt = new Date().toISOString() } = {}) {

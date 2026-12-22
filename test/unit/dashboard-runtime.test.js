@@ -522,7 +522,8 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     await app.eval('tick()');
     await app.flush();
     assert.equal(app.document.getElementById('tunErrorRow').style.display, 'none');
-    assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
+    assert.equal(app.document.getElementById('navMcpWarnIcon').classList.contains('is-visible'), false);
+    assert.equal(app.document.getElementById('navMcpWarnIcon').getAttribute('aria-hidden'), 'true');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, false);
     assert.equal(app.document.getElementById('secTokenSource').style.display, '');
     assert.match(app.document.getElementById('secTokenSource').innerHTML, /Workspace Token/);
@@ -604,8 +605,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     app.eval('openCliToolDrawer(-1)');
     assert.equal(app.document.getElementById('cliToolDrawer').classList.contains('open'), false, 'Stock CLI Sandbox must block CLI drawer edits');
 
-    // Console indicator clears red dot and error badge once opened, shows only "Console" in non-error state,
-    // and lights up again only when a newer error arrives
+    // Console indicator keeps only "Console" text + red dot until opened, then clears red dot until a newer error arrives
     app.eval(`
       lastDashboard.serverLogs = [
         { id: 1, ts: new Date().toISOString(), level: 'info', source: 'server', text: 'Started' }
@@ -613,28 +613,24 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       renderConsole(lastDashboard);
     `);
     assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
-    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
     assert.equal(app.document.getElementById('landingRailConsole').title, 'Console');
     app.eval(`
       lastDashboard.serverLogs.push({ id: 2, ts: new Date().toISOString(), level: 'error', source: 'tunnel', text: 'boom' });
       renderConsole(lastDashboard);
     `);
     assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), true);
-    assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
-    assert.notEqual(app.document.getElementById('consoleBadge').style.display, 'none');
+    assert.equal(app.document.getElementById('landingRailConsole').title, 'Console');
     app.eval('openConsoleDrawer()');
     assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
-    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
     assert.equal(app.document.getElementById('landingRailConsole').title, 'Console');
     app.eval('closeConsoleDrawer(); renderConsole(lastDashboard);');
     assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
-    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
     app.eval(`
       lastDashboard.serverLogs.push({ id: 3, ts: new Date().toISOString(), level: 'error', source: 'tunnel', text: 'boom 2' });
       renderConsole(lastDashboard);
     `);
     assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), true);
-    assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
+    assert.equal(app.document.getElementById('landingRailConsole').title, 'Console');
 
     // Scroll-edge fade-out classes toggle dynamically on Profile Selector and Configuration scrollpanes
     app.eval(`(() => {
@@ -766,11 +762,14 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.match(landingHtml, /data-ws-delete="ws_112233"/);
     assert.equal(landingHtml.includes('data-ws-delete="default"'), false);
 
+    // Workspace deletion slides the row out quickly to the right while fading
     app.eval("openDeleteOrResetWorkspaceModal('ws_112233')");
     assert.equal(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
     await app.eval('confirmDeleteOrResetWorkspace(null)');
     await app.flush();
     assert.ok(apiPosts.some(p => p.url === '/api/workspaces/delete' && p.body.workspaceId === 'ws_112233'));
+    const deletedRow = [...app.document.getElementById('landingWorkspaceList').children].find(el => el.dataset && el.dataset.wsRow === 'ws_112233');
+    assert.ok(deletedRow && deletedRow.classList.contains('is-deleting'), 'Deleted workspace row should animate sliding out with .is-deleting');
 
     // Default workspace cannot be reset or deleted
     app.eval("openDeleteOrResetWorkspaceModal('default')");
@@ -972,7 +971,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
 
     // Bug #44: Mark console errors seen, then switch to another workspace with different startedAt but SAME serverStartedAt
     app.eval('openConsoleDrawer(); closeConsoleDrawer();');
-    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
 
     // Open tool drawer, then switch workspace -> overlays must close (#2) & stale DOM clears (#1)
     app.eval('openToolList()');
@@ -982,7 +981,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('toolDrawer').classList.contains('open'), false);
     assert.equal(app.document.getElementById('mcpUrl').value, '(loading...)');
     await app.flush();
-    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
 
     // Bug #44 (viewport stability): live running call renders into #consoleLiveSlot without mutating #consoleViewport
     app.eval('openConsoleDrawer()');
@@ -998,7 +997,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     app.eval('openNewWorkspaceDashboard()');
     assert.equal(app.eval('draftWsTunnelMode'), 'none', 'Draft mode must default to none on --no-tunnel server');
     assert.equal(app.document.getElementById('tunErrorRow').style.display, 'none', 'Tunnel error row hidden in Draft mode');
-    assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
+    assert.equal(app.document.getElementById('navMcpWarnIcon').classList.contains('is-visible'), false);
     assert.match(app.location.search, /draft=new/);
     assert.equal(app.document.title, 'Easy MCP · New Workspace [9494]');
     // Incoming OAuth popup still renders while in Draft mode

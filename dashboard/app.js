@@ -33,6 +33,8 @@ if (typeof module !== 'undefined' && module.exports && typeof require === 'funct
     'validateCliPromptPatternClient',
     'formatOAuthCountdown',
     'filterToolsList',
+    'matchesSearchQuery',
+    'matchesToolSearch',
     'isToolLockedOff',
     'renderToolList',
     'showToolHoverCard',

@@ -103,6 +103,7 @@ let restartPending = false;
 let isRenamingWorkspace = false;
 let wsRenameInFlight = false;
 let pendingWorkspaceDangerAction = null; // { workspaceId, mode: 'delete', name }
+const deletingWorkspaceIds = new Set();
 let activeOAuthFocusClientId = '';
 let expiredOAuthTickReqId = '';
 let serverDisconnected = false;
