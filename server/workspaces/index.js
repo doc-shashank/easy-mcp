@@ -2,122 +2,36 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 
-const security = require('./security');
-const { HttpError, createPathGuard, realpathOrAncestor } = security;
-const { createSnapshotStore } = require('./snapshots');
-const { createToolRegistry, formatCallSummary, formatCallSummaryTokens } = require('./tools');
-
-const WORKSPACES_SCHEMA_VERSION = 1;
-const DEFAULT_WORKSPACE_ID = 'default';
-const DEFAULT_WORKSPACE_NAME = 'Default Workspace';
-const VALID_WORKSPACE_ID_RE = /^(?:default|ws_[a-f0-9]{6,12})$/;
-const MAX_WORKSPACES = 20;
-const MAX_EXTRA_ROOTS = 12;
-
-const MAX_RECENT_CALLS = 120;
-const MAX_SESSION_EVENTS = 60;
-const MAX_MCP_SESSIONS = 50;
-const SESSION_IDLE_MS = 8 * 60 * 60 * 1000;
-const SESSION_PROBE_IDLE_MS = 15 * 60 * 1000;
-const RPC_DEDUP_TTL_MS = 60000;
-const RPC_DEDUP_MAX = 200;
-
-const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
-const VALID_TUNNEL_MODES = new Set(['cloudflare', 'funnel', 'none']);
-const FALLBACK_ROOT_ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
-const RESERVED_ROOT_ALIASES = new Set(['primary', 'default']);
-
-function normalizeTunnelMode(raw, fallback = 'none') {
-  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  return VALID_TUNNEL_MODES.has(s) ? s : fallback;
-}
-
-function folderBaseName(dir, fallback = 'Default') {
-  const clean = String(dir || '').replace(/[\\/]+$/, '');
-  const base = path.basename(clean);
-  return sanitizePersistedName(base, fallback);
-}
-
-function rawFolderDisplayName(dir, fallback = '') {
-  const clean = String(dir || '').replace(/[\\/]+$/, '');
-  const base = path.basename(clean);
-  return base || clean || fallback;
-}
-
-const RESULT_PREVIEW_TOOLS = new Set([
-  'execute_command', 'run_preset', 'background_job',
-  'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
-  'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
-  'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
-  'node_script', 'node_test', 'node_typecheck',
-  'python_test', 'python_lint', 'python_typecheck',
-  'available_paths', 'execute',
-  'batch', 'batch_read', 'batch_search'
-]);
-
-function dirExistsSync(p) {
-  try {
-    if (!p || typeof p !== 'string') return false;
-    return fs.statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function canonicalDirKey(dir) {
-  const abs = path.resolve(String(dir || ''));
-  const canon = dirExistsSync(abs) ? realpathOrAncestor(abs) : abs;
-  return process.platform === 'win32' ? canon.toLowerCase() : canon;
-}
-
-function validateWorkspaceName(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) throw new HttpError(400, 'Workspace name is required');
-  if (/[\r\n\0]/.test(s)) throw new HttpError(400, 'Workspace name must be a single line');
-  if (s.length > 40) throw new HttpError(400, 'Workspace name must be at most 40 characters');
-  return s;
-}
-
-function sanitizePersistedName(raw, fallback) {
-  if (typeof raw !== 'string') return fallback;
-  const s = raw.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 40);
-  return s || fallback;
-}
-
-function normalizeAndValidateAlias(rawAlias) {
-  let clean;
-  if (typeof security.validateRootAlias === 'function') {
-    try {
-      clean = String(security.validateRootAlias(rawAlias)).trim();
-    } catch (err) {
-      throw new HttpError(400, err?.message || 'Invalid root alias');
-    }
-  } else {
-    clean = String(rawAlias ?? '').trim();
-    if (!FALLBACK_ROOT_ALIAS_RE.test(clean)) {
-      throw new HttpError(400, 'Root alias must match /^[a-z0-9][a-z0-9_-]{0,31}$/i');
-    }
-  }
-  if (RESERVED_ROOT_ALIASES.has(clean.toLowerCase())) {
-    throw new HttpError(400, `Root alias "${clean}" is reserved`);
-  }
-  return clean;
-}
-
-function generateInstantToken() {
-  return crypto.randomBytes(24).toString('hex');
-}
-
-function generateWorkspaceId(existing) {
-  for (let i = 0; i < 64; i++) {
-    const id = 'ws_' + crypto.randomBytes(3).toString('hex');
-    if (!existing.has(id)) return id;
-  }
-  // Extremely unlikely fallback within VALID_WORKSPACE_ID_RE
-  return 'ws_' + crypto.randomBytes(6).toString('hex');
-}
+const { HttpError, createPathGuard } = require('../security');
+const { createSnapshotStore } = require('../snapshots');
+const { createToolRegistry } = require('../tools');
+const { createSessionStore } = require('../mcp/session-store');
+const { RESULT_PREVIEW_TOOLS, createCallHistory } = require('../telemetry/call-history');
+const {
+  WORKSPACES_SCHEMA_VERSION,
+  DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_NAME,
+  VALID_WORKSPACE_ID_RE,
+  MAX_WORKSPACES,
+  MAX_EXTRA_ROOTS,
+  VALID_TOKEN_RE,
+  normalizeTunnelMode,
+  sanitizePersistedName,
+  folderBaseName,
+  rawFolderDisplayName,
+  dirExistsSync,
+  canonicalDirKey,
+  validateWorkspaceName,
+  normalizeAndValidateAlias,
+  generateInstantToken,
+  generateWorkspaceId,
+  sanitizeDisabledTools,
+  sanitizePersistedExtraRoots,
+  validateExtraRootInput,
+  deriveUniqueAlias,
+  persistWorkspacesFile
+} = require('./workspace-store');
 
 function createWorkspaceManager({
   easyMcpHome,
@@ -196,140 +110,24 @@ function createWorkspaceManager({
     };
   }
 
-  function sanitizeDisabledTools(raw) {
-    const out = new Set();
-    if (!raw) return out;
-    const iter = raw instanceof Set ? raw : (Array.isArray(raw) ? raw : []);
-    for (const item of iter) {
-      if (typeof item === 'string' && item.trim().length > 0) {
-        out.add(item.trim());
-      }
-    }
-    return out;
-  }
-
-  function sanitizePersistedExtraRoots(rawRoots, primaryRoot) {
-    const out = [];
-    if (!Array.isArray(rawRoots)) return out;
-    const seenAliases = new Set();
-    const seenPaths = new Set();
-    if (primaryRoot) {
-      seenPaths.add(canonicalDirKey(primaryRoot));
-    }
-    for (const item of rawRoots) {
-      if (out.length >= MAX_EXTRA_ROOTS) break;
-      if (!item || typeof item !== 'object') continue;
-      let alias;
-      try {
-        alias = normalizeAndValidateAlias(item.alias);
-      } catch {
-        continue;
-      }
-      const aliasKey = alias.toLowerCase();
-      if (seenAliases.has(aliasKey)) continue;
-      const rawPath = typeof item.path === 'string' ? item.path.trim() : '';
-      if (!rawPath || /[\r\n\0]/.test(rawPath)) continue;
-      const absPath = path.resolve(rawPath);
-      const pathKey = canonicalDirKey(absPath);
-      if (seenPaths.has(pathKey)) continue;
-      seenAliases.add(aliasKey);
-      seenPaths.add(pathKey);
-      out.push({
-        alias,
-        path: absPath,
-        readOnly: !!item.readOnly,
-        missing: !dirExistsSync(absPath)
-      });
-    }
-    return out;
-  }
-
-  function validateExtraRootInput(ws, rawRoots) {
-    if (!Array.isArray(rawRoots)) {
-      throw new HttpError(400, 'extraRoots must be an array');
-    }
-    if (rawRoots.length > MAX_EXTRA_ROOTS) {
-      throw new HttpError(400, `Maximum of ${MAX_EXTRA_ROOTS} extra roots per workspace reached`);
-    }
-    const out = [];
-    const seenAliases = new Set();
-    const seenPaths = new Set(ws.projectRoot ? [canonicalDirKey(ws.projectRoot)] : []);
-    for (const item of rawRoots) {
-      if (!item || typeof item !== 'object') {
-        throw new HttpError(400, 'Each extra root must be an object with alias and path');
-      }
-      const alias = normalizeAndValidateAlias(item.alias);
-      const aliasKey = alias.toLowerCase();
-      if (seenAliases.has(aliasKey)) {
-        throw new HttpError(400, `Duplicate root alias "${alias}"`);
-      }
-      const rawPath = typeof item.path === 'string' ? item.path.trim() : '';
-      if (!rawPath || /[\r\n\0]/.test(rawPath)) {
-        throw new HttpError(400, `Extra root "${alias}": valid directory path is required`);
-      }
-      const absPath = path.resolve(rawPath);
-      if (!dirExistsSync(absPath)) {
-        throw new HttpError(400, `Extra root "${alias}": not a folder: ${rawPath}`);
-      }
-      const pathKey = canonicalDirKey(absPath);
-      if (seenPaths.has(pathKey)) {
-        throw new HttpError(400, `Extra root "${alias}" duplicates an existing root path`);
-      }
-      seenAliases.add(aliasKey);
-      seenPaths.add(pathKey);
-      out.push({
-        alias,
-        path: absPath,
-        readOnly: !!item.readOnly,
-        missing: false
-      });
-    }
-    return out;
-  }
-
-  function serializeWorkspaceForDisk(ws) {
-    return {
-      id: ws.id,
-      name: ws.name,
-      primaryRoot: ws.projectRoot,
-      ...(ws.primaryReadOnly ? { primaryReadOnly: true } : {}),
-      extraRoots: ws.extraRoots.map(r => ({
-        alias: r.alias,
-        path: r.path,
-        readOnly: !!r.readOnly
-      })),
-      profileId: ws.profileId || 'default',
-      readOnly: !!ws.readOnly,
-      protectSecrets: !!ws.protectSecrets,
-      disabledTools: [...ws.disabledTools].sort(),
-      tunnelMode: normalizeTunnelMode(ws.tunnelMode, ws.isDefault ? 'cloudflare' : 'none'),
-      includeTokenInLink: !!ws.includeTokenInLink,
-      instantToken: ws.isDefault ? null : (ws.instantToken || null),
-      createdAt: ws.createdAt
-    };
-  }
-
   function save() {
-    const payload = {
-      version: WORKSPACES_SCHEMA_VERSION,
-      workspaces: [...workspaces.values()].map(serializeWorkspaceForDisk)
-    };
-    const tmp = `${workspacesFile}.tmp.${process.pid}.${Date.now()}`;
-    try {
-      fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
-      fs.renameSync(tmp, workspacesFile);
-      if (process.platform !== 'win32') fs.chmodSync(workspacesFile, 0o600);
-    } catch (err) {
-      try { fs.unlinkSync(tmp); } catch {}
-      throw new HttpError(500, `Failed to save workspaces: ${err?.message || 'write error'}`);
-    }
+    persistWorkspacesFile(workspacesFile, workspaces);
   }
 
   function buildWorkspaceContext(cfg) {
     const isDefault = cfg.id === DEFAULT_WORKSPACE_ID;
     const rawPrimary = typeof cfg.primaryRoot === 'string' ? cfg.primaryRoot.trim() : '';
     const resolvedRoot = rawPrimary ? path.resolve(rawPrimary) : '';
+
+    const sessions = createSessionStore({ scheduleDashboardPush });
+    const telemetry = createCallHistory({
+      workspaceId: cfg.id,
+      allocateCallId,
+      redactLogSecrets,
+      pushServerLog,
+      noteSessionActivity: sessions.noteSessionActivity,
+      scheduleDashboardPush
+    });
 
     const ws = {
       id: cfg.id,
@@ -351,28 +149,49 @@ function createWorkspaceManager({
       disabledTools: sanitizeDisabledTools(cfg.disabledTools),
       instantToken: isDefault ? null : (cfg.instantToken || null),
 
-      startedAt: Date.now(),
-      totalCalls: 0,
-      totalErrors: 0,
-      recentCalls: [],
-      inFlightCalls: new Map(),
-      recentRpcCalls: new Map(),
-      mcpSessions: new Map(),
-      sseSessions: new Map(),
-      sseSessionTokens: new Map(),
-      sseSessionMeta: new Map(),
-      sessionEvents: [],
+      sessions,
+      telemetry,
+
+      // Collaborator-backed views
+      recentCalls: telemetry.recentCalls,
+      inFlightCalls: telemetry.inFlightCalls,
+      recentRpcCalls: telemetry.recentRpcCalls,
+      mcpSessions: sessions.mcpSessions,
+      sseSessions: sessions.sseSessions,
+      sseSessionTokens: sessions.sseSessionTokens,
+      sseSessionMeta: sessions.sseSessionMeta,
+      sessionEvents: sessions.sessionEvents,
 
       pathGuard: null,
       snapshots: null,
       toolRegistry: null
     };
 
-    Object.defineProperty(ws, 'primaryRoot', {
-      enumerable: false,
-      configurable: true,
-      get() { return ws.projectRoot; },
-      set(v) { ws.projectRoot = v; }
+    Object.defineProperties(ws, {
+      primaryRoot: {
+        enumerable: false,
+        configurable: true,
+        get() { return ws.projectRoot; },
+        set(v) { ws.projectRoot = v; }
+      },
+      startedAt: {
+        enumerable: true,
+        configurable: true,
+        get() { return telemetry.startedAt; },
+        set(v) { telemetry.startedAt = v; }
+      },
+      totalCalls: {
+        enumerable: true,
+        configurable: true,
+        get() { return telemetry.totalCalls; },
+        set(v) { telemetry.totalCalls = v; }
+      },
+      totalErrors: {
+        enumerable: true,
+        configurable: true,
+        get() { return telemetry.totalErrors; },
+        set(v) { telemetry.totalErrors = v; }
+      }
     });
 
     if (ws.instantToken) {
@@ -380,7 +199,6 @@ function createWorkspaceManager({
     }
 
     ws.hasActiveFolder = () => Boolean(ws.projectRoot && ws.projectRoot.trim());
-
     ws.getActiveProfile = () => getActiveProfileForId(ws.profileId);
 
     ws.getExtraRootsWithStatus = () => ws.extraRoots.map(r => {
@@ -425,189 +243,23 @@ function createWorkspaceManager({
       return out;
     };
 
-    ws.logSessionEvent = (kind, action, id) => {
-      ws.sessionEvents.unshift({
-        ts: new Date().toISOString(),
-        kind,
-        action,
-        id: String(id).slice(0, 8)
-      });
-      if (ws.sessionEvents.length > MAX_SESSION_EVENTS) {
-        ws.sessionEvents.length = MAX_SESSION_EVENTS;
-      }
-      scheduleDashboardPush('sessions');
-    };
+    // Delegate session & telemetry lifecycle operations
+    ws.logSessionEvent = sessions.logEvent;
+    ws.noteSessionActivity = sessions.noteSessionActivity;
+    ws.pruneIdleSessions = sessions.pruneIdleSessions;
+    ws.closeSseSession = sessions.closeSseSession;
+    ws.revokeOAuthSessions = sessions.revokeOAuthSessions;
+    ws.clearTrackedSessions = sessions.clear;
+    ws.broadcastToolsListChanged = sessions.broadcastToolsListChanged;
+    ws.broadcastResourcesListChanged = sessions.broadcastResourcesListChanged;
 
-    ws.noteSessionActivity = (sessionId) => {
-      if (!sessionId) return;
-      const now = Date.now();
-      const mcpM = ws.mcpSessions.get(sessionId);
-      const sseM = ws.sseSessionMeta.get(sessionId);
-      if (mcpM) {
-        mcpM.lastActivity = now;
-        mcpM.calls = (mcpM.calls || 0) + 1;
-        if (sseM) sseM.lastActivity = now;
-      } else if (sseM) {
-        sseM.lastActivity = now;
-        sseM.calls = (sseM.calls || 0) + 1;
-      }
-    };
-
-    ws.pruneIdleSessions = () => {
-      const now = Date.now();
-      for (const [id, m] of ws.mcpSessions) {
-        if (ws.sseSessions.has(id)) continue;
-        const idleLimit = (m.calls || 0) > 0 ? SESSION_IDLE_MS : SESSION_PROBE_IDLE_MS;
-        if (now - (m.lastActivity || m.createdAt) > idleLimit) {
-          ws.mcpSessions.delete(id);
-          ws.logSessionEvent('streamable-http', 'expired', id);
-        }
-      }
-      if (ws.mcpSessions.size > MAX_MCP_SESSIONS) {
-        const oldest = [...ws.mcpSessions.entries()]
-          .filter(([id]) => !ws.sseSessions.has(id))
-          .sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
-        for (const [id] of oldest.slice(0, ws.mcpSessions.size - MAX_MCP_SESSIONS)) {
-          ws.mcpSessions.delete(id);
-          ws.logSessionEvent('streamable-http', 'evicted', id);
-        }
-      }
-    };
-
-    ws.closeSseSession = (sessionId, action = 'closed') => {
-      const sseRes = ws.sseSessions.get(sessionId);
-      const meta = ws.sseSessionMeta.get(sessionId);
-      const hadAny =
-        ws.sseSessions.delete(sessionId) |
-        ws.sseSessionTokens.delete(sessionId) |
-        ws.sseSessionMeta.delete(sessionId);
-      if (sseRes) {
-        try { if (!sseRes.writableEnded && !sseRes.destroyed) sseRes.end(); } catch {}
-      }
-      if (hadAny) ws.logSessionEvent(meta?.kind || 'sse', action, sessionId);
-      return !!hadAny;
-    };
-
-    ws.revokeOAuthSessions = (clientId = null) => {
-      let closed = 0;
-      for (const [sid, entry] of [...ws.sseSessionTokens.entries()]) {
-        if (entry && entry.kind === 'oauth' && (!clientId || entry.clientId === clientId)) {
-          if (ws.closeSseSession(sid, 'revoked')) closed++;
-        }
-      }
-      for (const [sid, meta] of [...ws.mcpSessions.entries()]) {
-        if (meta && meta.authKind === 'oauth' && (!clientId || meta.clientId === clientId)) {
-          ws.mcpSessions.delete(sid);
-          ws.logSessionEvent('streamable-http', 'revoked', sid);
-          if (ws.sseSessions.has(sid) || ws.sseSessionTokens.has(sid) || ws.sseSessionMeta.has(sid)) {
-            ws.closeSseSession(sid, 'revoked');
-          }
-          closed++;
-        }
-      }
-      return closed;
-    };
-
-    ws.clearTrackedSessions = () => {
-      const count = new Set([...ws.mcpSessions.keys(), ...ws.sseSessions.keys()]).size;
-      for (const res of ws.sseSessions.values()) {
-        try { if (!res.writableEnded && !res.destroyed) res.end(); } catch {}
-      }
-      ws.sseSessions.clear();
-      ws.sseSessionTokens.clear();
-      ws.mcpSessions.clear();
-      ws.sseSessionMeta.clear();
-      ws.sessionEvents.length = 0;
-      return count;
-    };
-
-    ws.pruneRecentRpcCalls = () => {
-      const now = Date.now();
-      for (const [k, entry] of ws.recentRpcCalls.entries()) {
-        if (!entry.inFlight && now - entry.ts > RPC_DEDUP_TTL_MS) {
-          ws.recentRpcCalls.delete(k);
-        }
-      }
-      while (ws.recentRpcCalls.size > RPC_DEDUP_MAX) {
-        const oldestKey = ws.recentRpcCalls.keys().next().value;
-        if (oldestKey === undefined) break;
-        ws.recentRpcCalls.delete(oldestKey);
-      }
-    };
-
-    ws.broadcastToolsListChanged = () => {
-      const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
-      for (const res of ws.sseSessions.values()) {
-        try { res.write(payload); } catch {}
-      }
-      scheduleDashboardPush('tools');
-    };
-
-    ws.broadcastResourcesListChanged = () => {
-      const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })}\n\n`;
-      for (const res of ws.sseSessions.values()) {
-        try { res.write(payload); } catch {}
-      }
-    };
+    ws.pruneRecentRpcCalls = telemetry.pruneRecentRpcCalls;
+    ws.recordCall = telemetry.recordCall;
 
     ws.stopActiveReplSessions = (reason = '') => {
       if (ws.toolRegistry && ws.toolRegistry.cliRunner && typeof ws.toolRegistry.cliRunner.stopAllReplSessions === 'function') {
         ws.toolRegistry.cliRunner.stopAllReplSessions(reason || 'reset');
       }
-    };
-
-    ws.recordCall = (tool, ok, ms, extra = {}) => {
-      ws.totalCalls++;
-      if (!ok) ws.totalErrors++;
-      let argsStr = '';
-      try { argsStr = JSON.stringify(extra.args ?? {}); } catch { argsStr = String(extra.args); }
-      const fullArgs = argsStr.slice(0, 20000);
-      const fullError = extra.error ? String(extra.error).slice(0, 20000) : '';
-      const fullResult = (ok && RESULT_PREVIEW_TOOLS.has(tool) && extra.result != null)
-        ? redactLogSecrets(String(extra.result)).slice(0, 20000)
-        : '';
-      const summaryTokens = formatCallSummaryTokens(tool, extra.args, extra.meta);
-      const summary = extra.summary || formatCallSummary(tool, extra.args, extra.meta);
-      const callId = extra.id || allocateCallId();
-      const tsVal = extra.ts || new Date().toISOString();
-      const startedAtVal = typeof extra.startedAt === 'number' && Number.isFinite(extra.startedAt)
-        ? extra.startedAt
-        : (Date.parse(tsVal) || Date.now());
-      const entry = {
-        id: callId,
-        ts: tsVal,
-        startedAt: startedAtVal,
-        tool,
-        ok,
-        ms,
-        summary: String(summary || '').slice(0, 300),
-        summaryTokens,
-        meta: extra.meta || null,
-        args: fullArgs.slice(0, 400),
-        error: fullError.slice(0, 600),
-        argsFull: fullArgs,
-        errorFull: fullError,
-        resultFull: fullResult,
-        sessionId: extra.sessionId ? String(extra.sessionId).slice(0, 8) : '',
-        source: extra.source || 'MCP',
-        ua: String(extra.userAgent || '').slice(0, 200),
-        workspaceId: ws.id
-      };
-      // Maintain strict descending call-id (start-time) order even when long calls finish after later ones
-      let insertIdx = 0;
-      const numericCallId = Number(callId);
-      while (insertIdx < ws.recentCalls.length && Number(ws.recentCalls[insertIdx].id) > numericCallId) {
-        insertIdx++;
-      }
-      ws.recentCalls.splice(insertIdx, 0, entry);
-      if (ws.recentCalls.length > MAX_RECENT_CALLS) {
-        ws.recentCalls.length = MAX_RECENT_CALLS;
-      }
-      const logText = ok
-        ? `$ ${tool} — ${String(summary || tool).slice(0, 220)} (${ms} ms)`
-        : `$ ${tool} — FAILED (${ms} ms): ${fullError.split(/\r?\n/)[0].slice(0, 240)}`;
-      pushServerLog(ok ? 'ok' : 'error', 'tool', logText, { callId, workspaceId: ws.id });
-      ws.noteSessionActivity(extra.sessionId);
     };
 
     ws.setProjectAsync = async (p) => {
@@ -635,7 +287,6 @@ function createWorkspaceManager({
         if (ws.toolRegistry && typeof ws.toolRegistry.clearCommandDedupCache === 'function') {
           ws.toolRegistry.clearCommandDedupCache();
         }
-        // Auto-switch workspace-scoped profile if enabled and a pin exists for this folder
         if (profileManager) {
           try {
             const pState = typeof profileManager.getState === 'function' ? profileManager.getState() : null;
@@ -655,8 +306,8 @@ function createWorkspaceManager({
           } catch {}
         }
         save();
-        ws.broadcastToolsListChanged();
-        ws.broadcastResourcesListChanged();
+        sessions.broadcastToolsListChanged();
+        sessions.broadcastResourcesListChanged();
       }
       scheduleDashboardPush('project');
       return ws.projectRoot;
@@ -711,10 +362,60 @@ function createWorkspaceManager({
         save();
       }
       if (policyChanged) {
-        ws.broadcastToolsListChanged();
+        sessions.broadcastToolsListChanged();
       }
       scheduleDashboardPush('settings');
       return ws;
+    };
+
+    ws.toggleTools = ({ name, category, names, enabled } = {}) => {
+      const enableFlag = !!enabled;
+      const validMap = new Map(ws.toolRegistry.TOOLS.map(t => [t.name, t]));
+      let changed = false;
+      if (typeof name === 'string') {
+        const toolObj = validMap.get(name);
+        if (!toolObj) throw new HttpError(400, `Unknown tool: ${name}`);
+        const vis = ws.toolRegistry.getToolVisibility(toolObj);
+        if (vis.profileBlocked || vis.policyHidden) {
+          throw new HttpError(
+            400,
+            vis.profileBlocked
+              ? `Tool "${name}" is blocked by the active profile and cannot be toggled.`
+              : `Tool "${name}" is hidden by current dashboard settings and cannot be toggled.`
+          );
+        }
+        if (enableFlag) changed = ws.disabledTools.delete(name);
+        else if (!ws.disabledTools.has(name)) { ws.disabledTools.add(name); changed = true; }
+      } else if (typeof category === 'string') {
+        for (const t of ws.toolRegistry.TOOLS) {
+          if ((t.category || 'Other') !== category) continue;
+          const vis = ws.toolRegistry.getToolVisibility(t);
+          if (vis.profileBlocked || vis.policyHidden) continue;
+          if (enableFlag) { if (ws.disabledTools.delete(t.name)) changed = true; }
+          else { if (!ws.disabledTools.has(t.name)) { ws.disabledTools.add(t.name); changed = true; } }
+        }
+      } else if (Array.isArray(names)) {
+        for (const n of names) {
+          const toolObj = validMap.get(n);
+          if (!toolObj) continue;
+          const vis = ws.toolRegistry.getToolVisibility(toolObj);
+          if (vis.profileBlocked || vis.policyHidden) continue;
+          if (enableFlag) { if (ws.disabledTools.delete(n)) changed = true; }
+          else { if (!ws.disabledTools.has(n)) { ws.disabledTools.add(n); changed = true; } }
+        }
+      } else {
+        throw new HttpError(400, 'Provide name, category, or names with enabled boolean');
+      }
+      if (changed) {
+        save();
+        sessions.broadcastToolsListChanged();
+        scheduleDashboardPush('tools');
+      }
+      return {
+        changed,
+        disabledTools: [...ws.disabledTools],
+        toolsCount: ws.toolRegistry.toolList().length
+      };
     };
 
     ws.setProfileId = (profileId) => {
@@ -736,7 +437,7 @@ function createWorkspaceManager({
       ws.stopActiveReplSessions('profile-changed');
       save();
       if (changed) {
-        ws.broadcastToolsListChanged();
+        sessions.broadcastToolsListChanged();
       }
       scheduleDashboardPush('profiles');
       return ws.getActiveProfile();
@@ -747,16 +448,11 @@ function createWorkspaceManager({
       if (ws.toolRegistry && typeof ws.toolRegistry.resetJobs === 'function') {
         ws.toolRegistry.resetJobs();
       }
-      ws.clearTrackedSessions();
-      ws.recentCalls.length = 0;
-      ws.inFlightCalls.clear();
-      ws.recentRpcCalls.clear();
+      sessions.clear();
+      telemetry.reset();
       if (ws.snapshots && typeof ws.snapshots.clearSnapshots === 'function') {
         ws.snapshots.clearSnapshots();
       }
-      ws.totalCalls = 0;
-      ws.totalErrors = 0;
-      ws.startedAt = Date.now();
       pushServerLog('info', 'server', `Workspace "${ws.name}" (${ws.id}) quick restart (sessions, history and jobs cleared)`, { workspaceId: ws.id });
       scheduleDashboardPush('restart');
     };
@@ -770,9 +466,8 @@ function createWorkspaceManager({
       if (ws.toolRegistry && typeof ws.toolRegistry.stopAllJobs === 'function') {
         ws.toolRegistry.stopAllJobs();
       }
-      ws.clearTrackedSessions();
-      ws.inFlightCalls.clear();
-      ws.recentRpcCalls.clear();
+      sessions.clear();
+      telemetry.clearInFlight();
     };
 
     ws.pathGuard = createPathGuard({
@@ -814,16 +509,9 @@ function createWorkspaceManager({
       onJobsChanged: () => scheduleDashboardPush('jobs'),
       onJobActivity: () => scheduleDashboardPush('jobs'),
       onReplStateChanged: () => scheduleDashboardPush('repl'),
-      onCallStarted: (entry) => {
-        ws.inFlightCalls.set(entry.id, entry);
-        scheduleDashboardPush('calls');
-      },
+      onCallStarted: telemetry.recordCallStarted,
       onBatchProgress: () => scheduleDashboardPush('batch'),
-      onCallCompleted: (name, ok, ms, extra) => {
-        ws.inFlightCalls.delete(extra.id);
-        ws.recordCall(name, ok, ms, extra);
-        scheduleDashboardPush('calls');
-      }
+      onCallCompleted: telemetry.recordCallCompleted
     });
 
     return ws;
@@ -1026,10 +714,10 @@ function createWorkspaceManager({
         protectSecrets: ws.protectSecrets,
         tunnelMode: ws.tunnelMode,
         includeTokenInLink: !!ws.includeTokenInLink,
-        activeSessions: new Set([...ws.mcpSessions.keys(), ...ws.sseSessions.keys()]).size,
-        inFlightCalls: ws.inFlightCalls.size,
-        totalCalls: ws.totalCalls,
-        totalErrors: ws.totalErrors
+        activeSessions: ws.sessions.getActiveCount(),
+        inFlightCalls: ws.telemetry.inFlightCalls.size,
+        totalCalls: ws.telemetry.totalCalls,
+        totalErrors: ws.telemetry.totalErrors
       };
     });
   }
@@ -1044,31 +732,6 @@ function createWorkspaceManager({
 
   function hasWorkspace(id) {
     return workspaces.has(String(id || ''));
-  }
-
-  function deriveUniqueAlias(ws, folderPath) {
-    const baseRaw = rawFolderDisplayName(folderPath, 'folder');
-    let base = String(baseRaw || '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^[^a-z0-9]+|[-_]+$/g, '')
-      .slice(0, 32);
-    if (!base || RESERVED_ROOT_ALIASES.has(base)) {
-      base = 'folder';
-    }
-    const used = new Set((ws && Array.isArray(ws.extraRoots) ? ws.extraRoots : []).map(r => String(r.alias || '').toLowerCase()));
-    if (!used.has(base) && !RESERVED_ROOT_ALIASES.has(base)) {
-      return base;
-    }
-    for (let n = 2; n < 1000; n++) {
-      const suffix = '-' + n;
-      const candidate = base.slice(0, Math.max(1, 32 - suffix.length)).replace(/[-_]+$/, '') + suffix;
-      if (!used.has(candidate) && !RESERVED_ROOT_ALIASES.has(candidate)) {
-        return candidate;
-      }
-    }
-    return 'folder-' + crypto.randomBytes(3).toString('hex');
   }
 
   function createWorkspace({
@@ -1182,7 +845,7 @@ function createWorkspaceManager({
     const fresh = generateInstantToken();
     ws.instantToken = fresh;
     registerRedactSecret(fresh);
-    const closedSessions = ws.clearTrackedSessions();
+    const closedSessions = ws.sessions.clear();
     save();
     pushServerLog('info', 'server', `Rotated instant token for workspace "${ws.name}" (${ws.id})`, { workspaceId: ws.id });
     scheduleDashboardPush('workspaces');
@@ -1222,8 +885,8 @@ function createWorkspaceManager({
     };
     ws.extraRoots.push(entry);
     save();
-    ws.broadcastToolsListChanged();
-    ws.broadcastResourcesListChanged();
+    ws.sessions.broadcastToolsListChanged();
+    ws.sessions.broadcastResourcesListChanged();
     scheduleDashboardPush('workspaces');
     return { alias: entry.alias, path: entry.path, readOnly: entry.readOnly, missing: false };
   }
@@ -1248,8 +911,8 @@ function createWorkspaceManager({
     }
     entry.missing = !dirExistsSync(entry.path);
     save();
-    ws.broadcastToolsListChanged();
-    ws.broadcastResourcesListChanged();
+    ws.sessions.broadcastToolsListChanged();
+    ws.sessions.broadcastResourcesListChanged();
     scheduleDashboardPush('workspaces');
     return { alias: entry.alias, path: entry.path, readOnly: entry.readOnly, missing: entry.missing };
   }
@@ -1263,8 +926,8 @@ function createWorkspaceManager({
     }
     const [removed] = ws.extraRoots.splice(idx, 1);
     save();
-    ws.broadcastToolsListChanged();
-    ws.broadcastResourcesListChanged();
+    ws.sessions.broadcastToolsListChanged();
+    ws.sessions.broadcastResourcesListChanged();
     scheduleDashboardPush('workspaces');
     return { removed: true, alias: removed.alias };
   }
@@ -1308,8 +971,8 @@ function createWorkspaceManager({
     };
     ws.extraRoots.push(entry);
     save();
-    ws.broadcastToolsListChanged();
-    ws.broadcastResourcesListChanged();
+    ws.sessions.broadcastToolsListChanged();
+    ws.sessions.broadcastResourcesListChanged();
     scheduleDashboardPush('workspaces');
     return {
       isPrimary: false,
@@ -1380,8 +1043,8 @@ function createWorkspaceManager({
     }
 
     save();
-    ws.broadcastToolsListChanged();
-    ws.broadcastResourcesListChanged();
+    ws.sessions.broadcastToolsListChanged();
+    ws.sessions.broadcastResourcesListChanged();
     scheduleDashboardPush('project');
     return {
       removed: true,
@@ -1394,8 +1057,8 @@ function createWorkspaceManager({
 
   function pruneAllIdleSessions() {
     for (const ws of workspaces.values()) {
-      ws.pruneIdleSessions();
-      ws.pruneRecentRpcCalls();
+      ws.sessions.pruneIdleSessions();
+      ws.telemetry.pruneRecentRpcCalls();
     }
   }
 

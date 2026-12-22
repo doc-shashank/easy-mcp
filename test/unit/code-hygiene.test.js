@@ -23,6 +23,7 @@ describe('code hygiene invariants', () => {
     const jsFiles = [
       'easy-mcp.js',
       'server.js',
+      ...collectJsRel('shared'),
       ...collectJsRel('dashboard'),
       ...collectJsRel('server')
     ];
@@ -35,8 +36,7 @@ describe('code hygiene invariants', () => {
     const syncRe = /\bfs\.\w*Sync\b|\.(?:exists|stat|lstat|readFile|writeFile|readdir|mkdir|unlink|rename|rm|chmod|realpath|readlink)Sync\b/;
     const asyncOnlyFiles = [
       ...collectJsRel(path.join('server', 'tools')),
-      path.join('server', 'snapshots.js'),
-      path.join('server', 'cli-runner.js')
+      path.join('server', 'snapshots.js')
     ];
     for (const rel of asyncOnlyFiles) {
       const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -50,15 +50,22 @@ describe('code hygiene invariants', () => {
     assert.equal(Object.keys(pkg.devDependencies || {}).length, 0, 'devDependencies must remain empty');
   });
 
-  it('dashboard/js/manifest.js matches all dashboard/js/**/*.js modules with no orphans or duplicates', () => {
-    const { DASHBOARD_SCRIPTS } = require('../../dashboard/js/manifest');
+  it('dashboard/js/manifest.js matches all dashboard/js/**/*.js and shared/**/*.js modules with no orphans or duplicates', () => {
+    const { DASHBOARD_SCRIPTS, SHARED_SCRIPTS } = require('../../dashboard/js/manifest');
     assert.ok(Array.isArray(DASHBOARD_SCRIPTS) && DASHBOARD_SCRIPTS.length > 0);
     assert.equal(new Set(DASHBOARD_SCRIPTS).size, DASHBOARD_SCRIPTS.length, 'DASHBOARD_SCRIPTS must not contain duplicates');
+    assert.ok(Array.isArray(SHARED_SCRIPTS) && SHARED_SCRIPTS.length > 0);
+    assert.equal(new Set(SHARED_SCRIPTS).size, SHARED_SCRIPTS.length, 'SHARED_SCRIPTS must not contain duplicates');
 
     const diskModules = collectJsRel(path.join('dashboard', 'js'))
       .map(rel => rel.slice(path.join('dashboard', 'js').length + 1).replace(/\\/g, '/'))
       .filter(rel => rel !== 'manifest.js')
       .sort();
     assert.deepEqual([...DASHBOARD_SCRIPTS].sort(), diskModules, 'DASHBOARD_SCRIPTS must match all dashboard/js/**/*.js modules');
+
+    const sharedModules = collectJsRel('shared')
+      .map(rel => rel.slice('shared'.length + 1).replace(/\\/g, '/'))
+      .sort();
+    assert.deepEqual([...SHARED_SCRIPTS].sort(), sharedModules, 'SHARED_SCRIPTS must match all shared/**/*.js modules');
   });
 });

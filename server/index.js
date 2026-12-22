@@ -2,8 +2,8 @@
 /*
  * Easy MCP — server composition root
  *
- * Wires config/keystore, presets, workspaces, profiles, tunnels, OAuth 2.1,
- * local dashboard/admin routes, and MCP Streamable HTTP / SSE transports.
+ * Wires config/keystore, observability, presets, workspaces, profiles, tunnels,
+ * OAuth 2.1, local dashboard/admin routes, and MCP Streamable HTTP / SSE transports.
  * Binds 127.0.0.1 only; remote access goes through the configured tunnel.
  */
 'use strict';
@@ -11,7 +11,6 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
 const os = require('os');
 const crypto = require('crypto');
 
@@ -23,8 +22,13 @@ const {
   isLocalAdminRequest,
   hostAllowed
 } = require('./security');
+const { createConfigStore } = require('./storage/config-store');
+const { canonicalProjectKey } = require('./storage/atomic-file');
+const { createServerLogger } = require('./observability/logger');
+const { createKeyStore } = require('./auth/key-store');
+const { createOAuthManager, isOAuthPublicPath } = require('./auth/oauth');
+const { createLifecycleController } = require('./lifecycle/restart');
 const { createTunnelManager } = require('./tunnel');
-const { createOAuthManager, isOAuthPublicPath } = require('./oauth');
 const { createProfileManager } = require('./profiles');
 const { createWorkspaceManager } = require('./workspaces');
 const { createPresetStore } = require('./presets');
@@ -36,10 +40,7 @@ try {
   VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || VERSION;
 } catch {}
 
-const MAX_SERVER_LOGS = 300;
 const VALUE_FLAGS = new Set(['--port', '--token']);
-const VALID_TOKEN_RE = /^[A-Za-z0-9._~-]{12,256}$/;
-const MAX_SAVED_KEYS = 50;
 
 function sendJson(res, code, obj) {
   if (res.writableEnded || res.destroyed) return;
@@ -120,10 +121,6 @@ function createServer(options = {}) {
   const shouldWritePidFile = !!options.writePidFile;
   const scrubBootstrapEnv = !!options.scrubBootstrapEnv;
 
-  let logSeq = 0;
-  const serverLogs = [];
-  const transportErrors = [];
-  const REDACT_SECRETS = [];
   let shuttingDown = false;
   let adminRouter = null;
 
@@ -131,61 +128,18 @@ function createServer(options = {}) {
     if (adminRouter) adminRouter.scheduleDashboardPush(reason);
   }
 
-  function redactLogSecrets(text) {
-    let out = String(text ?? '');
-    for (const secret of REDACT_SECRETS) {
-      if (secret && out.includes(secret)) out = out.split(secret).join('<redacted>');
-    }
-    return out;
-  }
-
-  function pushServerLog(level, source, text, extra = {}) {
-    const clean = redactLogSecrets(text).replace(/\r\n/g, '\n').trimEnd();
-    if (!clean) return;
-    serverLogs.push({
-      id: ++logSeq,
-      ts: new Date().toISOString(),
-      level: level || 'info',
-      source: source || 'server',
-      text: clean.slice(0, 2000),
-      ...(extra.callId ? { callId: extra.callId } : {}),
-      ...(extra.workspaceId ? { workspaceId: extra.workspaceId } : {})
-    });
-    if (serverLogs.length > MAX_SERVER_LOGS) serverLogs.splice(0, serverLogs.length - MAX_SERVER_LOGS);
-    scheduleDashboardPush('logs');
-  }
-
-  function recordTransportError(req, status, message, extra = {}) {
-    let cleanPath = '';
-    try {
-      const rawUrl = String(req?.url || '');
-      cleanPath = rawUrl.split('?')[0].replace(/^((?:\/w\/[^/]+)?\/mcp)\/[^/]+$/, '$1/<token>');
-    } catch {}
-    transportErrors.unshift({
-      ts: new Date().toISOString(),
-      method: String(req?.method || ''),
-      path: cleanPath || '/',
-      status: Number(status) || 0,
-      message: String(message || 'Transport error').slice(0, 400),
-      bytes: Number(extra.bytes ?? req?.headers?.['content-length'] ?? 0) || 0,
-      host: String(req?.headers?.host || '').slice(0, 120),
-      ua: String(req?.headers?.['user-agent'] || '').slice(0, 120)
-    });
-    if (transportErrors.length > 60) transportErrors.length = 60;
-    pushServerLog('error', 'http', `${String(req?.method || 'REQ')} ${cleanPath || '/'} -> HTTP ${Number(status) || 0}: ${String(message || 'Transport error').slice(0, 240)}`);
-  }
-
-  const origConsoleLog = console.log.bind(console);
-  const origConsoleWarn = console.warn.bind(console);
-  const origConsoleError = console.error.bind(console);
-  function formatConsoleArgs(parts) {
-    return parts.map(p => (typeof p === 'string' ? p : (() => { try { return JSON.stringify(p); } catch { return String(p); } })())).join(' ');
-  }
-  if (interceptConsole) {
-    console.log = (...parts) => { origConsoleLog(...parts); pushServerLog('info', 'server', formatConsoleArgs(parts)); };
-    console.warn = (...parts) => { origConsoleWarn(...parts); pushServerLog('warn', 'server', formatConsoleArgs(parts)); };
-    console.error = (...parts) => { origConsoleError(...parts); pushServerLog('error', 'server', formatConsoleArgs(parts)); };
-  }
+  const logger = createServerLogger({ interceptConsole, scheduleDashboardPush });
+  const {
+    serverLogs,
+    transportErrors,
+    origConsoleLog,
+    origConsoleWarn,
+    origConsoleError,
+    registerRedactSecret,
+    redactLogSecrets,
+    pushServerLog,
+    recordTransportError
+  } = logger;
 
   // CLI flags & port
   function argValue(name, fallback) {
@@ -221,94 +175,16 @@ function createServer(options = {}) {
 
   const easyMcpHome = options.easyMcpHome || env.EASY_MCP_HOME || path.join(os.homedir(), '.easy-mcp');
   const pidFile = path.join(easyMcpHome, 'server.pid');
-  const keysFile = path.join(easyMcpHome, 'keys.json');
-  const tokenFile = path.join(easyMcpHome, 'token');
   const recentFile = path.join(easyMcpHome, 'recent-projects.json');
 
-  function writePrivateFile(filePath, content) {
-    fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-    const tmp = filePath + '.tmp.' + process.pid;
-    fs.writeFileSync(tmp, content, { mode: 0o600 });
-    fs.renameSync(tmp, filePath);
-    if (process.platform !== 'win32') fs.chmodSync(filePath, 0o600);
-  }
-  function registerRedactSecret(secret) {
-    if (typeof secret === 'string' && secret.length >= 8 && !REDACT_SECRETS.includes(secret)) {
-      REDACT_SECRETS.push(secret);
-    }
-  }
-
-  // Master token keystore
-  const TOKEN_EXPLICIT_OVERRIDE = options.tokenExplicit !== undefined
-    ? !!options.tokenExplicit
-    : (options.token !== undefined ? true : (env.EASY_MCP_TOKEN_EXPLICIT === '1' || !!argValue('--token', '')));
-  let TOKEN = options.token !== undefined ? String(options.token) : (env.EASY_MCP_TOKEN || argValue('--token', ''));
-  let keyStore = { activeKeyId: null, keys: [] };
-  let tokenSource = 'saved'; // 'saved' | 'cli'
-  let activeKeyId = null;
-
-  function getPersistentActiveKey() {
-    return keyStore.keys.find(k => k.id === keyStore.activeKeyId) || keyStore.keys[0] || null;
-  }
-  function saveKeyStore() {
-    try {
-      writePrivateFile(keysFile, JSON.stringify(keyStore, null, 2) + '\n');
-      const active = getPersistentActiveKey();
-      if (active && active.token) writePrivateFile(tokenFile, active.token + '\n');
-    } catch {}
-  }
-  function applyRuntimeToken(nextToken, source, keyId) {
-    TOKEN = nextToken;
-    tokenSource = source;
-    activeKeyId = keyId || null;
-    registerRedactSecret(nextToken);
-  }
-  function loadKeyStore(fallbackToken) {
-    let raw = null;
-    try { raw = JSON.parse(fs.readFileSync(keysFile, 'utf8')); } catch {}
-    const cleaned = [];
-    const seenTokens = new Set();
-    if (raw && Array.isArray(raw.keys)) {
-      for (const item of raw.keys) {
-        if (!item || typeof item !== 'object') continue;
-        const tok = String(item.token || '').trim();
-        if (!VALID_TOKEN_RE.test(tok) || seenTokens.has(tok)) continue;
-        seenTokens.add(tok);
-        const id = (typeof item.id === 'string' && item.id.trim()) ? item.id.trim() : ('key_' + crypto.randomBytes(6).toString('hex'));
-        const name = String(item.name || 'Saved Key').trim().slice(0, 60) || 'Saved Key';
-        const createdAt = (typeof item.createdAt === 'string' && item.createdAt) ? item.createdAt : new Date().toISOString();
-        cleaned.push({ id, name, token: tok, createdAt });
-        if (cleaned.length >= MAX_SAVED_KEYS) break;
-      }
-    }
-    if (!cleaned.length) {
-      let initial = VALID_TOKEN_RE.test(String(fallbackToken || '').trim()) ? String(fallbackToken).trim() : '';
-      if (!initial) {
-        try {
-          const fromDisk = fs.readFileSync(tokenFile, 'utf8').trim();
-          if (VALID_TOKEN_RE.test(fromDisk)) initial = fromDisk;
-        } catch {}
-      }
-      if (!initial) initial = crypto.randomBytes(24).toString('hex');
-      cleaned.push({ id: 'key_default', name: 'Default Token', token: initial, createdAt: new Date().toISOString() });
-      keyStore = { activeKeyId: 'key_default', keys: cleaned };
-      saveKeyStore();
-    } else {
-      const requestedActive = raw && typeof raw.activeKeyId === 'string' && cleaned.some(k => k.id === raw.activeKeyId)
-        ? raw.activeKeyId
-        : cleaned[0].id;
-      keyStore = { activeKeyId: requestedActive, keys: cleaned };
-    }
-    for (const k of keyStore.keys) registerRedactSecret(k.token);
-  }
-
-  loadKeyStore(!TOKEN_EXPLICIT_OVERRIDE ? TOKEN : '');
-  if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
-    applyRuntimeToken(TOKEN, 'cli', null);
-  } else {
-    const k = getPersistentActiveKey();
-    if (k) applyRuntimeToken(k.token, 'saved', k.id);
-  }
+  const keyStore = createKeyStore({
+    easyMcpHome,
+    explicitOverride: options.tokenExplicit !== undefined
+      ? !!options.tokenExplicit
+      : (options.token !== undefined ? true : (env.EASY_MCP_TOKEN_EXPLICIT === '1' || !!argValue('--token', ''))),
+    initialToken: options.token !== undefined ? String(options.token) : (env.EASY_MCP_TOKEN || argValue('--token', '')),
+    registerRedactSecret
+  });
 
   if (scrubBootstrapEnv) {
     delete process.env.EASY_MCP_TOKEN;
@@ -346,21 +222,23 @@ function createServer(options = {}) {
   let callSeq = 0;
   let oauth = null;
   let workspaceManager = null;
+  let server = null;
+
+  const configStore = createConfigStore({ easyMcpHome });
+  const initialConfig = configStore.loadConfig();
 
   const presets = createPresetStore({
     easyMcpHome,
+    configStore,
     getDefaultProjectRoot: () => (workspaceManager ? workspaceManager.getDefaultWorkspace().projectRoot : INITIAL_PROJECT_ROOT),
     getWorkspaceManager: () => workspaceManager,
     pushServerLog,
     scheduleDashboardPush
   });
 
-  const INITIAL_INCLUDE_TOKEN_IN_LINK = presets.loadConfig().includeTokenInLink === true;
-  const rawDisabled = presets.loadConfig().disabledTools;
-  const disabledTools = new Set(Array.isArray(rawDisabled) ? rawDisabled.filter(x => typeof x === 'string' && x.length > 0) : []);
-  function saveDisabledTools() {
-    presets.saveConfig({ disabledTools: [...disabledTools].sort() });
-  }
+  const INITIAL_INCLUDE_TOKEN_IN_LINK = initialConfig.includeTokenInLink === true;
+  const rawDisabled = initialConfig.disabledTools;
+  const initialDisabledTools = new Set(Array.isArray(rawDisabled) ? rawDisabled.filter(x => typeof x === 'string' && x.length > 0) : []);
 
   let legacyRecentFolders = [];
   try {
@@ -381,7 +259,7 @@ function createServer(options = {}) {
   const noTunnelBoot = cliNoTunnel || env.EASY_MCP_TUNNEL === 'none';
 
   const initialTunnelModeSeed = (() => {
-    const raw = cliTunnelMode || env.EASY_MCP_TUNNEL || presets.loadConfig().tunnel || 'cloudflare';
+    const raw = cliTunnelMode || env.EASY_MCP_TUNNEL || initialConfig.tunnel || 'cloudflare';
     return ['cloudflare', 'funnel', 'none'].includes(raw) ? raw : 'cloudflare';
   })();
 
@@ -408,7 +286,7 @@ function createServer(options = {}) {
 
   const profileManager = createProfileManager({
     easyMcpHome,
-    projectKeyOf: presets.presetProjectKey,
+    projectKeyOf: (dir) => canonicalProjectKey(dir || (workspaceManager ? workspaceManager.getDefaultWorkspace().projectRoot : INITIAL_PROJECT_ROOT), realpathOrAncestor),
     onLog: (level, text) => pushServerLog(level || 'info', 'server', text)
   });
 
@@ -422,7 +300,7 @@ function createServer(options = {}) {
     initialProtectSecrets: INITIAL_PROTECT_SECRETS,
     hasReadOnlyOverride: HAS_READ_ONLY_OVERRIDE,
     hasProtectSecretsOverride: HAS_PROTECT_SECRETS_OVERRIDE,
-    initialDisabledTools: disabledTools,
+    initialDisabledTools,
     initialTunnelMode: initialTunnelModeSeed,
     hasTunnelModeOverride,
     initialIncludeTokenInLink: INITIAL_INCLUDE_TOKEN_IN_LINK,
@@ -439,42 +317,26 @@ function createServer(options = {}) {
   presets.migrateLegacyProjectPresetsOnce();
 
   function rotateMasterToken({ revokeOAuthAndSessions = true } = {}) {
-    const fresh = crypto.randomBytes(24).toString('hex');
-    const current = getPersistentActiveKey();
-    if (current) {
-      current.token = fresh;
-      current.createdAt = new Date().toISOString();
-      keyStore.activeKeyId = current.id;
-      saveKeyStore();
-      applyRuntimeToken(fresh, 'saved', current.id);
-    } else {
-      const entry = { id: 'key_' + crypto.randomBytes(6).toString('hex'), name: 'Default Token', token: fresh, createdAt: new Date().toISOString() };
-      keyStore.keys.push(entry);
-      keyStore.activeKeyId = entry.id;
-      saveKeyStore();
-      applyRuntimeToken(fresh, 'saved', entry.id);
-    }
-    let closedSessions = 0;
-    let revokedClients = 0;
-    let revokedTokens = 0;
-    if (revokeOAuthAndSessions) {
-      closedSessions = workspaceManager.getDefaultWorkspace().clearTrackedSessions();
-      if (oauth) ({ revokedClients, revokedTokens } = oauth.revokeWorkspaceOAuthState('default'));
-    }
-    scheduleDashboardPush('security');
-    console.log(`Security: master token rotated (closed ${closedSessions} session(s), revoked ${revokedClients} OAuth client(s) / ${revokedTokens} token(s))`);
-    return { closedSessions, revokedClients, revokedTokens };
+    return keyStore.rotateMasterToken({
+      revokeOAuthAndSessions,
+      onRevoke: () => {
+        const closedSessions = workspaceManager.getDefaultWorkspace().clearTrackedSessions();
+        const { revokedClients = 0, revokedTokens = 0 } = oauth ? oauth.revokeWorkspaceOAuthState('default') : {};
+        return { closedSessions, revokedClients, revokedTokens };
+      },
+      onRotated: () => scheduleDashboardPush('security')
+    });
   }
 
   const tunnel = createTunnelManager({
     easyMcpHome,
     pidFile,
     port: PORT,
-    loadConfig: presets.loadConfig,
-    saveConfig: presets.saveConfig,
+    loadConfig: configStore.loadConfig,
+    saveConfig: configStore.saveConfig,
     getProjectRoot: () => workspaceManager.getDefaultWorkspace().projectRoot,
     realpathOrAncestor,
-    getToken: () => TOKEN,
+    getToken: () => keyStore.getToken(),
     getIncludeTokenInLink: () => !!workspaceManager.getDefaultWorkspace().includeTokenInLink,
     pushServerLog,
     origConsoleWarn,
@@ -517,7 +379,7 @@ function createServer(options = {}) {
     getPort: () => boundPort,
     getMasterToken: (wsId = 'default') => {
       const w = workspaceManager.getWorkspace(wsId);
-      return (!w || w.isDefault) ? TOKEN : (w.instantToken || '');
+      return (!w || w.isDefault) ? keyStore.getToken() : (w.instantToken || '');
     },
     hasWorkspace: (wsId) => workspaceManager.hasWorkspace(wsId),
     getWorkspaceInfo: (wsId) => {
@@ -542,101 +404,33 @@ function createServer(options = {}) {
     }
   });
 
-  function softRestart(ws) {
-    const target = ws || workspaceManager.getDefaultWorkspace();
-    target.softRestart();
-    if (target.isDefault) {
-      transportErrors.length = 0;
-      serverLogs.length = 0;
-      logSeq = 0;
-    }
-    scheduleDashboardPush('restart');
-  }
-
-  let server = null;
-
-  function scheduleFullRestart() {
-    const defaultWs = workspaceManager.getDefaultWorkspace();
-    const launcher = path.join(__dirname, '..', 'easy-mcp.js');
-    const desiredTunnels = getDesiredTunnelProviders();
-    const cmd = fs.existsSync(launcher)
-      ? [
-          process.execPath,
-          launcher,
-          ...(defaultWs.projectRoot ? [defaultWs.projectRoot] : []),
-          '--port', String(boundPort || PORT),
-          '--no-open',
-          ...(defaultWs.readOnly ? ['--read-only'] : []),
-          ...(!defaultWs.disableShell ? ['--enable-shell'] : []),
-          ...(!defaultWs.protectSecrets ? ['--allow-secrets'] : []),
-          ...(defaultWs.skipJail ? ['--dangerously-skip-jail'] : []),
-          ...(desiredTunnels.size === 0 ? ['--no-tunnel'] : [])
-        ]
-      : [process.execPath, path.join(__dirname, 'index.js'), ...process.argv.slice(2)];
-    const restartEnv = { ...process.env };
-    delete restartEnv.EASY_MCP_TUNNEL;
-    delete restartEnv.EASY_MCP_TUNNEL_EXPLICIT;
-    if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
-      restartEnv.EASY_MCP_TOKEN = TOKEN;
-      restartEnv.EASY_MCP_TOKEN_EXPLICIT = '1';
-    } else {
-      delete restartEnv.EASY_MCP_TOKEN;
-      delete restartEnv.EASY_MCP_TOKEN_EXPLICIT;
-    }
-    const helper = [
-      "const cp=require('child_process');",
-      "setTimeout(()=>{ try {",
-      "const c=cp.spawn(process.argv[1],process.argv.slice(2),{detached:true,stdio:'ignore',windowsHide:true,env:process.env});",
-      "c.unref(); } catch(e){ console.error('restart spawn failed:',e.message); } }, 1500);"
-    ].join('\n');
-    try {
-      const p = spawn(process.execPath, ['-e', helper, ...cmd], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: restartEnv
-      });
-      p.unref();
-    } catch (err) {
-      console.error('Could not schedule restart:', err.message);
-    }
-    console.log('Dashboard: full restart requested — process will exit');
-    workspaceManager.stopAll();
-    if (adminRouter) adminRouter.closeAllDashboardSse();
-    setTimeout(() => {
-      try { tunnel.stopTunnel(); } catch {}
-      tunnel.clearPidFile();
-      oauth.saveOAuthSync();
-      try {
-        server.close(() => process.exit(0));
-        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-      } catch { process.exit(0); }
-      setTimeout(() => process.exit(0), 500).unref();
-    }, 300);
-  }
+  const lifecycle = createLifecycleController({
+    getWorkspaceManager: () => workspaceManager,
+    getTunnel: () => tunnel,
+    getOAuth: () => oauth,
+    getAdminRouter: () => adminRouter,
+    getServer: () => server,
+    getBoundPort: () => boundPort,
+    defaultPort: PORT,
+    isExplicitTokenOverride: () => keyStore.isExplicitOverride(),
+    getToken: () => keyStore.getToken(),
+    getDesiredTunnelProviders,
+    resetObservability: () => logger.resetAll(),
+    scheduleDashboardPush
+  });
 
   adminRouter = createAdminRouter({
     version: VERSION,
     port: PORT,
     getBoundPort: () => boundPort,
     adminSecret: ADMIN_SECRET,
-    getMasterToken: () => TOKEN,
-    getTokenMeta: () => {
-      const activeKeyObj = activeKeyId ? keyStore.keys.find(k => k.id === activeKeyId) : null;
-      return {
-        tokenSource,
-        activeKeyId,
-        activeKeyName: activeKeyObj ? activeKeyObj.name : null,
-        persistentKeyId: keyStore.activeKeyId
-      };
-    },
+    getMasterToken: () => keyStore.getToken(),
+    getTokenMeta: () => keyStore.getTokenMeta(),
     getWorkspaceManager: () => workspaceManager,
     getProfileManager: () => profileManager,
     getOAuth: () => oauth,
     getTunnel: () => tunnel,
     presets,
-    disabledTools,
-    saveDisabledTools,
     serverLogs,
     transportErrors,
     isShuttingDown: () => shuttingDown,
@@ -646,8 +440,8 @@ function createServer(options = {}) {
     syncActiveTunnels,
     notifyWorkspacesOfProfileChange,
     rotateMasterToken,
-    softRestart,
-    scheduleFullRestart,
+    softRestart: lifecycle.softRestart,
+    scheduleFullRestart: lifecycle.scheduleFullRestart,
     sendJson,
     readJsonBody
   });
@@ -657,7 +451,7 @@ function createServer(options = {}) {
     getWorkspaceManager: () => workspaceManager,
     getOAuth: () => oauth,
     getTunnel: () => tunnel,
-    getMasterToken: () => TOKEN,
+    getMasterToken: () => keyStore.getToken(),
     loadPresetsDetailed: presets.loadPresetsDetailed,
     getPublicUrlForRequest,
     sendJson,
@@ -783,11 +577,7 @@ function createServer(options = {}) {
     clearInterval(cleanupTimer);
     if (sigintHandler) { process.removeListener('SIGINT', sigintHandler); sigintHandler = null; }
     if (sigtermHandler) { process.removeListener('SIGTERM', sigtermHandler); sigtermHandler = null; }
-    if (interceptConsole) {
-      console.log = origConsoleLog;
-      console.warn = origConsoleWarn;
-      console.error = origConsoleError;
-    }
+    logger.restoreConsole();
     try { tunnel.stopTunnel(); } catch {}
     if (shouldWritePidFile) tunnel.clearPidFile();
     workspaceManager.stopAll();
@@ -869,7 +659,7 @@ function createServer(options = {}) {
     getPort: () => boundPort,
     getBaseUrl: () => `http://127.0.0.1:${boundPort}`,
     getAdminSecret: () => ADMIN_SECRET,
-    getMasterToken: () => TOKEN,
+    getMasterToken: () => keyStore.getToken(),
     workspaceManager,
     profileManager,
     oauth,

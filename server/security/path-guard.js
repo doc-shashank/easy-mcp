@@ -2,45 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const net = require('net');
-const crypto = require('crypto');
-
-function codedError(code, message, extra = null) {
-  const err = new Error(message);
-  err.code = code;
-  if (extra && typeof extra === 'object') Object.assign(err, extra);
-  return err;
-}
-
-class HttpError extends Error {
-  constructor(statusCode, message, code = '') {
-    super(message);
-    this.statusCode = statusCode;
-    if (code) this.code = code;
-  }
-}
-
-class ScopeError extends HttpError {
-  constructor(requiredScope, message) {
-    super(403, message, 'INSUFFICIENT_SCOPE');
-    this.name = 'ScopeError';
-    this.requiredScope = requiredScope || 'mcp';
-  }
-}
-
-function sha256hex(s) {
-  return crypto.createHash('sha256').update(String(s)).digest('hex');
-}
-
-function sha256Buf(buf) {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function safeEqual(a, b) {
-  const ba = Buffer.from(String(a || ''));
-  const bb = Buffer.from(String(b || ''));
-  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
-}
+const { codedError } = require('./errors');
 
 // ---------------------------------------------------------------------------
 // Secret Guard constants & pure path matching
@@ -72,18 +34,13 @@ function isSensitiveRelPath(relPosix) {
   const segs = normalizeSecretSegments(relPosix);
   if (!segs.length) return false;
   const base = segs[segs.length - 1];
-  // Safe allowlist: templates and public keys are never blocked
   if (SAFE_SECRET_ALLOWLIST.has(base) || base.endsWith('.pub')) return false;
-  // Subpaths: .ssh/... or .aws/credentials
   if (segs.includes('.ssh')) return true;
   for (let i = 0; i < segs.length - 1; i++) {
     if (segs[i] === '.aws' && segs[i + 1] === 'credentials') return true;
   }
-  // Exact sensitive basenames
   if (SENSITIVE_BASENAMES.has(base)) return true;
-  // .env or .env.*
   if (base === '.env' || base.startsWith('.env.')) return true;
-  // Sensitive extensions
   const ext = path.posix.extname(base);
   if (ext && SENSITIVE_EXTS.has(ext)) return true;
   return false;
@@ -410,8 +367,6 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
       throw codedError('ROOT_UNAVAILABLE', 'Workspace primary folder is unavailable (folder does not exist on disk).');
     }
     const root = primary.canonicalPath;
-    // Resolve relative paths against canonical root (fixes symlinked projectRoot
-    // such as /tmp -> /private/tmp on macOS or junctions on Windows).
     const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
     assertSafeWin32Path(candidate, raw);
     const canonical = resolveCanonicalPath(candidate);
@@ -467,10 +422,6 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
     }
   }
 
-  /**
-   * Recursively checks a directory for sensitive files/subpaths before moving it,
-   * preventing directory-rename smuggling (e.g. moving `.aws/` -> `aws_bak/`).
-   */
   async function assertDirHasNoSensitiveFiles(dirAbs, { maxDepth = 12, maxEntries = 5000 } = {}) {
     if (!isProtectSecrets()) return;
     assertNotSensitive(dirAbs);
@@ -575,385 +526,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
   };
 }
 
-// ---------------------------------------------------------------------------
-// SSRF protection helpers
-// ---------------------------------------------------------------------------
-
-function isPrivateIpv4(ip) {
-  const m = String(ip).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale 100.64.0.0/10
-  if (a === 169 && b === 254) return true;           // link-local
-  if (a === 172 && b >= 16 && b <= 31) return true;  // RFC1918
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
-  if (a === 192 && b === 168) return true;           // RFC1918
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
-  if (a === 198 && b === 51 && c === 100) return true;
-  if (a === 203 && b === 0 && c === 113) return true;
-  if (a >= 224) return true;                         // multicast (224+) & reserved (240+)
-  return false;
-}
-
-function expandIpv6(ip) {
-  let s = String(ip).toLowerCase().split('%')[0];
-  const v4 = s.match(/:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (v4) {
-    const parts = v4[1].split('.').map(Number);
-    if (parts.some(n => n > 255)) return null;
-    const hi = ((parts[0] << 8) | parts[1]).toString(16);
-    const lo = ((parts[2] << 8) | parts[3]).toString(16);
-    s = s.slice(0, s.length - v4[1].length) + `${hi}:${lo}`;
-  }
-  const halves = s.split('::');
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - (left.length + right.length);
-  if ((halves.length === 1 && missing !== 0) || missing < 0) return null;
-  const groups = [...left, ...Array(missing).fill('0'), ...right];
-  if (groups.length !== 8) return null;
-  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
-  return nums.some(Number.isNaN) ? null : nums;
-}
-
-function isPrivateIpv6(ip) {
-  const g = expandIpv6(ip);
-  if (!g) return true; // fail closed on unparseable IPv6
-  const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
-  if (allZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
-  if (allZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
-    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
-    return isPrivateIpv4(ipv4);
-  }
-  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
-    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
-    return isPrivateIpv4(ipv4);
-  }
-  if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
-  if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
-  if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
-  if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
-  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
-  return false;
-}
-
-function isPrivateHost(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  const ipVer = net.isIP(h);
-  if (ipVer === 4) return isPrivateIpv4(h);
-  if (ipVer === 6) return isPrivateIpv6(h);
-  return false;
-}
-
-// ---------------------------------------------------------------------------
-// Sliding-window rate limiter
-// ---------------------------------------------------------------------------
-
-function getClientRateKey(req) {
-  const h = (req && req.headers) || {};
-  const cfIp = String(h['cf-connecting-ip'] || '').trim();
-  if (cfIp) return 'cf:' + cfIp.slice(0, 128);
-  const tsUser = String(h['tailscale-user-login'] || '').trim();
-  if (tsUser) return 'ts:' + tsUser.slice(0, 128);
-  const xff = String(h['x-forwarded-for'] || '').trim();
-  if (xff) {
-    const first = xff.split(',')[0].trim();
-    if (first) return 'xff:' + first.slice(0, 128);
-  }
-  const sock = String(req?.socket?.remoteAddress || 'unknown').trim();
-  return 'ip:' + sock.slice(0, 128);
-}
-
-/**
- * Sliding-window rate limiter tracking both per-key and global buckets so
- * rotating spoofed X-Forwarded-For headers cannot bypass global protection.
- */
-function createRateLimiter({ windowMs = 60000, maxPerKey = 20, maxGlobal = 60, maxKeys = 1000, now: nowFn = Date.now } = {}) {
-  const buckets = new Map(); // key -> number[]
-  const globalHits = [];
-
-  function pruneHits(arr, cutoff) {
-    while (arr.length && arr[0] <= cutoff) arr.shift();
-  }
-
-  function retryAfterFor(arr, now, limit) {
-    if (!arr || arr.length < limit || limit <= 0) return 0;
-    const oldestRelevant = arr[arr.length - limit];
-    const waitMs = (oldestRelevant + windowMs) - now;
-    return Math.max(1, Math.ceil(waitMs / 1000));
-  }
-
-  function prune(now = nowFn()) {
-    const cutoff = now - windowMs;
-    pruneHits(globalHits, cutoff);
-    for (const [k, arr] of buckets.entries()) {
-      pruneHits(arr, cutoff);
-      if (!arr.length) buckets.delete(k);
-    }
-  }
-
-  function check(key, now = nowFn()) {
-    const k = String(key || 'unknown');
-    const cutoff = now - windowMs;
-    pruneHits(globalHits, cutoff);
-    const arr = buckets.get(k);
-    if (arr) {
-      pruneHits(arr, cutoff);
-      if (!arr.length) buckets.delete(k);
-    }
-    const keyRetry = retryAfterFor(buckets.get(k), now, maxPerKey);
-    const globalRetry = retryAfterFor(globalHits, now, maxGlobal);
-    const retryAfterSec = Math.max(keyRetry, globalRetry);
-    return { allowed: retryAfterSec === 0, retryAfterSec };
-  }
-
-  function appendHit(key, now) {
-    const k = String(key || 'unknown');
-    let arr = buckets.get(k);
-    if (!arr) {
-      if (buckets.size >= maxKeys) {
-        const oldestKey = buckets.keys().next().value;
-        if (oldestKey !== undefined) buckets.delete(oldestKey);
-      }
-      arr = [];
-    } else {
-      buckets.delete(k); // refresh insertion order
-    }
-    arr.push(now);
-    buckets.set(k, arr);
-    globalHits.push(now);
-  }
-
-  function record(key, now = nowFn()) {
-    const cutoff = now - windowMs;
-    pruneHits(globalHits, cutoff);
-    const existing = buckets.get(String(key || 'unknown'));
-    if (existing) pruneHits(existing, cutoff);
-    appendHit(key, now);
-    return check(key, now);
-  }
-
-  function consume(key, now = nowFn()) {
-    const pre = check(key, now);
-    if (!pre.allowed) return pre;
-    appendHit(key, now);
-    return { allowed: true, retryAfterSec: 0 };
-  }
-
-  return { check, record, consume, prune, _size: () => buckets.size };
-}
-
-// ---------------------------------------------------------------------------
-// Host / loopback / tunnel header guards
-// ---------------------------------------------------------------------------
-
-function isLoopbackHost(host, port) {
-  const h = String(host || '').toLowerCase();
-  const p = Number(port);
-  return h === `127.0.0.1:${p}` || h === `localhost:${p}` || h === `[::1]:${p}`
-    || h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
-}
-
-function hasTunnelHeaders(req) {
-  const h = (req && req.headers) || {};
-  return !!(h['cf-connecting-ip'] || h['cf-ray'] || h['x-forwarded-for'] || h['x-forwarded-host'] || h['forwarded'] || h['tailscale-user-login']);
-}
-
-function isLocalAdminRequest(req, port) {
-  return isLoopbackHost(req?.headers?.host, port) && !hasTunnelHeaders(req);
-}
-
-function hostAllowed(req, port, publicUrls) {
-  if (isLoopbackHost(req?.headers?.host, port)) return true;
-  const list = Array.isArray(publicUrls) ? publicUrls : (publicUrls ? [publicUrls] : []);
-  const reqHost = String(req?.headers?.host || '').toLowerCase();
-  if (!reqHost) return false;
-  for (const candidate of list) {
-    if (!candidate) continue;
-    try {
-      if (reqHost === new URL(candidate).host.toLowerCase()) return true;
-    } catch {}
-  }
-  return false;
-}
-
-// ---------------------------------------------------------------------------
-// Child environment scrubbing & run_preset validation
-// ---------------------------------------------------------------------------
-
-const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
-const PRESET_SHELL_BINARY_BASENAMES = new Set([
-  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
-  'bash', 'bash.exe', 'sh', 'sh.exe', 'zsh', 'fish',
-  'wsl', 'wsl.exe', 'wscript', 'wscript.exe', 'cscript', 'cscript.exe', 'mshta', 'mshta.exe'
-]);
-
-function isShellBinaryCommand(bin) {
-  const raw = String(bin || '').trim();
-  if (!raw) return false;
-  const base = path.basename(raw.replace(/\\/g, '/')).toLowerCase();
-  return PRESET_SHELL_BINARY_BASENAMES.has(base);
-}
-
-/**
- * Returns a copy of process.env with all EASY_MCP_* internal variables removed
- * so child shells, jobs, git, and presets cannot read EASY_MCP_TOKEN or config.
- */
-function buildSafeChildEnv(baseEnv = process.env) {
-  const out = {};
-  for (const [k, v] of Object.entries(baseEnv || {})) {
-    if (v === undefined) continue;
-    if (/^EASY_MCP_/i.test(k)) continue;
-    out[k] = v;
-  }
-  return out;
-}
-
-/**
- * Tokenizes a human-authored preset command line into an argv array without a shell.
- * Rejects unquoted shell operators and control characters because presets execute with shell: false.
- */
-function parsePresetCommand(raw) {
-  const src = String(raw ?? '').trim();
-  if (!src) throw codedError('INVALID_PRESET', 'Command cannot be empty');
-  if (/[\r\n\0]/.test(src)) throw codedError('INVALID_PRESET', 'Preset commands must be a single line');
-
-  const tokens = [];
-  let cur = '';
-  let hasToken = false;
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      else cur += ch;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '\\' && i + 1 < src.length && (src[i + 1] === '"' || src[i + 1] === '\\')) {
-        cur += src[++i];
-      } else if (ch === '"') {
-        inDouble = false;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (hasToken) {
-        tokens.push(cur);
-        cur = '';
-        hasToken = false;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      hasToken = true;
-      if (ch === "'") inSingle = true;
-      else inDouble = true;
-      continue;
-    }
-    if (ch === ';' || ch === '|' || ch === '&' || ch === '>' || ch === '<' || ch === '`') {
-      throw codedError('INVALID_PRESET', 'Shell operators (&&, ||, ;, |, >, <, `) are not allowed because presets run without a shell (shell: false).');
-    }
-    if (ch === '$' && src[i + 1] === '(') {
-      throw codedError('INVALID_PRESET', 'Command substitution $() is not allowed because presets run without a shell (shell: false).');
-    }
-    cur += ch;
-    hasToken = true;
-  }
-
-  if (inSingle || inDouble) {
-    throw codedError('INVALID_PRESET', 'Unclosed quote in preset command');
-  }
-  if (hasToken) tokens.push(cur);
-  if (!tokens.length) throw codedError('INVALID_PRESET', 'Command cannot be empty');
-  if (tokens.some(t => !t.length)) {
-    throw codedError('INVALID_PRESET', 'Preset arguments cannot be empty strings');
-  }
-  return tokens;
-}
-
-function normalizePresetSpec(rawSpec) {
-  if (Array.isArray(rawSpec)) {
-    return { argv: rawSpec, description: '', cwd: '', readOnly: false, allowShellBinary: false };
-  }
-  if (rawSpec && typeof rawSpec === 'object') {
-    return {
-      argv: Array.isArray(rawSpec.argv) ? rawSpec.argv : [],
-      description: typeof rawSpec.description === 'string' ? rawSpec.description.trim() : '',
-      cwd: typeof rawSpec.cwd === 'string' ? rawSpec.cwd.trim() : '',
-      readOnly: !!rawSpec.readOnly,
-      allowShellBinary: !!rawSpec.allowShellBinary
-    };
-  }
-  return { argv: [], description: '', cwd: '', readOnly: false, allowShellBinary: false };
-}
-
-function validatePresetEntry(name, rawSpec, { strict = false } = {}) {
-  const cleanName = String(name || '').trim();
-  if (!PRESET_NAME_RE.test(cleanName)) {
-    throw codedError('INVALID_PRESET', 'Preset name must be 1–64 chars (letters, digits, ., _, :, -)');
-  }
-  const isObj = rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec);
-  const argv = isObj ? rawSpec.argv : rawSpec;
-  if (!Array.isArray(argv) || argv.length === 0 || argv.length > 64) {
-    throw codedError('INVALID_PRESET', 'Preset command must contain 1 to 64 arguments');
-  }
-  const cleanArgv = argv.map(a => {
-    if (typeof a !== 'string' || !a.length || a.length > 1024 || /[\r\n\0]/.test(a)) {
-      throw codedError('INVALID_PRESET', 'Each preset argument must be a non-empty single-line string (<= 1024 chars)');
-    }
-    return a;
-  });
-  let description = '';
-  let cwd = '';
-  let readOnly = false;
-  let allowShellBinary = false;
-  if (isObj) {
-    if (rawSpec.description !== undefined && rawSpec.description !== null) {
-      if (typeof rawSpec.description !== 'string' || /[\r\n\0]/.test(rawSpec.description) || rawSpec.description.trim().length > 200) {
-        throw codedError('INVALID_PRESET', 'Preset description must be a single-line string (<= 200 chars)');
-      }
-      description = rawSpec.description.trim();
-    }
-    if (rawSpec.cwd !== undefined && rawSpec.cwd !== null) {
-      if (typeof rawSpec.cwd !== 'string' || /[\r\n\0]/.test(rawSpec.cwd) || rawSpec.cwd.trim().length > 300) {
-        throw codedError('INVALID_PRESET', 'Preset working directory (cwd) must be a single-line path (<= 300 chars)');
-      }
-      cwd = rawSpec.cwd.trim();
-    }
-    readOnly = !!rawSpec.readOnly;
-    allowShellBinary = !!rawSpec.allowShellBinary;
-  }
-  if (strict && isShellBinaryCommand(cleanArgv[0]) && !allowShellBinary) {
-    const base = path.basename(cleanArgv[0].replace(/\\/g, '/'));
-    throw codedError(
-      'SHELL_BINARY_UNCONFIRMED',
-      `Preset "${cleanName}" invokes shell interpreter "${base}", which can bypass shell: false restrictions. Confirm allowShellBinary to explicitly allow it.`
-    );
-  }
-  const out = { name: cleanName, argv: cleanArgv };
-  if (description) out.description = description;
-  if (cwd) out.cwd = cwd;
-  if (readOnly) out.readOnly = true;
-  if (allowShellBinary) out.allowShellBinary = true;
-  return out;
-}
-
 module.exports = {
-  codedError,
-  HttpError,
-  ScopeError,
-  sha256hex,
-  sha256Buf,
-  safeEqual,
   SAFE_SECRET_ALLOWLIST,
   SENSITIVE_EXTS,
   SENSITIVE_BASENAMES,
@@ -966,22 +539,5 @@ module.exports = {
   VALID_ROOT_ALIAS_RE,
   NO_ACTIVE_FOLDER_ERROR,
   validateRootAlias,
-  createPathGuard,
-  isPrivateIpv4,
-  expandIpv6,
-  isPrivateIpv6,
-  isPrivateHost,
-  getClientRateKey,
-  createRateLimiter,
-  isLoopbackHost,
-  hasTunnelHeaders,
-  isLocalAdminRequest,
-  hostAllowed,
-  PRESET_NAME_RE,
-  PRESET_SHELL_BINARY_BASENAMES,
-  isShellBinaryCommand,
-  normalizePresetSpec,
-  buildSafeChildEnv,
-  parsePresetCommand,
-  validatePresetEntry
+  createPathGuard
 };

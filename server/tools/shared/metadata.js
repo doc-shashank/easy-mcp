@@ -4,11 +4,11 @@ const {
   scopeAllowsRead,
   scopeAllowsWrite,
   scopeAllowsShell
-} = require('../../oauth');
+} = require('../../auth/scopes');
 const {
   buildCallSummaryTokens,
   summaryTokensToText
-} = require('../../../dashboard/js/core/summary-tokens');
+} = require('../../../shared/summary-tokens');
 
 const TOOL_CATEGORIES = [
   'File Read', 'File Write', 'Git', 'Web', 'Shell',
@@ -91,6 +91,15 @@ function deriveToolMetadata(toolSpecs) {
     return text || String(tool || 'tool');
   }
 
+  function compactToolMeta(tool, meta) {
+    if (!meta || typeof meta !== 'object') return meta;
+    const spec = specByName.get(tool);
+    if (spec && typeof spec.compactMeta === 'function') {
+      return spec.compactMeta(meta);
+    }
+    return meta;
+  }
+
   return {
     TOOL_CATEGORIES,
     SHELL_EXEC_TOOLS,
@@ -105,7 +114,8 @@ function deriveToolMetadata(toolSpecs) {
     isToolAllowedByScope,
     requiredScopeForTool,
     formatCallSummary,
-    formatCallSummaryTokens
+    formatCallSummaryTokens,
+    compactToolMeta
   };
 }
 

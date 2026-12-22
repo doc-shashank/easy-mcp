@@ -117,6 +117,9 @@ const tools = [
       return `Batch (${n} call${n === 1 ? '' : 's'}${preview ? ': ' + preview : ''})${stats ? ' ' + stats : ''}`;
 
       },
+      compactMeta(meta) {
+        return { ...meta, steps: undefined };
+      },
       category: 'Workflow',
       description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, and unified 1-click Undo. For purely search-only exploration (search_files / find_files), prefer batch_search; for mixed read-only exploration, prefer batch_read instead (readOnlyHint: true). Do not put long-running commands that need intermediate inspection inside batch.',
       inputSchema: {
@@ -722,6 +725,9 @@ const tools = [
       return `Batch Read (${n} call${n === 1 ? '' : 's'}${preview ? ': ' + preview : ''})${stats ? ' ' + stats : ''}`;
 
       },
+      compactMeta(meta) {
+        return { ...meta, steps: undefined };
+      },
       category: 'Workflow',
       description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn. For search-only batches (search_files / find_files), prefer batch_search instead. Prefer batch_read over batch for mixed read-only exploration (reading files, git status/diff, outlines, background_job status/list). Rejects any mutating or command-executing sub-call before execution.',
       inputSchema: {
@@ -799,6 +805,9 @@ const tools = [
       const preview = toolsList.slice(0, 4).join(', ') + (toolsList.length > 4 ? `, +${toolsList.length - 4} more` : '');
       return `Batch Search (${n} call${n === 1 ? '' : 's'}${preview ? ': ' + preview : ''})`;
 
+      },
+      compactMeta(meta) {
+        return { ...meta, steps: undefined };
       },
       category: 'Workflow',
       description: 'Execute 1 to 15 search calls (search_files and find_files) in parallel (up to 5 concurrent workers) in a single turn. Use batch_search instead of batch_read whenever you are running multiple searches. Rejects any non-search sub-call before execution.',

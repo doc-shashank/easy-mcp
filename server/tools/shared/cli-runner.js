@@ -4,23 +4,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { buildSafeChildEnv, parsePresetCommand } = require('./security');
+const { buildSafeChildEnv } = require('../../security');
+const { parsePresetCommand } = require('../../presets');
+const {
+  MIN_DETACH_AFTER_MS,
+  MAX_DETACH_AFTER_MS,
+  DEFAULT_DETACH_AFTER_MS,
+  clampDetachAfterMs
+} = require('./process-primitives');
 
 const MAX_REPL_SESSIONS = 6;
 const MAX_TURN_BUFFER_CHARS = 300000;
 const MAX_BG_BUFFER_CHARS = 100000;
 const MAX_TRANSCRIPT_CHARS = 100000;
 const DUPLICATE_LAUNCH_WINDOW_MS = 2000;
-const MIN_DETACH_AFTER_MS = 100;
-const MAX_DETACH_AFTER_MS = 25000;
-const DEFAULT_DETACH_AFTER_MS = 10000;
-
-function clampDetachAfterMs(val) {
-  if (val === undefined || val === null) return DEFAULT_DETACH_AFTER_MS;
-  const n = Number(val);
-  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DETACH_AFTER_MS;
-  return Math.min(Math.max(MIN_DETACH_AFTER_MS, Math.floor(n)), MAX_DETACH_AFTER_MS);
-}
 const AUTO_PROMPT_RE = /(?:>>>|\.\.\.|>>|>|\$|#|sqlite>|irb[^>]*>|λ|In \[\d+\]:)[ \t]*$/;
 const IDLE_REAPER_INTERVAL_MS = 30000;
 

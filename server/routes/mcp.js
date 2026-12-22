@@ -8,7 +8,7 @@ const {
   createRateLimiter,
   isLocalAdminRequest
 } = require('../security');
-const { scopeAllowsRead } = require('../oauth');
+const { scopeAllowsRead } = require('../auth/scopes');
 const { READ_ONLY_TOOLS } = require('../tools');
 
 const MAX_SSE_SESSIONS = 50;
@@ -111,7 +111,7 @@ function createMcpRouter({
       };
     }
     const sid = url.searchParams.get('sessionId');
-    const sseAuth = sid ? ws.sseSessionTokens.get(sid) : null;
+    const sseAuth = sid ? ws.sessions.getSseToken(sid) : null;
     if (sseAuth && safeEqual(given, sseAuth.token)) {
       return {
         ok: true,
@@ -168,10 +168,10 @@ function createMcpRouter({
         const cleanPath = String(url.pathname || '/').replace(/^((?:\/w\/[^/]+)?\/mcp)\/[^/]+$/, '$1/<token>');
         if (canonicalPath === '/mcp' && !hasToken && ['GET', 'HEAD', 'POST'].includes(req.method)) {
           pushServerLog('info', 'http', `${req.method} ${cleanPath} -> HTTP 401 (OAuth discovery / client probe)`, { workspaceId: authTargetWs.id });
-          authTargetWs.logSessionEvent('mcp', 'oauth-probe', rateKey);
+          authTargetWs.sessions.logEvent('mcp', 'oauth-probe', rateKey);
         } else if (hasToken && oauth.isExpiredOAuthToken(given, authTargetWs.id)) {
           pushServerLog('warn', 'http', `${req.method} ${cleanPath} -> HTTP 401 (Expired OAuth access token — awaiting refresh)`, { workspaceId: authTargetWs.id });
-          authTargetWs.logSessionEvent('oauth', 'token-expired', rateKey);
+          authTargetWs.sessions.logEvent('oauth', 'token-expired', rateKey);
         } else {
           recordTransportError(req, 401, hasToken ? 'Unauthorized (invalid or expired token)' : 'Unauthorized (missing bearer token)');
         }
@@ -314,7 +314,7 @@ function createMcpRouter({
         if (params.arguments !== undefined && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
           return fail(-32602, 'Invalid params: arguments must be an object');
         }
-        ws.pruneRecentRpcCalls();
+        ws.telemetry.pruneRecentRpcCalls();
         let callSig = '';
         try {
           callSig = crypto.createHash('sha256')
@@ -327,7 +327,7 @@ function createMcpRouter({
           ? `${authKey}:${typeof id}:${String(id)}:${callSig}`
           : '';
         if (rpcKey) {
-          const existing = ws.recentRpcCalls.get(rpcKey);
+          const existing = ws.telemetry.getRpcEntry(rpcKey);
           if (existing) {
             if (existing.inFlight) {
               pushServerLog('warn', 'server', `Coalesced in-flight duplicate JSON-RPC tools/call id=${String(id)} (${params.name})`, { workspaceId: ws.id });
@@ -360,13 +360,11 @@ function createMcpRouter({
           }
         })();
         if (rpcKey) {
-          ws.recentRpcCalls.set(rpcKey, { inFlight: true, promise: execPromise, ts: Date.now() });
-          ws.pruneRecentRpcCalls();
+          ws.telemetry.setRpcInFlight(rpcKey, execPromise);
         }
         const rpcResult = await execPromise;
         if (rpcKey) {
-          ws.recentRpcCalls.set(rpcKey, { inFlight: false, result: rpcResult, ts: Date.now() });
-          ws.pruneRecentRpcCalls();
+          ws.telemetry.setRpcResult(rpcKey, rpcResult);
         }
         return reply(rpcResult);
       }
@@ -439,33 +437,18 @@ function createMcpRouter({
 
     const sseId = existingSessionId || crypto.randomBytes(idBytes).toString('hex');
     const sseToken = crypto.randomBytes(16).toString('hex');
-    if (ws.sseSessions.has(sseId)) {
-      ws.closeSseSession(sseId, 'replaced');
-    }
-    if (ws.sseSessions.size >= MAX_SSE_SESSIONS) {
-      const oldest = [...ws.sseSessionMeta.entries()].sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
-      for (const [oldId] of oldest.slice(0, ws.sseSessions.size - MAX_SSE_SESSIONS + 1)) {
-        const oldRes = ws.sseSessions.get(oldId);
-        const oldKind = ws.sseSessionMeta.get(oldId)?.kind || 'sse';
-        ws.sseSessions.delete(oldId);
-        ws.sseSessionTokens.delete(oldId);
-        ws.sseSessionMeta.delete(oldId);
-        try { oldRes?.end(); } catch {}
-        ws.logSessionEvent(oldKind, 'evicted', oldId);
-      }
-    }
-    ws.sseSessions.set(sseId, res);
-    ws.sseSessionTokens.set(sseId, {
-      token: sseToken,
-      kind: authCtx?.kind || (ws.isDefault ? 'master' : 'workspace'),
-      clientId: authCtx?.clientId || null,
-      scope: authCtx?.scope || 'mcp',
-      scopes: authCtx?.scopes || ALL_MASTER_SCOPES
-    });
-    ws.sseSessionMeta.set(sseId, { kind, createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
-    const linkedMcp = ws.mcpSessions.get(sseId);
-    if (linkedMcp) linkedMcp.lastActivity = Date.now();
-    ws.logSessionEvent(kind, 'opened', sseId);
+    ws.sessions.registerSseSession(
+      sseId,
+      res,
+      {
+        token: sseToken,
+        kind: authCtx?.kind || (ws.isDefault ? 'master' : 'workspace'),
+        clientId: authCtx?.clientId || null,
+        scope: authCtx?.scope || 'mcp',
+        scopes: authCtx?.scopes || ALL_MASTER_SCOPES
+      },
+      kind
+    );
 
     let closed = false;
     let ping = null;
@@ -473,11 +456,7 @@ function createMcpRouter({
       if (closed) return;
       closed = true;
       if (ping) clearInterval(ping);
-      if (ws.sseSessions.get(sseId) === res) {
-        ws.sseSessions.delete(sseId);
-        ws.sseSessionTokens.delete(sseId);
-        if (ws.sseSessionMeta.delete(sseId)) ws.logSessionEvent(kind, 'closed', sseId);
-      }
+      ws.sessions.releaseSseSessionIfCurrent(sseId, res, kind);
     };
 
     try {
@@ -493,8 +472,7 @@ function createMcpRouter({
       try {
         res.write(': ping\n\n');
         if (pingEvent) res.write('event: ping\ndata: {}\n\n');
-        const mcpMeta = ws.mcpSessions.get(sseId);
-        if (mcpMeta) mcpMeta.lastActivity = Date.now();
+        ws.sessions.touchMcpSession(sseId);
       } catch {
         cleanup();
       }
@@ -554,12 +532,12 @@ function createMcpRouter({
         sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: `JSON-RPC batch too large (limit ${MAX_RPC_BATCH})` } });
         return true;
       }
-      activeWs.pruneIdleSessions();
+      activeWs.sessions.pruneIdleSessions();
       const isInit = messages.some(m => m && m.method === 'initialize');
       const headerSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
       let sessionId = '';
       if (!isInit && headerSessionId) {
-        if (!activeWs.mcpSessions.has(headerSessionId) && !activeWs.sseSessions.has(headerSessionId)) {
+        if (!activeWs.sessions.hasSession(headerSessionId)) {
           recordTransportError(req, 404, 'Unknown or expired Mcp-Session-Id');
           sendJson(res, 404, {
             jsonrpc: '2.0',
@@ -569,12 +547,11 @@ function createMcpRouter({
           return true;
         }
         sessionId = headerSessionId;
-        if (activeWs.mcpSessions.has(sessionId)) activeWs.mcpSessions.get(sessionId).lastActivity = Date.now();
-        if (activeWs.sseSessionMeta.has(sessionId)) activeWs.sseSessionMeta.get(sessionId).lastActivity = Date.now();
+        activeWs.sessions.touchSession(sessionId);
       }
       const querySseId = url.searchParams.get('sessionId');
       const sseId = querySseId || sessionId;
-      if (sseId && activeWs.sseSessionMeta.has(sseId)) activeWs.sseSessionMeta.get(sseId).lastActivity = Date.now();
+      if (sseId) activeWs.sessions.touchSession(sseId);
       const source = querySseId ? 'SSE' : 'MCP';
       const ua = req.headers['user-agent'] || '';
 
@@ -615,7 +592,7 @@ function createMcpRouter({
       };
       const emitSseNotification = (obj) => {
         const frame = `event: message\ndata: ${JSON.stringify(obj)}\n\n`;
-        const legacySseRes = querySseId && activeWs.sseSessions.get(querySseId);
+        const legacySseRes = querySseId && activeWs.sessions.getSseStream(querySseId);
         if (legacySseRes) {
           try { legacySseRes.write(frame); } catch {}
         }
@@ -624,7 +601,7 @@ function createMcpRouter({
         }
       };
       const startProgress = (progressToken, toolName) => {
-        const hasLegacySse = !!(querySseId && activeWs.sseSessions.get(querySseId));
+        const hasLegacySse = !!(querySseId && activeWs.sessions.getSseStream(querySseId));
         if (!canStreamSse && !hasLegacySse) return null;
         if (canStreamSse) upgradeToSse();
         let tick = 0;
@@ -634,7 +611,7 @@ function createMcpRouter({
           params: { progressToken, progress: tick, message: `Received tools/call: ${toolName}` }
         });
         const iv = setInterval(() => {
-          const legacySseRes = hasLegacySse ? activeWs.sseSessions.get(querySseId) : null;
+          const legacySseRes = hasLegacySse ? activeWs.sessions.getSseStream(querySseId) : null;
           const closed = hasLegacySse
             ? (!legacySseRes || legacySseRes.writableEnded || legacySseRes.destroyed)
             : (res.writableEnded || res.destroyed);
@@ -693,14 +670,10 @@ function createMcpRouter({
 
       if (isInit && outs.some(o => o && o.result && !o.error)) {
         sessionId = crypto.randomBytes(16).toString('hex');
-        activeWs.mcpSessions.set(sessionId, {
-          createdAt: Date.now(),
-          lastActivity: Date.now(),
-          calls: 0,
+        activeWs.sessions.registerMcpSession(sessionId, {
           authKind: req._auth?.kind || '',
           clientId: req._auth?.clientId || null
         });
-        activeWs.logSessionEvent('streamable-http', 'opened', sessionId);
       }
       if (!outs.length) {
         if (streamedSse) { try { res.end(); } catch {} return true; }
@@ -709,7 +682,7 @@ function createMcpRouter({
         return true;
       }
       const payload = Array.isArray(parsed) ? outs : outs[0];
-      const sseRes = querySseId && activeWs.sseSessions.get(querySseId);
+      const sseRes = querySseId && activeWs.sessions.getSseStream(querySseId);
       if (sseRes) { try { sseRes.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`); } catch {} }
       if (streamedSse) {
         try {
@@ -750,7 +723,7 @@ function createMcpRouter({
         return true;
       }
       const headerSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (headerSessionId && !activeWs.mcpSessions.has(headerSessionId) && !activeWs.sseSessions.has(headerSessionId)) {
+      if (headerSessionId && !activeWs.sessions.hasSession(headerSessionId)) {
         recordTransportError(req, 404, 'Unknown or expired Mcp-Session-Id on GET /mcp');
         sendJson(res, 404, { error: 'Session not found or expired' });
         return true;
@@ -773,13 +746,11 @@ function createMcpRouter({
 
     if (canonicalPath === '/mcp' && req.method === 'DELETE') {
       const sessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-      if (!sessionId || (!activeWs.mcpSessions.has(sessionId) && !activeWs.sseSessionMeta.has(sessionId) && !activeWs.sseSessions.has(sessionId))) {
+      if (!sessionId || !activeWs.sessions.hasAnySession(sessionId)) {
         sendJson(res, 404, { error: 'Session not found' });
         return true;
       }
-      const hadMcp = activeWs.mcpSessions.delete(sessionId);
-      const hadSse = activeWs.closeSseSession(sessionId, 'closed');
-      if (hadMcp && !hadSse) activeWs.logSessionEvent('streamable-http', 'closed', sessionId);
+      activeWs.sessions.deleteSession(sessionId);
       res.writeHead(200);
       res.end();
       return true;
@@ -801,7 +772,7 @@ function createMcpRouter({
 
     if (req.method === 'POST' && canonicalPath === '/messages') {
       const sessionId = url.searchParams.get('sessionId');
-      const sse = sessionId ? activeWs.sseSessions.get(sessionId) : null;
+      const sse = sessionId ? activeWs.sessions.getSseStream(sessionId) : null;
       if (!sessionId || !sse) {
         sendJson(res, 404, { error: 'Session not found' });
         return true;
@@ -818,8 +789,7 @@ function createMcpRouter({
         sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
         return true;
       }
-      const sseMeta = activeWs.sseSessionMeta.get(sessionId);
-      if (sseMeta) sseMeta.lastActivity = Date.now();
+      activeWs.sessions.touchSession(sessionId);
       const reqAbort = new AbortController();
       const onResClose = () => { if (!res.writableEnded) reqAbort.abort(); };
       res.once('close', onResClose);

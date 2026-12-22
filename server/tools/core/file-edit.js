@@ -62,6 +62,11 @@ const tools = [
       return `Edited ${p}${stats ? ' ' + stats : ''}`;
 
       },
+      compactMeta(meta) {
+        if (!Array.isArray(meta.edits)) return meta;
+        const { edits, ...rest } = meta;
+        return rest;
+      },
       category: 'File Write',
       description: 'Edit an existing file. Prefer search/replace mode (old_text + new_text with 2–3 lines of surrounding context). Use line-range mode (start_line[/end_line] or insert_after_line + expected_start/expected_end) only for large contiguous blocks, and NEVER combine old_text with line numbers or mix top-level edit params with edits: [...]. If old_text fails, call read_file to inspect the current lines before retrying.',
       inputSchema: {
@@ -258,6 +263,13 @@ const tools = [
       const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
       return `Edited ${list.length} files${preview ? ': ' + preview : ''}${stats ? ' (' + stats + ')' : ''}`;
 
+      },
+      compactMeta(meta) {
+        if (!Array.isArray(meta.files)) return meta;
+        return {
+          ...meta,
+          files: meta.files.map(({ edits, ...rest }) => rest)
+        };
       },
       category: 'File Write',
       description: 'Apply edits atomically across multiple files (up to 25 files, 100 edits) with one combined Undo snapshot. Prefer old_text + new_text with 2–3 lines of surrounding context and NEVER combine old_text with line numbers. Keep batches focused (3–8 edits) since any single mismatch aborts the whole call; on failure, call read_file on the failing path before retrying.',

@@ -2,17 +2,153 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const {
   HttpError,
+  codedError,
   realpathOrAncestor,
-  validatePresetEntry,
-  normalizePresetSpec
+  isShellBinaryCommand
 } = require('./security');
+const { canonicalProjectKey } = require('./storage/atomic-file');
+const { createConfigStore } = require('./storage/config-store');
 
 const MAX_GLOBAL_PRESETS = 100;
 const MAX_PROJECT_PRESETS = 100;
 const MAX_WORKSPACE_PRESETS = 100;
+const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/**
+ * Tokenizes a human-authored preset command line into an argv array without a shell.
+ * Rejects unquoted shell operators and control characters because presets execute with shell: false.
+ */
+function parsePresetCommand(raw) {
+  const src = String(raw ?? '').trim();
+  if (!src) throw codedError('INVALID_PRESET', 'Command cannot be empty');
+  if (/[\r\n\0]/.test(src)) throw codedError('INVALID_PRESET', 'Preset commands must be a single line');
+
+  const tokens = [];
+  let cur = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < src.length && (src[i + 1] === '"' || src[i + 1] === '\\')) {
+        cur += src[++i];
+      } else if (ch === '"') {
+        inDouble = false;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      hasToken = true;
+      if (ch === "'") inSingle = true;
+      else inDouble = true;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '>' || ch === '<' || ch === '`') {
+      throw codedError('INVALID_PRESET', 'Shell operators (&&, ||, ;, |, >, <, `) are not allowed because presets run without a shell (shell: false).');
+    }
+    if (ch === '$' && src[i + 1] === '(') {
+      throw codedError('INVALID_PRESET', 'Command substitution $() is not allowed because presets run without a shell (shell: false).');
+    }
+    cur += ch;
+    hasToken = true;
+  }
+
+  if (inSingle || inDouble) {
+    throw codedError('INVALID_PRESET', 'Unclosed quote in preset command');
+  }
+  if (hasToken) tokens.push(cur);
+  if (!tokens.length) throw codedError('INVALID_PRESET', 'Command cannot be empty');
+  if (tokens.some(t => !t.length)) {
+    throw codedError('INVALID_PRESET', 'Preset arguments cannot be empty strings');
+  }
+  return tokens;
+}
+
+function normalizePresetSpec(rawSpec) {
+  if (Array.isArray(rawSpec)) {
+    return { argv: rawSpec, description: '', cwd: '', readOnly: false, allowShellBinary: false };
+  }
+  if (rawSpec && typeof rawSpec === 'object') {
+    return {
+      argv: Array.isArray(rawSpec.argv) ? rawSpec.argv : [],
+      description: typeof rawSpec.description === 'string' ? rawSpec.description.trim() : '',
+      cwd: typeof rawSpec.cwd === 'string' ? rawSpec.cwd.trim() : '',
+      readOnly: !!rawSpec.readOnly,
+      allowShellBinary: !!rawSpec.allowShellBinary
+    };
+  }
+  return { argv: [], description: '', cwd: '', readOnly: false, allowShellBinary: false };
+}
+
+function validatePresetEntry(name, rawSpec, { strict = false } = {}) {
+  const cleanName = String(name || '').trim();
+  if (!PRESET_NAME_RE.test(cleanName)) {
+    throw codedError('INVALID_PRESET', 'Preset name must be 1–64 chars (letters, digits, ., _, :, -)');
+  }
+  const isObj = rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec);
+  const argv = isObj ? rawSpec.argv : rawSpec;
+  if (!Array.isArray(argv) || argv.length === 0 || argv.length > 64) {
+    throw codedError('INVALID_PRESET', 'Preset command must contain 1 to 64 arguments');
+  }
+  const cleanArgv = argv.map(a => {
+    if (typeof a !== 'string' || !a.length || a.length > 1024 || /[\r\n\0]/.test(a)) {
+      throw codedError('INVALID_PRESET', 'Each preset argument must be a non-empty single-line string (<= 1024 chars)');
+    }
+    return a;
+  });
+  let description = '';
+  let cwd = '';
+  let readOnly = false;
+  let allowShellBinary = false;
+  if (isObj) {
+    if (rawSpec.description !== undefined && rawSpec.description !== null) {
+      if (typeof rawSpec.description !== 'string' || /[\r\n\0]/.test(rawSpec.description) || rawSpec.description.trim().length > 200) {
+        throw codedError('INVALID_PRESET', 'Preset description must be a single-line string (<= 200 chars)');
+      }
+      description = rawSpec.description.trim();
+    }
+    if (rawSpec.cwd !== undefined && rawSpec.cwd !== null) {
+      if (typeof rawSpec.cwd !== 'string' || /[\r\n\0]/.test(rawSpec.cwd) || rawSpec.cwd.trim().length > 300) {
+        throw codedError('INVALID_PRESET', 'Preset working directory (cwd) must be a single-line path (<= 300 chars)');
+      }
+      cwd = rawSpec.cwd.trim();
+    }
+    readOnly = !!rawSpec.readOnly;
+    allowShellBinary = !!rawSpec.allowShellBinary;
+  }
+  if (strict && isShellBinaryCommand(cleanArgv[0]) && !allowShellBinary) {
+    const base = path.basename(cleanArgv[0].replace(/\\/g, '/'));
+    throw codedError(
+      'SHELL_BINARY_UNCONFIRMED',
+      `Preset "${cleanName}" invokes shell interpreter "${base}", which can bypass shell: false restrictions. Confirm allowShellBinary to explicitly allow it.`
+    );
+  }
+  const out = { name: cleanName, argv: cleanArgv };
+  if (description) out.description = description;
+  if (cwd) out.cwd = cwd;
+  if (readOnly) out.readOnly = true;
+  if (allowShellBinary) out.allowShellBinary = true;
+  return out;
+}
 
 function serializePresetForDisk(clean) {
   const hasMeta = !!(clean.description || clean.cwd || clean.readOnly || clean.allowShellBinary);
@@ -146,33 +282,18 @@ async function detectPresetSuggestionsForSingleDirAsync(rootDir, { cwd = '', pre
 
 function createPresetStore({
   easyMcpHome,
+  configStore = null,
   getDefaultProjectRoot,
   getWorkspaceManager,
   pushServerLog = () => {},
   scheduleDashboardPush = () => {}
 }) {
-  const configFile = path.join(easyMcpHome, 'config.json');
+  const store = configStore || createConfigStore({ easyMcpHome });
+  const { loadConfig, saveConfig } = store;
 
-  function loadConfig() {
-    try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; }
-  }
-
-  function saveConfig(patch) {
-    const tmp = `${configFile}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-    try {
-      fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(tmp, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n', { mode: 0o600 });
-      fs.renameSync(tmp, configFile);
-    } catch (err) {
-      try { fs.unlinkSync(tmp); } catch {}
-      throw new HttpError(500, `Failed to save config: ${err?.message || 'write error'}`);
-    }
-  }
-
-  function presetProjectKey(dir) {
+  function projectKeyForDir(dir) {
     const root = dir || getDefaultProjectRoot();
-    const canon = realpathOrAncestor(path.resolve(String(root)));
-    return process.platform === 'win32' ? canon.toLowerCase() : canon;
+    return canonicalProjectKey(root, realpathOrAncestor);
   }
 
   function loadPresetsDetailed(dir, wsId = '') {
@@ -184,7 +305,7 @@ function createPresetStore({
       : {};
     const resolvedWsId = typeof wsId === 'string' && wsId.trim() ? wsId.trim() : '';
     const workspacePresets = resolvedWsId ? normalizePresetMap(rawAllWs[resolvedWsId], MAX_WORKSPACE_PRESETS) : {};
-    const projectKey = (targetDir && typeof targetDir === 'string' && targetDir.trim()) ? presetProjectKey(targetDir) : '';
+    const projectKey = (targetDir && typeof targetDir === 'string' && targetDir.trim()) ? projectKeyForDir(targetDir) : '';
     const effectivePresets = { ...globalPresets, ...workspacePresets };
     return { globalPresets, workspacePresets, effectivePresets, projectKey, workspaceId: resolvedWsId };
   }
@@ -355,7 +476,7 @@ function createPresetStore({
     const wsByRootKey = new Map();
     for (const w of workspaceManager.listWorkspaces()) {
       if (w.projectRoot) {
-        const k = presetProjectKey(w.projectRoot);
+        const k = projectKeyForDir(w.projectRoot);
         if (!wsByRootKey.has(k)) wsByRootKey.set(k, w.id);
       }
     }
@@ -402,10 +523,6 @@ function createPresetStore({
   }
 
   return {
-    configFile,
-    loadConfig,
-    saveConfig,
-    presetProjectKey,
     loadPresetsDetailed,
     loadPresets,
     saveScopedPreset,
@@ -417,5 +534,9 @@ function createPresetStore({
 }
 
 module.exports = {
+  PRESET_NAME_RE,
+  parsePresetCommand,
+  normalizePresetSpec,
+  validatePresetEntry,
   createPresetStore
 };

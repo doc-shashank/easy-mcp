@@ -30,19 +30,27 @@ npm run test:coverage     # Full suite with --experimental-test-coverage
   - `server.js` — Thin CLI entrypoint calling `server/index.js`'s `startFromCli()`.
   - `server/index.js` — HTTP/MCP/SSE/dashboard composition root; exports `createServer(options)` for in-process testing and `startFromCli()`.
 - **Core Server Modules (`server/`)**:
-  - `security.js` — `DomainError`/`codedError`/`HttpError`/`ScopeError`, `createPathGuard` (multi-root jail + symlinks + Windows NTFS guards), Secret Guard (`isSensitiveRelPath`), `.git` guards, `isPrivateHost` (SSRF), sliding-window `createRateLimiter`, `buildSafeChildEnv`, preset command parser.
-  - `workspaces.js` — Multi-workspace lifecycle, `@alias` extra roots, folder-less workspaces, `RESULT_PREVIEW_TOOLS`, atomic persistence (`~/.easy-mcp/workspaces.json`).
-  - `oauth.js` — Workspace-scoped OAuth 2.1 + PKCE (`S256`), 4-tier scope lattice (`mcp`, `mcp:read`, `mcp:write`, `mcp:shell`), RFC 8414/9728 discovery, rate limiting.
+  - `storage/` — `atomic-file.js` (PID-scoped atomic `0o600` file writes & canonical project keys), `config-store.js` (`~/.easy-mcp/config.json` persistence).
+  - `security/` — `errors.js` (`codedError`/`HttpError`/`ScopeError`, SHA-256, `safeEqual`), `path-guard.js` (multi-root jail + symlinks + Windows NTFS guards + Secret Guard + `.git` guards), `network-guard.js` (`isPrivateHost` SSRF, sliding-window `createRateLimiter`, loopback/Host guards), `process-env.js` (`buildSafeChildEnv`, shell binary detection), `index.js` facade.
+  - `auth/` — `scopes.js` (4-tier scope lattice `mcp`, `mcp:read`, `mcp:write`, `mcp:shell`), `key-store.js` (`keys.json` / `token` persistence & master token rotation), `oauth.js` (workspace-scoped OAuth 2.1 + PKCE `S256`, RFC 8414/9728 discovery, consent UI).
+  - `observability/` — `logger.js` (ring-buffered server logs, transport errors, secret redaction, optional console interception).
+  - `lifecycle/` — `restart.js` (workspace soft restart & detached process full restart).
+  - `workspaces/` — `workspace-store.js` (validation, root/alias sanitization, `workspaces.json` persistence) and `index.js` (multi-workspace lifecycle, `@alias` extra roots, folder-less workspaces, policy toggles).
+  - `mcp/` — `session-store.js` (per-workspace Streamable HTTP & SSE session tracking, idle pruning, OAuth revocation, `notifications/*/list_changed` broadcast).
+  - `telemetry/` — `call-history.js` (per-workspace recent calls, in-flight tracking, JSON-RPC deduplication, `RESULT_PREVIEW_TOOLS`).
+  - `routes/` — `mcp.js` (Streamable HTTP `/mcp`, legacy SSE `/sse`, `/messages`, `/call`), `admin/` (`index.js` SSE hub + dispatcher, `assets.js`, `dashboard-view.js`, `workspaces.js`, `profiles.js`, `presets.js`, `security.js`, `runtime.js`).
   - `profiles.js` — Built-in (`default`, `csharp`, `rust`, `node`, `python`, `cli-sandbox`) & custom profiles, CLI tool validation, project auto-switching.
+  - `presets.js` — Global & workspace presets, `parsePresetCommand`/`normalizePresetSpec`/`validatePresetEntry`, auto-detection.
   - `snapshots.js` — Async in-memory ring buffer for 1-click Undo / partial revert & 409 conflict checks.
-  - `cli-runner.js` — 3-mode CLI Sandbox execution engine (`oneshot`, `repl`, `auto`).
   - `tunnel.js` — Dual Cloudflare Quick Tunnel + Tailscale Funnel manager.
   - `folder-picker.js` — Cross-platform native folder/file dialogs.
+- **Shared Cross-Layer Modules (`shared/`)**:
+  - `summary-tokens.js` — Single source of truth for structured tool-call summary tokens shared by both `server/tools/shared/metadata.js` and the browser dashboard (via `dashboard/js/manifest.js`).
 - **Modular Tool Registry (`server/tools/`)**:
   - `index.js` — Deterministic `ORDERED_TOOL_NAMES` registry, policy/scope/profile gating, `toolList()`, `callToolDetailed()`.
   - `core/` — `file-read.js`, `file-write.js`, `file-edit.js`, `search.js`, `shell.js`, `git.js`, `web.js`, `cli.js`, `batch.js`.
   - `profiles/` — `dotnet.js`, `cargo.js`, `node.js`, `python.js`.
-  - `shared/` — `output.js`, `validation.js`, `edit-engine.js`, `fs-helpers.js`, `runner.js`, `metadata.js`.
+  - `shared/` — `output.js`, `validation.js`, `edit-engine.js`, `fs-helpers.js`, `process-primitives.js`, `runner.js`, `cli-runner.js` (3-mode CLI Sandbox engine), `metadata.js`.
   - `prompts-resources.js` — MCP prompts and `easymcp://` resources.
 - **Dashboard (`dashboard/`)**:
   - `index.html`, `style.css` — Local-only vanilla HTML/CSS dashboard shell.
@@ -52,14 +60,14 @@ npm run test:coverage     # Full suite with --experimental-test-coverage
 ## Hard Invariants (Enforced by Tests)
 
 1. **Zero dependencies**: Never add entries to `dependencies` or `devDependencies` in `package.json`. Use Node.js built-ins only (`test/unit/code-hygiene.test.js`).
-2. **No synchronous `fs.*Sync` in async runtime modules**: `server/tools/**`, `server/snapshots.js`, and `server/cli-runner.js` must use `fs.promises` exclusively (`test/unit/code-hygiene.test.js`).
-3. **Syntax check**: All runtime JS files (`easy-mcp.js`, `server.js`, `dashboard/**/*.js`, `server/**/*.js`) must pass `node --check`.
-4. **Coded errors**: Throw structured errors via `codedError(code, msg, extra)`, `HttpError`, or `ScopeError` from `server/security.js` (e.g., `VALIDATION_ERROR`, `READ_ONLY`, `SHELL_DISABLED`, `PROFILE_BLOCKED`, `NO_ACTIVE_FOLDER`, `SSRF_BLOCKED`, `INVALID_ALIAS`). Do not replace coded errors with plain uncoded `Error`s.
+2. **No synchronous `fs.*Sync` in async runtime modules**: `server/tools/**` and `server/snapshots.js` must use `fs.promises` exclusively (`test/unit/code-hygiene.test.js`).
+3. **Syntax check**: All runtime JS files (`easy-mcp.js`, `server.js`, `shared/**/*.js`, `dashboard/**/*.js`, `server/**/*.js`) must pass `node --check`.
+4. **Coded errors**: Throw structured errors via `codedError(code, msg, extra)`, `HttpError`, or `ScopeError` from `server/security/` (e.g., `VALIDATION_ERROR`, `READ_ONLY`, `SHELL_DISABLED`, `PROFILE_BLOCKED`, `NO_ACTIVE_FOLDER`, `SSRF_BLOCKED`, `INVALID_ALIAS`). Do not replace coded errors with plain uncoded `Error`s.
 5. **Adding or changing a tool requires full parity** (`test/unit/tools-metadata.test.js`):
    - Spec must define `name`, `friendlyName`, `summary`, valid `category` (from `TOOL_CATEGORIES`), `description`, `inputSchema` (every property must have a non-empty `description`; never leak `deps.*` strings), `annotations`, `formatSummary(args, meta, helpers)`, and `async run(args, ctx, deps)`.
    - Register the tool name in `ORDERED_TOOL_NAMES` in `server/tools/index.js`.
    - Add matching entries to `TOOL_ICONS` and `TOOL_ICON_CAT` in `dashboard/js/core/tool-metadata.js`.
-   - If the tool returns command/structured preview output for the dashboard, add it to `RESULT_PREVIEW_TOOLS` in `server/workspaces.js`.
+   - If the tool returns command/structured preview output for the dashboard, add it to `RESULT_PREVIEW_TOOLS` in `server/telemetry/call-history.js`.
    - Update `docs/TOOLS.md` and `README.md` if the tool catalog or count changes.
 
 ## Security & Hygiene Rules

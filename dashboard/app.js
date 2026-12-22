@@ -8,9 +8,8 @@
 // node:assert/strict deepEqual checks without polluting globalThis.
 if (typeof module !== 'undefined' && module.exports && typeof require === 'function') {
   const fs = require('node:fs');
-  const path = require('node:path');
   const vm = require('node:vm');
-  const { DASHBOARD_SCRIPTS } = require('./js/manifest');
+  const { resolveDashboardScriptEntries } = require('./js/manifest');
 
   const EXPORT_NAMES = [
     'TOOL_ICON_CAT',
@@ -67,9 +66,8 @@ if (typeof module !== 'undefined' && module.exports && typeof require === 'funct
     'maskTokenDisplay'
   ];
 
-  const jsDir = path.join(__dirname, 'js');
-  const combined = DASHBOARD_SCRIPTS
-    .map(rel => `/* === dashboard/js/${rel} === */\n${fs.readFileSync(path.join(jsDir, rel), 'utf8')}`)
+  const combined = resolveDashboardScriptEntries()
+    .map(entry => `/* === ${entry.label} === */\n${fs.readFileSync(entry.filePath, 'utf8')}`)
     .join('\n\n');
 
   const wrapper = `(function(){\n${combined}\nreturn { ${EXPORT_NAMES.join(', ')} };\n})()`;

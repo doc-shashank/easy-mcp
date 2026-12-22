@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { codedError } = require('./security');
+const { writePrivateJsonAtomic, canonicalProjectKey } = require('./storage/atomic-file');
 
 const PROFILES_SCHEMA_VERSION = 1;
 const DEFAULT_PROFILE_ID = 'default';
@@ -636,14 +637,9 @@ function isLegacyBuiltInModified(profile, builtInId) {
   return JSON.stringify(candCanon) !== JSON.stringify(tmplCanon);
 }
 
-function defaultProjectKeyOf(dir) {
-  const abs = path.resolve(String(dir || '.'));
-  return process.platform === 'win32' ? abs.toLowerCase() : abs;
-}
-
 function createProfileManager({
   easyMcpHome,
-  projectKeyOf = defaultProjectKeyOf,
+  projectKeyOf = canonicalProjectKey,
   onLog = () => {}
 } = {}) {
   const homeDir = easyMcpHome || path.join(process.env.HOME || process.env.USERPROFILE || '.', '.easy-mcp');
@@ -658,21 +654,6 @@ function createProfileManager({
   };
   let migratedBuiltInIds = {};
 
-  function writeAtomic(filePath, content) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-    try {
-      fs.writeFileSync(tmp, content, { mode: 0o600 });
-      fs.renameSync(tmp, filePath);
-      if (process.platform !== 'win32') {
-        try { fs.chmodSync(filePath, 0o600); } catch {}
-      }
-    } catch (err) {
-      try { fs.unlinkSync(tmp); } catch {}
-      throw err;
-    }
-  }
-
   function saveState() {
     const payload = {
       version: PROFILES_SCHEMA_VERSION,
@@ -681,7 +662,7 @@ function createProfileManager({
       projectDefaults: state.projectDefaults,
       profiles: state.profiles
     };
-    writeAtomic(profilesFile, JSON.stringify(payload, null, 2) + '\n');
+    writePrivateJsonAtomic(profilesFile, payload);
   }
 
   function buildDefaultsState() {

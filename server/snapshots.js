@@ -3,42 +3,12 @@
 const fs = require('fs');
 const path = require('path');
 const { HttpError, sha256Buf } = require('./security');
+const { formatBytesShort } = require('./tools/shared/output');
+const { pathExists, movePathCrossDevice } = require('./tools/shared/fs-helpers');
 
 const MAX_SNAPSHOTS = 30;
 const MAX_SNAPSHOT_TOTAL_BYTES = 20 * 1024 * 1024;
 const MAX_SINGLE_SNAPSHOT_BYTES = 5 * 1024 * 1024;
-
-function formatBytesShort(n) {
-  const b = Number(n) || 0;
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-async function pathExists(p) {
-  try {
-    await fs.promises.access(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function renameCrossDevice(src, dst) {
-  try {
-    await fs.promises.rename(src, dst);
-  } catch (err) {
-    if (!err || err.code !== 'EXDEV') throw err;
-    const st = await fs.promises.lstat(src);
-    if (st.isDirectory()) {
-      await fs.promises.cp(src, dst, { recursive: true, force: true });
-      await fs.promises.rm(src, { recursive: true, force: true });
-    } else {
-      await fs.promises.copyFile(src, dst);
-      await fs.promises.unlink(src);
-    }
-  }
-}
 
 /**
  * In-memory snapshot ring buffer for 1-click Undo / Revert in the Call Detail Drawer.
@@ -291,7 +261,7 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
       } else if (e.kind === 'move') {
         if (await pathExists(e.dstAbs)) {
           await fs.promises.mkdir(path.dirname(e.srcAbs), { recursive: true });
-          await renameCrossDevice(e.dstAbs, e.srcAbs);
+          await movePathCrossDevice(e.dstAbs, e.srcAbs);
         }
         if (e.dstExisted && Buffer.isBuffer(e.dstPrevBuf)) {
           await fs.promises.mkdir(path.dirname(e.dstAbs), { recursive: true });

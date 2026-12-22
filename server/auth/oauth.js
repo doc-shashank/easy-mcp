@@ -8,10 +8,21 @@ const {
   safeEqual,
   getClientRateKey,
   createRateLimiter
-} = require('./security');
-
-const SUPPORTED_SCOPES = ['mcp', 'mcp:read', 'mcp:write', 'mcp:shell'];
-const SUPPORTED_SCOPE_SET = new Set(SUPPORTED_SCOPES);
+} = require('../security');
+const {
+  writePrivateFileAtomic,
+  writePrivateFileAtomicAsync
+} = require('../storage/atomic-file');
+const {
+  SUPPORTED_SCOPES,
+  SUPPORTED_SCOPE_SET,
+  parseScopes,
+  expandCapabilities,
+  scopeAllowsRead,
+  scopeAllowsWrite,
+  scopeAllowsShell,
+  isScopeSubset
+} = require('./scopes');
 
 const ROOT_OAUTH_PATHS = new Set([
   '/.well-known/oauth-authorization-server',
@@ -39,83 +50,6 @@ function isOAuthPublicPath(pathname) {
   if (WS_OAUTH_PREFIX_RE.test(pathname)) return true;
   if (WS_DISCOVERY_INSERTION_RE.test(pathname)) return true;
   return false;
-}
-
-/**
- * Parse and validate an OAuth `scope` string against `SUPPORTED_SCOPES`.
- * Omitted or whitespace-only scope defaults to `'mcp'`.
- */
-function parseScopes(rawScope) {
-  const trimmed = rawScope === undefined || rawScope === null ? '' : String(rawScope).trim();
-  if (!trimmed) {
-    return { ok: true, scope: 'mcp', scopes: new Set(['mcp']), invalid: [] };
-  }
-  const parts = trimmed.split(/\s+/).filter(Boolean);
-  const invalid = [];
-  const valid = new Set();
-  for (const p of parts) {
-    if (SUPPORTED_SCOPE_SET.has(p)) valid.add(p);
-    else invalid.push(p);
-  }
-  if (invalid.length) {
-    return { ok: false, scope: '', scopes: new Set(), invalid };
-  }
-  const ordered = SUPPORTED_SCOPES.filter(s => valid.has(s));
-  return {
-    ok: true,
-    scope: ordered.join(' '),
-    scopes: new Set(ordered),
-    invalid: []
-  };
-}
-
-/**
- * Expand a set of OAuth scope strings into capability flags:
- * - `mcp`: read + write + shell
- * - `mcp:read`: read only
- * - `mcp:write`: read + write (no shell)
- * - `mcp:shell`: shell only
- */
-function expandCapabilities(scopeSet) {
-  const caps = new Set();
-  if (!scopeSet) return caps;
-  if (scopeSet.has('mcp')) {
-    caps.add('read');
-    caps.add('write');
-    caps.add('shell');
-  }
-  if (scopeSet.has('mcp:read')) {
-    caps.add('read');
-  }
-  if (scopeSet.has('mcp:write')) {
-    caps.add('read');
-    caps.add('write');
-  }
-  if (scopeSet.has('mcp:shell')) {
-    caps.add('shell');
-  }
-  return caps;
-}
-
-function scopeAllowsRead(scopeSet) {
-  return expandCapabilities(scopeSet).has('read');
-}
-
-function scopeAllowsWrite(scopeSet) {
-  return expandCapabilities(scopeSet).has('write');
-}
-
-function scopeAllowsShell(scopeSet) {
-  return expandCapabilities(scopeSet).has('shell');
-}
-
-function isScopeSubset(requestedSet, grantedSet) {
-  const reqCaps = expandCapabilities(requestedSet);
-  const grantedCaps = expandCapabilities(grantedSet);
-  for (const c of reqCaps) {
-    if (!grantedCaps.has(c)) return false;
-  }
-  return true;
 }
 
 function escapeHtml(s) {
@@ -252,17 +186,8 @@ function createOAuthManager({
         pruneOAuthTokens();
         const clientsSnap = JSON.stringify(Object.fromEntries(oauthClients));
         const tokensSnap = serializeActiveTokens();
-        await fs.promises.mkdir(easyMcpHome, { recursive: true, mode: 0o700 });
         for (const [file, data] of [[oauthClientsFile, clientsSnap], [oauthTokensFile, tokensSnap]]) {
-          const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-          try {
-            await fs.promises.writeFile(tmp, data, { mode: 0o600 });
-            await fs.promises.rename(tmp, file);
-            if (process.platform !== 'win32') await fs.promises.chmod(file, 0o600);
-          } catch (err) {
-            try { await fs.promises.unlink(tmp); } catch {}
-            throw err;
-          }
+          await writePrivateFileAtomicAsync(file, data);
         }
       } while (oauthSaveQueued);
     } catch {} finally {
@@ -278,20 +203,11 @@ function createOAuthManager({
   function saveOAuthSync() {
     pruneOAuthTokens();
     try {
-      fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
       for (const [file, data] of [
         [oauthClientsFile, JSON.stringify(Object.fromEntries(oauthClients))],
         [oauthTokensFile, serializeActiveTokens()]
       ]) {
-        const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-        try {
-          fs.writeFileSync(tmp, data, { mode: 0o600 });
-          fs.renameSync(tmp, file);
-          if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
-        } catch (err) {
-          try { fs.unlinkSync(tmp); } catch {}
-          throw err;
-        }
+        writePrivateFileAtomic(file, data);
       }
     } catch {}
   }

@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const DASHBOARD_DIR = path.resolve(__dirname, '..', '..', 'dashboard');
-const { DASHBOARD_SCRIPTS } = require('../../dashboard/js/manifest');
+const { resolveDashboardScriptEntries } = require('../../dashboard/js/manifest');
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 
 function decodeBasicEntities(s) {
@@ -425,10 +425,10 @@ function loadDashboardApp({
   const rawHtml = fs.readFileSync(path.join(DASHBOARD_DIR, 'index.html'), 'utf8')
     .replace(/__EASY_MCP_ADMIN__/g, adminSecret)
     .replace(/__EASY_MCP_VERSION__/g, '3.0.0-alpha.4');
-  const scriptEntries = DASHBOARD_SCRIPTS.map(rel => {
-    const filePath = path.join(DASHBOARD_DIR, 'js', rel);
-    return { filename: filePath, source: fs.readFileSync(filePath, 'utf8') };
-  });
+  const scriptEntries = resolveDashboardScriptEntries().map(entry => ({
+    filename: entry.filePath,
+    source: fs.readFileSync(entry.filePath, 'utf8')
+  }));
 
   const docListeners = new Map();
   const winListeners = new Map();

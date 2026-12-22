@@ -1,8 +1,9 @@
 'use strict';
 
-const { ScopeError, NO_ACTIVE_FOLDER_ERROR, codedError, normalizePresetSpec } = require('../security');
-const { scopeAllowsShell } = require('../oauth');
-const { createCliRunner } = require('../cli-runner');
+const { ScopeError, NO_ACTIVE_FOLDER_ERROR, codedError } = require('../security');
+const { normalizePresetSpec } = require('../presets');
+const { scopeAllowsShell } = require('../auth/scopes');
+const { createCliRunner } = require('./shared/cli-runner');
 
 const { stripAnsi, sliceCommandOutput, redactProjectRoot } = require('./shared/output');
 const { validateSchemaValue } = require('./shared/validation');
@@ -80,7 +81,8 @@ const {
   isToolAllowedByScope,
   requiredScopeForTool,
   formatCallSummary,
-  formatCallSummaryTokens
+  formatCallSummaryTokens,
+  compactToolMeta
 } = deriveToolMetadata(ALL_TOOL_SPECS);
 
 function createToolRegistry({
@@ -622,5 +624,6 @@ module.exports = {
   redactSensitiveDiffOutput: gitMod.redactSensitiveDiffOutput,
   formatCallSummary,
   formatCallSummaryTokens,
+  compactToolMeta,
   createToolRegistry
 };

@@ -59,6 +59,10 @@ const tools = [
       return m.lines > 0 ? `Created ${p} +${m.lines}` : `Created ${p}`;
 
       },
+      compactMeta(meta) {
+        const { removedText, insertedText, ...rest } = meta;
+        return rest;
+      },
       category: 'File Write',
       description: 'Create or overwrite a text file in the project folder. Automatically creates missing parent directories and records an Undo snapshot.',
       inputSchema: {
@@ -136,6 +140,13 @@ const tools = [
       const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
       return `Written to ${list.length} files${preview ? ': ' + preview : ''}`;
 
+      },
+      compactMeta(meta) {
+        if (!Array.isArray(meta.files)) return meta;
+        return {
+          ...meta,
+          files: meta.files.map(({ removedText, insertedText, ...rest }) => rest)
+        };
       },
       category: 'File Write',
       description: 'Create or overwrite several text files atomically in one call (rolls back earlier writes if a later write fails).',
@@ -268,6 +279,10 @@ const tools = [
       formatSummary(a, m, { isDot, fileNameOf }) {
       return `Deleted ${fileNameOf(m.path || a.path || '(unknown)')}`;
 
+      },
+      compactMeta(meta) {
+        const { removedText, insertedText, ...rest } = meta;
+        return rest;
       },
       category: 'File Write',
       description: 'Delete a single file in the project folder (reversible via Undo). Fails if the path is a folder or does not exist.',

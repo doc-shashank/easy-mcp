@@ -17,7 +17,7 @@ const {
   isScopeSubset,
   isOAuthPublicPath,
   createOAuthManager
-} = require('../../server/oauth');
+} = require('../../server/auth/oauth');
 const { createTempDir } = require('../helpers/workspace');
 const { pkcePair } = require('../helpers/server');
 

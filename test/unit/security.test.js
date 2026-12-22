@@ -13,10 +13,9 @@ const {
   hasTunnelHeaders,
   isLocalAdminRequest,
   hostAllowed,
-  buildSafeChildEnv,
-  parsePresetCommand,
-  validatePresetEntry
+  buildSafeChildEnv
 } = require('../../server/security');
+const { parsePresetCommand, validatePresetEntry } = require('../../server/presets');
 const { assertThrowsCode } = require('../helpers/assertions');
 
 describe('security primitives', () => {

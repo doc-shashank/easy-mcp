@@ -380,6 +380,6 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
       body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping', params: {} })
     });
     assert.equal(afterRevB.status, 401);
-    assert.equal(app.srv.workspaceManager.getDefaultWorkspace().mcpSessions.has(sidB), false);
+    assert.equal(app.srv.workspaceManager.getDefaultWorkspace().sessions.hasSession(sidB), false);
   });
 });

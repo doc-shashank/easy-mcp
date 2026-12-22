@@ -292,44 +292,44 @@ describe('createWorkspaceManager unit behavior', () => {
     const HOUR = 60 * MIN;
 
     // 0-call probe older than 15m should expire
-    ws.mcpSessions.set('probe_old', { createdAt: now - 16 * MIN, lastActivity: now - 16 * MIN, calls: 0 });
+    ws.sessions.mcpSessions.set('probe_old', { createdAt: now - 16 * MIN, lastActivity: now - 16 * MIN, calls: 0 });
     // 0-call probe within 15m should survive
-    ws.mcpSessions.set('probe_fresh', { createdAt: now - 10 * MIN, lastActivity: now - 10 * MIN, calls: 0 });
+    ws.sessions.mcpSessions.set('probe_fresh', { createdAt: now - 10 * MIN, lastActivity: now - 10 * MIN, calls: 0 });
     // Active session (calls > 0) at 2h idle (past legacy 45m, under 8h) should survive
-    ws.mcpSessions.set('active_2h', { createdAt: now - 2 * HOUR, lastActivity: now - 2 * HOUR, calls: 3 });
+    ws.sessions.mcpSessions.set('active_2h', { createdAt: now - 2 * HOUR, lastActivity: now - 2 * HOUR, calls: 3 });
     // Active session (calls > 0) past 8h idle should expire
-    ws.mcpSessions.set('active_9h', { createdAt: now - 9 * HOUR, lastActivity: now - 9 * HOUR, calls: 5 });
+    ws.sessions.mcpSessions.set('active_9h', { createdAt: now - 9 * HOUR, lastActivity: now - 9 * HOUR, calls: 5 });
     // Active session past 8h idle BUT bound to an open SSE stream must survive
-    ws.mcpSessions.set('active_sse_9h', { createdAt: now - 9 * HOUR, lastActivity: now - 9 * HOUR, calls: 2 });
-    ws.sseSessions.set('active_sse_9h', { writableEnded: false, destroyed: false, end() {} });
+    ws.sessions.mcpSessions.set('active_sse_9h', { createdAt: now - 9 * HOUR, lastActivity: now - 9 * HOUR, calls: 2 });
+    ws.sessions.sseSessions.set('active_sse_9h', { writableEnded: false, destroyed: false, end() {} });
 
-    ws.pruneIdleSessions();
+    ws.sessions.pruneIdleSessions();
 
-    assert.equal(ws.mcpSessions.has('probe_old'), false);
-    assert.equal(ws.mcpSessions.has('probe_fresh'), true);
-    assert.equal(ws.mcpSessions.has('active_2h'), true);
-    assert.equal(ws.mcpSessions.has('active_9h'), false);
-    assert.equal(ws.mcpSessions.has('active_sse_9h'), true);
+    assert.equal(ws.sessions.mcpSessions.has('probe_old'), false);
+    assert.equal(ws.sessions.mcpSessions.has('probe_fresh'), true);
+    assert.equal(ws.sessions.mcpSessions.has('active_2h'), true);
+    assert.equal(ws.sessions.mcpSessions.has('active_9h'), false);
+    assert.equal(ws.sessions.mcpSessions.has('active_sse_9h'), true);
 
     // Non-default workspace token rotation clears tracked sessions
     const wsB = mgr.createWorkspace({ name: 'Rotate Sess', primaryRoot: dirB });
-    wsB.mcpSessions.set('wsb_sess', { createdAt: now, lastActivity: now, calls: 1 });
+    wsB.sessions.mcpSessions.set('wsb_sess', { createdAt: now, lastActivity: now, calls: 1 });
     let sseEnded = false;
-    wsB.sseSessions.set('wsb_sse', { writableEnded: false, destroyed: false, end() { sseEnded = true; } });
+    wsB.sessions.sseSessions.set('wsb_sse', { writableEnded: false, destroyed: false, end() { sseEnded = true; } });
     const rot = mgr.rotateWorkspaceToken(wsB.id);
     assert.equal(rot.closedSessions, 2);
-    assert.equal(wsB.mcpSessions.size, 0);
-    assert.equal(wsB.sseSessions.size, 0);
+    assert.equal(wsB.sessions.mcpSessions.size, 0);
+    assert.equal(wsB.sessions.sseSessions.size, 0);
     assert.equal(sseEnded, true);
 
     // Out-of-order completion still maintains strict descending call-id order and preserves startedAt
-    ws.recordCall('read_file', true, 12, { id: 120, startedAt: now - 5000, args: { path: 'a.js' } });
-    ws.recordCall('read_file', true, 15, { id: 122, startedAt: now - 3000, args: { path: 'c.js' } });
-    ws.recordCall('execute_command', true, 8000, { id: 119, startedAt: now - 9000, args: { command: 'npm test' }, meta: { command: 'npm test', detached: true, jobId: 'job#1' } });
-    ws.recordCall('read_file', true, 10, { id: 121, startedAt: now - 4000, args: { path: 'b.js' } });
-    assert.deepEqual(ws.recentCalls.map(c => c.id), [122, 121, 120, 119]);
-    assert.equal(ws.recentCalls[3].startedAt, now - 9000);
-    assert.match(ws.recentCalls[3].summary, /Dispatched to Job#1/);
+    ws.telemetry.recordCall('read_file', true, 12, { id: 120, startedAt: now - 5000, args: { path: 'a.js' } });
+    ws.telemetry.recordCall('read_file', true, 15, { id: 122, startedAt: now - 3000, args: { path: 'c.js' } });
+    ws.telemetry.recordCall('execute_command', true, 8000, { id: 119, startedAt: now - 9000, args: { command: 'npm test' }, meta: { command: 'npm test', detached: true, jobId: 'job#1' } });
+    ws.telemetry.recordCall('read_file', true, 10, { id: 121, startedAt: now - 4000, args: { path: 'b.js' } });
+    assert.deepEqual(ws.telemetry.recentCalls.map(c => c.id), [122, 121, 120, 119]);
+    assert.equal(ws.telemetry.recentCalls[3].startedAt, now - 9000);
+    assert.match(ws.telemetry.recentCalls[3].summary, /Dispatched to Job#1/);
   });
 
   it('enforces primaryReadOnly policy gating, ecosystem tool writability, setProfileId normalization, autoSwitchByProject sync, and tunnel overrides', async (t) => {
