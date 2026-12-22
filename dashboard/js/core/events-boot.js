@@ -490,19 +490,23 @@ function stopDashboardEvents(){
   }
 }
 
+function shouldKeepSseInBackground(){
+  return !!(lastDashboard && lastDashboard.headless);
+}
+
 function scheduleDashboardEventsReconnect(){
-  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden)) return;
+  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden && !shouldKeepSseInBackground())) return;
   if (dashboardSseRetryTimer) return;
   const wait = dashboardSseBackoffMs;
   dashboardSseBackoffMs = Math.min(5000, Math.round(dashboardSseBackoffMs * 1.8));
   dashboardSseRetryTimer = setTimeout(() => {
     dashboardSseRetryTimer = null;
-    if (dashboardSseActive && !document.hidden) connectDashboardEvents();
+    if (dashboardSseActive && (!document.hidden || shouldKeepSseInBackground())) connectDashboardEvents();
   }, wait);
 }
 
 async function connectDashboardEvents(){
-  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden)) return;
+  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden && !shouldKeepSseInBackground())) return;
   if (typeof fetch !== 'function' || typeof ReadableStream === 'undefined') return;
   if (dashboardSseAbort) {
     try { dashboardSseAbort.abort(); } catch {}
@@ -551,7 +555,7 @@ async function connectDashboardEvents(){
     setServerDisconnected(true);
   } finally {
     if (dashboardSseAbort === ac) dashboardSseAbort = null;
-    if (dashboardSseActive && !document.hidden) scheduleDashboardEventsReconnect();
+    if (dashboardSseActive && (!document.hidden || shouldKeepSseInBackground())) scheduleDashboardEventsReconnect();
   }
 }
 
@@ -1168,7 +1172,7 @@ if (typeof document !== 'undefined') {
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      stopDashboardEvents();
+      if (!shouldKeepSseInBackground()) stopDashboardEvents();
     } else {
       tickClock();
       tick();

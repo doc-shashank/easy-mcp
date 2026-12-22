@@ -271,6 +271,13 @@ describe('dashboard pure UI helper functions', () => {
     const cfActiveRow = ui.computeGlobalTunnelRowState('cloudflare', { tunnels: { cloudflare: { active: true, enabled: true, url: 'https://abc.trycloudflare.com/' } } });
     assert.equal(cfActiveRow.value, 'https://abc.trycloudflare.com');
     assert.equal(cfActiveRow.copyable, true);
+    const cfErrRow = ui.computeGlobalTunnelRowState('cloudflare', {
+      tunnels: { cloudflare: { active: false, enabled: true, error: 'Cloudflare rate-limited — wait a minute or switch to Tailscale.', severity: 'error' } }
+    });
+    assert.equal(cfErrRow.value, 'Cloudflare rate-limited — wait a minute or switch to Tailscale.');
+    assert.equal(cfErrRow.error, '');
+    assert.equal(cfErrRow.statusKind, 'err');
+    assert.equal(cfErrRow.copyable, false);
 
     // Release notes markdown escapes raw HTML
     const rnHtml = ui.renderReleaseNotesMarkdown('# Release\n\n## New\n- Added **Dual Tunnels** with `cloudflared` and <script>alert(1)</script>');
@@ -298,6 +305,7 @@ describe('dashboard pure UI helper functions', () => {
     // Required top-level views, Landing global control plane, nav tabs, and drawers/modals
     const requiredIds = [
       'landingView', 'landingWorkspaceList', 'landingNewWsBtn', 'landingVersionText', 'landingWhatsNewBtn',
+      'landingWorkspacesPanel', 'landingStandbyPanel', 'standbyStartServerBtn', 'standbyStatusMsg',
       'landingGlobalArea', 'landingRailLinks', 'landingRailSecurity', 'landingRailServer', 'landingRailConsole', 'consoleErrDot',
       'landingPanelLinks', 'landingPanelSecurity', 'landingPanelServer',
       'globalCfUrl', 'globalCfRetryBtn', 'globalCfCopyBtn', 'globalCfSettingsBtn', 'globalCfSettingsMenu', 'globalCfEnableTog', 'cfProtoAuto', 'cfProtoHttp2',

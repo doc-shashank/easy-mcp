@@ -122,8 +122,8 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
       sendJson(res, 501, { success: false, error: 'Shutdown handler unavailable' });
       return true;
     }
-    sendJson(res, 200, { success: true, shuttingDown: true });
-    scheduleShutdown('dashboard');
+    sendJson(res, 200, { success: true, shuttingDown: true, standby: true });
+    scheduleShutdown('dashboard', { handoffStandby: true });
     return true;
   }
 

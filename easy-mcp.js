@@ -321,9 +321,12 @@ function isExpectedEasyMcpProcess(pid, role) {
   if (!cmd) return false;
   if (cmd.startsWith('procname:')) {
     const name = cmd.slice('procname:'.length).trim();
-    if (role === 'server' || role === 'supervisor') return name === 'node' || name === 'node.exe';
+    if (role === 'server' || role === 'supervisor' || role === 'standby') return name === 'node' || name === 'node.exe';
     if (role === 'tunnel') return name.includes('cloudflared') || name.includes('tailscale');
     return false;
+  }
+  if (role === 'standby') {
+    return cmd.includes('node') && (cmd.includes('standby.js') || cmd.includes('easy-mcp'));
   }
   if (role === 'server' || role === 'supervisor') {
     return cmd.includes('node') && (cmd.includes('easy-mcp') || cmd.includes('server\\index.js') || cmd.includes('server/index.js'));
@@ -343,6 +346,7 @@ function killOldInstances(homeDir = easyMcpHome) {
   if (!rec || typeof rec !== 'object') return [];
   const targets = [
     { pid: rec.supervisorPid, role: 'supervisor' },
+    { pid: rec.standbyPid, role: 'standby' },
     { pid: rec.tunnelPid, role: 'tunnel' },
     { pid: rec.serverPid, role: 'server' }
   ].filter(t => Number.isInteger(t.pid) && t.pid > 0 && t.pid !== process.pid);
@@ -376,8 +380,19 @@ function getInstanceStatus(homeDir = easyMcpHome) {
   const serverPid = Number.isInteger(rec.serverPid) && rec.serverPid > 0 ? rec.serverPid : null;
   const alive = !!(serverPid && isPidAlive(serverPid) && isExpectedEasyMcpProcess(serverPid, 'server'));
   if (!alive) {
+    const standbyPid = Number.isInteger(rec.standbyPid) && rec.standbyPid > 0 ? rec.standbyPid : null;
+    if (rec.standby && standbyPid && isPidAlive(standbyPid) && isExpectedEasyMcpProcess(standbyPid, 'standby')) {
+      return {
+        running: false,
+        standby: true,
+        standbyPid,
+        port: rec.port || 9494,
+        pidFile,
+        logFile: path.join(homeDir, 'server.log')
+      };
+    }
     try { fs.unlinkSync(pidFile); } catch {}
-    return { running: false, pidFile, logFile: path.join(homeDir, 'server.log') };
+    return { running: false, standby: false, pidFile, logFile: path.join(homeDir, 'server.log') };
   }
   const supervisorPid = Number.isInteger(rec.supervisorPid) && rec.supervisorPid > 0 && isPidAlive(rec.supervisorPid)
     ? rec.supervisorPid
@@ -400,6 +415,10 @@ function getInstanceStatus(homeDir = easyMcpHome) {
 function runStatusCommand(homeDir = easyMcpHome) {
   const st = getInstanceStatus(homeDir);
   if (!st.running) {
+    if (st.standby) {
+      console.log(`Easy MCP is stopped (standby listener active on http://127.0.0.1:${st.port}/, PID ${st.standbyPid}).`);
+      return 1;
+    }
     console.log('Easy MCP is not running.');
     return 1;
   }
