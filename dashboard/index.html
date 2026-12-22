@@ -47,17 +47,17 @@
             <span>Server disconnected — retrying connection…</span>
           </div>
           <div class="landing-panel-head">
-            <span class="landing-panel-eyebrow">Workspaces</span>
-            <span class="mono muted landing-panel-count" id="landingWsCount"></span>
+            <span class="landing-panel-eyebrow landing-card-title">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <span>Workspaces</span>
+            </span>
+            <button type="button" class="btn btn-primary landing-new-head-btn" id="landingNewWsBtn" onclick="openNewWorkspaceDashboard()">
+              <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>New</span>
+            </button>
           </div>
           <div id="landingWorkspaceList" class="landing-ws-list" role="list">
             <div class="landing-ws-loading muted">Loading workspaces…</div>
-          </div>
-          <div class="landing-actions">
-            <button type="button" class="btn btn-primary landing-new-btn" id="landingNewWsBtn" onclick="openNewWorkspaceDashboard()">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              <span>New Workspace</span>
-            </button>
           </div>
         </div>
       </div>
@@ -116,8 +116,10 @@
           <!-- Panel 1: Global MCP Link Management (Cloudflare + Tailscale base URLs) -->
           <section id="landingPanelLinks" class="landing-global-panel is-active" role="tabpanel" aria-labelledby="landingRailLinks">
             <div class="landing-global-panel-head">
-              <span class="landing-panel-eyebrow">MCP Link Management</span>
-              <span class="muted" style="font-size:11.5px;">Shared server tunnel origins used by exposed workspaces</span>
+              <span class="landing-panel-eyebrow landing-card-title">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                <span>MCP Link Management</span>
+              </span>
             </div>
 
             <div class="global-tunnels-stack">
@@ -200,7 +202,10 @@
           <!-- Panel 2: Global Security (Master Key & Cross-Workspace OAuth) -->
           <section id="landingPanelSecurity" class="landing-global-panel" role="tabpanel" aria-labelledby="landingRailSecurity" hidden>
             <div class="landing-global-panel-head">
-              <span class="landing-panel-eyebrow">Global Security</span>
+              <span class="landing-panel-eyebrow landing-card-title">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>Global Security</span>
+              </span>
               <span id="globalTokenSource" style="display:none;"></span>
             </div>
 
@@ -221,13 +226,15 @@
 
               <div class="global-sec-block">
                 <div class="global-sec-row-head">
-                  <div>
+                  <div class="global-sec-oauth-meta">
                     <div class="global-sec-subhead">OAuth Access (All Workspaces)</div>
                     <div class="muted" id="globalOAuthSummary" style="font-size:11.5px;">0 approved clients across all workspaces</div>
                   </div>
-                  <button type="button" class="btn btn-danger-ghost" id="globalRevokeAllOAuthBtn" style="padding:5px 11px;font-size:11.5px;flex-shrink:0;" onclick="revokeAllGlobalOAuth(this)">Revoke All Access</button>
+                  <div class="global-sec-oauth-actions">
+                    <button type="button" class="btn" id="globalSeeAllOAuthBtn" style="padding:5px 11px;font-size:11.5px;flex-shrink:0;" onclick="openOAuthDrawer('', { scope: 'global' })">See All</button>
+                    <button type="button" class="btn btn-danger-ghost" id="globalRevokeAllOAuthBtn" style="padding:5px 11px;font-size:11.5px;flex-shrink:0;" onclick="revokeAllGlobalOAuth(this)">Revoke All Access</button>
+                  </div>
                 </div>
-                <div id="globalOAuthClientsList" class="oauth-clients-list"></div>
               </div>
             </div>
           </section>
@@ -235,30 +242,31 @@
           <!-- Panel 3: Server Restarts -->
           <section id="landingPanelServer" class="landing-global-panel" role="tabpanel" aria-labelledby="landingRailServer" hidden>
             <div class="landing-global-panel-head">
-              <span class="landing-panel-eyebrow">Server</span>
+              <span class="landing-panel-eyebrow landing-card-title">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+                <span>Server</span>
+              </span>
               <div class="global-server-meta mono muted">
                 <span id="globalServerAddr">127.0.0.1</span>
-                <span aria-hidden="true">·</span>
-                <span id="globalServerUptime">Uptime: --</span>
               </div>
             </div>
 
             <div class="global-server-actions">
               <div class="global-server-opt">
                 <div class="global-server-opt-info">
-                  <div class="t-title">Quick Restart</div>
-                  <div class="t-desc">Keep active tunnels and links alive. Clear sessions, call history, snapshots, jobs, and server logs across all workspaces.</div>
+                  <div class="global-server-opt-title">Quick Restart</div>
+                  <div class="global-server-opt-desc">Keep active tunnels and links alive. Clear sessions, call history, snapshots, jobs, and server logs across all workspaces.</div>
                 </div>
                 <button type="button" class="btn" id="restartQuickBtn" style="padding:8px 14px;font-size:12px;flex-shrink:0;" onclick="restartServer('soft')">Quick Restart</button>
               </div>
               <div class="global-server-opt">
                 <div class="global-server-opt-info">
-                  <div class="t-title">Full Restart</div>
-                  <div class="t-desc">Reload the Easy MCP server process and code from disk. Cloudflare Quick Tunnel URLs will change for all workspaces.</div>
+                  <div class="global-server-opt-title">Full Restart</div>
+                  <div class="global-server-opt-desc">Reload the Easy MCP server process and code from disk. Cloudflare Quick Tunnel URLs will change for all workspaces.</div>
                 </div>
                 <button type="button" class="btn btn-danger-ghost" id="restartFullBtn" style="padding:8px 14px;font-size:12px;flex-shrink:0;" onclick="confirmFullRestart()">Full Restart</button>
               </div>
-              <div id="restartMsg" style="font-size:12px;color:var(--muted);"></div>
+              <div id="restartMsg" class="global-restart-msg"></div>
             </div>
           </section>
         </div>
@@ -352,9 +360,6 @@
             <div>
               <h2>New Workspace</h2>
               <p class="muted">Configure your workspace name, folders, tunnel exposure, and MCP link type below.</p>
-            </div>
-            <div class="new-ws-draft-top-actions">
-              <button type="button" class="btn" onclick="cancelNewWorkspaceDraft()">Cancel</button>
             </div>
           </div>
           <div class="new-ws-name-field">
@@ -466,7 +471,7 @@
             <div id="newWsFormMsg" class="ws-modal-msg"></div>
             <div class="new-ws-draft-foot-actions">
               <button type="button" class="btn" onclick="cancelNewWorkspaceDraft()">Cancel</button>
-              <button type="button" class="btn btn-primary" id="createWsSubmitBtn" onclick="submitNewWorkspaceDraft(this)">Create Workspace</button>
+              <button type="button" class="btn btn-primary" id="createWsSubmitBtn" onclick="submitNewWorkspaceDraft(this)">Create</button>
             </div>
           </div>
         </div>
@@ -625,9 +630,9 @@
     <!-- PAGE 2: SECURITY (Policies, OAuth, Tokens)                          -->
     <!-- =================================================================== -->
     <section id="pageSecurity" class="ws-page" role="tabpanel" aria-labelledby="navSecurity" hidden>
-      <div class="grid">
-        <!-- Card: Security & Access Policies -->
-        <div class="card span-full security-card">
+      <div class="security-page-grid">
+        <!-- Left Column: Security & Access Policies (Vertical) -->
+        <div class="card security-card">
           <div class="card-header">
             <div class="card-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
@@ -690,79 +695,82 @@
           </div>
         </div>
 
-        <!-- Card: OAuth Access & Consent -->
-        <div class="card oauth-card">
-          <div class="card-header">
-            <div class="card-title">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              OAuth Access &amp; Consent
+        <!-- Right Column: Active Workspace Token (Top) + OAuth Access (Bottom) -->
+        <div class="security-right-col">
+          <!-- Card: Active Token -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                <span id="secActiveTokenHeading">Active Workspace Token</span>
+              </div>
+              <span id="secTokenSource" style="display:none;"></span>
             </div>
-            <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:5px 10px; font-size:11px; flex-shrink:0;" onclick="revokeOAuth(this)">Revoke Workspace Access</button>
-          </div>
 
-          <div class="toggle-item" style="padding-top:0;border-bottom:none;">
-            <div class="toggle-meta">
-              <div class="t-title">Approved Clients</div>
-              <div class="t-desc" id="oauthSummary"><div>0 approved clients</div><div>0 access · 0 refresh</div></div>
-            </div>
-          </div>
-          <div id="oauthClientsList" class="oauth-clients-list"></div>
-
-          <div class="oauth-lifetimes-footer">
-            <div class="sec-inline-divider"></div>
-            <div class="sec-title"><span>Token Lifetimes</span></div>
-            <div class="lifetime-grid">
-              <div class="lifetime-tile">
-                <span class="lifetime-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-                </span>
-                <div class="lifetime-name">Workspace</div>
-                <div class="lifetime-sub">Persists until rotated</div>
-              </div>
-              <div class="lifetime-tile">
-                <span class="lifetime-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                </span>
-                <div class="lifetime-name">OAuth Access</div>
-                <div class="lifetime-sub">24 hours</div>
-              </div>
-              <div class="lifetime-tile">
-                <span class="lifetime-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                </span>
-                <div class="lifetime-name">OAuth Refresh</div>
-                <div class="lifetime-sub">Persists until revoked</div>
-              </div>
-              <div class="lifetime-tile">
-                <span class="lifetime-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-                </span>
-                <div class="lifetime-name">SSE Session</div>
-                <div class="lifetime-sub">Ephemeral per stream</div>
-              </div>
+            <div class="input-row token-input-row">
+              <input type="text" class="input-text token-display-input is-masked" id="secMasterToken" readonly autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" value="">
+              <button class="btn btn-icon" type="button" id="secMasterTokenToggleBtn" aria-label="Show token" title="Show token" aria-pressed="false" data-revealed="false" onclick="toggleMaskMasterToken(this)">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </button>
+              <button class="btn btn-icon btn-danger-ghost" type="button" id="secRotateTokenBtn" aria-label="Rotate Token" title="Rotate Token" onclick="openRotateModal()">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
+              <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
             </div>
           </div>
-        </div>
 
-        <!-- Card: Active Token -->
-        <div class="card">
-          <div class="card-header">
-            <div class="card-title">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-              <span id="secActiveTokenHeading">Active Workspace Token</span>
+          <!-- Card: OAuth Access -->
+          <div class="card oauth-card">
+            <div class="card-header">
+              <div class="card-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                OAuth Access
+              </div>
+              <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:5px 10px; font-size:11px; flex-shrink:0;" onclick="revokeOAuth(this)">Revoke Workspace Access</button>
             </div>
-            <span id="secTokenSource" style="display:none;"></span>
-          </div>
 
-          <div class="input-row token-input-row">
-            <input type="text" class="input-text token-display-input is-masked" id="secMasterToken" readonly autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" value="">
-            <button class="btn btn-icon" type="button" id="secMasterTokenToggleBtn" aria-label="Show token" title="Show token" aria-pressed="false" data-revealed="false" onclick="toggleMaskMasterToken(this)">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-            </button>
-            <button class="btn btn-icon btn-danger-ghost" type="button" id="secRotateTokenBtn" aria-label="Rotate Token" title="Rotate Token" onclick="openRotateModal()">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            </button>
-            <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
+            <div class="toggle-item" style="padding-top:0;border-bottom:none;">
+              <div class="toggle-meta">
+                <div class="t-title">Approved Clients</div>
+                <div class="t-desc" id="oauthSummary"><div>0 approved clients</div><div>0 access · 0 refresh</div></div>
+              </div>
+              <button type="button" class="btn" id="wsSeeAllOAuthBtn" style="padding:5px 11px;font-size:11.5px;flex-shrink:0;margin-left:14px;" onclick="openOAuthDrawer('', { scope: 'workspace' })">See All</button>
+            </div>
+
+            <div class="oauth-lifetimes-footer">
+              <div class="sec-inline-divider"></div>
+              <div class="sec-title"><span>Token Lifetimes</span></div>
+              <div class="lifetime-grid">
+                <div class="lifetime-tile">
+                  <span class="lifetime-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                  </span>
+                  <div class="lifetime-name">Workspace</div>
+                  <div class="lifetime-sub">Persists until rotated</div>
+                </div>
+                <div class="lifetime-tile">
+                  <span class="lifetime-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                  </span>
+                  <div class="lifetime-name">OAuth Access</div>
+                  <div class="lifetime-sub">24 hours</div>
+                </div>
+                <div class="lifetime-tile">
+                  <span class="lifetime-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                  </span>
+                  <div class="lifetime-name">OAuth Refresh</div>
+                  <div class="lifetime-sub">Persists until revoked</div>
+                </div>
+                <div class="lifetime-tile">
+                  <span class="lifetime-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                  </span>
+                  <div class="lifetime-name">SSE Session</div>
+                  <div class="lifetime-sub">Ephemeral per stream</div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -808,12 +816,16 @@
                 <button type="button" class="btn btn-activate" id="profActivateBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="activateSelectedProfile(this)">Activate</button>
                 <button type="button" class="btn btn-primary" id="profModifyBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="startForkBuiltInProfile()">Modify</button>
                 <button type="button" class="btn" id="profCancelForkBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="cancelForkBuiltInProfile()">Cancel</button>
-                <button type="button" class="btn" id="profDiscardBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="discardCurrentProfileDraft()" title="Discard unsaved changes and restore saved profile">Discard</button>
                 <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
+                <button type="button" class="btn btn-icon-sm prof-discard-btn is-slot-hidden" id="profDiscardBtn" style="display:none;" aria-label="Discard unsaved changes" aria-hidden="true" tabindex="-1" disabled title="Discard unsaved changes and restore saved profile" onclick="discardCurrentProfileDraft()">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
                 <button type="button" class="btn btn-icon-sm" id="profDuplicateBtn" style="display:none;" aria-label="Duplicate profile" title="Duplicate this custom profile" onclick="duplicateSelectedCustomProfile()">
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 </button>
-                <button type="button" class="btn btn-danger-ghost" id="profDeleteBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="deleteSelectedProfile(this)">Delete</button>
+                <button type="button" class="btn btn-icon-sm btn-danger-ghost" id="profDeleteBtn" style="display:none;" aria-label="Delete profile" title="Delete this custom profile" onclick="deleteSelectedProfile(this)">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                </button>
               </div>
             </div>
           </div>

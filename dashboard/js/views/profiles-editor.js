@@ -134,7 +134,13 @@ function syncProfileDirtyUi(d){
       saveBtn.classList.add('is-dirty');
       saveBtn.title = 'Save this new custom profile';
     }
-    if (discardBtn) discardBtn.style.display = 'none';
+    if (discardBtn) {
+      discardBtn.style.display = 'none';
+      discardBtn.classList.add('is-slot-hidden');
+      discardBtn.disabled = true;
+      discardBtn.setAttribute('aria-hidden', 'true');
+      discardBtn.tabIndex = -1;
+    }
     return;
   }
 
@@ -144,7 +150,13 @@ function syncProfileDirtyUi(d){
       saveBtn.classList.remove('is-dirty');
       saveBtn.title = '';
     }
-    if (discardBtn) discardBtn.style.display = 'none';
+    if (discardBtn) {
+      discardBtn.style.display = 'none';
+      discardBtn.classList.add('is-slot-hidden');
+      discardBtn.disabled = true;
+      discardBtn.setAttribute('aria-hidden', 'true');
+      discardBtn.tabIndex = -1;
+    }
     return;
   }
 
@@ -156,7 +168,11 @@ function syncProfileDirtyUi(d){
     saveBtn.title = dirty ? 'Save changes to this profile' : 'No unsaved changes';
   }
   if (discardBtn) {
-    discardBtn.style.display = dirty ? 'inline-flex' : 'none';
+    discardBtn.style.display = 'inline-flex';
+    discardBtn.classList.toggle('is-slot-hidden', !dirty);
+    discardBtn.disabled = !dirty;
+    discardBtn.setAttribute('aria-hidden', dirty ? 'false' : 'true');
+    discardBtn.tabIndex = dirty ? 0 : -1;
   }
   if (badgesEl) {
     badgesEl.innerHTML =
@@ -368,7 +384,13 @@ function syncProfileHeaderButtons(d){
     if (actBtn) { actBtn.style.display = 'none'; actBtn.disabled = false; }
     if (modBtn) modBtn.style.display = 'none';
     if (cancelForkBtn) cancelForkBtn.style.display = 'none';
-    if (discardBtn) discardBtn.style.display = 'none';
+    if (discardBtn) {
+      discardBtn.style.display = 'none';
+      discardBtn.classList.add('is-slot-hidden');
+      discardBtn.disabled = true;
+      discardBtn.setAttribute('aria-hidden', 'true');
+      discardBtn.tabIndex = -1;
+    }
     if (saveBtn) { saveBtn.style.display = 'none'; saveBtn.disabled = false; saveBtn.classList.remove('is-dirty'); }
     if (dupBtn) dupBtn.style.display = 'none';
     if (delBtn) { delBtn.style.display = 'none'; delBtn.disabled = false; }
@@ -386,7 +408,13 @@ function syncProfileHeaderButtons(d){
     }
     if (modBtn) modBtn.style.display = 'none';
     if (cancelForkBtn) cancelForkBtn.style.display = 'inline-flex';
-    if (discardBtn) discardBtn.style.display = 'none';
+    if (discardBtn) {
+      discardBtn.style.display = 'none';
+      discardBtn.classList.add('is-slot-hidden');
+      discardBtn.disabled = true;
+      discardBtn.setAttribute('aria-hidden', 'true');
+      discardBtn.tabIndex = -1;
+    }
     if (saveBtn) { saveBtn.style.display = 'inline-flex'; saveBtn.textContent = 'Save'; saveBtn.disabled = false; saveBtn.classList.add('is-dirty'); }
     if (dupBtn) dupBtn.style.display = 'none';
     if (delBtn) delBtn.style.display = 'none';
@@ -786,7 +814,7 @@ function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
   for (const c of cats) if (eligible.some(t => t.category === c)) usedCats.push(c);
   for (const t of eligible) if (!usedCats.includes(t.category || 'Other')) usedCats.push(t.category || 'Other');
 
-  const chipsHtml = '<div class="cat-chips" style="margin-bottom:6px;">' + usedCats.map(cat => {
+  const chipsHtml = '<div class="cat-chips profile-tool-chips">' + usedCats.map(cat => {
     const inCat = eligible.filter(t => (t.category || 'Other') === cat);
     const checkedCnt = inCat.filter(t => allowSet.has(t.name)).length;
     const allOn = inCat.length > 0 && checkedCnt === inCat.length;
@@ -826,12 +854,17 @@ function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
       (readOnly ? ' is-readonly' : '') +
       (!matched ? ' is-filter-muted' : '');
     const fn = friendlyOf(t);
-    const tip = fn ? (fn + (t.summary ? ' — ' + t.summary : '')) : t.name;
+    const primaryLabel = (fn && fn !== t.name) ? fn : t.name;
+    const showRawSub = !!(fn && fn !== t.name);
+    const tip = fn ? (fn + (t.summary ? ' — ' + t.summary : '')) : (t.summary ? (t.name + ' — ' + t.summary) : t.name);
     return '<label class="' + itemCls + '" title="' + esc(tip) + '">' +
       '<span class="profile-tool-item-left">' +
         '<input type="checkbox" data-prof-matrix-tool="' + esc(t.name) + '"' + (isChecked ? ' checked' : '') + disAttr + '>' +
-        toolIconSvg(t.name) +
-        '<span class="profile-tool-item-name">' + esc(t.name) + '</span>' +
+        '<span class="profile-tool-item-ico">' + toolIconSvg(t.name) + '</span>' +
+        '<span class="profile-tool-item-text">' +
+          '<span class="profile-tool-item-title">' + esc(primaryLabel) + '</span>' +
+          (showRawSub ? '<span class="profile-tool-item-name">' + esc(t.name) + '</span>' : '') +
+        '</span>' +
       '</span>' +
       statusBadge +
       '</label>';

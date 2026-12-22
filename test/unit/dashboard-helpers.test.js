@@ -293,15 +293,15 @@ describe('dashboard pure UI helper functions', () => {
       'landingPanelLinks', 'landingPanelSecurity', 'landingPanelServer',
       'globalCfUrl', 'globalCfRetryBtn', 'globalCfCopyBtn', 'globalCfSettingsBtn', 'globalCfSettingsMenu', 'globalCfEnableTog', 'cfProtoAuto', 'cfProtoHttp2',
       'globalTsUrl', 'globalTsRetryBtn', 'globalTsCopyBtn', 'globalTsDownloadBtn', 'globalTsSettingsBtn', 'globalTsSettingsMenu', 'globalTsEnableTog', 'globalTsSettingsStatus',
-      'globalMasterToken', 'globalMasterTokenToggleBtn', 'globalRotateMasterBtn', 'globalCopyMasterBtn', 'globalOAuthSummary', 'globalOAuthClientsList', 'globalRevokeAllOAuthBtn',
-      'globalServerAddr', 'globalServerUptime', 'restartQuickBtn', 'restartFullBtn',
+      'globalMasterToken', 'globalMasterTokenToggleBtn', 'globalRotateMasterBtn', 'globalCopyMasterBtn', 'globalOAuthSummary', 'globalSeeAllOAuthBtn', 'globalRevokeAllOAuthBtn',
+      'globalServerAddr', 'restartQuickBtn', 'restartFullBtn',
       'workspaceView', 'wsTopbar', 'topbarLogoBtn',
       'topbarWsSwitcher', 'topbarWsBadge', 'statusLine', 'wsSwitcherChevron', 'wsInlineRenameBtn', 'wsNameInput', 'wsStatusFlags', 'wsSwitcherMenu',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
       'errorsCell', 'profileCell', 'stActiveProfile',
       'mcpUrl', 'workspaceFoldersList', 'addFolderBtn', 'tunErrorRow', 'wsManageTunnelsBtn',
-      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
+      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'wsSeeAllOAuthBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'shellWarnCollapse', 'shellWarn',
       'callDrawer', 'callDrawerTitle', 'callDrawerHeadActions', 'callDrawerWideBtn', 'callDrawerHeaderMeta', 'callDrawerBody',
@@ -331,6 +331,20 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(html, /Persists until revoked/);
     assert.match(html, /Revoke Workspace Access/);
     assert.doesNotMatch(html, /Revoke Workspace OAuth/);
+    assert.doesNotMatch(html, /OAuth Access &amp; Consent/);
+    assert.equal(dom.getElementById('oauthClientsList'), null, 'Workspace Security OAuth Access card should not show inline client list');
+    assert.ok(
+      html.indexOf('id="secActiveTokenHeading"') < html.indexOf('id="wsSeeAllOAuthBtn"'),
+      'Active Workspace Token card must appear above OAuth Access card in the right column'
+    );
+    assert.ok(
+      html.indexOf('id="profSaveBtn"') < html.indexOf('id="profDiscardBtn"'),
+      'Profile Discard cross-icon button must appear on the right side of Save button'
+    );
+    assert.ok(dom.getElementById('profDiscardBtn').querySelector('svg'), 'Discard button should render a cross SVG icon');
+    assert.equal(dom.getElementById('profDiscardBtn').textContent.trim(), '', 'Discard button should be icon-only');
+    assert.ok(dom.getElementById('profDeleteBtn').querySelector('svg'), 'Delete button should render a trash SVG icon');
+    assert.equal(dom.getElementById('profDeleteBtn').textContent.trim(), '', 'Delete button should be trash icon-only');
     assert.match(html, /An AI client is requesting access to Easy MCP server\. Please confirm the details and that the verification code matches the one on your browser tab\./);
     assert.equal(dom.getElementById('releaseNotesSubtitle').textContent.trim(), 'Release Notes');
     assert.ok(
@@ -394,6 +408,14 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(css, /tr\.row-finish-stop\s*\{/);
     assert.match(css, /@keyframes modalCardIn\b/);
     assert.match(css, /\.btn:focus-visible/);
+    assert.match(css, /\.btn\.landing-new-head-btn\s*\{/);
+    assert.match(css, /\.card\.landing-global-content\s*\{/);
+    assert.match(css, /\.card\.profiles-pane-editor\s*\{[^}]*padding:\s*0;/);
+    assert.match(css, /\.security-page-grid\s*\{/);
+    assert.match(css, /\.ws-folder-primary\s*\{[^}]*opacity:\s*0;/);
+    assert.match(css, /\.ws-folder-item:hover \.ws-folder-primary[^{]*\{[^}]*opacity:\s*1;/);
+    assert.match(css, /\.profile-tool-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+    assert.match(css, /\.prof-discard-btn\.is-slot-hidden\s*\{[^}]*visibility:\s*hidden;/);
 
     // No native browser confirm() calls remain in dashboard scripts
     const jsDir = path.join(__dirname, '..', '..', 'dashboard', 'js');

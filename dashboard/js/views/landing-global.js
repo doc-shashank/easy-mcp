@@ -422,23 +422,6 @@ function renderGlobalSecurity(d){
   const gKey = JSON.stringify([g.approvedClients || 0, g.activeAccessTokens || 0, g.activeRefreshTokens || 0, gClients]);
   if (gKey !== prevGlobalOAuthKey) {
     prevGlobalOAuthKey = gKey;
-    const listEl = document.getElementById('globalOAuthClientsList');
-    if (listEl) {
-      if (!gClients.length) {
-        listEl.innerHTML = '<div class="oauth-clients-empty">No approved OAuth clients across any workspace</div>';
-      } else {
-        const visible = gClients.slice(0, 4);
-        const extra = Math.max(0, gClients.length - 4);
-        listEl.innerHTML = visible.map(c =>
-          '<button type="button" class="oauth-client-compact" data-open-global-oauth-client="' + esc(c.id) + '" title="' + esc(c.name + (c.workspaceName ? ' (' + c.workspaceName + ')' : '')) + '">' +
-          '<span class="oauth-client-name">' + esc(c.name) + '</span>' +
-          (c.workspaceName ? '<span class="oauth-client-ws-tag">' + esc(c.workspaceName) + '</span>' : '') +
-          '</button>'
-        ).join('') + (extra > 0
-          ? '<button type="button" class="oauth-client-more" data-open-global-oauth-drawer="1" title="View all ' + gClients.length + ' approved clients">+' + extra + ' more</button>'
-          : '');
-      }
-    }
     const oauthDrawerEl = document.getElementById('oauthDrawer');
     if (oauthDrawerEl && oauthDrawerEl.classList.contains('open') && oauthDrawerScope === 'global') {
       renderOAuthDrawer(d);
@@ -479,13 +462,6 @@ function renderGlobalServer(d){
   if (typeof document === 'undefined' || !d) return;
   const addrEl = document.getElementById('globalServerAddr');
   if (addrEl && d.localPort) addrEl.textContent = '127.0.0.1:' + d.localPort;
-  const upEl = document.getElementById('globalServerUptime');
-  if (upEl && d.serverStartedAt) {
-    const started = new Date(d.serverStartedAt).getTime();
-    if (isFinite(started)) {
-      upEl.textContent = 'Uptime: ' + fmtUptime(Math.max(0, Math.floor((Date.now() - started) / 1000)));
-    }
-  }
 }
 
 function renderLandingGlobal(d){

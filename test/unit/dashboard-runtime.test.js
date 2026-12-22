@@ -700,23 +700,29 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('profActivateBtn').textContent, 'Activate');
     assert.equal(app.document.getElementById('profSaveBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profSaveBtn').disabled, true, 'Clean custom profile Save button should be disabled');
-    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'none', 'Clean custom profile Discard button should be hidden');
+    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'inline-flex', 'Clean custom profile Discard button should keep reserved slot to prevent layout shift');
+    assert.equal(app.document.getElementById('profDiscardBtn').classList.contains('is-slot-hidden'), true, 'Clean custom profile Discard button should be visually hidden');
+    assert.equal(app.document.getElementById('profDiscardBtn').disabled, true);
     assert.equal(app.document.getElementById('profDuplicateBtn').style.display, 'inline-flex', 'Custom profile Duplicate icon button should be visible');
     assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'none');
 
-    // Editing a custom profile enables Save, shows Unsaved badge + Discard button; clicking Discard resets draft cleanly
+    // Editing a custom profile enables Save, shows Unsaved badge + Discard cross-icon button without layout shift; clicking Discard resets draft cleanly
     app.document.getElementById('profEditName').value = 'Unsaved Edit';
     app.eval('syncProfileDirtyUi()');
     assert.equal(app.eval('isProfileEditorDirty()'), true);
     assert.equal(app.document.getElementById('profSaveBtn').disabled, false, 'Dirty custom profile Save button should enable');
-    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'inline-flex', 'Dirty custom profile Discard button should appear');
+    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'inline-flex', 'Dirty custom profile Discard button should stay in reserved slot');
+    assert.equal(app.document.getElementById('profDiscardBtn').classList.contains('is-slot-hidden'), false, 'Dirty custom profile Discard button should become visible');
+    assert.equal(app.document.getElementById('profDiscardBtn').disabled, false);
     assert.ok(app.document.getElementById('profUnsavedBadge'), 'Dirty custom profile should show Unsaved pill');
     app.eval('discardCurrentProfileDraft()');
     assert.equal(app.eval('isProfileEditorDirty()'), false);
     assert.equal(app.eval('profileEditorDraft.name'), 'My Review');
     assert.equal(app.document.getElementById('profSaveBtn').disabled, true);
-    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profDiscardBtn').classList.contains('is-slot-hidden'), true);
+    assert.equal(app.document.getElementById('profDiscardBtn').disabled, true);
 
     // Duplicate custom profile opens a pre-filled "<Name> - Copy" fork with New Copy badge
     app.eval('duplicateSelectedCustomProfile()');

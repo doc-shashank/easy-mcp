@@ -18,8 +18,6 @@ function tickUptime(){
   const secs = Math.max(0, Math.floor((Date.now() - started) / 1000));
   const el = document.getElementById('stUptime');
   if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(secs);
-  const gEl = document.getElementById('globalServerUptime');
-  if (gEl) gEl.textContent = 'Uptime: ' + fmtUptime(secs);
 }
 
 function setServerDisconnected(disconnected){
@@ -231,21 +229,6 @@ async function tick(){
     const oauthKey = JSON.stringify([d.oauthApprovedClients || 0, d.oauthActiveAccessTokens ?? 0, d.oauthActiveRefreshTokens ?? 0, clientsList]);
     if (oauthKey !== prevOAuthKey) {
       prevOAuthKey = oauthKey;
-      const ocl = document.getElementById('oauthClientsList');
-      if (ocl) {
-        if (!clientsList.length) {
-          ocl.innerHTML = '<div class="oauth-clients-empty">No approved OAuth clients</div>';
-        } else {
-          const visibleClients = clientsList.slice(0, 3);
-          const overflowCount = Math.max(0, clientsList.length - 3);
-          ocl.innerHTML = visibleClients.map(c =>
-            '<button type="button" class="oauth-client-compact" data-open-oauth-client="' + esc(c.id) + '" title="View details for ' + esc(c.name) + '">' +
-            '<span class="oauth-client-name">' + esc(c.name) + '</span></button>'
-          ).join('') + (overflowCount > 0
-            ? '<button type="button" class="oauth-client-more" data-open-oauth-drawer="1" title="View all ' + clientsList.length + ' approved clients">...more</button>'
-            : '');
-        }
-      }
       const oauthDrawerEl = document.getElementById('oauthDrawer');
       if (oauthDrawerEl && oauthDrawerEl.classList.contains('open')) renderOAuthDrawer(d);
     }
@@ -807,14 +790,6 @@ if (typeof document !== 'undefined') {
     if (shownToolName && !e.target.closest('#toolHoverCard') && !e.target.closest('#toolDrawerBody [data-tool-hover]')) {
       hideToolHoverCard();
     }
-    const openClientBtn = e.target.closest('#oauthClientsList [data-open-oauth-client]');
-    if (openClientBtn) return openOAuthDrawer(openClientBtn.dataset.openOauthClient, { scope: 'workspace' });
-    const moreClientsBtn = e.target.closest('#oauthClientsList [data-open-oauth-drawer]');
-    if (moreClientsBtn) return openOAuthDrawer('', { scope: 'workspace' });
-    const openGlobalClientBtn = e.target.closest('#globalOAuthClientsList [data-open-global-oauth-client]');
-    if (openGlobalClientBtn) return openOAuthDrawer(openGlobalClientBtn.dataset.openGlobalOauthClient, { scope: 'global' });
-    const moreGlobalClientsBtn = e.target.closest('#globalOAuthClientsList [data-open-global-oauth-drawer]');
-    if (moreGlobalClientsBtn) return openOAuthDrawer('', { scope: 'global' });
     const revokeDrawerBtn = e.target.closest('#oauthDrawerBody button[data-revoke-client]');
     if (revokeDrawerBtn) return revokeOAuthClient(revokeDrawerBtn.dataset.revokeClient, revokeDrawerBtn, revokeDrawerBtn.dataset.revokeClientWs);
     const chip = e.target.closest('#toolDrawerBody button[data-tool-cat]');
