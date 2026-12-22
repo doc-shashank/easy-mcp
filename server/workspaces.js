@@ -131,6 +131,7 @@ function createWorkspaceManager({
   hasProtectSecretsOverride = false,
   initialDisabledTools = new Set(),
   initialTunnelMode = 'cloudflare',
+  hasTunnelModeOverride = false,
   initialIncludeTokenInLink = false,
   legacyRecentProjects = [],
   profileManager,
@@ -487,6 +488,26 @@ function createWorkspaceManager({
       return !!hadAny;
     };
 
+    ws.revokeOAuthSessions = (clientId = null) => {
+      let closed = 0;
+      for (const [sid, entry] of [...ws.sseSessionTokens.entries()]) {
+        if (entry && entry.kind === 'oauth' && (!clientId || entry.clientId === clientId)) {
+          if (ws.closeSseSession(sid, 'revoked')) closed++;
+        }
+      }
+      for (const [sid, meta] of [...ws.mcpSessions.entries()]) {
+        if (meta && meta.authKind === 'oauth' && (!clientId || meta.clientId === clientId)) {
+          ws.mcpSessions.delete(sid);
+          ws.logSessionEvent('streamable-http', 'revoked', sid);
+          if (ws.sseSessions.has(sid) || ws.sseSessionTokens.has(sid) || ws.sseSessionMeta.has(sid)) {
+            ws.closeSseSession(sid, 'revoked');
+          }
+          closed++;
+        }
+      }
+      return closed;
+    };
+
     ws.clearTrackedSessions = () => {
       const count = new Set([...ws.mcpSessions.keys(), ...ws.sseSessions.keys()]).size;
       for (const res of ws.sseSessions.values()) {
@@ -590,7 +611,10 @@ function createWorkspaceManager({
     };
 
     ws.setProjectAsync = async (p) => {
-      const abs = path.resolve(String(p));
+      if (typeof p !== 'string' || !p.trim() || /[\r\n\0]/.test(p)) {
+        throw new Error('Folder path must be a non-empty string');
+      }
+      const abs = path.resolve(p.trim());
       let st;
       try { st = await fs.promises.stat(abs); } catch { st = null; }
       if (!st || !st.isDirectory()) throw new Error(`Not a folder: ${p}`);
@@ -617,10 +641,15 @@ function createWorkspaceManager({
             const pState = typeof profileManager.getState === 'function' ? profileManager.getState() : null;
             if (pState && pState.autoSwitchByProject && typeof profileManager.getPinnedProfileIdForProject === 'function') {
               const pinned = profileManager.getPinnedProfileIdForProject(abs);
-              if (pinned && pinned !== ws.profileId && profileManager.getProfile(pinned)) {
-                ws.profileId = pinned;
+              if (pinned) {
                 const prof = profileManager.getProfile(pinned);
-                pushServerLog('info', 'server', `Auto-switched workspace "${ws.name}" profile to "${prof ? prof.name : pinned}" for folder ${abs}`, { workspaceId: ws.id });
+                if (prof && isActivatableProfile(prof) && prof.id !== ws.profileId) {
+                  ws.profileId = prof.id;
+                  if (ws.isDefault && typeof profileManager.activateProfile === 'function') {
+                    profileManager.activateProfile(prof.id);
+                  }
+                  pushServerLog('info', 'server', `Auto-switched workspace "${ws.name}" profile to "${prof.name}" for folder ${abs}`, { workspaceId: ws.id });
+                }
               }
             }
           } catch {}
@@ -691,6 +720,7 @@ function createWorkspaceManager({
     ws.setProfileId = (profileId) => {
       const targetId = String(profileId || '').trim();
       if (!targetId) throw new HttpError(400, 'Profile id is required');
+      let normalizedId = targetId.toLowerCase();
       if (profileManager && typeof profileManager.getProfile === 'function') {
         const targetProf = profileManager.getProfile(targetId);
         if (!targetProf) {
@@ -699,9 +729,10 @@ function createWorkspaceManager({
         if (!isActivatableProfile(targetProf)) {
           throw new HttpError(400, `Built-in profile "${targetProf.name}" cannot be activated directly. Click Modify to fork it into a custom profile first.`);
         }
+        normalizedId = targetProf.id;
       }
-      const changed = ws.profileId !== targetId;
-      ws.profileId = targetId;
+      const changed = ws.profileId !== normalizedId;
+      ws.profileId = normalizedId;
       ws.stopActiveReplSessions('profile-changed');
       save();
       if (changed) {
@@ -731,7 +762,11 @@ function createWorkspaceManager({
     };
 
     ws.dispose = () => {
-      ws.stopActiveReplSessions('dispose');
+      if (ws.toolRegistry && ws.toolRegistry.cliRunner && typeof ws.toolRegistry.cliRunner.dispose === 'function') {
+        ws.toolRegistry.cliRunner.dispose();
+      } else {
+        ws.stopActiveReplSessions('dispose');
+      }
       if (ws.toolRegistry && typeof ws.toolRegistry.stopAllJobs === 'function') {
         ws.toolRegistry.stopAllJobs();
       }
@@ -762,6 +797,8 @@ function createWorkspaceManager({
       getExtraRoots: () => ws.getExtraRootsWithStatus().filter(r => !r.missing),
       setProjectAsync: (p) => ws.setProjectAsync(p),
       isReadOnly: () => ws.readOnly,
+      isPrimaryReadOnly: () => !!ws.primaryReadOnly,
+      hasWritableExtraRoot: () => ws.extraRoots.some(r => !r.readOnly && !r.missing),
       isDisableShell: () => ws.disableShell,
       isSkipJail: () => ws.skipJail,
       isProtectSecrets: () => ws.protectSecrets,
@@ -841,9 +878,11 @@ function createWorkspaceManager({
       disabledTools: savedDefault && Array.isArray(savedDefault.disabledTools)
         ? savedDefault.disabledTools
         : initialDisabledTools,
-      tunnelMode: (savedDefault && typeof savedDefault.tunnelMode === 'string')
-        ? normalizeTunnelMode(savedDefault.tunnelMode, normalizedInitialTunnel)
-        : normalizedInitialTunnel,
+      tunnelMode: hasTunnelModeOverride
+        ? normalizedInitialTunnel
+        : ((savedDefault && typeof savedDefault.tunnelMode === 'string')
+          ? normalizeTunnelMode(savedDefault.tunnelMode, normalizedInitialTunnel)
+          : normalizedInitialTunnel),
       includeTokenInLink: (savedDefault && typeof savedDefault.includeTokenInLink === 'boolean')
         ? savedDefault.includeTokenInLink
         : !!initialIncludeTokenInLink,
@@ -1048,9 +1087,11 @@ function createWorkspaceManager({
     const cleanName = validateWorkspaceName(name);
     let rawPrimary = typeof primaryRoot === 'string' ? primaryRoot.trim() : '';
     let remainingExtras = Array.isArray(extraRoots) ? extraRoots.slice() : [];
+    let promotedPrimaryReadOnly = false;
     if (!rawPrimary && remainingExtras.length > 0) {
       const first = remainingExtras.shift();
       rawPrimary = (first && typeof first.path === 'string') ? first.path.trim() : '';
+      promotedPrimaryReadOnly = !!(first && first.readOnly);
     }
     let absPrimary = '';
     if (rawPrimary) {
@@ -1087,6 +1128,7 @@ function createWorkspaceManager({
       id,
       name: cleanName,
       primaryRoot: absPrimary,
+      primaryReadOnly: promotedPrimaryReadOnly,
       extraRoots: validatedExtra,
       profileId: targetProfileId,
       readOnly: !!readOnly,

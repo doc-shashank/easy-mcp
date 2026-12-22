@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
   HttpError,
   realpathOrAncestor,
@@ -157,7 +158,7 @@ function createPresetStore({
   }
 
   function saveConfig(patch) {
-    const tmp = `${configFile}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${configFile}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
     try {
       fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
       fs.writeFileSync(tmp, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n', { mode: 0o600 });
@@ -219,11 +220,45 @@ function createPresetStore({
     } catch (err) {
       throw new HttpError(400, err.message, err.code || '');
     }
-    if (clean.cwd && targetWs.projectRoot) {
-      try {
-        targetWs.pathGuard.resolveInProject(clean.cwd);
-      } catch (err) {
-        throw new HttpError(400, `Invalid preset cwd "${clean.cwd}": ${err.message}`, err.code || 'INVALID_PRESET');
+    if (clean.cwd) {
+      if (scope === 'global') {
+        const normPosix = path.posix.normalize(clean.cwd.replace(/\\/g, '/'));
+        if (
+          /^@/i.test(clean.cwd) ||
+          path.isAbsolute(clean.cwd) ||
+          /^[A-Za-z]:/.test(clean.cwd) ||
+          /^[\\/]/.test(clean.cwd) ||
+          normPosix === '..' ||
+          normPosix.startsWith('../')
+        ) {
+          throw new HttpError(
+            400,
+            `Invalid global preset cwd "${clean.cwd}": global presets must use a relative path inside the project folder`,
+            'INVALID_PRESET'
+          );
+        }
+      } else {
+        if (targetWs.skipJail && !/^@/i.test(clean.cwd)) {
+          const normPosix = path.posix.normalize(clean.cwd.replace(/\\/g, '/'));
+          if (
+            path.isAbsolute(clean.cwd) ||
+            /^[A-Za-z]:/.test(clean.cwd) ||
+            /^[\\/]/.test(clean.cwd) ||
+            normPosix === '..' ||
+            normPosix.startsWith('../')
+          ) {
+            throw new HttpError(
+              400,
+              `Invalid preset cwd "${clean.cwd}": workspace presets must stay within the workspace folder or a mounted @alias`,
+              'INVALID_PRESET'
+            );
+          }
+        }
+        try {
+          targetWs.pathGuard.resolveInProject(clean.cwd);
+        } catch (err) {
+          throw new HttpError(400, `Invalid preset cwd "${clean.cwd}": ${err.message}`, err.code || 'INVALID_PRESET');
+        }
       }
     }
     const cfg = loadConfig();

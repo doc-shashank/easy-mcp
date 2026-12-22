@@ -264,6 +264,9 @@ const tools = [
         const cargoBin = await deps.runner.resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
         const forMutation = action === 'fmt';
         const manifestParts = resolveCargoManifestParts(deps.pathGuard, manifest_path, profile, { forMutation, cwd: deps.getProjectRoot() });
+        if (forMutation && !manifestParts) {
+          deps.pathGuard.assertWritable(deps.getProjectRoot());
+        }
         const cleanPkg = validateCargoIdent(pkg, 'package');
         const effAllTargets = all_targets !== undefined ? !!all_targets : !!profile?.rustConfig?.allTargets;
         const argv = buildCargoArgv('lint', {

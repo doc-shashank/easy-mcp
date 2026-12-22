@@ -104,7 +104,7 @@ function sliceCommandOutput(str, maxChars = 20000) {
       if (seenDiag.has(key)) continue;
       seenDiag.add(key);
       const lineNum = headLineOffset + i;
-      const formatted = `L${lineNum}: ${rawLine.trimEnd().slice(0, 400)}`;
+      const formatted = `L${lineNum}: ${safePrefix(rawLine.trimEnd(), 400)}`;
       diagLines.push(formatted);
       if (buildWithDiag(head, tail, diagLines, Math.max(totalDiagMatches, diagLines.length)).length > cap) {
         diagLines.pop();

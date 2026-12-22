@@ -93,7 +93,9 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const symbols = [];
   const MAX_SYMBOLS = 200;
-  const MAX_OUTLINE_CHARS = Math.max(0, Math.floor(Number(maxChars) || 15000));
+  const MAX_OUTLINE_CHARS = (maxChars !== undefined && maxChars !== null && maxChars !== '' && Number.isFinite(Number(maxChars)))
+    ? Math.max(0, Math.floor(Number(maxChars)))
+    : 15000;
   let chars = 0;
   let truncated = false;
   const push = (lineNum, label) => {
@@ -630,7 +632,25 @@ function resolveToolPathArg(pathGuard, rawPath, fieldName, { baseDir = null, cwd
     throw new Error(`Invalid ${fieldName} "${trimmed}": paths must not start with "-"`);
   }
   let inputForResolve = trimmed;
-  if (baseDir && !trimmed.startsWith('@') && !path.isAbsolute(trimmed)) {
+  let isMountedAlias = false;
+  if (trimmed.startsWith('@')) {
+    const aliasMatch = trimmed.match(/^@([^\\/]+)(?:[\\/]|$)/);
+    const alias = aliasMatch ? aliasMatch[1] : '';
+    if (alias) {
+      if (typeof pathGuard.hasExtraRootAlias === 'function') {
+        isMountedAlias = !!pathGuard.hasExtraRootAlias(alias);
+      } else {
+        try {
+          const probeAbs = pathGuard.resolveInProject('@' + alias);
+          const owning = typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(probeAbs) : null;
+          isMountedAlias = !!(owning && !owning.isPrimary);
+        } catch (err) {
+          if (err && err.code === 'ROOT_UNAVAILABLE') isMountedAlias = true;
+        }
+      }
+    }
+  }
+  if (baseDir && !isMountedAlias && !path.isAbsolute(trimmed)) {
     inputForResolve = path.resolve(baseDir, trimmed);
   }
   const abs = pathGuard.resolveInProject(inputForResolve, { write: !!forMutation });

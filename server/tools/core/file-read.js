@@ -75,7 +75,7 @@ const tools = [
         if (start > total) {
           return {
             text: `File: ${rel} (${total} lines — requested start_line ${start} is past end of file)`,
-            meta: { path: rel, startLine: start, endLine: total, totalLines: total, ranged }
+            meta: { path: rel, startLine: start, endLine: start, totalLines: total, ranged }
           };
         }
         const maxLines = ranged ? 1000 : 350;
@@ -257,7 +257,7 @@ const tools = [
             if (start > total) {
               successCount++;
               readPaths.push(rel);
-              const metaObj = { path: rel, startLine: start, endLine: total, ranged };
+              const metaObj = { path: rel, startLine: start, endLine: start, ranged };
               fileMetas.push(metaObj);
               const block = `===== ${rel} (${total} lines — requested start_line ${start} is past end of file) =====`;
               entries.push({ kind: 'fixed', block, fullLen: block.length, metaObj });

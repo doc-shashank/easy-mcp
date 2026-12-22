@@ -299,12 +299,64 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   }
 
   // Pass 3: Trailing-whitespace tolerance (line-by-line trimEnd)
-  const oldLines = normOld.split('\n');
+  const hasTrailingNewline = normOld.endsWith('\n') && normOld !== '\n';
+  const oldLines = hasTrailingNewline ? normOld.slice(0, -1).split('\n') : normOld.split('\n');
+  const maxMatchStart = hasTrailingNewline
+    ? fileLines.length - oldLines.length - 1
+    : fileLines.length - oldLines.length;
+  const removesTrailingNewline = hasTrailingNewline && normNew !== '' && !normNew.endsWith('\n');
+  const splitReplacementLines = () => {
+    if (hasTrailingNewline) {
+      if (normNew === '') return [];
+      if (normNew.endsWith('\n')) return normNew.slice(0, -1).split('\n');
+      return normNew.split('\n');
+    }
+    return normNew.split('\n');
+  };
+  const applyLineMatches = (matches, getReplLines) => {
+    const outLines = [];
+    let cursor = 0;
+    let carryPrefix = '';
+    for (const m of matches) {
+      const st = typeof m === 'number' ? m : m.start;
+      if (cursor < st) {
+        if (carryPrefix) {
+          outLines.push(carryPrefix + fileLines[cursor]);
+          carryPrefix = '';
+          cursor++;
+        }
+        if (cursor < st) outLines.push(...fileLines.slice(cursor, st));
+      }
+      const repl = getReplLines(m).slice();
+      if (carryPrefix && repl.length > 0) {
+        repl[0] = carryPrefix + repl[0];
+        carryPrefix = '';
+      }
+      if (removesTrailingNewline) {
+        if (repl.length > 1) outLines.push(...repl.slice(0, -1));
+        if (repl.length > 0) carryPrefix = repl[repl.length - 1];
+      } else {
+        outLines.push(...repl);
+      }
+      cursor = st + oldLines.length;
+    }
+    if (carryPrefix) {
+      if (cursor < fileLines.length) {
+        outLines.push(carryPrefix + fileLines[cursor]);
+        cursor++;
+      } else {
+        outLines.push(carryPrefix);
+      }
+    }
+    outLines.push(...fileLines.slice(cursor));
+    return outLines;
+  };
+
   const trimmedFileLines = fileLines.map(l => l.replace(/[ \t]+$/g, ''));
   const trimmedOldLines = oldLines.map(l => l.replace(/[ \t]+$/g, ''));
   const matchedStarts = [];
-  if (trimmedOldLines.length > 0 && trimmedOldLines.length <= trimmedFileLines.length) {
-    for (let i = 0; i <= trimmedFileLines.length - trimmedOldLines.length; i++) {
+  if (trimmedOldLines.length > 0 && maxMatchStart >= 0) {
+    for (let i = 0; i <= maxMatchStart; i++) {
       let ok = true;
       for (let j = 0; j < trimmedOldLines.length; j++) {
         if (trimmedFileLines[i + j] !== trimmedOldLines[j]) { ok = false; break; }
@@ -320,7 +372,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       const lines = matchedStarts.map(idx => idx + 1);
       throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
     }
-    const newLinesArr = normNew.split('\n');
+    const newLinesArr = splitReplacementLines();
     const spans = matchedStarts.map(st => ({
       startLine: st + 1,
       endLine: st + trimmedOldLines.length,
@@ -331,13 +383,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       delta: newLinesArr.length - trimmedOldLines.length,
       isInsertOnly: false
     }));
-    const outLines = [];
-    let cursor = 0;
-    for (const st of matchedStarts) {
-      outLines.push(...fileLines.slice(cursor, st), ...newLinesArr);
-      cursor = st + trimmedOldLines.length;
-    }
-    outLines.push(...fileLines.slice(cursor));
+    const outLines = applyLineMatches(matchedStarts, () => newLinesArr);
     let updated = outLines.join('\n');
     if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
     return {
@@ -351,7 +397,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
         occurrences: matchedStarts.length,
         mode: 'trailing-ws-trimmed',
         ...buildDiffTextMeta(
-          fileLines.slice(matchedStarts[0], matchedStarts[0] + trimmedOldLines.length).join('\n'),
+          fileLines.slice(matchedStarts[0], matchedStarts[0] + trimmedOldLines.length).join('\n') + (hasTrailingNewline ? '\n' : ''),
           normNew,
           matchedStarts.length
         )
@@ -363,9 +409,9 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   const strippedFileLines = fileLines.map(l => l.trim());
   const strippedOldLines = oldLines.map(l => l.trim());
   const hasNonEmptyOldLine = strippedOldLines.some(l => l.length > 0);
-  if (hasNonEmptyOldLine && strippedOldLines.length <= strippedFileLines.length) {
+  if (hasNonEmptyOldLine && maxMatchStart >= 0) {
     const indentMatches = [];
-    for (let i = 0; i <= strippedFileLines.length - strippedOldLines.length; i++) {
+    for (let i = 0; i <= maxMatchStart; i++) {
       let ok = true;
       let deltaMode = null;
       let deltaPrefix = '';
@@ -406,7 +452,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
         const lines = indentMatches.map(m => m.start + 1);
         throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
       }
-      const rawNewLines = normNew.split('\n');
+      const rawNewLines = splitReplacementLines();
       const adjustNewLines = (deltaMode, deltaPrefix) => rawNewLines.map(line => {
         if (!line.trim()) return '';
         if (deltaMode === 'add') return deltaPrefix + line;
@@ -423,16 +469,11 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
         delta: rawNewLines.length - strippedOldLines.length,
         isInsertOnly: false
       }));
-      const outLines = [];
-      let cursor = 0;
-      for (const m of indentMatches) {
-        outLines.push(...fileLines.slice(cursor, m.start), ...adjustNewLines(m.deltaMode, m.deltaPrefix));
-        cursor = m.start + strippedOldLines.length;
-      }
-      outLines.push(...fileLines.slice(cursor));
+      const outLines = applyLineMatches(indentMatches, (m) => adjustNewLines(m.deltaMode, m.deltaPrefix));
       let updated = outLines.join('\n');
       if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
-      const firstAdj = adjustNewLines(indentMatches[0].deltaMode, indentMatches[0].deltaPrefix).join('\n');
+      const firstAdj = adjustNewLines(indentMatches[0].deltaMode, indentMatches[0].deltaPrefix).join('\n')
+        + (hasTrailingNewline && normNew.endsWith('\n') ? '\n' : '');
       return {
         text: updated,
         spans,
@@ -444,7 +485,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
           occurrences: indentMatches.length,
           mode: 'indent-adjusted',
           ...buildDiffTextMeta(
-            fileLines.slice(indentMatches[0].start, indentMatches[0].start + strippedOldLines.length).join('\n'),
+            fileLines.slice(indentMatches[0].start, indentMatches[0].start + strippedOldLines.length).join('\n') + (hasTrailingNewline ? '\n' : ''),
             firstAdj,
             indentMatches.length
           )
@@ -454,10 +495,10 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   }
 
   // Pass 5: Tab-vs-Space indentation equivalence (2-space and 4-space tab widths)
-  if (hasNonEmptyOldLine && strippedOldLines.length <= strippedFileLines.length) {
+  if (hasNonEmptyOldLine && maxMatchStart >= 0) {
     for (const tabWidth of [2, 4]) {
       const tabMatches = [];
-      for (let i = 0; i <= strippedFileLines.length - strippedOldLines.length; i++) {
+      for (let i = 0; i <= maxMatchStart; i++) {
         let ok = true;
         let sawIndentDiff = false;
         let fileTabLines = 0;
@@ -485,7 +526,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
           const lines = tabMatches.map(m => m.start + 1);
           throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
         }
-        const rawNewLines = normNew.split('\n');
+        const rawNewLines = splitReplacementLines();
         const normalizeIndentForFile = (fileUsesTabs) => rawNewLines.map(line => {
           if (!line.trim()) return '';
           const lead = (line.match(/^[ \t]*/) || [''])[0];
@@ -506,16 +547,11 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
           delta: rawNewLines.length - strippedOldLines.length,
           isInsertOnly: false
         }));
-        const outLines = [];
-        let cursor = 0;
-        for (const m of tabMatches) {
-          outLines.push(...fileLines.slice(cursor, m.start), ...normalizeIndentForFile(m.fileUsesTabs));
-          cursor = m.start + strippedOldLines.length;
-        }
-        outLines.push(...fileLines.slice(cursor));
+        const outLines = applyLineMatches(tabMatches, (m) => normalizeIndentForFile(m.fileUsesTabs));
         let updated = outLines.join('\n');
         if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
-        const firstAdj = normalizeIndentForFile(tabMatches[0].fileUsesTabs).join('\n');
+        const firstAdj = normalizeIndentForFile(tabMatches[0].fileUsesTabs).join('\n')
+          + (hasTrailingNewline && normNew.endsWith('\n') ? '\n' : '');
         return {
           text: updated,
           spans,
@@ -527,7 +563,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
             occurrences: tabMatches.length,
             mode: 'tab-space-normalized',
             ...buildDiffTextMeta(
-              fileLines.slice(tabMatches[0].start, tabMatches[0].start + strippedOldLines.length).join('\n'),
+              fileLines.slice(tabMatches[0].start, tabMatches[0].start + strippedOldLines.length).join('\n') + (hasTrailingNewline ? '\n' : ''),
               firstAdj,
               tabMatches.length
             )

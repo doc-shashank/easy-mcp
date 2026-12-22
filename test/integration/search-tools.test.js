@@ -173,4 +173,82 @@ describe('search_files and find_files integration', () => {
     assert.match(byNested.text, /src\/nested\/service\.js/);
     assert.equal(byNested.text.includes('other/file.js'), false);
   });
+
+  it('throws SECRET_GUARD on search_files(.ssh), omits secrets from project_summary, and preserves @alias/ file_pattern and context_lines parity', async (t) => {
+    const extraDir = createTempDir(t, 'emcp-srch-extra-');
+    writeFiles(extraDir, {
+      'src/util.js': 'const ALPHA = 1;\n',
+      'other/readme.txt': 'ALPHA text\n'
+    });
+    const ctxLinesFile = [
+      'line1',
+      'HIT_ONE',
+      'after_one_1',
+      'HIT_TWO',
+      'after_two_1',
+      'after_two_2',
+      'line7',
+      'line8',
+      'HIT_THREE',
+      'after_three_1'
+    ].join('\n') + '\n';
+
+    const { registry } = createTestRegistry(t, {
+      files: {
+        '.env': 'ENV_SECRET=1\n',
+        '.ssh/id_rsa': 'SSH_PRIVATE\n',
+        'certs/prod.key': 'KEY_PRIVATE\n',
+        'index.js': 'console.log("hi");\n',
+        'ctx.txt': ctxLinesFile
+      },
+      extraRoots: [{ alias: 'lib', path: extraDir, readOnly: false }],
+      protectSecrets: true
+    });
+
+    // search_files on sensitive directory throws SECRET_GUARD
+    await assertRejectsCode(() => registry.callTool('search_files', { query: 'SSH', path: '.ssh' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('search_files', { query: 'ENV', path: '.env' }), 'SECRET_GUARD');
+
+    // project_summary excludes secret file count and .env / .key extensions
+    const sumRes = await registry.callToolDetailed('project_summary', {});
+    assert.equal(sumRes.meta.fileCount, 2); // index.js and ctx.txt only
+    assert.equal(sumRes.text.includes('.env'), false);
+    assert.equal(sumRes.text.includes('.key'), false);
+
+    // @alias/ file_pattern works when searching inside @lib
+    const aliasSearch = await registry.callToolDetailed('search_files', {
+      query: 'ALPHA',
+      path: '@lib',
+      file_pattern: '@lib/src/*.js'
+    });
+    assert.match(aliasSearch.text, /@lib\/src\/util\.js/);
+    assert.equal(aliasSearch.text.includes('readme.txt'), false);
+
+    // ctx > 0 with max_matches_per_file=1 shows trailing context for match 1 (including adjacent match 2 as '-' context)
+    // and omits distant match 3's leading/trailing context
+    const ctxFast = await registry.callToolDetailed('search_files', {
+      query: 'HIT_',
+      context_lines: 2,
+      max_matches_per_file: 1
+    });
+    assert.match(ctxFast.text, /1- line1/);
+    assert.match(ctxFast.text, /2: HIT_ONE/);
+    assert.match(ctxFast.text, /3- after_one_1/);
+    assert.match(ctxFast.text, /4- HIT_TWO/);
+    assert.equal(ctxFast.text.includes('HIT_THREE'), false);
+    assert.equal(ctxFast.text.includes('line7'), false);
+
+    // Same parity on single-file JS fallback path
+    const ctxJs = await registry.callToolDetailed('search_files', {
+      query: 'HIT_',
+      path: 'ctx.txt',
+      context_lines: 2,
+      max_matches_per_file: 1
+    });
+    assert.match(ctxJs.text, /1- line1/);
+    assert.match(ctxJs.text, /2: HIT_ONE/);
+    assert.match(ctxJs.text, /3- after_one_1/);
+    assert.match(ctxJs.text, /4- HIT_TWO/);
+    assert.equal(ctxJs.text.includes('HIT_THREE'), false);
+  });
 });

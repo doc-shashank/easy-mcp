@@ -426,4 +426,54 @@ describe('file tools integration', () => {
     assert.equal(badRange.isError, true);
     assert.match(badRange.text, /positive integers/i);
   });
+
+  it('handles move_file same-path no-ops, win32 case-only renames with revert, lock serialization, and past-EOF endLine >= startLine', async (t) => {
+    const { dir, registry, snapshots } = createTestRegistry(t, {
+      files: {
+        'same.txt': 'keep me\n',
+        'casefile.txt': 'case payload\n',
+        'short.txt': 'l1\nl2\n',
+        'race.txt': 'initial\n'
+      }
+    });
+
+    // Past-EOF read_file and read_files keep endLine >= startLine
+    const rfPast = await registry.callToolDetailed('read_file', { path: 'short.txt', start_line: 50, end_line: 60 });
+    assert.equal(rfPast.isError, false);
+    assert.equal(rfPast.meta.startLine, 50);
+    assert.equal(rfPast.meta.endLine, 50);
+
+    const rfsPast = await registry.callToolDetailed('read_files', { ranges: [{ path: 'short.txt', start_line: 50, end_line: 60 }] });
+    assert.equal(rfsPast.isError, false);
+    assert.equal(rfsPast.meta.files[0].startLine, 50);
+    assert.equal(rfsPast.meta.files[0].endLine, 50);
+
+    // Same-path move_file is an explicit no-op without mutating or snapshotting
+    const sameRes = await registry.callToolDetailed('move_file', { from: 'same.txt', to: './same.txt' });
+    assert.equal(sameRes.isError, false);
+    assert.equal(sameRes.meta.unchanged, true);
+    assert.equal(fs.readFileSync(path.join(dir, 'same.txt'), 'utf8'), 'keep me\n');
+
+    // Case-only rename on Windows preserves snapshot revert cleanly
+    if (process.platform === 'win32') {
+      const caseRes = await registry.callToolDetailed('move_file', { from: 'casefile.txt', to: 'CaseFile.txt' });
+      assert.equal(caseRes.isError, false);
+      assert.equal(caseRes.meta.to, 'CaseFile.txt');
+      assert.equal(fs.readdirSync(dir).includes('CaseFile.txt'), true);
+      assert.equal(fs.readFileSync(path.join(dir, 'CaseFile.txt'), 'utf8'), 'case payload\n');
+      const snapId = snapshots.listCallSnapshots?.()?.[0]?.callId;
+      if (snapId) {
+        await snapshots.revertCallSnapshotAsync(snapId, false);
+        assert.equal(fs.readdirSync(dir).includes('casefile.txt'), true);
+      }
+    }
+
+    // Concurrent write_file + delete_file on the same path serialize cleanly via withFileLock
+    const results = await Promise.allSettled([
+      registry.callToolDetailed('write_file', { path: 'race.txt', content: 'updated\n' }),
+      registry.callToolDetailed('delete_file', { path: 'race.txt' })
+    ]);
+    assert.equal(results.every(r => r.status === 'fulfilled' && r.value.isError === false), true);
+    assert.equal(fs.existsSync(path.join(dir, 'race.txt')), false);
+  });
 });

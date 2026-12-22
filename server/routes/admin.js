@@ -59,6 +59,7 @@ function createAdminRouter({
   serverLogs,
   transportErrors,
   isShuttingDown,
+  isNoTunnelBoot = () => false,
   redactLogSecrets,
   pushServerLog,
   syncActiveTunnels,
@@ -224,9 +225,15 @@ function createAdminRouter({
       ? tunnel.getProviderState(ws.tunnelMode)
       : { active: false, url: '', error: '', severity: '' };
     const activeProviders = tunnel.getActiveProviders();
-    const tunnelError = wsProviderState.error || '';
-    const tunnelErrorSeverity = wsProviderState.severity || '';
-    const tunnelErrorCode = wsProviderState.errorCode || '';
+    const noTunnelBoot = !!isNoTunnelBoot();
+    const wsTunnelDisabledAtBoot = noTunnelBoot && (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel') && !wsProviderState.active && !wsProviderState.error;
+    const tunnelError = wsProviderState.error || (wsTunnelDisabledAtBoot ? 'Tunnel disabled at startup (--no-tunnel)' : '');
+    const tunnelErrorSeverity = wsProviderState.error
+      ? (wsProviderState.severity || '')
+      : (wsTunnelDisabledAtBoot ? 'warn' : '');
+    const tunnelErrorCode = wsProviderState.error
+      ? (wsProviderState.errorCode || '')
+      : (wsTunnelDisabledAtBoot ? 'NO_TUNNEL_BOOT' : '');
     const presetsInfo = presets.loadPresetsDetailed(ws.projectRoot, ws.id);
     const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
     const profilesSummary = profileManager.getSummary(ws.projectRoot, {
@@ -343,6 +350,7 @@ function createAdminRouter({
         funnel: { active: funnelState.active, url: funnelState.url || null, error: funnelState.error || null, severity: funnelState.severity || null }
       },
       workspaceTunnelMode: ws.tunnelMode,
+      noTunnelBoot,
       tunnelExposed: wsTunnelExposed,
       tailscaleInstalled: tunnel.isTailscaleAvailable().available,
       cloudflareProtocol: tunnel.getCloudflareProtocol(),
@@ -847,6 +855,16 @@ function createAdminRouter({
         else if (name) entry = info.effectivePresets[name];
         if (!entry) { sendJson(res, 404, { success: false, error: `Unknown preset: ${name || '(empty)'}` }); return true; }
         if (!ws.projectRoot) { sendJson(res, 400, { success: false, error: NO_ACTIVE_FOLDER_ERROR }); return true; }
+        const rootSt = await fs.promises.stat(ws.projectRoot).catch(() => null);
+        if (!rootSt || !rootSt.isDirectory()) {
+          ws.rootMissing = true;
+          sendJson(res, 400, {
+            success: false,
+            code: 'ROOT_UNAVAILABLE',
+            error: 'Workspace primary folder is unavailable (folder does not exist on disk).'
+          });
+          return true;
+        }
         const spec = normalizePresetSpec(entry);
         let effCwd = null;
         if (spec.cwd) {
@@ -1069,7 +1087,12 @@ function createAdminRouter({
       const ws = resolveAdminWorkspace(url, body);
       const job = ws.toolRegistry.jobs.get(body.id);
       if (!job) { sendJson(res, 404, { success: false, error: 'Unknown job' }); return true; }
+      if (job.status !== 'running') {
+        sendJson(res, 200, { success: true, alreadyFinished: true, status: job.status });
+        return true;
+      }
       job.status = 'stopped';
+      job.finishedAt = new Date().toISOString();
       ws.toolRegistry.killJob(job);
       ws.toolRegistry.pruneFinishedJobs();
       scheduleDashboardPush('jobs');

@@ -13,11 +13,11 @@ function decodeHtmlEntities(str) {
     if (named[low] !== undefined) return named[low];
     if (low.startsWith('#x')) {
       const n = parseInt(low.slice(2), 16);
-      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff && !(n >= 0xD800 && n <= 0xDFFF) ? String.fromCodePoint(n) : m;
     }
     if (low.startsWith('#')) {
       const n = parseInt(low.slice(1), 10);
-      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff && !(n >= 0xD800 && n <= 0xDFFF) ? String.fromCodePoint(n) : m;
     }
     return m;
   });

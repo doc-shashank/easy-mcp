@@ -170,6 +170,7 @@ function createOAuthManager({
   readBody,
   pushServerLog,
   onStateChanged = () => {},
+  onOAuthRevoked = () => {},
   hasWorkspace = (id) => id === 'default',
   getWorkspaceInfo = () => null
 }) {
@@ -490,6 +491,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       }
     }
     saveOAuth();
+    try { onOAuthRevoked({ scope: 'workspace', workspaceId: wsId, clientId: null }); } catch {}
     try { onStateChanged('oauth'); } catch {}
     return { workspaceId: wsId, revokedClients, revokedTokens };
   }
@@ -502,6 +504,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     oauthCodes.clear();
     pendingOAuthRequests.clear();
     saveOAuth();
+    try { onOAuthRevoked({ scope: 'all', workspaceId: null, clientId: null }); } catch {}
     try { onStateChanged('oauth'); } catch {}
     return { revokedClients, revokedTokens };
   }
@@ -527,6 +530,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       if (rec && rec.clientId === clientId) pendingOAuthRequests.delete(rid);
     }
     saveOAuth();
+    try { onOAuthRevoked({ scope: 'client', workspaceId: normWs(client.workspaceId), clientId }); } catch {}
     try { onStateChanged('oauth'); } catch {}
     return { client, revokedTokens };
   }

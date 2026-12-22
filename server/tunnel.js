@@ -594,9 +594,16 @@ function createTunnelManager({
     if (effectiveProtocol === 'http2') cfArgs.push('--protocol', 'http2');
     cfArgs.push('--url', `http://127.0.0.1:${port}`);
     pushServerLog('info', 'tunnel', `Starting Cloudflare quick tunnel (${effectiveProtocol.toUpperCase()}) to 127.0.0.1:${port}...`);
-    const bin = ensureCloudflaredFn ? await ensureCloudflaredFn() : await ensureCloudflared();
-    if (gen !== slot.gen || !slot.active) return;
-    const proc = spawnFn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let bin;
+    let proc;
+    try {
+      bin = ensureCloudflaredFn ? await ensureCloudflaredFn() : await ensureCloudflared();
+      if (gen !== slot.gen || !slot.active) return;
+      proc = spawnFn(bin, cfArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (err) {
+      if (gen === slot.gen) slot.active = false;
+      throw err;
+    }
     slot.proc = proc;
     writePidFile();
     let outputBuf = '';
@@ -664,7 +671,7 @@ function createTunnelManager({
     proc.on('error', (err) => {
       if (gen !== slot.gen || slot.proc !== proc) return;
       slot.proc = null;
-      if (!fallbackRestarting) slot.active = false;
+      slot.active = false;
       writePidFile();
       const rawMsg = `Cloudflare tunnel failed to launch: ${err.message}`;
       setProviderStatus('cloudflare', friendlyCloudflareMessage(err.message, { launchError: true }), 'error');
@@ -674,7 +681,7 @@ function createTunnelManager({
     proc.on('exit', (code, signal) => {
       if (gen !== slot.gen || slot.proc !== proc) return;
       slot.proc = null;
-      if (!fallbackRestarting) slot.active = false;
+      slot.active = false;
       writePidFile();
       if (!slot.url) {
         const rawMsg = lastErrLine

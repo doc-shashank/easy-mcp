@@ -186,4 +186,36 @@ describe('git tool Secret Guard, caps, and repo_path boundaries', () => {
     assertNoSecretLeak(redacted, ['SHOULD_BE_STRIPPED']);
     assert.match(redacted, /const visible = true;/);
   });
+
+  it('blocks Secret Guard bypass when renaming or copying a secret file (.env -> public.txt) in git diff and git show', async (t) => {
+    if (!requireCapability(t, 'git')) return;
+    const { dir, git } = createGitRepo(t, {
+      '.env': 'SUPER_SECRET_RENAME_TOKEN=TOP_SECRET_999\n',
+      'app.js': 'export const ok = 1;\n'
+    });
+    const { registry } = createTestRegistry(t, { dir, protectSecrets: true });
+
+    // Rename .env -> public.txt (staged rename R100)
+    git('mv', '.env', 'public.txt');
+    const stagedAll = await registry.callTool('git', { action: 'diff', staged: true });
+    assertNoSecretLeak(stagedAll, ['TOP_SECRET_999', 'SUPER_SECRET_RENAME_TOKEN']);
+    assert.match(stagedAll, /omitted \d+ protected secret/);
+
+    // Direct path filter on the renamed destination must still redact/omit secret content
+    const stagedPublic = await registry.callTool('git', { action: 'diff', staged: true, path: 'public.txt' });
+    assertNoSecretLeak(stagedPublic, ['TOP_SECRET_999', 'SUPER_SECRET_RENAME_TOKEN']);
+
+    // Commit the rename -> git show with patch must also omit both source and destination
+    git('commit', '-m', 'rename env to public');
+    const shown = await registry.callTool('git', { action: 'show', ref: 'HEAD', patch: true });
+    assertNoSecretLeak(shown, ['TOP_SECRET_999', 'SUPER_SECRET_RENAME_TOKEN']);
+    assert.match(shown, /omitted \d+ protected secret/);
+
+    // Unit-level verification: findSensitiveGitPaths adds BOTH sides on R/C when either side is sensitive
+    const both = findSensitiveGitPaths(['R100', '.env', 'public.txt', 'C100', 'certs/server.key', 'copied.txt'].join('\0') + '\0');
+    assert.equal(both.includes('.env'), true);
+    assert.equal(both.includes('public.txt'), true);
+    assert.equal(both.includes('certs/server.key'), true);
+    assert.equal(both.includes('copied.txt'), true);
+  });
 });

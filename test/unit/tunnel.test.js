@@ -322,4 +322,41 @@ describe('createTunnelManager lifecycle', () => {
     assert.match(st.error, /Funnel not enabled on tailnet/);
     assert.equal(mgr.getPublicUrl('funnel'), '');
   });
+
+  it('marks Cloudflare tunnel inactive on launch failure, process error, and unexpected exit (before or after ready)', async (t) => {
+    // 1. ensureCloudflaredFn rejection fails closed
+    const { mgr: mgrFail } = makeTunnelHarness(t, {
+      ensureCloudflaredFn: async () => { throw new Error('download failed'); },
+      env: { EASY_MCP_TUNNEL: 'none' }
+    });
+    await assert.rejects(() => mgrFail.startProvider('cloudflare'), /download failed/);
+    assert.equal(mgrFail.getProviderState('cloudflare').active, false);
+
+    // 2. Process error marks inactive
+    let proc1;
+    const { mgr: mgrErr } = makeTunnelHarness(t, {
+      spawnFn: () => { proc1 = makeMockProc(7001); return proc1; },
+      env: { EASY_MCP_TUNNEL: 'none' }
+    });
+    await mgrErr.startProvider('cloudflare');
+    assert.equal(mgrErr.getProviderState('cloudflare').active, true);
+    proc1.emit('error', new Error('ENOENT'));
+    assert.equal(mgrErr.getProviderState('cloudflare').active, false);
+    assert.equal(mgrErr.getActiveProviders().includes('cloudflare'), false);
+
+    // 3. Process exit after becoming ready clears url AND marks inactive
+    let proc2;
+    const { mgr: mgrExit } = makeTunnelHarness(t, {
+      spawnFn: () => { proc2 = makeMockProc(7002); return proc2; },
+      env: { EASY_MCP_TUNNEL: 'none' }
+    });
+    await mgrExit.startProvider('cloudflare');
+    proc2.stderr.emit('data', 'https://live-drop-test.trycloudflare.com\n');
+    assert.equal(mgrExit.getProviderState('cloudflare').active, true);
+    assert.equal(mgrExit.getProviderState('cloudflare').url, 'https://live-drop-test.trycloudflare.com');
+    proc2.emit('exit', 1, null);
+    assert.equal(mgrExit.getProviderState('cloudflare').active, false);
+    assert.equal(mgrExit.getProviderState('cloudflare').url, '');
+    assert.equal(mgrExit.getActiveProviders().includes('cloudflare'), false);
+  });
 });

@@ -225,6 +225,8 @@ function createMcpRouter({
           policyNotes.push(activeProfile.readOnlyOverride === 'force_read_only' && !ws.readOnly
             ? `Read-Only mode is enforced by profile "${activeProfile.name}" (file writes and command execution are disabled)`
             : 'Read-Only mode is ON (file writes and command execution are disabled)');
+        } else if (ws.primaryReadOnly) {
+          policyNotes.push('Primary project folder is read-only (writes are only allowed in writable mounted extra folders)');
         }
         if (effDisableShell) {
           if (activeProfile.kind === 'csharp') {
@@ -541,6 +543,11 @@ function createMcpRouter({
         sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         return true;
       }
+      if (!parsed || typeof parsed !== 'object' || (Array.isArray(parsed) && parsed.length === 0)) {
+        recordTransportError(req, 400, 'JSON-RPC Invalid Request (-32600)', { bytes: Buffer.byteLength(raw || '') });
+        sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+        return true;
+      }
       const messages = Array.isArray(parsed) ? parsed : [parsed];
       if (messages.length > MAX_RPC_BATCH) {
         recordTransportError(req, 400, `JSON-RPC batch too large (${messages.length} > ${MAX_RPC_BATCH})`, { bytes: Buffer.byteLength(raw || '') });
@@ -686,7 +693,13 @@ function createMcpRouter({
 
       if (isInit && outs.some(o => o && o.result && !o.error)) {
         sessionId = crypto.randomBytes(16).toString('hex');
-        activeWs.mcpSessions.set(sessionId, { createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
+        activeWs.mcpSessions.set(sessionId, {
+          createdAt: Date.now(),
+          lastActivity: Date.now(),
+          calls: 0,
+          authKind: req._auth?.kind || '',
+          clientId: req._auth?.clientId || null
+        });
         activeWs.logSessionEvent('streamable-http', 'opened', sessionId);
       }
       if (!outs.length) {
@@ -793,7 +806,20 @@ function createMcpRouter({
         sendJson(res, 404, { error: 'Session not found' });
         return true;
       }
-      const msg = await readJsonBody(req);
+      const raw = await readBody(req);
+      let msg;
+      try { msg = JSON.parse(raw || '{}'); } catch {
+        recordTransportError(req, 400, 'JSON-RPC Parse error (-32700)', { bytes: Buffer.byteLength(raw || '') });
+        sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+        return true;
+      }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        recordTransportError(req, 400, 'JSON-RPC Invalid Request (-32600)', { bytes: Buffer.byteLength(raw || '') });
+        sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+        return true;
+      }
+      const sseMeta = activeWs.sseSessionMeta.get(sessionId);
+      if (sseMeta) sseMeta.lastActivity = Date.now();
       const reqAbort = new AbortController();
       const onResClose = () => { if (!res.writableEnded) reqAbort.abort(); };
       res.once('close', onResClose);

@@ -15,7 +15,7 @@ const {
   readTextFileAsync,
   pathExists
 } = require('../shared/fs-helpers');
-const { formatBytesShort, safePrefix } = require('../shared/output');
+const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/output');
 
   function execSearchProcess(bin, args, cwd, env, timeoutMs = 10000, killJob = null) {
     const terminateChild = (child) => {
@@ -198,17 +198,17 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
           continue;
         }
         const outLines = [`=== ${rel} ===`];
-        let usedMatches = 0;
+        const shownMatchLines = entry.rows.filter(r => r.isMatch).slice(0, takeMatches).map(r => r.lineNum);
+        const shownMatchSet = new Set(shownMatchLines);
+        const visibleRows = ctx > 0
+          ? entry.rows.filter(r => shownMatchLines.some(m => r.lineNum >= m - ctx && r.lineNum <= m + ctx))
+          : entry.rows.filter(r => shownMatchSet.has(r.lineNum));
         let prevLineNum = -1;
-        for (const row of entry.rows) {
-          if (row.isMatch) {
-            if (usedMatches >= takeMatches) break;
-            usedMatches++;
-          }
+        for (const row of visibleRows) {
           if (ctx > 0 && prevLineNum >= 0 && row.lineNum > prevLineNum + 1) {
             outLines.push('--');
           }
-          const sepChar = ctx > 0 ? (row.isMatch ? ':' : '-') : ':';
+          const sepChar = ctx > 0 ? (shownMatchSet.has(row.lineNum) ? ':' : '-') : ':';
           const text = ctx > 0 ? row.text.trimEnd().slice(0, 200) : row.text.trim().slice(0, 200);
           outLines.push(`${row.lineNum}${sepChar} ${text}`);
           prevLineNum = row.lineNum;
@@ -303,7 +303,10 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
       for (const noisy of NOISY_SEARCH_BASENAMES) rgArgs.push('--glob', `!${noisy}`);
       rgArgs.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map', '--glob', '!*.bundle.js');
       if (filePattern && /[*?]/.test(filePattern)) {
-        rgArgs.push('--iglob', filePattern);
+        const rgGlob = (owning && !owning.isPrimary && owning.alias)
+          ? filePattern.replace(new RegExp(`^@${escapeRegExpStr(owning.alias)}/`, 'i'), '')
+          : filePattern;
+        if (rgGlob) rgArgs.push('--iglob', rgGlob);
       }
       if (case_insensitive) rgArgs.push('-i');
       if (!regex) rgArgs.push('-F');
@@ -591,6 +594,7 @@ const tools = [
           else fileNeedle = fp.toLowerCase();
         }
         const base = deps.pathGuard.resolveInProject(p || '.');
+        deps.pathGuard.assertNotSensitive(base);
         let baseStat;
         try {
           baseStat = await fs.promises.stat(base);
@@ -960,7 +964,11 @@ const tools = [
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       async run(_args, _ctx, deps) {
         const projectRoot = deps.pathGuard.resolveInProject('.');
-        const { files, truncated } = await deps.fs.walkFiles(projectRoot);
+        const { files: rawFiles, truncated } = await deps.fs.walkFiles(projectRoot);
+        const protectSecrets = deps.isProtectSecrets();
+        const files = protectSecrets
+          ? rawFiles.filter(f => !(isSensitiveRelPath(deps.pathGuard.relOf(f)) || deps.pathGuard.isSensitivePath(f)))
+          : rawFiles;
         const extCounts = {};
         for (const f of files) {
           const ext = path.extname(f).toLowerCase() || '(none)';

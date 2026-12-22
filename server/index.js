@@ -368,8 +368,20 @@ function createServer(options = {}) {
     if (Array.isArray(list)) legacyRecentFolders = list.filter(x => typeof x === 'string');
   } catch {}
 
+  const cliNoTunnel = !!options.noTunnel || args.includes('--no-tunnel');
+  const cliTunnelMode = cliNoTunnel
+    ? 'none'
+    : (args.includes('--funnel') ? 'funnel' : (args.includes('--cloudflare') ? 'cloudflare' : ''));
+  const hasTunnelModeOverride = options.tunnelMode !== undefined
+    || cliNoTunnel
+    || args.includes('--funnel')
+    || args.includes('--cloudflare')
+    || env.EASY_MCP_TUNNEL_EXPLICIT === '1'
+    || (typeof env.EASY_MCP_TUNNEL === 'string' && env.EASY_MCP_TUNNEL !== '');
+  const noTunnelBoot = cliNoTunnel || env.EASY_MCP_TUNNEL === 'none';
+
   const initialTunnelModeSeed = (() => {
-    const raw = env.EASY_MCP_TUNNEL || presets.loadConfig().tunnel || 'cloudflare';
+    const raw = cliTunnelMode || env.EASY_MCP_TUNNEL || presets.loadConfig().tunnel || 'cloudflare';
     return ['cloudflare', 'funnel', 'none'].includes(raw) ? raw : 'cloudflare';
   })();
 
@@ -412,6 +424,7 @@ function createServer(options = {}) {
     hasProtectSecretsOverride: HAS_PROTECT_SECRETS_OVERRIDE,
     initialDisabledTools: disabledTools,
     initialTunnelMode: initialTunnelModeSeed,
+    hasTunnelModeOverride,
     initialIncludeTokenInLink: INITIAL_INCLUDE_TOKEN_IN_LINK,
     legacyRecentProjects: legacyRecentFolders,
     profileManager,
@@ -448,6 +461,7 @@ function createServer(options = {}) {
       closedSessions = workspaceManager.getDefaultWorkspace().clearTrackedSessions();
       if (oauth) ({ revokedClients, revokedTokens } = oauth.revokeWorkspaceOAuthState('default'));
     }
+    scheduleDashboardPush('security');
     console.log(`Security: master token rotated (closed ${closedSessions} session(s), revoked ${revokedClients} OAuth client(s) / ${revokedTokens} token(s))`);
     return { closedSessions, revokedClients, revokedTokens };
   }
@@ -515,7 +529,17 @@ function createServer(options = {}) {
     sendJson,
     readBody,
     pushServerLog,
-    onStateChanged: () => scheduleDashboardPush('oauth')
+    onStateChanged: () => scheduleDashboardPush('oauth'),
+    onOAuthRevoked: ({ scope, workspaceId, clientId } = {}) => {
+      if (scope === 'all') {
+        for (const w of workspaceManager.listWorkspaces()) {
+          w.revokeOAuthSessions(null);
+        }
+        return;
+      }
+      const w = workspaceManager.getWorkspace(workspaceId || 'default');
+      if (w) w.revokeOAuthSessions(clientId || null);
+    }
   });
 
   function softRestart(ws) {
@@ -551,6 +575,7 @@ function createServer(options = {}) {
       : [process.execPath, path.join(__dirname, 'index.js'), ...process.argv.slice(2)];
     const restartEnv = { ...process.env };
     delete restartEnv.EASY_MCP_TUNNEL;
+    delete restartEnv.EASY_MCP_TUNNEL_EXPLICIT;
     if (TOKEN_EXPLICIT_OVERRIDE && TOKEN) {
       restartEnv.EASY_MCP_TOKEN = TOKEN;
       restartEnv.EASY_MCP_TOKEN_EXPLICIT = '1';
@@ -615,6 +640,7 @@ function createServer(options = {}) {
     serverLogs,
     transportErrors,
     isShuttingDown: () => shuttingDown,
+    isNoTunnelBoot: () => noTunnelBoot,
     redactLogSecrets,
     pushServerLog,
     syncActiveTunnels,
@@ -670,7 +696,9 @@ function createServer(options = {}) {
 
       const corsPath = (transportRoute && (canonicalPath === '/mcp' || canonicalPath === '/sse' || canonicalPath === '/messages'))
         || url.pathname.startsWith('/.well-known/')
-        || /^\/w\/[^/]+\/\.well-known\//.test(url.pathname);
+        || /^\/w\/[^/]+\/\.well-known\//.test(url.pathname)
+        || url.pathname.startsWith('/oauth/')
+        || /^\/w\/[^/]+\/oauth\//.test(url.pathname);
       if (corsPath) {
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
@@ -819,7 +847,6 @@ function createServer(options = {}) {
         if (interceptConsole || registerSignalHandlers) {
           console.log(`Easy MCP server on ${baseUrl} — project: ${workspaceManager.getDefaultWorkspace().projectRoot || '(no active folder)'}`);
         }
-        const noTunnelBoot = !!options.noTunnel || args.includes('--no-tunnel') || env.EASY_MCP_TUNNEL === 'none';
         if (noTunnelBoot) {
           pushServerLog('info', 'tunnel', 'Tunnel disabled at startup (--no-tunnel / local only)');
         } else {

@@ -3,8 +3,12 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { extractFileOutline } = require('../../server/tools/shared/fs-helpers');
-const { createTestRegistry, createTempDir } = require('../helpers/workspace');
+const path = require('node:path');
+const fs = require('node:fs');
+
+const { extractFileOutline, resolveToolPathArg } = require('../../server/tools/shared/fs-helpers');
+const { createPathGuard } = require('../../server/security');
+const { createTestRegistry, createTempDir, writeFiles } = require('../helpers/workspace');
 
 describe('extractFileOutline across supported languages', () => {
   it('extracts symbols accurately for JSON, Markdown, Python, Go, Rust, C#, .csproj/.sln, Java, C++, SQL, YAML, and fallback', () => {
@@ -60,6 +64,37 @@ describe('extractFileOutline across supported languages', () => {
 
     const fallbackOut = extractFileOutline('module Helper\nclass Runner\n', 'helper.rb');
     assert.equal(fallbackOut.symbols.length, 2);
+
+    // Explicit maxChars = 0 must enforce a 0-char budget rather than falling back to 15000
+    const zeroOut = extractFileOutline('function alpha() {}\nfunction beta() {}\n', 'demo.js', 0);
+    assert.deepEqual(zeroOut.symbols, []);
+    assert.equal(zeroOut.truncated, true);
+  });
+
+  it('resolveToolPathArg resolves non-alias @scope paths relative to baseDir while keeping mounted @alias roots', (t) => {
+    const rootDir = createTempDir(t, 'emcp-scope-root-');
+    const extraDir = createTempDir(t, 'emcp-scope-extra-');
+    writeFiles(rootDir, {
+      'packages/web/@myorg/foo.test.js': 'test\n'
+    });
+    writeFiles(extraDir, {
+      'bar.test.js': 'extra\n'
+    });
+    const pg = createPathGuard({
+      getProjectRoot: () => rootDir,
+      getExtraRoots: () => [{ alias: 'shared', path: extraDir, readOnly: false }],
+      isSkipJail: () => false,
+      isDisableShell: () => true,
+      isProtectSecrets: () => true
+    });
+    const webDir = path.join(rootDir, 'packages', 'web');
+    const scoped = resolveToolPathArg(pg, '@myorg/foo.test.js', 'paths', { baseDir: webDir, cwd: webDir });
+    assert.equal(scoped.displayRel, 'packages/web/@myorg/foo.test.js');
+    assert.equal(scoped.cliArg, '@myorg/foo.test.js');
+
+    const mounted = resolveToolPathArg(pg, '@shared/bar.test.js', 'paths', { baseDir: webDir, cwd: webDir });
+    assert.equal(mounted.displayRel, '@shared/bar.test.js');
+    assert.equal(fs.realpathSync(mounted.abs).toLowerCase(), fs.realpathSync(path.join(extraDir, 'bar.test.js')).toLowerCase());
   });
 });
 

@@ -362,7 +362,7 @@ async function main() {
     env: { ...process.env, EASY_MCP_PORT: String(PORT), EASY_MCP_TOKEN: TOKEN, EASY_MCP_PROJECT: projectDir,
            EASY_MCP_PROJECT_EXPLICIT: hasExplicitProject ? '1' : '0',
            ...(TOKEN_EXPLICIT ? { EASY_MCP_TOKEN_EXPLICIT: '1' } : {}),
-           ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}) },
+           ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE, EASY_MCP_TUNNEL_EXPLICIT: '1' } : {}) },
     stdio: ['ignore', 'pipe', 'pipe']
   });
 

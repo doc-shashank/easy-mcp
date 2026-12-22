@@ -90,6 +90,8 @@ function createToolRegistry({
   getExtraRoots = () => [],
   setProjectAsync,
   isReadOnly,
+  isPrimaryReadOnly = () => false,
+  hasWritableExtraRoot = () => false,
   isDisableShell,
   isSkipJail,
   isProtectSecrets,
@@ -130,7 +132,8 @@ function createToolRegistry({
   }
 
   function getEffectivePolicy(profile = resolveActiveProfile()) {
-    const effReadOnly = isReadOnly() || profile.readOnlyOverride === 'force_read_only';
+    const allRootsReadOnly = isPrimaryReadOnly() && !hasWritableExtraRoot();
+    const effReadOnly = isReadOnly() || allRootsReadOnly || profile.readOnlyOverride === 'force_read_only';
     const effDisableShell = isDisableShell() || profile.shellPolicy === 'disabled';
     return { profile, effReadOnly, effDisableShell };
   }
@@ -253,11 +256,15 @@ function createToolRegistry({
     }
     if (getDisabledTools().has(name)) throw codedError('TOOL_DISABLED', `Tool "${name}" is currently disabled in the Easy MCP dashboard`);
     if (name === 'set_project' && !isSkipJail()) throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+    const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
+    if (name === 'run_preset') {
+      validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
+    }
     if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
       let allowReadOnlyPreset = false;
-      if (tool.preset && name === 'run_preset' && toolArgs && typeof toolArgs === 'object' && typeof toolArgs.name === 'string') {
+      if (tool.preset && name === 'run_preset' && normalizedArgs && typeof normalizedArgs === 'object' && typeof normalizedArgs.name === 'string') {
         const rawMap = loadPresets() || {};
-        const rawEntry = rawMap[toolArgs.name.trim()];
+        const rawEntry = rawMap[normalizedArgs.name.trim()];
         if (rawEntry && normalizePresetSpec(rawEntry).readOnly) {
           allowReadOnlyPreset = true;
         }
@@ -277,8 +284,9 @@ function createToolRegistry({
       }
       throw codedError('SHELL_DISABLED', 'Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
     }
-    const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
-    validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
+    if (name !== 'run_preset') {
+      validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
+    }
     if (name === 'background_job') {
       const act = normalizedArgs.action;
       if ((act === 'start' || act === 'stop') && authCtx && authCtx.scopes && !scopeAllowsShell(authCtx.scopes)) {

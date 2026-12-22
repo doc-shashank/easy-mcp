@@ -251,6 +251,9 @@ const tools = [
             validatedIncludes.push(resolveToolPathArg(deps.pathGuard, rawInc, 'include', { forMutation, cwd }).cliArg);
           }
         }
+        if (forMutation && !targetParts && validatedIncludes.length === 0) {
+          deps.pathGuard.assertWritable(cwd);
+        }
         const argv = buildDotnetArgv('format', {
           dotnetBin,
           relTarget: targetParts?.cliArg || null,
@@ -302,6 +305,9 @@ const tools = [
         const dotnetBin = await resolveDotnetBinary(profile);
         const forMutation = action === 'restore' || action === 'clean';
         const targetParts = action === 'info' ? null : resolveDotnetTargetParts(deps.pathGuard, target, profile, { forMutation, cwd: deps.getProjectRoot() });
+        if (forMutation && !targetParts) {
+          deps.pathGuard.assertWritable(deps.getProjectRoot());
+        }
         const argv = buildDotnetArgv('project', {
           dotnetBin,
           action,

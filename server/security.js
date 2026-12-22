@@ -551,6 +551,12 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
     await walk(dirAbs, 0);
   }
 
+  function hasExtraRootAlias(alias) {
+    const key = String(alias || '').trim().toLowerCase();
+    if (!key) return false;
+    return getMountedRoots().slice(1).some(r => r.alias === key);
+  }
+
   return {
     realpathOrAncestor,
     resolveCanonicalPath,
@@ -558,6 +564,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
     resolveGitPath,
     relOf,
     rootOf,
+    hasExtraRootAlias,
     isWorkspaceRoot,
     assertWritable,
     isSensitivePath,

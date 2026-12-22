@@ -22,8 +22,10 @@ function findSensitiveGitPaths(nameStatusOutput) {
     if (/^[RC]\d*$/.test(tok)) {
       const p1 = tokens[++i] || '';
       const p2 = tokens[++i] || '';
-      if (p1 && isSensitiveRelPath(p1)) sensitive.add(p1);
-      if (p2 && isSensitiveRelPath(p2)) sensitive.add(p2);
+      if ((p1 && isSensitiveRelPath(p1)) || (p2 && isSensitiveRelPath(p2))) {
+        if (p1) sensitive.add(p1);
+        if (p2) sensitive.add(p2);
+      }
     } else if (/^[MADTUX]\d*$/.test(tok)) {
       const p = tokens[++i] || '';
       if (p && isSensitiveRelPath(p)) sensitive.add(p);
@@ -181,7 +183,7 @@ const tools = [
           if (deps.isProtectSecrets()) {
             const scanArgs = ['diff', '--name-status', '-z'];
             if (staged) scanArgs.push('--cached');
-            scanArgs.push('--', rel || '.');
+            scanArgs.push('--', '.');
             const scanRes = await deps.runner.runGit(scanArgs, 30000, repoAbs);
             if (scanRes.exitCode === 0) {
               sensitivePaths = findSensitiveGitPaths(scanRes.stdout);

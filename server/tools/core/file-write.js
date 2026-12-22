@@ -252,36 +252,38 @@ const tools = [
         deps.pathGuard.assertNotSensitive(abs);
         deps.pathGuard.assertNotGitInternal(abs, { forceBlock: !ctx.allowShellScope });
         const rel = deps.pathGuard.relOf(abs);
-        let st;
-        try { st = await fs.promises.stat(abs); }
-        catch (err) {
-          if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
-          throw deps.fs.wrapFsErr(err, rel);
-        }
-        if (st.isDirectory()) throw new Error('delete_file only deletes files, not folders');
-        if (isWorkspaceRootPath(deps.pathGuard, abs, deps.getProjectRoot)) {
-          throw new Error(rel === '.' ? 'Cannot delete the project folder itself' : 'Cannot delete a mounted root folder');
-        }
-        let prevBuf = null;
-        let snapReason = '';
-        if (st.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
-          try { prevBuf = await fs.promises.readFile(abs); }
-          catch (e) { snapReason = `Could not snapshot deleted file: ${e.message}`; }
-        } else {
-          snapReason = `Deleted file exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
-        }
-        try {
-          await fs.promises.unlink(abs);
-        } catch (err) {
-          throw deps.fs.wrapFsErr(err, rel);
-        }
-        if (ctx?.recordSnapshot) {
-          ctx.recordSnapshot(
-            snapReason ? [] : [{ kind: 'file', abs, rel, existed: true, prevBuf, postHash: null }],
-            snapReason
-          );
-        }
-        return { text: `Deleted ${rel}`, meta: { path: rel } };
+        return await deps.fs.withFileLock(abs, async () => {
+          let st;
+          try { st = await fs.promises.stat(abs); }
+          catch (err) {
+            if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
+            throw deps.fs.wrapFsErr(err, rel);
+          }
+          if (st.isDirectory()) throw new Error('delete_file only deletes files, not folders');
+          if (isWorkspaceRootPath(deps.pathGuard, abs, deps.getProjectRoot)) {
+            throw new Error(rel === '.' ? 'Cannot delete the project folder itself' : 'Cannot delete a mounted root folder');
+          }
+          let prevBuf = null;
+          let snapReason = '';
+          if (st.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
+            try { prevBuf = await fs.promises.readFile(abs); }
+            catch (e) { snapReason = `Could not snapshot deleted file: ${e.message}`; }
+          } else {
+            snapReason = `Deleted file exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+          }
+          try {
+            await fs.promises.unlink(abs);
+          } catch (err) {
+            throw deps.fs.wrapFsErr(err, rel);
+          }
+          if (ctx?.recordSnapshot) {
+            ctx.recordSnapshot(
+              snapReason ? [] : [{ kind: 'file', abs, rel, existed: true, prevBuf, postHash: null }],
+              snapReason
+            );
+          }
+          return { text: `Deleted ${rel}`, meta: { path: rel } };
+        });
       }
     },
     {
@@ -329,56 +331,81 @@ const tools = [
         deps.pathGuard.assertNotSensitive(dst);
         deps.pathGuard.assertNotGitInternal(src, { forceBlock: !ctx.allowShellScope });
         deps.pathGuard.assertNotGitInternal(dst, { forceBlock: !ctx.allowShellScope });
-        let srcStat;
-        try {
-          srcStat = await fs.promises.stat(src);
-        } catch (err) {
-          if (err && err.code === 'ENOENT') throw new Error(`Not found: ${from}.${await deps.fs.suggestNearbyFilesAsync(src)}`);
-          throw deps.fs.wrapFsErr(err, deps.pathGuard.relOf(src));
-        }
-        if (isWorkspaceRootPath(deps.pathGuard, src, deps.getProjectRoot)) {
-          const srcRelCheck = deps.pathGuard.relOf(src);
-          throw new Error(srcRelCheck === '.' ? 'Cannot move the project folder itself' : 'Cannot move a mounted root folder');
-        }
-        if (isWorkspaceRootPath(deps.pathGuard, dst, deps.getProjectRoot)) {
-          throw new Error('Cannot overwrite a workspace root folder');
-        }
-        if (srcStat.isDirectory()) {
-          await deps.pathGuard.assertDirHasNoSensitiveFiles(src);
-          await deps.pathGuard.assertDirHasNoGitInternal(src, { forceBlock: !ctx.allowShellScope });
-        }
-        const dstExisted = await pathExists(dst);
-        let dstPrevBuf = null;
-        let postHash = null;
-        let snapReason = '';
-        if (dstExisted) {
+        return await deps.fs.withFileLock([src, dst], async () => {
+          let srcStat;
           try {
-            const dstStat = await fs.promises.stat(dst);
-            if (dstStat.isFile() && dstStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) dstPrevBuf = await fs.promises.readFile(dst);
-            else snapReason = `Overwritten destination exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} or is a directory`;
-          } catch (e) {
-            snapReason = `Could not snapshot destination: ${e.message}`;
+            srcStat = await fs.promises.stat(src);
+          } catch (err) {
+            if (err && err.code === 'ENOENT') throw new Error(`Not found: ${from}.${await deps.fs.suggestNearbyFilesAsync(src)}`);
+            throw deps.fs.wrapFsErr(err, deps.pathGuard.relOf(src));
           }
-        }
-        if (!snapReason && srcStat.isFile() && srcStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
-          try { postHash = sha256Buf(await fs.promises.readFile(src)); } catch {}
-        }
-        const srcRel = deps.pathGuard.relOf(src);
-        const dstRel = deps.pathGuard.relOf(dst);
-        try {
-          await fs.promises.mkdir(path.dirname(dst), { recursive: true });
-          await movePathCrossDevice(src, dst);
-        } catch (err) {
-          throw deps.fs.wrapFsErr(err, dstRel);
-        }
-        const renamed = path.posix.dirname(String(srcRel).replace(/\\/g, '/')) === path.posix.dirname(String(dstRel).replace(/\\/g, '/'));
-        if (ctx?.recordSnapshot) {
-          ctx.recordSnapshot(
-            snapReason ? [] : [{ kind: 'move', srcAbs: src, srcRel, dstAbs: dst, dstRel, dstExisted, dstPrevBuf, postHash }],
-            snapReason
-          );
-        }
-        return { text: `${renamed ? 'Renamed' : 'Moved'} ${srcRel} -> ${dstRel}`, meta: { from: srcRel, to: dstRel, renamed } };
+          if (isWorkspaceRootPath(deps.pathGuard, src, deps.getProjectRoot)) {
+            const srcRelCheck = deps.pathGuard.relOf(src);
+            throw new Error(srcRelCheck === '.' ? 'Cannot move the project folder itself' : 'Cannot move a mounted root folder');
+          }
+          if (isWorkspaceRootPath(deps.pathGuard, dst, deps.getProjectRoot)) {
+            throw new Error('Cannot overwrite a workspace root folder');
+          }
+          if (srcStat.isDirectory()) {
+            await deps.pathGuard.assertDirHasNoSensitiveFiles(src);
+            await deps.pathGuard.assertDirHasNoGitInternal(src, { forceBlock: !ctx.allowShellScope });
+          }
+          const srcRel = deps.pathGuard.relOf(src);
+          const targetBase = path.basename(String(to).trim());
+          const sameCanonicalPath = process.platform === 'win32'
+            ? src.toLowerCase() === dst.toLowerCase()
+            : src === dst;
+          let dstActual = dst;
+          let isCaseOnlyWin32Rename = false;
+          if (sameCanonicalPath) {
+            if (process.platform === 'win32' && path.basename(src) !== targetBase) {
+              dstActual = path.join(path.dirname(dst), targetBase);
+              isCaseOnlyWin32Rename = true;
+            } else {
+              const dstRelSame = deps.pathGuard.relOf(dst);
+              return {
+                text: `Unchanged ${srcRel} (source and destination are identical)`,
+                meta: { from: srcRel, to: dstRelSame, renamed: false, unchanged: true }
+              };
+            }
+          }
+          const dstExisted = isCaseOnlyWin32Rename ? false : await pathExists(dstActual);
+          let dstPrevBuf = null;
+          let postHash = null;
+          let snapReason = '';
+          if (dstExisted) {
+            try {
+              const dstStat = await fs.promises.stat(dstActual);
+              if (dstStat.isFile() && dstStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) dstPrevBuf = await fs.promises.readFile(dstActual);
+              else snapReason = `Overwritten destination exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} or is a directory`;
+            } catch (e) {
+              snapReason = `Could not snapshot destination: ${e.message}`;
+            }
+          }
+          if (!snapReason && srcStat.isFile() && srcStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
+            try { postHash = sha256Buf(await fs.promises.readFile(src)); } catch {}
+          }
+          const dstRel = isCaseOnlyWin32Rename
+            ? (() => {
+                const srcPosixDir = path.posix.dirname(String(srcRel).replace(/\\/g, '/'));
+                return srcPosixDir === '.' ? targetBase : `${srcPosixDir}/${targetBase}`;
+              })()
+            : deps.pathGuard.relOf(dstActual);
+          try {
+            await fs.promises.mkdir(path.dirname(dstActual), { recursive: true });
+            await movePathCrossDevice(src, dstActual);
+          } catch (err) {
+            throw deps.fs.wrapFsErr(err, dstRel);
+          }
+          const renamed = path.posix.dirname(String(srcRel).replace(/\\/g, '/')) === path.posix.dirname(String(dstRel).replace(/\\/g, '/'));
+          if (ctx?.recordSnapshot) {
+            ctx.recordSnapshot(
+              snapReason ? [] : [{ kind: 'move', srcAbs: src, srcRel, dstAbs: dstActual, dstRel, dstExisted, dstPrevBuf, postHash }],
+              snapReason
+            );
+          }
+          return { text: `${renamed ? 'Renamed' : 'Moved'} ${srcRel} -> ${dstRel}`, meta: { from: srcRel, to: dstRel, renamed } };
+        });
       }
     },
     {

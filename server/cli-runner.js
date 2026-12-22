@@ -244,9 +244,76 @@ function createCliRunner({
     return existed;
   }
 
+  function createSpawnGate(profileId, identifier, key, externalSignal = null) {
+    const ac = new AbortController();
+    let resolvePromise;
+    const promise = new Promise((r) => { resolvePromise = r; });
+    let onExternalAbort = null;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        try { ac.abort(externalSignal.reason); } catch {}
+      } else {
+        onExternalAbort = () => {
+          try { ac.abort(externalSignal.reason); } catch {}
+        };
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const gate = {
+      promise,
+      profileId: String(profileId || 'default'),
+      identifier: String(identifier || ''),
+      key,
+      cancelled: false,
+      cancelReason: '',
+      signal: ac.signal,
+      cancel(reason = 'cancelled') {
+        if (gate.cancelled) return;
+        gate.cancelled = true;
+        gate.cancelReason = reason;
+        try { ac.abort(); } catch {}
+      },
+      finish() {
+        resolvePromise();
+      },
+      cleanup() {
+        if (externalSignal && onExternalAbort) {
+          try { externalSignal.removeEventListener('abort', onExternalAbort); } catch {}
+          onExternalAbort = null;
+        }
+        resolvePromise();
+      }
+    };
+    return gate;
+  }
+
+  function terminateChildHandle(child, identifier = '', reason = '') {
+    if (!child) return;
+    const pid = child.pid;
+    try {
+      if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+    } catch {}
+    try { child.stdout?.destroy(); } catch {}
+    try { child.stderr?.destroy(); } catch {}
+    try { child.unref?.(); } catch {}
+    if (pid) {
+      try { killJob({ pid }); } catch {}
+      if (identifier && reason) {
+        onLog('info', `CLI REPL "${identifier}" (pid ${pid}) terminated (${reason})`);
+      }
+    }
+  }
+
   async function closeReplSession(key, { reason = 'closed', graceful = true } = {}) {
+    const pendingGate = pendingSessionSpawns.get(key);
+    let cancelledPending = false;
+    if (pendingGate) {
+      pendingGate.cancel(reason);
+      cancelledPending = true;
+      try { await pendingGate.promise; } catch {}
+    }
     const session = replSessions.get(key);
-    if (!session) return { closed: false, pid: null };
+    if (!session) return { closed: false, pid: null, ...(cancelledPending ? { cancelledPending: true } : {}) };
     removeSessionRecord(session);
     session.closedByHost = true;
     const pid = session.pid;
@@ -317,7 +384,10 @@ function createCliRunner({
     const matching = [...replSessions.values()].filter(
       (s) => String(s.profileId || '').trim().toLowerCase() === pidKey
     );
-    if (!matching.length) return 0;
+    const matchingGates = [...pendingSessionSpawns.values()].filter(
+      (g) => g && String(g.profileId || '').trim().toLowerCase() === pidKey
+    );
+    if (!matching.length && !matchingGates.length) return 0;
 
     const stopAllForProfile = !nextProfile
       || nextProfile.kind !== 'cli_restricted'
@@ -341,6 +411,22 @@ function createCliRunner({
       }
     }
 
+    let cancelledGates = 0;
+    for (const gate of matchingGates) {
+      if (stopAllForProfile) {
+        gate.cancel(reason);
+        cancelledGates++;
+        continue;
+      }
+      const idKey = String(gate.identifier || '').toLowerCase();
+      const nextEntry = nextMap.get(idKey);
+      const baseEntry = prevMap.get(idKey) || null;
+      if (!nextEntry || nextEntry.enabled === false || hasCliRuntimeConfigChanged(baseEntry, nextEntry)) {
+        gate.cancel(reason);
+        cancelledGates++;
+      }
+    }
+
     const affected = [];
     for (const session of matching) {
       if (stopAllForProfile) {
@@ -355,7 +441,7 @@ function createCliRunner({
       }
     }
 
-    if (!affected.length) return 0;
+    if (!affected.length) return cancelledGates;
 
     for (const session of affected) {
       replSessions.delete(session.key);
@@ -382,6 +468,9 @@ function createCliRunner({
   }
 
   function stopAllReplSessions(reason = 'reset') {
+    for (const gate of [...pendingSessionSpawns.values()]) {
+      if (gate && typeof gate.cancel === 'function') gate.cancel(reason);
+    }
     const entries = [...replSessions.values()];
     if (!entries.length) return 0;
     replSessions.clear();
@@ -418,6 +507,11 @@ function createCliRunner({
     }
   }, IDLE_REAPER_INTERVAL_MS);
   if (typeof idleReaper.unref === 'function') idleReaper.unref();
+
+  function dispose() {
+    clearInterval(idleReaper);
+    return stopAllReplSessions('dispose');
+  }
 
   function attachSessionHandlers(session) {
     const child = session.child;
@@ -547,13 +641,22 @@ function createCliRunner({
     });
   }
 
-  async function spawnReplSession(profileId, entry, initialArgs, projectRoot, { appendLiveOutput = null, signal = null } = {}) {
+  async function spawnReplSession(profileId, entry, initialArgs, projectRoot, { appendLiveOutput = null, signal = null, gate = null } = {}) {
+    if (gate && gate.cancelled) {
+      return { session: null, banner: '', exited: true, exitCode: -1, cancelled: true };
+    }
     if (replSessions.size >= MAX_REPL_SESSIONS) {
       throw new Error(`Maximum concurrent CLI REPL sessions (${MAX_REPL_SESSIONS}) reached; close an existing session first.`);
     }
     await assertExecutableFileAsync(entry.executablePath, entry.identifier);
+    if (gate && gate.cancelled) {
+      return { session: null, banner: '', exited: true, exitCode: -1, cancelled: true };
+    }
     const fullArgs = [...(entry.defaultArgs || []), ...(initialArgs || [])];
     const spec = await resolveWin32PresetSpawn(entry.executablePath, fullArgs, projectRoot);
+    if (gate && gate.cancelled) {
+      return { session: null, banner: '', exited: true, exitCode: -1, cancelled: true };
+    }
     const child = spawn(spec.file, spec.args, {
       cwd: projectRoot,
       env: getUnbufferedEnv(),
@@ -563,6 +666,10 @@ function createCliRunner({
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe']
     });
+    if (gate && gate.cancelled) {
+      terminateChildHandle(child, entry.identifier, gate.cancelReason || 'cancelled');
+      return { session: null, banner: '', exited: true, exitCode: -1, cancelled: true };
+    }
     const now = Date.now();
     const key = sessionKeyOf(profileId, entry.identifier);
     const session = {
@@ -589,7 +696,14 @@ function createCliRunner({
     replSessions.set(key, session);
     try { onReplStateChanged(); } catch {}
 
-    const startup = await drainInitialBanner(session, { appendLiveOutput, signal });
+    const effectiveSignal = gate ? gate.signal : signal;
+    const startup = await drainInitialBanner(session, { appendLiveOutput, signal: effectiveSignal });
+    if (gate && gate.cancelled) {
+      removeSessionRecord(session);
+      session.closedByHost = true;
+      terminateChildHandle(session.child, session.identifier, gate.cancelReason || 'cancelled');
+      return { session: null, banner: startup.banner || '', exited: true, exitCode: -1, cancelled: true };
+    }
     return { session, ...startup };
   }
 
@@ -859,6 +973,8 @@ function createCliRunner({
 
       let out = '';
       let settled = false;
+      let didTimeout = false;
+      let wasAborted = false;
       let detachedJob = null;
       let forceTimer = null;
       let detachTimer = null;
@@ -910,6 +1026,7 @@ function createCliRunner({
           }
           return;
         }
+        didTimeout = true;
         killJob({ pid: child.pid });
         out += '\n[timed out]';
         forceTimer = setTimeout(() => {
@@ -947,6 +1064,7 @@ function createCliRunner({
             if (typeof timer.unref === 'function') timer.unref();
             done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: out.trim() }, { keepTimer: true });
           } else {
+            wasAborted = true;
             killJob({ pid: child.pid });
             done({ exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
           }
@@ -964,7 +1082,9 @@ function createCliRunner({
           return;
         }
         const trimmedOut = out.trim();
-        recordCompleted({ exitCode: code, output: trimmedOut });
+        if (!didTimeout && !wasAborted) {
+          recordCompleted({ exitCode: code, output: trimmedOut });
+        }
         done({ exitCode: code, output: trimmedOut });
       });
 
@@ -982,7 +1102,7 @@ function createCliRunner({
     });
   }
 
-  async function runAutoFresh(profileId, entry, callArgs, command, { timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null, onProbeSettled = null, force = false } = {}) {
+  async function runAutoFresh(profileId, entry, callArgs, command, { timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null, onProbeSettled = null, force = false, gate = null } = {}) {
     let probeSettledNotified = false;
     const notifyProbeSettled = () => {
       if (probeSettledNotified) return;
@@ -991,7 +1111,12 @@ function createCliRunner({
         try { onProbeSettled(); } catch {}
       }
     };
-    if (signal && signal.aborted) {
+    const effectiveSignal = gate ? gate.signal : signal;
+    if (gate && gate.cancelled) {
+      notifyProbeSettled();
+      return { promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, cancelled: true, output: `[cancelled: ${gate.cancelReason || 'cancelled'}]` };
+    }
+    if (effectiveSignal && effectiveSignal.aborted) {
       notifyProbeSettled();
       throw new Error('Request aborted before CLI execution started');
     }
@@ -1001,6 +1126,10 @@ function createCliRunner({
     } catch (err) {
       notifyProbeSettled();
       throw err;
+    }
+    if (gate && gate.cancelled) {
+      notifyProbeSettled();
+      return { promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, cancelled: true, output: `[cancelled: ${gate.cancelReason || 'cancelled'}]` };
     }
     const fullArgs = [...(entry.defaultArgs || []), ...(callArgs || [])];
     let guard;
@@ -1022,6 +1151,11 @@ function createCliRunner({
       releaseDup();
       notifyProbeSettled();
       throw err;
+    }
+    if (gate && gate.cancelled) {
+      releaseDup();
+      notifyProbeSettled();
+      return { promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, cancelled: true, output: `[cancelled: ${gate.cancelReason || 'cancelled'}]` };
     }
 
     const effTimeout = Math.min(Math.max(1000, Number(timeoutMs ?? entry.timeoutMs ?? 60000)), 300000);
@@ -1047,12 +1181,20 @@ function createCliRunner({
       throw err;
     }
     if (child.stdin) child.stdin.on('error', () => {});
+    if (gate && gate.cancelled) {
+      terminateChildHandle(child, entry.identifier, gate.cancelReason || 'cancelled');
+      releaseDup();
+      notifyProbeSettled();
+      return { promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, cancelled: true, output: `[cancelled: ${gate.cancelReason || 'cancelled'}]` };
+    }
 
     const probeResult = await new Promise((resolve) => {
       let out = '';
       let chunkCount = 0;
       let lastChunkAt = 0;
       let settled = false;
+      let didTimeout = false;
+      let wasAborted = false;
       let detachedJob = null;
       let probeTimer = null;
       let promptDebounce = null;
@@ -1069,8 +1211,8 @@ function createCliRunner({
       };
 
       const cleanupSignal = () => {
-        if (signal && onAbort) {
-          try { signal.removeEventListener('abort', onAbort); } catch {}
+        if (effectiveSignal && onAbort) {
+          try { effectiveSignal.removeEventListener('abort', onAbort); } catch {}
           onAbort = null;
         }
       };
@@ -1092,6 +1234,12 @@ function createCliRunner({
 
       const promoteToRepl = (triggerReason) => {
         if (settled || decidedOneshot) return;
+        if (gate && gate.cancelled) {
+          wasAborted = true;
+          terminateChildHandle(child, entry.identifier, gate.cancelReason || 'cancelled');
+          finish({ promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, cancelled: true, output: out.trim() });
+          return;
+        }
         if (replSessions.size >= MAX_REPL_SESSIONS) {
           // Cannot promote — fall back to oneshot
           decidedOneshot = true;
@@ -1164,7 +1312,9 @@ function createCliRunner({
           return;
         }
         const trimmedOut = out.trim();
-        recordCompleted({ exitCode: code, output: trimmedOut });
+        if (!didTimeout && !wasAborted) {
+          recordCompleted({ exitCode: code, output: trimmedOut });
+        }
         finish({ promoted: false, mode: 'oneshot', exitCode: code, output: trimmedOut });
       };
 
@@ -1196,6 +1346,7 @@ function createCliRunner({
           }
           return;
         }
+        didTimeout = true;
         killJob({ pid: child.pid });
         out += '\n[timed out]';
         forceTimer = setTimeout(() => {
@@ -1236,10 +1387,10 @@ function createCliRunner({
       }, probeMs);
       if (typeof probeTimer.unref === 'function') probeTimer.unref();
 
-      if (signal) {
+      if (effectiveSignal) {
         onAbort = () => {
           if (settled || detachedJob) return;
-          if (decidedOneshot && typeof promoteChildToJob === 'function') {
+          if (!(gate && gate.cancelled) && decidedOneshot && typeof promoteChildToJob === 'function') {
             const job = promoteChildToJob(child, jobLabel, out, spawnStartedAt);
             if (job) {
               detachedJob = job;
@@ -1251,10 +1402,11 @@ function createCliRunner({
               return;
             }
           }
-          killJob({ pid: child.pid });
-          finish({ promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
+          wasAborted = true;
+          terminateChildHandle(child, entry.identifier, gate?.cancelled ? (gate.cancelReason || 'cancelled') : '');
+          finish({ promoted: false, mode: 'oneshot', exitCode: -1, aborted: true, ...(gate?.cancelled ? { cancelled: true } : {}), output: (out + (gate?.cancelled ? `\n[cancelled: ${gate.cancelReason || 'cancelled'}]` : '\n[aborted: client disconnected]')).trim() });
         };
-        signal.addEventListener('abort', onAbort, { once: true });
+        effectiveSignal.addEventListener('abort', onAbort, { once: true });
       }
     });
 
@@ -1373,10 +1525,28 @@ function createCliRunner({
           isError: false
         };
       }
-      const spawned = await spawnReplSession(profileId, entry, initArgs, projectRoot, {
-        appendLiveOutput: ctx.appendLiveOutput,
-        signal: ctx.signal
-      });
+      const spawnGate = createSpawnGate(profileId, entry.identifier, key, ctx.signal);
+      pendingSessionSpawns.set(key, spawnGate);
+      let spawned;
+      try {
+        spawned = await spawnReplSession(profileId, entry, initArgs, projectRoot, {
+          appendLiveOutput: ctx.appendLiveOutput,
+          signal: ctx.signal,
+          gate: spawnGate
+        });
+      } finally {
+        if (pendingSessionSpawns.get(key) === spawnGate) pendingSessionSpawns.delete(key);
+        spawnGate.cleanup();
+      }
+      if (spawned.cancelled || !spawned.session) {
+        const text = `Reset REPL "${entry.identifier}" was cancelled before startup completed.`;
+        return {
+          text,
+          meta: { identifier: entry.identifier, action, mode: 'repl', exited: true, exitCode: -1, cancelled: true },
+          isError: true,
+          error: text
+        };
+      }
       if (spawned.exited) {
         const text = wrapOut(`Reset REPL "${entry.identifier}" exited immediately (code ${spawned.exitCode ?? -1}).\n\n`, spawned.banner);
         return {
@@ -1464,23 +1634,32 @@ function createCliRunner({
 
     if (mode === 'repl') {
       while (!replSessions.has(key) && pendingSessionSpawns.has(key)) {
-        try { await pendingSessionSpawns.get(key); } catch {}
+        try { await pendingSessionSpawns.get(key).promise; } catch {}
       }
       let session = replSessions.get(key);
       let bannerText = '';
       if (!session) {
-        let resolveSpawnGate;
-        const spawnGate = new Promise((r) => { resolveSpawnGate = r; });
+        const spawnGate = createSpawnGate(profileId, entry.identifier, key, ctx.signal);
         pendingSessionSpawns.set(key, spawnGate);
         let spawned;
         try {
           spawned = await spawnReplSession(profileId, entry, hasArgs ? args : [], projectRoot, {
             appendLiveOutput: ctx.appendLiveOutput,
-            signal: ctx.signal
+            signal: ctx.signal,
+            gate: spawnGate
           });
         } finally {
           if (pendingSessionSpawns.get(key) === spawnGate) pendingSessionSpawns.delete(key);
-          resolveSpawnGate();
+          spawnGate.finish();
+        }
+        if (spawned.cancelled || !spawned.session) {
+          const text = `REPL "${entry.identifier}" startup was cancelled.`;
+          return {
+            text,
+            meta: { identifier: entry.identifier, action, mode: 'repl', exited: true, exitCode: -1, cancelled: true },
+            isError: true,
+            error: text
+          };
         }
         session = spawned.session;
         bannerText = spawned.banner || '';
@@ -1543,7 +1722,7 @@ function createCliRunner({
 
     // mode === 'auto'
     while (!replSessions.has(key) && pendingSessionSpawns.has(key)) {
-      try { await pendingSessionSpawns.get(key); } catch {}
+      try { await pendingSessionSpawns.get(key).promise; } catch {}
     }
     const existingSession = replSessions.get(key);
     if (existingSession) {
@@ -1618,11 +1797,10 @@ function createCliRunner({
       };
     }
 
-    let resolveProbeGate;
-    const probeGate = new Promise((r) => { resolveProbeGate = r; });
+    const probeGate = createSpawnGate(profileId, entry.identifier, key, ctx.signal);
     const releaseProbeGate = () => {
       if (pendingSessionSpawns.get(key) === probeGate) pendingSessionSpawns.delete(key);
-      resolveProbeGate();
+      probeGate.finish();
     };
     pendingSessionSpawns.set(key, probeGate);
     let r;
@@ -1634,10 +1812,12 @@ function createCliRunner({
         appendLiveOutput: ctx.appendLiveOutput,
         onDetachedJob: ctx.onDetachedJob,
         onProbeSettled: releaseProbeGate,
-        force: !!force
+        force: !!force,
+        gate: probeGate
       });
     } finally {
       releaseProbeGate();
+      probeGate.cleanup();
     }
 
     const ignoredCmdNote = (!hasArgs && hasCmd)
@@ -1699,6 +1879,7 @@ function createCliRunner({
     closeReplSession,
     stopAllReplSessions,
     stopAffectedReplSessions,
+    dispose,
     clearCompletedCache,
     executeCli
   };

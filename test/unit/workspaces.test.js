@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { createWorkspaceManager, DEFAULT_WORKSPACE_ID } = require('../../server/workspaces');
+const { createProfileManager } = require('../../server/profiles');
 const { createTempDir, writeFiles } = require('../helpers/workspace');
 const { assertThrowsCode, assertRejectsCode } = require('../helpers/assertions');
 
@@ -329,5 +330,102 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.deepEqual(ws.recentCalls.map(c => c.id), [122, 121, 120, 119]);
     assert.equal(ws.recentCalls[3].startedAt, now - 9000);
     assert.match(ws.recentCalls[3].summary, /Dispatched to Job#1/);
+  });
+
+  it('enforces primaryReadOnly policy gating, ecosystem tool writability, setProfileId normalization, autoSwitchByProject sync, and tunnel overrides', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-ws-ro-home-');
+    const defDir = createTempDir(t, 'emcp-ws-ro-def-');
+    const roDir = createTempDir(t, 'emcp-ws-ro-dir-');
+    const rwDir = createTempDir(t, 'emcp-ws-rw-dir-');
+    const pinDir = createTempDir(t, 'emcp-ws-pin-dir-');
+    writeFiles(roDir, { 'a.txt': 'ro\n' });
+    writeFiles(rwDir, { 'b.txt': 'rw\n' });
+
+    const profileManager = createProfileManager({ easyMcpHome: homeDir });
+    const mgr = createWorkspaceManager({
+      easyMcpHome: homeDir,
+      initialProjectRoot: defDir,
+      initialTunnelMode: 'cloudflare',
+      profileManager
+    });
+    t.after(() => mgr.stopAll());
+
+    // 1. createWorkspace with empty primaryRoot promotes read-only extra root with primaryReadOnly=true
+    // Without any writable extra roots, effReadOnly becomes true and hides write tools
+    const wsRoOnly = mgr.createWorkspace({
+      name: 'RO Promoted Only',
+      primaryRoot: '',
+      extraRoots: [{ alias: 'ro', path: roDir, readOnly: true }]
+    });
+    assert.equal(wsRoOnly.primaryReadOnly, true);
+    assert.equal(wsRoOnly.toolRegistry.getEffectivePolicy().effReadOnly, true);
+    const roOnlyTools = new Set(wsRoOnly.toolRegistry.toolList().map(x => x.name));
+    assert.equal(roOnlyTools.has('write_file'), false);
+    assert.equal(roOnlyTools.has('read_file'), true);
+
+    // 2. Promoted read-only primary + writable extra root keeps effReadOnly=false so @rw writes work,
+    // while primary writes and arg-less mutating ecosystem tools are blocked with READ_ONLY
+    const wsMixed = mgr.createWorkspace({
+      name: 'RO Primary + RW Extra',
+      primaryRoot: '',
+      extraRoots: [
+        { alias: 'ro', path: roDir, readOnly: true },
+        { alias: 'rw', path: rwDir, readOnly: false }
+      ]
+    });
+    assert.equal(wsMixed.primaryReadOnly, true);
+    assert.equal(wsMixed.toolRegistry.getEffectivePolicy().effReadOnly, false);
+    const mixedTools = new Set(wsMixed.toolRegistry.toolList().map(x => x.name));
+    assert.equal(mixedTools.has('write_file'), true);
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('write_file', { path: 'x.txt', content: 'no' }), 'READ_ONLY');
+    await wsMixed.toolRegistry.callTool('write_file', { path: '@rw/ok.txt', content: 'yes' });
+    assert.equal(fs.readFileSync(path.join(rwDir, 'ok.txt'), 'utf8'), 'yes');
+
+    // Arg-less mutating ecosystem tools check assertWritable(primaryRoot)
+    wsMixed.setProfileId('CSharp');
+    assert.equal(wsMixed.profileId, 'csharp');
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('dotnet_format', {}), 'READ_ONLY');
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('dotnet_project', { action: 'restore' }), 'READ_ONLY');
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('dotnet_project', { action: 'clean' }), 'READ_ONLY');
+    wsMixed.setProfileId('rust');
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('cargo_lint', { action: 'fmt' }), 'READ_ONLY');
+    wsMixed.setProfileId('python');
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('python_lint', { action: 'format' }), 'READ_ONLY');
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('python_lint', { action: 'check', fix: true }), 'READ_ONLY');
+
+    // 3. setProjectAsync rejects empty/whitespace/control paths
+    const defWs = mgr.getDefaultWorkspace();
+    await assert.rejects(() => defWs.setProjectAsync(''), /non-empty string/i);
+    await assert.rejects(() => defWs.setProjectAsync('   '), /non-empty string/i);
+    await assert.rejects(() => defWs.setProjectAsync('foo\nbar'), /non-empty string/i);
+
+    // 4. autoSwitchByProject syncs profileManager for default workspace and skips non-activatable cli-sandbox
+    profileManager.setProjectBinding({ autoSwitchByProject: true, pinCurrentProject: true, projectRoot: pinDir, profileId: 'node' });
+    await defWs.setProjectAsync(pinDir);
+    assert.equal(defWs.profileId, 'node');
+    assert.equal(profileManager.getActiveProfile().id, 'node');
+
+    // Tamper pin on disk to non-activatable built-in cli-sandbox -> must not switch
+    const pinDir2 = createTempDir(t, 'emcp-ws-pin2-');
+    profileManager.setProjectBinding({ pinCurrentProject: true, projectRoot: pinDir2, profileId: 'default' });
+    const profFile = path.join(homeDir, 'profiles.json');
+    const profJson = JSON.parse(fs.readFileSync(profFile, 'utf8'));
+    for (const k of Object.keys(profJson.projectPins || {})) {
+      if (k.toLowerCase().includes(path.basename(pinDir2).toLowerCase())) profJson.projectPins[k] = 'cli-sandbox';
+    }
+    fs.writeFileSync(profFile, JSON.stringify(profJson, null, 2));
+    const pm2 = createProfileManager({ easyMcpHome: homeDir });
+    const mgr2 = createWorkspaceManager({
+      easyMcpHome: homeDir,
+      initialProjectRoot: defDir,
+      initialTunnelMode: 'none',
+      hasTunnelModeOverride: true,
+      profileManager: pm2
+    });
+    t.after(() => mgr2.stopAll());
+    // hasTunnelModeOverride forces 'none' over saved 'cloudflare'
+    assert.equal(mgr2.getDefaultWorkspace().tunnelMode, 'none');
+    await mgr2.getDefaultWorkspace().setProjectAsync(pinDir2);
+    assert.notEqual(mgr2.getDefaultWorkspace().profileId, 'cli-sandbox');
   });
 });

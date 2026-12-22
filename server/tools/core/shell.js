@@ -164,8 +164,14 @@ const tools = [
           if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="stop"');
           const job = deps.runner.jobs.get(id);
           if (!job) throw new Error(`Unknown job: ${id}`);
+          if (job.status !== 'running') {
+            return {
+              text: `Job ${id} already ${job.status}${job.exitCode != null ? ` (exit ${job.exitCode})` : ''}`,
+              meta: { action: 'stop', id, status: job.status, exitCode: job.exitCode ?? null, alreadyFinished: true }
+            };
+          }
           job.status = 'stopped';
-          if (!job.finishedAt) job.finishedAt = new Date().toISOString();
+          job.finishedAt = new Date().toISOString();
           deps.runner.killJob(job);
           deps.runner.pruneFinishedJobs();
           return { text: `Stopped ${id}`, meta: { action: 'stop', id } };

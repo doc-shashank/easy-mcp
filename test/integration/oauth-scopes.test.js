@@ -302,4 +302,84 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     const postDirty = await sse.nextEvent('dirty', 3000);
     assert.ok(postDirty.json?.reasons?.includes('oauth'));
   });
+
+  it('closes active OAuth /sse and /mcp streams, invalidates sseTokens on revocation, and sends CORS headers on /oauth/* routes', async (t) => {
+    const app = await startTestServer(t, { files: { 'a.txt': 'ok\n' } });
+    const ws2 = (await app.admin('/api/workspaces/create', {
+      method: 'POST',
+      body: { name: 'OAuth CORS WS', path: app.workDir }
+    })).data.workspace;
+
+    // CORS preflight & POST responses on root and workspace-scoped /oauth/* routes
+    for (const p of ['/oauth/register', '/oauth/token', `/w/${ws2.id}/oauth/token`]) {
+      const opt = await fetch(`${app.baseUrl}${p}`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://client.example.com', 'Access-Control-Request-Method': 'POST' }
+      });
+      assert.equal(opt.status, 204);
+      assert.equal(opt.headers.get('access-control-allow-origin'), '*');
+    }
+    const regCors = await fetch(`${app.baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://client.example.com' },
+      body: JSON.stringify({
+        client_name: 'CORS Check',
+        redirect_uris: ['https://client.example.com/cb'],
+        token_endpoint_auth_method: 'none'
+      })
+    });
+    assert.equal(regCors.status, 201);
+    assert.equal(regCors.headers.get('access-control-allow-origin'), '*');
+
+    // Obtain two OAuth clients on default workspace
+    const grantA = await app.obtainOAuthToken({ scope: 'mcp:read', clientName: 'Client A' });
+    const grantB = await app.obtainOAuthToken({ scope: 'mcp:read', clientName: 'Client B' });
+
+    // Open /sse with Client A and /mcp SSE with Client B
+    const sseA = await app.openSse('/sse', { headers: { Authorization: `Bearer ${grantA.token.access_token}` } });
+    const epA = await sseA.nextEvent('endpoint', 3000);
+    assert.ok(epA && epA.data);
+    const epUrlA = new URL(epA.data, app.baseUrl);
+    const sseTokenA = epUrlA.searchParams.get('token');
+    const sseSidA = epUrlA.searchParams.get('sessionId');
+    assert.ok(sseTokenA && sseSidA);
+
+    const initB = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'B', version: '1.0' } }, { bearer: grantB.token.access_token });
+    const sidB = initB.headers.get('mcp-session-id');
+    assert.ok(sidB);
+    const sseB = await app.openSse('/mcp', { headers: { Authorization: `Bearer ${grantB.token.access_token}`, 'Mcp-Session-Id': sidB } });
+    const epB = await sseB.nextEvent('endpoint', 3000);
+    const epUrlB = new URL(epB.data, app.baseUrl);
+    const sseTokenB = epUrlB.searchParams.get('token');
+    assert.ok(sseTokenB);
+
+    // Revoke Client A only -> Client A's sseToken is immediately invalidated (401), Client B remains active
+    const revA = await app.admin('/api/revoke-oauth-client', { method: 'POST', body: { clientId: grantA.client.client_id } });
+    assert.equal(revA.status, 200);
+    const afterRevA = await fetch(`${app.baseUrl}/messages?sessionId=${encodeURIComponent(sseSidA)}&token=${encodeURIComponent(sseTokenA)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} })
+    });
+    assert.equal(afterRevA.status, 401);
+
+    // Client B still works with its sseToken
+    const stillB = await fetch(`${app.baseUrl}/mcp?sessionId=${encodeURIComponent(sidB)}&token=${encodeURIComponent(sseTokenB)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sidB },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: {} })
+    });
+    assert.equal(stillB.status, 200);
+
+    // Revoke workspace OAuth -> Client B's sseToken and mcpSession are immediately invalidated
+    const revWs = await app.admin('/api/revoke-oauth', { method: 'POST', body: { workspaceId: 'default' } });
+    assert.equal(revWs.status, 200);
+    const afterRevB = await fetch(`${app.baseUrl}/mcp?sessionId=${encodeURIComponent(sidB)}&token=${encodeURIComponent(sseTokenB)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sidB },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping', params: {} })
+    });
+    assert.equal(afterRevB.status, 401);
+    assert.equal(app.srv.workspaceManager.getDefaultWorkspace().mcpSessions.has(sidB), false);
+  });
 });

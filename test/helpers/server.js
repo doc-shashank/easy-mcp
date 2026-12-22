@@ -49,6 +49,8 @@ async function startTestServer(t, options = {}) {
     port: 0,
     easyMcpHome: homeDir,
     projectRoot: workDir,
+    argv: options.argv,
+    env: options.env,
     token: masterToken,
     tokenExplicit: options.tokenExplicit ?? true,
     noTunnel: options.noTunnel ?? true,

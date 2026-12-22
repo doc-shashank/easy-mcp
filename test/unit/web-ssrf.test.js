@@ -53,6 +53,10 @@ describe('HTML entity decoding and readability extraction', () => {
   it('decodes named, decimal, and hex HTML entities safely', () => {
     assert.equal(decodeHtmlEntities('A &amp; B &lt;tag&gt; &quot;q&quot; &#65; &#x42;'), 'A & B <tag> "q" A B');
     assert.equal(decodeHtmlEntities('&unknown; &#99999999;'), '&unknown; &#99999999;');
+    // Reject UTF-16 surrogate code points (0xD800..0xDFFF) so no unpaired surrogates are produced
+    const surr = decodeHtmlEntities('&#xD800; &#55296; &#xDFFF; &#57343; &#x1F600;');
+    assert.equal(surr, '&#xD800; &#55296; &#xDFFF; &#57343; 😀');
+    assertNoUnpairedSurrogates(surr, 'decodeHtmlEntities surrogate rejection');
   });
 
   it('strips scripts, styles, comments, and boilerplate tags while preserving structured lines', () => {

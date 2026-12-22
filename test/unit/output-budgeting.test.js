@@ -65,4 +65,17 @@ describe('output budgeting and redaction helpers', () => {
     assert.match(redacted, /@live\/sub[\\/]file\.txt/);
     assert.match(redacted, /and @live$/);
   });
+
+  it('sliceCommandOutput clips >400-char diagnostic lines without splitting UTF-16 surrogate pairs', () => {
+    const head = Array.from({ length: 120 }, (_, i) => `head line ${i} ${'a'.repeat(40)}`).join('\n');
+    // Place an emoji straddling index 399..400 in the diagnostic line
+    const diagPrefix = 'src/a.ts(1): error TS2345: ';
+    const padLen = 399 - diagPrefix.length;
+    const midDiag = `\n${diagPrefix}${'x'.repeat(padLen)}😀trailing\n`;
+    const tail = Array.from({ length: 200 }, (_, i) => `tail line ${i} ${'b'.repeat(40)}`).join('\n');
+    const out = sliceCommandOutput(head + midDiag + tail, 8000);
+    assertWithinBudget(out, 8000);
+    assert.match(out, /error TS2345/);
+    assertNoUnpairedSurrogates(out, 'sliceCommandOutput 400-char diagnostic line');
+  });
 });

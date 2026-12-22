@@ -208,4 +208,57 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
 
     await registry.callTool('background_job', { action: 'stop', id: slowDet.meta.jobId });
   });
+
+  it('excludes timed-out runs from the 8s dedup cache and protects finished background jobs from stop mutation', async (t) => {
+    const { registry } = createTestRegistry(t, {
+      disableShell: false,
+      presets: {
+        timeout_preset: [process.execPath, '-e', "setTimeout(()=>console.log('PRESET_DONE'), 800)"]
+      }
+    });
+
+    // Timed-out execute_command must NOT poison the 8s dedup cache
+    const slowCmd = `"${process.execPath}" -e "setTimeout(()=>console.log('CMD_DONE'), 800)"`;
+    const t1 = await registry.callToolDetailed('execute_command', { command: slowCmd, timeout_ms: 150, detach_after_ms: 5000 });
+    assert.equal(t1.isError, true);
+    assert.match(t1.text, /timed out/i);
+
+    const t2 = await registry.callToolDetailed('execute_command', { command: slowCmd, timeout_ms: 5000, detach_after_ms: 5000 });
+    assert.equal(t2.isError, false);
+    assert.notEqual(t2.meta.cached, true);
+    assert.match(t2.text, /CMD_DONE/);
+
+    // Timed-out run_preset must NOT poison the 8s dedup cache
+    const p1 = await registry.callToolDetailed('run_preset', { name: 'timeout_preset', timeout_ms: 150, detach_after_ms: 5000 });
+    assert.equal(p1.isError, true);
+    assert.match(p1.text, /timed out/i);
+
+    const p2 = await registry.callToolDetailed('run_preset', { name: 'timeout_preset', timeout_ms: 5000, detach_after_ms: 5000 });
+    assert.equal(p2.isError, false);
+    assert.notEqual(p2.meta.cached, true);
+    assert.match(p2.text, /PRESET_DONE/);
+
+    // background_job(action: "stop") on an already-exited job must not overwrite status/finishedAt
+    const quickBg = await registry.callToolDetailed('background_job', {
+      action: 'start',
+      command: `"${process.execPath}" -e "console.log('BG_QUICK_OK')"`
+    });
+    assert.equal(quickBg.isError, false);
+    const jobId = quickBg.meta.id;
+    const job = registry.jobs.get(jobId);
+    const deadline = Date.now() + 4000;
+    while (job.status === 'running' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(job.status, 'exited');
+    const prevFinishedAt = job.finishedAt;
+
+    const stopFinished = await registry.callToolDetailed('background_job', { action: 'stop', id: jobId });
+    assert.equal(stopFinished.isError, false);
+    assert.equal(stopFinished.meta.alreadyFinished, true);
+    assert.equal(stopFinished.meta.status, 'exited');
+    assert.equal(job.status, 'exited');
+    assert.equal(job.finishedAt, prevFinishedAt);
+    assert.match(stopFinished.text, /already exited/i);
+  });
 });

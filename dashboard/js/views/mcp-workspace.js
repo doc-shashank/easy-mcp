@@ -30,6 +30,9 @@ function computeDisplayedEndpoint(d){
   }
   const url = (d && (d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl)) || '';
   if (url) return { value: url, copyable: true };
+  if (d && d.noTunnelBoot) {
+    return { value: '(tunnel disabled at startup — --no-tunnel)', copyable: false };
+  }
   if (d && d.tunnelError && d.tunnelErrorSeverity !== 'warn') {
     return { value: '(tunnel unavailable — see Tunnel & Server)', copyable: false };
   }

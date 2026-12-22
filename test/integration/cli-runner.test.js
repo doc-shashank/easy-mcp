@@ -289,4 +289,62 @@ describe('CLI Sandbox access control and 3-mode execution engine', () => {
     assert.equal(c2.meta.commandIgnored, true);
     assert.match(c2.text, /command.*was not sent/i);
   });
+
+  it('excludes timed-out/aborted CLI runs from dedup cache, cancels pendingSessionSpawns cleanly, and disposes idleReaper', async (t) => {
+    const slowBannerScript = path.join(createTempDir(t, 'emcp-cli-slowbanner-'), 'slow-repl.js');
+    fs.writeFileSync(slowBannerScript, [
+      'setTimeout(() => {',
+      '  process.stdout.write("ready> ");',
+      '  process.stdin.setEncoding("utf8");',
+      '  process.stdin.on("data", (d) => {',
+      '    if (d.trim() === "exit") process.exit(0);',
+      '    process.stdout.write("ECHO:" + d.trim() + "\\nready> ");',
+      '  });',
+      '}, 500);'
+    ].join('\n'));
+    const slowOneshotScript = path.join(createTempDir(t, 'emcp-cli-slowone-'), 'slow-one.js');
+    fs.writeFileSync(slowOneshotScript, 'setTimeout(() => console.log("CLI_SLOW_OK"), 1500);\n');
+
+    const { registry } = setupCliSandbox(t, () => [
+      { identifier: 'slow-one', executablePath: process.execPath, mode: 'oneshot', defaultArgs: [slowOneshotScript], timeoutMs: 1000, enabled: true },
+      { identifier: 'slow-auto', executablePath: process.execPath, mode: 'auto', defaultArgs: [slowOneshotScript], probeMs: 300, timeoutMs: 1000, enabled: true },
+      { identifier: 'slow-repl', executablePath: process.execPath, mode: 'repl', defaultArgs: [slowBannerScript], promptPattern: '^ready>\\s*$', idleTimeoutMs: 200, exitCommand: 'exit', enabled: true }
+    ]);
+
+    // 1. Timed-out oneshot must not poison the 8s dedup cache
+    const o1 = await registry.callToolDetailed('execute', { identifier: 'slow-one', timeout_ms: 1000, detach_after_ms: 5000 }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(o1.isError, true);
+    assert.match(o1.text, /timed out/i);
+    const o2 = await registry.callToolDetailed('execute', { identifier: 'slow-one', timeout_ms: 5000, detach_after_ms: 5000 }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(o2.isError, false);
+    assert.notEqual(o2.meta.cached, true);
+    assert.match(o2.text, /CLI_SLOW_OK/);
+
+    // 2. Aborted auto run (before decidedOneshot) must not poison the 8s dedup cache
+    const ac = new AbortController();
+    const a1P = registry.callToolDetailed('execute', { identifier: 'slow-auto', args: ['--abort-case'], timeout_ms: 5000, detach_after_ms: 5000 }, '', 'TEST', '', SHELL_AUTH, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 80);
+    const a1 = await a1P;
+    assert.equal(a1.isError, true);
+    const a2 = await registry.callToolDetailed('execute', { identifier: 'slow-auto', args: ['--abort-case'], timeout_ms: 5000, detach_after_ms: 5000 }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(a2.isError, false);
+    assert.notEqual(a2.meta.cached, true);
+    assert.match(a2.text, /CLI_SLOW_OK/);
+
+    // 3. close_session during an in-flight pendingSessionSpawns cancels and awaits without leaving an orphan REPL
+    const spawnP = registry.callToolDetailed('execute', { identifier: 'slow-repl', command: 'ping' }, '', 'TEST', '', SHELL_AUTH);
+    await new Promise(r => setTimeout(r, 100));
+    await registry.callToolDetailed('execute', { identifier: 'slow-repl', action: 'close_session' }, '', 'TEST', '', SHELL_AUTH);
+    const spawnRes = await spawnP;
+    assert.equal(spawnRes.meta.cancelled, true);
+    assert.equal(registry.cliRunner.getRunningCount(), 0);
+
+    // 4. dispose() clears idleReaper and stops active sessions
+    const rOk = await registry.callToolDetailed('execute', { identifier: 'slow-repl', command: 'hello' }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(rOk.isError, false);
+    assert.equal(registry.cliRunner.getRunningCount(), 1);
+    const stoppedCount = registry.cliRunner.dispose();
+    assert.equal(stoppedCount, 1);
+    assert.equal(registry.cliRunner.getRunningCount(), 0);
+  });
 });

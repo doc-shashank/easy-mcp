@@ -227,4 +227,56 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
     assert.equal(badProgBody.includes('"method":"notifications/progress"'), false);
     assert.match(badProgBody, /"id":309/);
   });
+
+  it('rejects empty batch arrays and JSON primitives on POST /mcp and POST /messages and refreshes SSE lastActivity on ping', async (t) => {
+    const app = await startTestServer(t);
+
+    // POST /mcp rejects [] and non-object JSON primitives with HTTP 400 and JSON-RPC -32600
+    for (const rawBody of ['[]', '"hello"', '42', 'null']) {
+      const r = await fetch(`${app.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.masterToken}` },
+        body: rawBody
+      });
+      assert.equal(r.status, 400, `Expected 400 for POST /mcp body=${rawBody}`);
+      const j = await r.json();
+      assert.equal(j.error?.code, -32600);
+    }
+
+    // Open legacy /sse stream to test POST /messages validation and lastActivity refresh
+    const sse = await app.openSse('/sse', { headers: { Authorization: `Bearer ${app.masterToken}` } });
+    const ep = await sse.nextEvent('endpoint', 3000);
+    const epUrl = new URL(ep.data, app.baseUrl);
+    const sessionId = epUrl.searchParams.get('sessionId');
+    assert.ok(sessionId);
+
+    // POST /messages rejects batch arrays and primitives with -32600
+    for (const rawBody of ['[{"jsonrpc":"2.0","id":1,"method":"ping"}]', '[]', '"str"', '123']) {
+      const r = await fetch(`${app.baseUrl}${ep.data}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: rawBody
+      });
+      assert.equal(r.status, 400, `Expected 400 for POST /messages body=${rawBody}`);
+      const j = await r.json();
+      assert.equal(j.error?.code, -32600);
+    }
+
+    // POST /messages ping refreshes sseSessionMeta.lastActivity
+    const defWs = app.srv.workspaceManager.getDefaultWorkspace();
+    const meta = defWs.sseSessionMeta.get(sessionId);
+    assert.ok(meta);
+    meta.lastActivity = Date.now() - 60_000;
+    const beforeTs = meta.lastActivity;
+
+    const pingRes = await fetch(`${app.baseUrl}${ep.data}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'ping' })
+    });
+    assert.equal(pingRes.status, 202);
+    const msgEv = await sse.nextEvent('message', 3000);
+    assert.equal(msgEv.json?.id, 77);
+    assert.ok(meta.lastActivity > beforeTs, 'Expected sseSessionMeta.lastActivity to update on ping');
+  });
 });

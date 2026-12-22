@@ -273,4 +273,55 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.equal(dashDef.tunnelExposed, false);
     assert.equal(ephSummary.tunnelExposed, false);
   });
+
+  it('rejects empty set-project paths, notes primaryReadOnly in initialize, and respects CLI --no-tunnel overrides', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-tun-cli-home-');
+    const defDir = createTempDir(t, 'emcp-tun-cli-def-');
+    const roDir = createTempDir(t, 'emcp-tun-cli-ro-');
+    const rwDir = createTempDir(t, 'emcp-tun-cli-rw-');
+    writeFiles(roDir, { 'r.txt': 'read-only\n' });
+    writeFiles(rwDir, { 'w.txt': 'writable\n' });
+
+    // First boot persists cloudflare on default and on a secondary workspace
+    const app1 = await startTestServer(t, { easyMcpHome: homeDir, projectRoot: defDir, noTunnel: false, tunnelMode: 'cloudflare', cloudflareUrl: 'https://boot1.trycloudflare.com' });
+    const dashDef1 = (await app1.admin('/api/dashboard?ws=default')).data;
+    assert.equal(dashDef1.workspaceTunnelMode, 'cloudflare');
+    const wsCf = (await app1.admin('/api/workspaces/create', {
+      method: 'POST',
+      body: { name: 'CF Persisted', path: rwDir, tunnelMode: 'cloudflare' }
+    })).data.workspace;
+
+    // Empty/whitespace path in /api/set-project returns 400
+    assert.equal((await app1.admin('/api/set-project', { method: 'POST', body: { path: '' } })).status, 400);
+    assert.equal((await app1.admin('/api/set-project', { method: 'POST', body: { path: '   ' } })).status, 400);
+
+    // Promoted primaryReadOnly + writable extra root reports primaryReadOnly in initialize instructions
+    const wsMixed = (await app1.admin('/api/workspaces/create', {
+      method: 'POST',
+      body: {
+        name: 'Mixed RO',
+        path: '',
+        extraRoots: [
+          { alias: 'ro', path: roDir, readOnly: true },
+          { alias: 'rw', path: rwDir, readOnly: false }
+        ]
+      }
+    })).data.workspace;
+    const initMixed = await app1.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'm', version: '1.0' } }, { workspaceId: wsMixed.id, bearer: wsMixed.workspaceToken });
+    assert.match(initMixed.data.result.instructions, /Primary project folder is read-only/i);
+
+    await app1.srv.close();
+
+    // Second boot with CLI --no-tunnel overrides saved default tunnelMode and flags noTunnelBoot for non-default CF workspace
+    const app2 = await startTestServer(t, { easyMcpHome: homeDir, projectRoot: defDir, argv: ['--no-tunnel'], noTunnel: false, tunnelMode: undefined });
+    const dashDef2 = (await app2.admin('/api/dashboard?ws=default')).data;
+    assert.equal(dashDef2.workspaceTunnelMode, 'none');
+    assert.equal(dashDef2.noTunnelBoot, true);
+
+    const dashCf2 = (await app2.admin(`/api/dashboard?ws=${wsCf.id}`)).data;
+    assert.equal(dashCf2.noTunnelBoot, true);
+    assert.equal(dashCf2.tunnelExposed, false);
+    assert.match(String(dashCf2.tunnelError || ''), /disabled at startup/i);
+    assert.equal(dashCf2.tunnelErrorSeverity, 'warn');
+  });
 });

@@ -454,4 +454,83 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     sseReq.destroy();
     sseRes.destroy();
   });
+
+  it('enforces global preset cwd boundaries, /api/presets/test missing-root 400, run_preset validation precedence, finished /api/stop-job guard, and rotateMasterToken SSE push', async (t) => {
+    const dirDef = createTempDir(t, 'emcp-api-hard-def-');
+    const dirMissing = createTempDir(t, 'emcp-api-hard-miss-');
+    writeFiles(dirDef, { 'sub/a.txt': 'ok\n' });
+    const app = await startTestServer(t, {
+      projectRoot: dirDef,
+      enableShell: true
+    });
+
+    // 1. Global preset rejects @alias, absolute, and .. traversal cwds
+    for (const badCwd of ['@extra', '../escape', path.resolve(dirDef)]) {
+      const r = await app.admin('/api/presets/save', {
+        method: 'POST',
+        body: { scope: 'global', name: 'bad_global', argv: [process.execPath, '-v'], cwd: badCwd }
+      });
+      assert.equal(r.status, 400, `Expected 400 for global cwd=${badCwd}`);
+      assert.equal(r.data.code, 'INVALID_PRESET');
+    }
+    const okGlobal = await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'global', name: 'ok_global', argv: [process.execPath, '-v'], cwd: 'sub' }
+    });
+    assert.equal(okGlobal.status, 200);
+
+    // 2. /api/presets/test returns 400 ROOT_UNAVAILABLE when workspace primary folder is missing
+    const missWs = (await app.admin('/api/workspaces/create', {
+      method: 'POST',
+      body: { name: 'Missing Preset Root', path: dirMissing, tunnelMode: 'none' }
+    })).data.workspace;
+    assert.equal((await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { workspaceId: missWs.id, scope: 'workspace', name: 'miss_p', argv: [process.execPath, '-v'] }
+    })).status, 200);
+    fs.rmSync(dirMissing, { recursive: true, force: true });
+    const testMiss = await app.admin('/api/presets/test', {
+      method: 'POST',
+      body: { workspaceId: missWs.id, scope: 'workspace', name: 'miss_p' }
+    });
+    assert.equal(testMiss.status, 400);
+    assert.equal(testMiss.data.code, 'ROOT_UNAVAILABLE');
+
+    // 3. run_preset({}) throws VALIDATION_ERROR even when readOnly is ON
+    await app.admin('/api/settings', { method: 'POST', body: { readOnly: true } });
+    const defWs = app.srv.workspaceManager.getDefaultWorkspace();
+    await assert.rejects(
+      () => defWs.toolRegistry.callTool('run_preset', {}),
+      (err) => err && err.code === 'VALIDATION_ERROR'
+    );
+    await app.admin('/api/settings', { method: 'POST', body: { readOnly: false } });
+
+    // 4. POST /api/stop-job on already-finished job returns alreadyFinished: true without mutating status
+    const startJobRes = await defWs.toolRegistry.callToolDetailed('background_job', {
+      action: 'start',
+      command: `"${process.execPath}" -e "console.log('DONE')"`
+    });
+    const job = defWs.toolRegistry.jobs.get(startJobRes.meta.id);
+    const deadline = Date.now() + 4000;
+    while (job.status === 'running' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(job.status, 'exited');
+    const stopRes = await app.admin('/api/stop-job', { method: 'POST', body: { id: job.id } });
+    assert.equal(stopRes.status, 200);
+    assert.equal(stopRes.data.alreadyFinished, true);
+    assert.equal(stopRes.data.status, 'exited');
+    assert.equal(job.status, 'exited');
+
+    // 5. rotateMasterToken({ revokeOAuthAndSessions: false }) emits /api/events dirty push with 'security'
+    const sse = await app.openSse('/api/events', { headers: { 'X-Easy-Mcp-Admin': app.adminSecret } });
+    await sse.nextEvent('ready');
+    const rotRes = await app.admin('/api/keys/rotate', {
+      method: 'POST',
+      body: { revokeOAuthAndSessions: false }
+    });
+    assert.equal(rotRes.status, 200);
+    const dirty = await sse.nextEvent('dirty', 3000);
+    assert.ok(dirty.json?.reasons?.includes('security'));
+  });
 });

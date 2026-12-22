@@ -227,4 +227,38 @@ describe('applyFileEditBatch', () => {
       { old_text: 'MISSING_3', new_text: 'z' }
     ], 'agg.txt'), 'EDIT_NOT_FOUND', /Multiple edits failed.*Edit #1:.*Edit #3:.*Edit #4:/s);
   });
+
+  it('handles trailing-newline old_text accurately in Passes 3-5 and refuses to match EOF without newline', () => {
+    // Pass 3 (trailing-ws-trimmed) with trailing \n replacement & deletion
+    const wsSrc = 'alpha   \nbeta\ngamma\n';
+    const p3Repl = applyFileEditBatch(wsSrc, [{ old_text: 'alpha\n', new_text: 'ALPHA\n' }], 'p3.txt');
+    assert.equal(p3Repl.applied[0].mode, 'trailing-ws-trimmed');
+    assert.equal(p3Repl.text, 'ALPHA\nbeta\ngamma\n');
+
+    const p3Del = applyFileEditBatch(wsSrc, [{ old_text: 'alpha\n', new_text: '' }], 'p3.txt');
+    assert.equal(p3Del.applied[0].mode, 'trailing-ws-trimmed');
+    assert.equal(p3Del.text, 'beta\ngamma\n');
+
+    const p3Join = applyFileEditBatch(wsSrc, [{ old_text: 'alpha\n', new_text: 'ALPHA_' }], 'p3.txt');
+    assert.equal(p3Join.applied[0].mode, 'trailing-ws-trimmed');
+    assert.equal(p3Join.text, 'ALPHA_beta\ngamma\n');
+
+    // EOF line without trailing \n must NOT match old_text ending in \n
+    assertThrowsCode(
+      () => applyFileEditBatch('first\nlast   ', [{ old_text: 'last\n', new_text: 'LAST\n' }], 'eof.txt'),
+      'EDIT_NOT_FOUND'
+    );
+
+    // Pass 4 (indent-adjusted) with trailing \n
+    const indSrc = 'function f() {\n    const x = 1;\n    return x;\n}\n';
+    const p4 = applyFileEditBatch(indSrc, [{ old_text: '  const x = 1;\n  return x;\n', new_text: '  const x = 2;\n  return x;\n' }], 'p4.js');
+    assert.equal(p4.applied[0].mode, 'indent-adjusted');
+    assert.equal(p4.text, 'function f() {\n    const x = 2;\n    return x;\n}\n');
+
+    // Pass 5 (tab-space-normalized) with trailing \n
+    const tabSrc = 'function t() {\n\tconst y = 1;\n\treturn y;\n}\n';
+    const p5 = applyFileEditBatch(tabSrc, [{ old_text: '  const y = 1;\n  return y;\n', new_text: '  const y = 9;\n  return y;\n' }], 'p5.js');
+    assert.equal(p5.applied[0].mode, 'tab-space-normalized');
+    assert.equal(p5.text, 'function t() {\n\tconst y = 9;\n\treturn y;\n}\n');
+  });
 });

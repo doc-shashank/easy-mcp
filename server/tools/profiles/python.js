@@ -136,6 +136,9 @@ const tools = [
             displayPaths.push(r.displayRel);
           }
         }
+        if (forMutation && cliPaths.length === 0) {
+          deps.pathGuard.assertWritable(cwd);
+        }
         const argv = buildPythonArgv('lint', {
           pythonBin, action, paths: cliPaths, fix: !!fix
         });

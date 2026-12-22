@@ -472,6 +472,8 @@ function createProcessRunner({
       runEntry.pid = child.pid;
       let out = '';
       let settled = false;
+      let didTimeout = false;
+      let wasAborted = false;
       let detachedJob = null;
       let forceTimer = null;
       let detachTimer = null;
@@ -533,10 +535,12 @@ function createProcessRunner({
             pruneFinishedJobs();
           }
           if (!settled) {
+            didTimeout = true;
             done({ exitCode: -1, output: detachedJob.log.trim() });
           }
           return;
         }
+        didTimeout = true;
         killJob({ pid: child.pid });
         out += '\n[timed out]';
         forceTimer = setTimeout(() => {
@@ -582,6 +586,7 @@ function createProcessRunner({
             const partial = (detachedJob ? detachedJob.log : out).trim();
             done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
           } else {
+            wasAborted = true;
             releaseShellRun(runId);
             killJob({ pid: child.pid });
             onLog('warn', `Client disconnected mid-command and max background jobs reached — terminated PID ${child.pid}`);
@@ -600,14 +605,14 @@ function createProcessRunner({
           detachedJob.exitCode = code;
           pruneFinishedJobs();
           const finalOut = detachedJob.log.trim();
-          if (wasRunning && detachedJob.status === 'exited' && runEntry.mutationEpoch === workspaceMutationEpoch) {
+          if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
             recordCompletedShellRun(normCmd, code, finalOut);
           }
           if (settled) return;
           done({ exitCode: code, output: finalOut });
           return;
         }
-        if (runEntry.mutationEpoch === workspaceMutationEpoch) {
+        if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
           recordCompletedShellRun(normCmd, code, out.trim());
         }
         done({ exitCode: code, output: out.trim() });
@@ -789,6 +794,8 @@ function createProcessRunner({
       runEntry.pid = child.pid;
       let out = '';
       let settled = false;
+      let didTimeout = false;
+      let wasAborted = false;
       let detachedJob = null;
       let forceTimer = null;
       let detachTimer = null;
@@ -850,10 +857,12 @@ function createProcessRunner({
             pruneFinishedJobs();
           }
           if (!settled) {
+            didTimeout = true;
             done({ exitCode: -1, output: detachedJob.log.trim() });
           }
           return;
         }
+        didTimeout = true;
         killJob({ pid: child.pid });
         out += '\n[timed out]';
         forceTimer = setTimeout(() => {
@@ -899,6 +908,7 @@ function createProcessRunner({
             const partial = (detachedJob ? detachedJob.log : out).trim();
             done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
           } else {
+            wasAborted = true;
             releaseShellRun(runId);
             killJob({ pid: child.pid });
             onLog('warn', `Client disconnected mid-preset and max background jobs reached — terminated PID ${child.pid}`);
@@ -917,14 +927,14 @@ function createProcessRunner({
           detachedJob.exitCode = code;
           pruneFinishedJobs();
           const finalOut = detachedJob.log.trim();
-          if (wasRunning && detachedJob.status === 'exited' && runEntry.mutationEpoch === workspaceMutationEpoch) {
+          if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
             recordCompletedShellRun(cmdNorm, code, finalOut);
           }
           if (settled) return;
           done({ exitCode: code, output: finalOut });
           return;
         }
-        if (runEntry.mutationEpoch === workspaceMutationEpoch) {
+        if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
           recordCompletedShellRun(cmdNorm, code, out.trim());
         }
         done({ exitCode: code, output: out.trim() });
