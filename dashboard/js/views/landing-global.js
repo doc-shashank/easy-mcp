@@ -164,6 +164,7 @@ function renderGlobalTunnels(d){
   const cfInput = document.getElementById('globalCfUrl');
   if (cfInput) {
     if (cfInput.value !== cf.value) cfInput.value = cf.value;
+    cfInput.title = cf.value || '';
     cfInput.classList.toggle('is-error', cf.statusKind === 'err');
   }
   const cfCopyBtn = document.getElementById('globalCfCopyBtn');
@@ -187,6 +188,7 @@ function renderGlobalTunnels(d){
   const tsInput = document.getElementById('globalTsUrl');
   if (tsInput) {
     if (tsInput.value !== ts.value) tsInput.value = ts.value;
+    tsInput.title = ts.value || '';
     tsInput.classList.toggle('is-error', ts.statusKind === 'err');
   }
   const tsCopyBtn = document.getElementById('globalTsCopyBtn');

@@ -6,7 +6,7 @@
 
 **Latest Stable Release:** Stay on **[v2.7.1 on GitHub Releases](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use. You can run it directly with `npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz`.
 
-## Changes in 1st Beta for (v3.0.0)
+## Changes in 1st Beta (`v3.0.0-beta.1`)
 
 ### Global Landing Page Control Plane
 
@@ -14,7 +14,18 @@
 - **Tailscale Missing UX:** When Tailscale is not installed, the Tailscale field displays `"Tailscale not installed."`, the **Copy** icon turns into a **Download** icon linking to the official Tailscale download page, and clicking **Retry** silently re-checks for Tailscale installation without showing a warning modal.
 - **Hover-Expanding Left Rail (`MCP Link Management` / `Security` / `Server` / `Console`):** Added vertical icon tabs along the lower-left edge of the Landing Page that expand on hover to reveal their labels, switching between **MCP Link Management**, **Security**, and **Server**, plus a dedicated **Console** button (with unread error indicator) that opens the server console drawer.
 - **Global Security & Master Key Management:** Moved Master Token controls (`eye | rotate | copy`, CLI `--token` override badge, and sever-all-workspaces rotation) and cross-workspace OAuth management (**Revoke All Access** + global approved client viewer) into the Landing Page **Security** panel.
-- **Global Server Restarts & Console:** Moved **Quick Restart** (clears sessions, call history, snapshots, jobs, and logs across all workspaces while keeping active tunnels and links alive), **Full Restart**, and the **Console** trigger out of individual workspaces onto the Landing Page.
+- **Global Server Restarts & Console:** Moved **Quick Restart** (clears sessions, call history, snapshots, jobs, and logs across all workspaces while keeping active tunnels and links alive), **Full Restart**, **Shut Down**, and the **Console** trigger out of individual workspaces onto the Landing Page.
+
+### Server Lifecycle, Headless Mode & Standby Recovery
+
+- **In-Place IPC Supervisor & Graceful Shutdown:** `easy-mcp.js` now supervises `server/index.js` over Node IPC so **Full Restart** respawns in the same terminal without spawning a blank Windows CMD window (with `windowsHide: true`), and Ctrl+C/`SIGINT`/`SIGTERM` cleanly flushes OAuth state, stops tunnels, and removes `server.pid` before exit.
+- **Headless Mode & CLI Subcommands:** Added `--headless` (aliases `--background`, `--daemon`), `easy-mcp-headless.bat` on Windows, `node easy-mcp.js status` and `node easy-mcp.js stop` subcommands, and `POST /api/shutdown`. In headless mode, the server auto-shuts down after a reconnect grace window once the last local dashboard tab closes, while keeping `/api/events` SSE alive across backgrounded or minimized browser tabs.
+- **Landing Server Actions & Port-Handoff Standby Mode:** Replaced the Landing Server card restart rows with a compact **Server Actions** row (**Quick Restart**, **Full Restart** with warning badge, and **Shut Down** icon buttons plus a **Headless** indicator). Clicking **Shut Down** hands off the local port to a lightweight headless standby listener (`server/lifecycle/standby.js`) with an animated Landing transition (`Server has stopped` + one-click **Start Server** recovery), secured via stdin-only `ADMIN_SECRET` handoff, loopback/Host/tunnel header checks, `X-Easy-Mcp-Admin` auth, no CORS, clickjacking headers, fail-closed respawn defaults, and 15s/3s auto-exit timers. `easy-mcp.bat` now closes automatically on clean exit (pausing only on error).
+
+### Dashboard & Layout Polish
+
+- **Landing Page & Tunnel Errors:** Eliminated permanent vertical scroll on the Landing Page, equalized global panel heights to prevent tab-switch jitter, inset the workspace list scrollbar with edge fade masks, floated the Server Disconnected banner top-right, added slide-out workspace deletion animations, and moved tunnel errors (such as Cloudflare rate limits) inline inside the URL input field.
+- **Workspace Security, MCP & Profiles Studio:** Reorganized Workspace Security into a two-column layout (Policies on the left, Active Token and a compact OAuth Access card with **See All** on the right) with icon Copy buttons; refined Workspace MCP & Draft Mode (hover-revealed Primary folder pill, animated warning icon, Draft Cancel/Create buttons inside the top card); and upgraded Profiles Studio Tool Access to 2-column cards with icon clear/delete/discard actions and improved per-field search matching.
 
 ### Uniform Default Workspace Routing & Token Isolation
 
