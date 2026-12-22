@@ -601,7 +601,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), true);
     assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
 
-    // Scroll-edge blur classes toggle dynamically on Profile Selector and Configuration scrollpanes
+    // Scroll-edge fade-out classes toggle dynamically on Profile Selector and Configuration scrollpanes
     app.eval(`(() => {
       const detail = document.getElementById('profileDetailContent');
       detail.scrollHeight = 900;
@@ -609,15 +609,17 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       detail.scrollTop = 100;
       syncProfileScrollBlurs(detail);
     })()`);
-    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-top'), true);
-    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-bottom'), true);
+    assert.equal(app.document.getElementById('profileDetailContent').classList.contains('fade-both'), true);
+    assert.equal(app.document.getElementById('profileDetailContent').classList.contains('fade-top'), false);
+    assert.equal(app.document.getElementById('profileDetailContent').classList.contains('fade-bottom'), false);
     app.eval(`(() => {
       const detail = document.getElementById('profileDetailContent');
       detail.scrollTop = 0;
       syncProfileScrollBlurs(detail);
     })()`);
-    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-top'), false);
-    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-bottom'), true);
+    assert.equal(app.document.getElementById('profileDetailContent').classList.contains('fade-top'), false);
+    assert.equal(app.document.getElementById('profileDetailContent').classList.contains('fade-bottom'), true);
+    assert.equal(app.document.getElementById('profileDetailContent').classList.contains('fade-both'), false);
 
     // Clicking Modify opens Fork mode pre-filled with "<Name> - Fork", "Modified from <Name> profile", ctm... ID, and shows Activate
     app.eval('startForkBuiltInProfile()');
@@ -718,8 +720,16 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('wsStatusFlags').innerHTML.includes('SHELL ON'), false, 'SHELL ON pill must be removed from workspace badge');
     assert.equal(app.document.getElementById('shellWarnCollapse').classList.contains('is-open'), true, 'Shell warning banner should open when shell is enabled');
     assert.equal(app.document.getElementById('shellWarnCollapse').getAttribute('aria-hidden'), 'false');
+    assert.equal(app.document.getElementById('navSecurityShellWarn').classList.contains('is-visible'), true, 'Security tab warning icon should slide in when shell is enabled');
+    assert.equal(app.document.getElementById('navSecurityShellWarn').getAttribute('aria-hidden'), 'false');
 
-    // Jobs table shimmer: transitioning job#1 from running -> exited(0) triggers green one-shot shimmer; job#2 running -> exited(1) triggers red
+    // Jobs table shimmer + auto-scroll: adding job#2 while off-tab queues scroll-to-bottom for Tool Calls view without scrolling page
+    app.eval(`(() => {
+      const sb = document.getElementById('jobsCard').querySelector('.scroll-box');
+      sb.clientHeight = 200;
+      sb.scrollHeight = 640;
+      sb.scrollTop = 0;
+    })()`);
     currentDash = sampleDashboardPayload({
       workspaceId: 'default',
       workspaceName: 'Default Workspace',
@@ -734,6 +744,18 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     await app.eval('tick()');
     await app.flush();
     assert.equal(app.document.getElementById('shellWarnCollapse').classList.contains('is-open'), false, 'Shell warning banner should collapse when shell is disabled');
+    assert.equal(app.document.getElementById('navSecurityShellWarn').classList.contains('is-visible'), false, 'Security tab warning icon should slide out when shell is disabled');
+    assert.equal(app.document.getElementById('navSecurityShellWarn').getAttribute('aria-hidden'), 'true');
+    assert.equal(app.document.getElementById('jobsCard').querySelector('.scroll-box').scrollTop, 640, 'Jobs card scroll-box should auto-scroll to latest job when a new job is added');
+    assert.equal(app.eval('jobsPendingScrollToBottom'), true, 'Off-tab new job should queue scroll-to-bottom on Tool Calls tab activation');
+    app.eval(`(() => {
+      const sb = document.getElementById('jobsCard').querySelector('.scroll-box');
+      sb.scrollTop = 0;
+      sb.scrollHeight = 720;
+      setWorkspaceTab('tool-calls');
+    })()`);
+    assert.equal(app.document.getElementById('jobsCard').querySelector('.scroll-box').scrollTop, 720, 'Switching to Tool Calls tab should apply queued jobs scroll-to-bottom');
+    assert.equal(app.eval('jobsPendingScrollToBottom'), false);
     const job1Row = [...app.document.getElementById('jobsBody').children].find(el => el.dataset.jobRowId === 'job#1');
     assert.ok(job1Row && job1Row.classList.contains('row-finish-ok'), 'Finished exit-0 job row should trigger green shimmer');
 

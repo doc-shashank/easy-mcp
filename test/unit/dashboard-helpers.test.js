@@ -344,6 +344,21 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(dom.getElementById('oauthApprovalWorkspaceBadge'), null);
     assert.equal(dom.getElementById('profilesScrollPrev'), null);
     assert.equal(dom.getElementById('profilesScrollNext'), null);
+    assert.equal(dom.getElementById('navCallsLiveDot'), null);
+    assert.equal(dom.getElementById('navSecurityWarnDot'), null);
+    assert.ok(dom.getElementById('navSecurityShellWarn'), 'Security tab should have animated shell warning icon');
+    assert.equal(dom.getElementById('landingWhatsNewBtn').textContent.trim(), "What's New");
+    assert.equal(dom.querySelectorAll('.scroll-edge-blur').length, 0, 'Profiles page should use fade masks instead of blur overlays');
+
+    // CSS polish checks: landing hover glow without shift, back icon hidden until hover, no glow on security warn icon
+    const css = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'style.css'), 'utf8');
+    assert.match(css, /\.topbar-back-icon\s*\{[^}]*opacity:\s*0;/);
+    assert.match(css, /\.topbar-logo-btn:hover \.topbar-back-icon[^{]*\{[^}]*opacity:\s*1;/);
+    assert.doesNotMatch(css, /\.landing-ws-btn:hover\s*\{[^}]*translateX/);
+    assert.doesNotMatch(css, /\.landing-ws-btn:hover \.landing-ws-arrow\s*\{[^}]*translateX/);
+    assert.match(css, /\.ws-nav-warn-icon\s*\{[^}]*color:\s*#facc15;/);
+    assert.doesNotMatch(css, /\.ws-nav-warn-icon\s*\{[^}]*(?:box-shadow|drop-shadow)/);
+    assert.match(css, /\.profile-selector-list\.fade-both,\s*\.profile-detail-content\.fade-both\s*\{[^}]*mask-image:/);
   });
 
   it('exports audit log Markdown in descending call-id order with detached job labels', () => {

@@ -39,6 +39,7 @@ let callDrawerOpenSeq = 0;
 let callsFilterMode = 'all';
 let callsSearchQuery = '';
 let jobsTableHydrated = false;
+let jobsPendingScrollToBottom = false;
 const prevJobStatuses = new Map();
 let prevCallsFilterState = '';
 let callsTableHydrated = false;
@@ -203,6 +204,7 @@ function resetTransientWorkspaceState(){
   maxSeenDoneCallId = 0;
   seenDoneCallIds.clear();
   jobsTableHydrated = false;
+  jobsPendingScrollToBottom = false;
   prevJobStatuses.clear();
   liveCallStartMs.clear();
   isMasterTokenRevealed = false;
@@ -255,8 +257,6 @@ function resetTransientWorkspaceState(){
     hideEl('secretsWarn');
     if (typeof setShellWarnVisible === 'function') setShellWarnVisible(false);
     hideEl('navMcpWarnDot');
-    hideEl('navCallsLiveDot');
-    hideEl('navSecurityWarnDot');
     const statusLine = document.getElementById('statusLine');
     if (statusLine && !isNewWorkspaceDraft && !serverDisconnected) statusLine.textContent = 'Loading…';
   }

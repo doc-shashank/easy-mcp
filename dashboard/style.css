@@ -212,7 +212,7 @@
     pointer-events: auto;
   }
 
-  /* Landing Page Meta Strip (Version | GitHub | New in vX.Y.Z) */
+  /* Landing Page Meta Strip (Version | GitHub | What's New) */
   .landing-meta-bar {
     display: inline-flex;
     align-items: center;
@@ -408,13 +408,12 @@
     font-family: 'Plus Jakarta Sans', sans-serif;
     text-align: left;
     cursor: pointer;
-    transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+    transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
     box-shadow: 0 3px 12px rgba(0, 0, 0, 0.16);
   }
   .landing-ws-btn:hover {
     border-color: var(--gold);
     background: var(--card-elevated);
-    transform: translateX(3px);
     box-shadow: 0 6px 20px var(--accent-glow);
   }
   .landing-ws-btn:focus-visible {
@@ -479,13 +478,12 @@
   .landing-ws-arrow {
     color: var(--muted);
     opacity: 0.55;
-    transition: transform 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+    transition: color 0.16s ease, opacity 0.16s ease;
     flex-shrink: 0;
   }
   .landing-ws-btn:hover .landing-ws-arrow {
     color: var(--gold);
     opacity: 1;
-    transform: translateX(2px);
   }
   .landing-actions {
     padding-top: 6px;
@@ -640,7 +638,8 @@
   }
   .topbar-back-icon {
     color: var(--muted);
-    opacity: 0.72;
+    opacity: 0;
+    transform: translateX(3px);
     transition: transform 0.15s ease, color 0.15s ease, opacity 0.15s ease;
     flex-shrink: 0;
   }
@@ -649,7 +648,8 @@
     filter: brightness(1.08);
     background: var(--surface-hover);
   }
-  .topbar-logo-btn:hover .topbar-back-icon {
+  .topbar-logo-btn:hover .topbar-back-icon,
+  .topbar-logo-btn:focus-visible .topbar-back-icon {
     color: var(--gold);
     opacity: 1;
     transform: translateX(-2px);
@@ -722,13 +722,41 @@
     color: var(--warn-text);
     border: 1px solid rgba(245,158,11,.45);
   }
-  .ws-nav-live-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #60a5fa;
-    box-shadow: 0 0 8px rgba(96, 165, 250, 0.85);
-    animation: pulse 1.2s ease-in-out infinite;
+  #navSecurity {
+    gap: 0;
+  }
+  .ws-nav-warn-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 0;
+    margin-left: 0;
+    overflow: hidden;
+    opacity: 0;
+    color: #facc15;
+    transform: translateX(-6px);
+    pointer-events: none;
+    flex-shrink: 0;
+    transition:
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin-left 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease,
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .ws-nav-warn-icon.is-visible {
+    width: 14px;
+    margin-left: 6px;
+    opacity: 1;
+    transform: translateX(0);
+  }
+  .ws-nav-warn-icon svg {
+    display: block;
+    flex-shrink: 0;
+  }
+  @media (prefers-color-scheme: light) {
+    .ws-nav-warn-icon {
+      color: #ca8a04;
+    }
   }
   .ws-nav-warn-dot {
     width: 7px;
@@ -1080,51 +1108,34 @@
   .profiles-available-head {
     margin-bottom: 0;
   }
-  .scroll-blur-wrap {
+  .profiles-selector-scroll-wrap {
     position: relative;
     min-width: 0;
-  }
-  .profiles-selector-scroll-wrap {
     margin-right: -13px;
   }
   .profile-detail-scroll-wrap {
+    position: relative;
+    min-width: 0;
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
-  .scroll-edge-blur {
-    position: absolute;
-    left: 0;
-    right: 8px;
-    height: 28px;
-    pointer-events: none;
-    z-index: 4;
-    opacity: 0;
-    transition: opacity 0.16s ease;
-    backdrop-filter: blur(5px);
-    -webkit-backdrop-filter: blur(5px);
+  .profile-selector-list.fade-bottom,
+  .profile-detail-content.fade-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 28px), transparent 100%);
   }
-  .profiles-selector-scroll-wrap .scroll-edge-blur {
-    height: 22px;
-    right: 10px;
+  .profile-selector-list.fade-top,
+  .profile-detail-content.fade-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 28px, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 28px, #000 100%);
   }
-  .scroll-edge-blur.is-top {
-    top: 0;
-    background: linear-gradient(to bottom, color-mix(in srgb, var(--card) 78%, transparent) 0%, transparent 100%);
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
-    mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
-  }
-  .scroll-edge-blur.is-bottom {
-    bottom: 0;
-    background: linear-gradient(to top, color-mix(in srgb, var(--card) 78%, transparent) 0%, transparent 100%);
-    -webkit-mask-image: linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
-    mask-image: linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
-  }
-  .scroll-blur-wrap.has-blur-top > .scroll-edge-blur.is-top,
-  .scroll-blur-wrap.has-blur-bottom > .scroll-edge-blur.is-bottom {
-    opacity: 1;
+  .profile-selector-list.fade-both,
+  .profile-detail-content.fade-both {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
   }
   .profile-selector-list {
     display: flex;
@@ -1349,8 +1360,7 @@
     .profiles-sidebar-col { position: static; }
     .profiles-pane-editor { height: auto; overflow: visible; }
     .profile-detail-scroll-wrap { overflow: visible; }
-    .profile-detail-scroll-wrap > .scroll-edge-blur { display: none; }
-    .profile-detail-content { overflow: visible; }
+    .profile-detail-content { overflow: visible; -webkit-mask-image: none; mask-image: none; }
   }
 
   /* Grid Layout (Desktop 2-column) */
@@ -3198,7 +3208,7 @@
   .ws-modal-msg:empty { display: none; }
 
   @media (prefers-reduced-motion: reduce) {
-    .ws-tab-oauth-badge, .ws-tab-live-dot, .ws-nav-live-dot, .status-dot { animation: none; }
-    .onboarding-stage, .stage-view, .workspace-view, .ws-page, .landing-ws-btn, .console-fab-expand, .sec-control-row, .profile-selector-name-text, .alert-collapse, .alert-collapse > .alert-collapse-inner > .danger-alert { transition: none !important; animation: none !important; }
+    .ws-tab-oauth-badge, .ws-tab-live-dot, .status-dot { animation: none; }
+    .onboarding-stage, .stage-view, .workspace-view, .ws-page, .landing-ws-btn, .console-fab-expand, .sec-control-row, .profile-selector-name-text, .alert-collapse, .alert-collapse > .alert-collapse-inner > .danger-alert, .ws-nav-warn-icon, .topbar-back-icon { transition: none !important; animation: none !important; }
   }
 

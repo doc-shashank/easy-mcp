@@ -12,6 +12,11 @@ function setShellWarnVisible(visible){
   } else if (el) {
     el.style.display = show ? 'flex' : 'none';
   }
+  const navWarn = document.getElementById('navSecurityShellWarn');
+  if (navWarn) {
+    navWarn.classList.toggle('is-visible', show);
+    navWarn.setAttribute('aria-hidden', show ? 'false' : 'true');
+  }
 }
 
 function maskTokenDisplay(tok){

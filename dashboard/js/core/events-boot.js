@@ -127,8 +127,6 @@ async function tick(){
       const verLabel = 'v' + d.version;
       const lv = document.getElementById('landingVersionText');
       if (lv) lv.textContent = verLabel;
-      const lw = document.getElementById('landingWhatsNewVersion');
-      if (lw) lw.textContent = verLabel;
     }
 
     // Landing workspace list
@@ -174,10 +172,6 @@ async function tick(){
     }
     const mcpDot = document.getElementById('navMcpWarnDot');
     if (mcpDot) mcpDot.style.display = (d.rootMissing || !!(wsTunMode !== 'none' && d.tunnelError)) ? 'inline-block' : 'none';
-    const callsDot = document.getElementById('navCallsLiveDot');
-    if (callsDot) callsDot.style.display = (Array.isArray(d.inFlightCalls) && d.inFlightCalls.length > 0) ? 'inline-block' : 'none';
-    const secDot = document.getElementById('navSecurityWarnDot');
-    if (secDot) secDot.style.display = (d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
 
     document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
     setShellWarnVisible(!effDisableShell);
@@ -330,12 +324,14 @@ async function tick(){
     if (jobsKey !== prevJobsKey) {
       prevJobsKey = jobsKey;
       const newlyFinishedJobShimmers = [];
+      let hasNewJob = false;
       if (!jobsTableHydrated) {
         jobsTableHydrated = true;
         prevJobStatuses.clear();
         for (const j of jobsList) {
           if (j && j.id != null) prevJobStatuses.set(String(j.id), j.status);
         }
+        if (jobsList.length > 0) hasNewJob = true;
       } else {
         const currentIds = new Set();
         for (const j of jobsList) {
@@ -343,6 +339,9 @@ async function tick(){
           const jid = String(j.id);
           currentIds.add(jid);
           const prevStatus = prevJobStatuses.get(jid);
+          if (prevStatus === undefined) {
+            hasNewJob = true;
+          }
           if (j.status !== 'running' && (!prevStatus || prevStatus === 'running')) {
             const cls = getJobFinishShimmer(j);
             if (cls) newlyFinishedJobShimmers.push({ id: jid, cls });
@@ -385,6 +384,14 @@ async function tick(){
         tr => tr.dataset.jobRowId ? 'job:' + tr.dataset.jobRowId : '',
         ''
       );
+      if (hasNewJob) {
+        const isToolCallsVisible = currentView === 'workspace' && currentWorkspaceTab === 'tool-calls';
+        scrollJobsCardToBottom();
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => scrollJobsCardToBottom());
+        }
+        jobsPendingScrollToBottom = !isToolCallsVisible;
+      }
       const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
         && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       if (!reducedMotion && newlyFinishedJobShimmers.length) {

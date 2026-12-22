@@ -91,6 +91,15 @@ function applyViewStateToDom(){
       pageEl.hidden = !active;
     }
   }
+  if (currentView === 'workspace' && currentWorkspaceTab === 'tool-calls' && typeof jobsPendingScrollToBottom !== 'undefined' && jobsPendingScrollToBottom) {
+    jobsPendingScrollToBottom = false;
+    if (typeof scrollJobsCardToBottom === 'function') {
+      scrollJobsCardToBottom();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => scrollJobsCardToBottom());
+      }
+    }
+  }
   renderMcpDraftState();
   if (!isOverlayVisible('oauthApprovalOverlay')) {
     const nextTitle = computeViewDocumentTitle(lastDashboard, typeof window !== 'undefined' ? window.location : null);
@@ -116,7 +125,7 @@ function renderMcpDraftState(){
 
   if (isNewWorkspaceDraft) {
     if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
-    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn', 'navMcpWarnDot', 'navCallsLiveDot', 'navSecurityWarnDot'];
+    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn', 'navMcpWarnDot'];
     for (const wid of warnIds) {
       const el = document.getElementById(wid);
       if (el) el.style.display = 'none';

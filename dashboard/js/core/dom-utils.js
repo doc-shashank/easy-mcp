@@ -193,15 +193,24 @@ function syncScrollFades(targetEl){
   }
 }
 
+function scrollJobsCardToBottom(){
+  if (typeof document === 'undefined') return;
+  const jobsCard = document.getElementById('jobsCard');
+  if (!jobsCard || jobsCard.style.display === 'none') return;
+  const scrollBox = jobsCard.querySelector('.scroll-box');
+  if (!scrollBox) return;
+  scrollBox.scrollTop = scrollBox.scrollHeight;
+  syncScrollFades(scrollBox);
+}
+
 function syncScrollBlurEl(scrollEl){
-  const wrap = scrollEl && (scrollEl.parentElement || scrollEl.parentNode);
-  if (!wrap) return;
-  if (!wrap.classList || !wrap.classList.contains('scroll-blur-wrap')) return;
+  if (!scrollEl || !scrollEl.classList) return;
   const canScroll = scrollEl.scrollHeight > scrollEl.clientHeight + 2;
   const top = canScroll && scrollEl.scrollTop > 2;
   const bottom = canScroll && (scrollEl.scrollTop + scrollEl.clientHeight < scrollEl.scrollHeight - 2);
-  wrap.classList.toggle('has-blur-top', top);
-  wrap.classList.toggle('has-blur-bottom', bottom);
+  scrollEl.classList.toggle('fade-top', top && !bottom);
+  scrollEl.classList.toggle('fade-bottom', bottom && !top);
+  scrollEl.classList.toggle('fade-both', top && bottom);
 }
 
 function syncProfileScrollBlurs(targetEl){

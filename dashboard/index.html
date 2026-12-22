@@ -33,7 +33,7 @@
           </a>
           <span class="landing-meta-sep" aria-hidden="true">|</span>
           <button type="button" class="landing-meta-link landing-whats-new-btn" id="landingWhatsNewBtn" onclick="openReleaseNotesModal()">
-            <span>New in <span id="landingWhatsNewVersion">v__EASY_MCP_VERSION__</span></span>
+            <span>What's New</span>
           </button>
         </div>
       </div>
@@ -95,11 +95,12 @@
           </button>
           <button type="button" role="tab" id="navToolCalls" class="ws-nav-btn" aria-selected="false" data-ws-tab="tool-calls" onclick="setWorkspaceTab('tool-calls')">
             <span>Tool Calls</span>
-            <span class="ws-nav-live-dot" id="navCallsLiveDot" style="display:none;" aria-hidden="true"></span>
           </button>
           <button type="button" role="tab" id="navSecurity" class="ws-nav-btn" aria-selected="false" data-ws-tab="security" onclick="setWorkspaceTab('security')">
             <span>Security</span>
-            <span class="ws-nav-warn-dot" id="navSecurityWarnDot" style="display:none;" aria-hidden="true"></span>
+            <span class="ws-nav-warn-icon" id="navSecurityShellWarn" aria-hidden="true" title="Shell execution is enabled">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            </span>
           </button>
           <button type="button" role="tab" id="navProfiles" class="ws-nav-btn" aria-selected="false" data-ws-tab="profiles" onclick="setWorkspaceTab('profiles')">
             <span>Profiles</span>
@@ -597,10 +598,8 @@
               <span id="profilesSelectorTitle">Built In</span>
               <span class="mono muted" id="profilesMetaCount" style="font-size:11px;font-weight:500;">0</span>
             </div>
-            <div class="scroll-blur-wrap profiles-selector-scroll-wrap" id="profilesListWrap">
-              <div class="scroll-edge-blur is-top" aria-hidden="true"></div>
+            <div class="profiles-selector-scroll-wrap" id="profilesListWrap">
               <div id="profilesList" class="profile-selector-list" role="listbox" aria-label="Available Profiles"></div>
-              <div class="scroll-edge-blur is-bottom" aria-hidden="true"></div>
             </div>
             <div class="profiles-selector-foot" id="profilesSelectorFoot" style="display:none;">
               <button type="button" class="btn btn-primary profiles-new-btn" id="newProfileBtn" onclick="openNewProfilePanel()">+ New Profile</button>
@@ -629,8 +628,7 @@
             </div>
           </div>
 
-          <div class="scroll-blur-wrap profile-detail-scroll-wrap" id="profileDetailScrollWrap">
-            <div class="scroll-edge-blur is-top" aria-hidden="true"></div>
+          <div class="profile-detail-scroll-wrap" id="profileDetailScrollWrap">
             <div class="profile-detail-content" id="profileDetailContent">
               <div id="profileDetailEmpty" class="profile-detail-empty">
               <p class="muted">Select a profile on the left to inspect or configure its details, tool policies, language settings, or CLI sandbox entries.</p>
@@ -676,7 +674,6 @@
                 <div id="profileEditorBody"></div>
               </div>
             </div>
-            <div class="scroll-edge-blur is-bottom" aria-hidden="true"></div>
           </div>
         </div>
       </div>
