@@ -46,12 +46,12 @@ function computeGlobalTunnelRowState(provider, d){
       installed: true,
       enabled,
       active,
-      value: isFunnel ? '(Tailscale Funnel unavailable)' : '(Cloudflare tunnel unavailable)',
+      value: err,
       copyable: false,
       showDownload: false,
       statusText: 'Error',
       statusKind: 'err',
-      error: err,
+      error: '',
       severity: sev
     };
   }
@@ -162,7 +162,10 @@ function renderGlobalTunnels(d){
   const ts = computeGlobalTunnelRowState('funnel', d);
 
   const cfInput = document.getElementById('globalCfUrl');
-  if (cfInput && cfInput.value !== cf.value) cfInput.value = cf.value;
+  if (cfInput) {
+    if (cfInput.value !== cf.value) cfInput.value = cf.value;
+    cfInput.classList.toggle('is-error', cf.statusKind === 'err');
+  }
   const cfCopyBtn = document.getElementById('globalCfCopyBtn');
   if (cfCopyBtn) cfCopyBtn.disabled = !cf.copyable;
   const cfErr = document.getElementById('globalCfErr');
@@ -182,7 +185,10 @@ function renderGlobalTunnels(d){
   }
 
   const tsInput = document.getElementById('globalTsUrl');
-  if (tsInput && tsInput.value !== ts.value) tsInput.value = ts.value;
+  if (tsInput) {
+    if (tsInput.value !== ts.value) tsInput.value = ts.value;
+    tsInput.classList.toggle('is-error', ts.statusKind === 'err');
+  }
   const tsCopyBtn = document.getElementById('globalTsCopyBtn');
   const tsDownloadBtn = document.getElementById('globalTsDownloadBtn');
   if (tsCopyBtn) {

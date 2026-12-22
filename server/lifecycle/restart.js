@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { spawnStandbyProcess } = require('./standby');
 
 function createLifecycleController({
   getWorkspaceManager,
@@ -15,6 +16,10 @@ function createLifecycleController({
   isExplicitTokenOverride,
   getToken,
   getDesiredTunnelProviders,
+  getAdminSecret = () => '',
+  easyMcpHome = '',
+  version = '0.0.0',
+  canSpawnStandby = () => false,
   isHeadless = () => false,
   isSupervised = () => false,
   closeServer,
@@ -63,10 +68,34 @@ function createLifecycleController({
     setTimeout(() => process.exit(0), 500).unref();
   }
 
-  function scheduleShutdown(reason = 'dashboard') {
+  function scheduleShutdown(reason = 'dashboard', { handoffStandby = false } = {}) {
     const adminRouter = getAdminRouter();
     if (adminRouter && typeof adminRouter.suppressAutoShutdown === 'function') {
       adminRouter.suppressAutoShutdown();
+    }
+
+    if (handoffStandby && canSpawnStandby()) {
+      const workspaceManager = getWorkspaceManager();
+      const defaultWs = workspaceManager.getDefaultWorkspace();
+      const desiredTunnels = getDesiredTunnelProviders();
+      const port = getBoundPort() || defaultPort;
+      const token = getToken();
+      const tokenOverride = isExplicitTokenOverride() && token ? token : null;
+      try {
+        spawnStandbyProcess({
+          port,
+          adminSecret: getAdminSecret(),
+          version,
+          easyMcpHome,
+          projectRoot: defaultWs.projectRoot || '',
+          readOnly: !!defaultWs.readOnly,
+          noTunnel: desiredTunnels.size === 0,
+          headless: !!isHeadless(),
+          tokenOverride
+        });
+      } catch (err) {
+        console.error('Could not spawn standby listener:', err.message);
+      }
     }
 
     const supervised = isSupervised() && typeof process.send === 'function' && process.connected;

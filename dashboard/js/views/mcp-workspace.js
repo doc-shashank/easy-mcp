@@ -134,12 +134,96 @@ async function confirmShutdownServer(){
   const yes = await openConfirmModal({
     title: 'Shut Down Easy MCP?',
     body: 'This will stop the Easy MCP server process, close active tunnels, and disconnect all MCP clients.',
-    warning: 'To use Easy MCP again, start it from your launcher or terminal.',
+    warning: 'You can still restart Easy MCP from this tab while it stays open, or close the tab to exit completely.',
     confirmLabel: 'Shut Down',
     variant: 'danger'
   });
   if (!yes) return;
   await shutdownServer();
+}
+
+let standbySseRunning = false;
+let standbyStartingServer = false;
+
+async function keepStandbySseAlive(){
+  if (standbySseRunning) return;
+  standbySseRunning = true;
+  await new Promise(r => setTimeout(r, 450));
+  while (!standbyStartingServer) {
+    try {
+      const res = await apiFetch('/api/events', {
+        headers: { Accept: 'text/event-stream' },
+        cache: 'no-store'
+      });
+      if (!res.ok || !res.body) {
+        await new Promise(r => setTimeout(r, 500));
+        continue;
+      }
+      const reader = res.body.getReader();
+      while (!standbyStartingServer) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+    } catch {}
+    if (standbyStartingServer) break;
+    await new Promise(r => setTimeout(r, 800));
+  }
+  standbySseRunning = false;
+}
+
+function enterStandbyMode(){
+  if (typeof document === 'undefined') return;
+  if (typeof showLandingView === 'function') showLandingView({ from: 'shutdown' });
+  const landingView = document.getElementById('landingView');
+  const wsPanel = document.getElementById('landingWorkspacesPanel');
+  const standbyPanel = document.getElementById('landingStandbyPanel');
+  const startBtn = document.getElementById('standbyStartServerBtn');
+  const msgEl = document.getElementById('standbyStatusMsg');
+  if (landingView) landingView.classList.add('is-standby');
+  if (wsPanel) wsPanel.setAttribute('aria-hidden', 'true');
+  if (standbyPanel) standbyPanel.setAttribute('aria-hidden', 'false');
+  if (startBtn) startBtn.disabled = false;
+  if (msgEl) msgEl.textContent = '';
+  keepStandbySseAlive();
+}
+
+async function startServerFromStandby(btn){
+  if (standbyStartingServer) return;
+  standbyStartingServer = true;
+  const startBtn = btn || document.getElementById('standbyStartServerBtn');
+  const msgEl = document.getElementById('standbyStatusMsg');
+  if (startBtn) startBtn.disabled = true;
+  if (msgEl) msgEl.textContent = 'Starting Easy MCP server…';
+  try {
+    const res = await apiFetch('/api/start', { method: 'POST', json: {} });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || d.success === false) {
+      throw new Error(d.error || ('HTTP ' + res.status));
+    }
+    await new Promise(r => setTimeout(r, 800));
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      try {
+        const probe = await fetch('/', { cache: 'no-store' });
+        if (probe.ok) {
+          const html = await probe.text();
+          if (!html.includes('name="easy-mcp-standby"')) {
+            if (msgEl) msgEl.textContent = 'Easy MCP is back online — reloading…';
+            setTimeout(() => location.reload(), 200);
+            return;
+          }
+        }
+      } catch {}
+      await new Promise(r => setTimeout(r, 500));
+    }
+    if (msgEl) msgEl.textContent = 'Server did not respond in time. Try launching Easy MCP from your terminal or shortcut.';
+    if (startBtn) startBtn.disabled = false;
+    standbyStartingServer = false;
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Could not start server: ' + (e && e.message ? e.message : 'network error');
+    if (startBtn) startBtn.disabled = false;
+    standbyStartingServer = false;
+  }
 }
 
 async function shutdownServer(){
@@ -151,7 +235,11 @@ async function shutdownServer(){
     const res = await apiFetch('/api/shutdown', { method: 'POST', json: {} });
     const d = await res.json().catch(() => ({}));
     if (!res.ok || d.success === false) throw new Error(d.error || ('Shutdown failed (HTTP ' + res.status + ')'));
-    restartNote('Server shut down cleanly. You can close this tab.');
+    if (d.standby) {
+      enterStandbyMode();
+    } else {
+      restartNote('Server shut down cleanly. You can close this tab.');
+    }
   } catch (e) {
     restartNote('Shutdown failed: ' + (e && e.message ? e.message : 'network error'));
     restartPending = false;

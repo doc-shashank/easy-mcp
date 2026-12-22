@@ -241,4 +241,129 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     }
     assert.equal(stillListening, false, 'Server must close after POST /api/shutdown');
   });
+
+  it('enforces standby security guards, fail-closed respawn flags, and auto-exit timers', async (t) => {
+    const http = require('node:http');
+    const { buildSafeRespawnSpec, createStandbyServer } = require('../../server/lifecycle/standby');
+
+    // 1. buildSafeRespawnSpec is strictly fail-closed
+    const spec = buildSafeRespawnSpec({
+      port: 9511,
+      projectRoot: '/tmp/proj',
+      readOnly: true,
+      noTunnel: true,
+      enableShell: true,
+      skipJail: true,
+      allowSecrets: true
+    });
+    assert.equal(spec.args.includes('--read-only'), true);
+    assert.equal(spec.args.includes('--no-tunnel'), true);
+    assert.equal(spec.args.includes('--headless'), true);
+    assert.equal(spec.args.includes('--no-open'), true);
+    assert.equal(spec.args.includes('--enable-shell'), false);
+    assert.equal(spec.args.includes('--dangerously-skip-jail'), false);
+    assert.equal(spec.args.includes('--allow-secrets'), false);
+
+    // 2. Security headers, tunnel rejection, auth, and POST /api/start
+    let respawnCalledWith = null;
+    const standby = createStandbyServer({
+      port: 0,
+      adminSecret: 'a'.repeat(64),
+      version: '3.0.0-test',
+      easyMcpHome: createTempDir(t, 'emcp-standby-home-'),
+      projectRoot: createTempDir(t, 'emcp-standby-work-'),
+      readOnly: true,
+      noTunnel: true,
+      initialConnectTimeoutMs: 5000,
+      disconnectGraceMs: 5000,
+      spawnRespawn: (cfg) => { respawnCalledWith = cfg; }
+    });
+    const { port, baseUrl } = await standby.start();
+    t.after(() => standby.close());
+
+    // Clickjacking headers & no CORS on GET /
+    const pageRes = await fetch(`${baseUrl}/`);
+    assert.equal(pageRes.status, 200);
+    assert.equal(pageRes.headers.get('x-frame-options'), 'DENY');
+    assert.match(pageRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+    assert.equal(pageRes.headers.get('access-control-allow-origin'), null);
+    const pageHtml = await pageRes.text();
+    assert.match(pageHtml, /name="easy-mcp-standby" content="1"/);
+
+    // Rejects tunnel headers & non-loopback Host with 403
+    const tunRes = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { 'X-Easy-Mcp-Admin': 'a'.repeat(64), 'X-Forwarded-For': '203.0.113.10' }
+    });
+    assert.equal(tunRes.status, 403);
+
+    const badHostStatus = await new Promise((resolve, reject) => {
+      const req = http.request({ hostname: '127.0.0.1', port, path: '/', headers: { Host: 'evil.example.com' } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(badHostStatus, 403);
+
+    // Rejects missing/wrong admin secret with 401
+    assert.equal((await fetch(`${baseUrl}/api/start`, { method: 'POST' })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/start`, { method: 'POST', headers: { 'X-Easy-Mcp-Admin': 'b'.repeat(64) } })).status, 401);
+
+    // Valid POST /api/start closes standby and calls spawnRespawn ignoring body flags
+    const startRes = await fetch(`${baseUrl}/api/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': 'a'.repeat(64) },
+      body: JSON.stringify({ enableShell: true, skipJail: true, projectRoot: 'C:\\Windows' })
+    });
+    assert.equal(startRes.status, 200);
+    const waitStart = Date.now() + 2000;
+    while (!respawnCalledWith && Date.now() < waitStart) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.ok(respawnCalledWith, 'POST /api/start must invoke spawnRespawn');
+    assert.equal(respawnCalledWith.readOnly, true);
+    assert.equal(respawnCalledWith.noTunnel, true);
+    assert.notEqual(respawnCalledWith.projectRoot, 'C:\\Windows');
+    assert.equal(standby.server.listening, false);
+
+    // 3. Auto-closes when no SSE client connects within initialConnectTimeoutMs
+    const idleStandby = createStandbyServer({
+      port: 0,
+      adminSecret: 'c'.repeat(64),
+      easyMcpHome: createTempDir(t, 'emcp-standby-idle-'),
+      initialConnectTimeoutMs: 120,
+      disconnectGraceMs: 5000
+    });
+    await idleStandby.start();
+    t.after(() => idleStandby.close());
+    const idleDeadline = Date.now() + 2000;
+    while (idleStandby.server.listening && Date.now() < idleDeadline) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(idleStandby.server.listening, false, 'Standby must auto-exit when no dashboard connects');
+
+    // 4. Auto-closes when last SSE client disconnects for disconnectGraceMs
+    const graceStandby = createStandbyServer({
+      port: 0,
+      adminSecret: 'd'.repeat(64),
+      easyMcpHome: createTempDir(t, 'emcp-standby-grace-'),
+      initialConnectTimeoutMs: 5000,
+      disconnectGraceMs: 120
+    });
+    const graceInfo = await graceStandby.start();
+    t.after(() => graceStandby.close());
+    const ac = new AbortController();
+    const sse = await fetch(`${graceInfo.baseUrl}/api/events`, {
+      headers: { 'X-Easy-Mcp-Admin': 'd'.repeat(64) },
+      signal: ac.signal
+    });
+    assert.equal(sse.status, 200);
+    ac.abort();
+    const graceDeadline = Date.now() + 2000;
+    while (graceStandby.server.listening && Date.now() < graceDeadline) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(graceStandby.server.listening, false, 'Standby must auto-exit after last SSE client disconnects');
+  });
 });

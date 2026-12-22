@@ -265,4 +265,116 @@ describe('CLI server process E2E smoke tests', () => {
     assert.equal(await waitForPidExit(pidAfter.serverPid, 5000), true, 'Server PID should exit after CLI stop');
     assert.equal(await waitForPidExit(proc.child.pid, 5000), true, 'Supervisor PID should exit after CLI stop');
   });
+
+  it('hands off port to headless standby on dashboard shutdown and respawns server on POST /api/start', async (t) => {
+    const net = require('node:net');
+    const { spawnSync } = require('node:child_process');
+    const homeDir = createTempDir(t, 'emcp-e2e-standby-home-');
+    const workDir = createTempDir(t, 'emcp-e2e-standby-work-');
+    writeFiles(workDir, { 'standby-check.txt': 'RESPAWNED_FROM_STANDBY_OK\n' });
+
+    const freePort = await new Promise((resolve, reject) => {
+      const s = net.createServer();
+      s.once('error', reject);
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const token = 'e2e_standby_master_token_123456';
+    const proc = await spawnServerProcess(t, {
+      entry: 'easy-mcp.js',
+      args: [workDir, '--port', String(freePort), '--no-tunnel', '--no-open'],
+      env: {
+        EASY_MCP_HOME: homeDir,
+        EASY_MCP_TOKEN: token
+      }
+    });
+
+    t.after(() => {
+      try {
+        spawnSync(process.execPath, [path.resolve(__dirname, '..', '..', 'easy-mcp.js'), 'stop'], {
+          env: { ...process.env, EASY_MCP_HOME: homeDir },
+          windowsHide: true,
+          stdio: 'ignore'
+        });
+      } catch {}
+    });
+
+    const { baseUrl } = await proc.waitUntilListening();
+    const htmlBefore = await (await fetch(`${baseUrl}/`)).text();
+    const adminSecret = htmlBefore.match(/<meta name="easy-mcp-admin" content="([^"]+)">/)?.[1];
+    assert.ok(adminSecret);
+
+    // Trigger dashboard shutdown (which hands off port to headless standby)
+    const shutRes = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+      body: '{}'
+    });
+    assert.equal(shutRes.status, 200);
+    const shutJson = await shutRes.json();
+    assert.equal(shutJson.standby, true);
+
+    // Non-headless supervisor exits cleanly
+    assert.equal(await waitForPidExit(proc.child.pid, 5000), true, 'Original non-headless supervisor must exit on shutdown');
+
+    // Wait for standby listener to bind the same port and report { stopped: true }
+    let standbyReady = false;
+    const standbyDeadline = Date.now() + 8000;
+    while (Date.now() < standbyDeadline) {
+      try {
+        const res = await fetch(`${baseUrl}/api/dashboard`, {
+          headers: { 'X-Easy-Mcp-Admin': adminSecret }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.stopped && data.standby) {
+            standbyReady = true;
+            break;
+          }
+        }
+      } catch {}
+      await new Promise(r => setTimeout(r, 120));
+    }
+    assert.equal(standbyReady, true, 'Standby listener should bind the port after main server shutdown');
+
+    // Trigger POST /api/start from standby -> respawns real Easy MCP server on the same port
+    const startRes = await fetch(`${baseUrl}/api/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+      body: '{}'
+    });
+    assert.equal(startRes.status, 200);
+
+    let respawnedOk = false;
+    const respawnDeadline = Date.now() + 12000;
+    while (Date.now() < respawnDeadline) {
+      try {
+        const rpcRes = await fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'standby-check.txt' } } })
+        });
+        if (rpcRes.status === 200) {
+          const rpcJson = await rpcRes.json();
+          if (rpcJson?.result?.content?.[0]?.text?.includes('RESPAWNED_FROM_STANDBY_OK')) {
+            respawnedOk = true;
+            break;
+          }
+        }
+      } catch {}
+      await new Promise(r => setTimeout(r, 150));
+    }
+    assert.equal(respawnedOk, true, 'Main Easy MCP server should respawn cleanly from standby POST /api/start');
+
+    // Clean up respawned headless server via CLI stop
+    const stopRun = spawnSync(process.execPath, [path.resolve(__dirname, '..', '..', 'easy-mcp.js'), 'stop'], {
+      env: { ...process.env, EASY_MCP_HOME: homeDir },
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(stopRun.status, 0);
+  });
 });
