@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('child_process');
 const {
   MAX_READ_BYTES,
   MAX_READ_FILES_BATCH,
@@ -17,6 +18,283 @@ function parsePositiveLineNum(v, fallback) {
   const n = Math.floor(Number(v));
   if (!Number.isFinite(n) || n < 1) throw new Error('start_line and end_line must be positive integers');
   return n;
+}
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB ceiling for MCP ImageContent
+const MAX_TEXT_BASE64_RAW_FALLBACK_BYTES = 45 * 1024; // 45 KB raw fallback when Pillow is unavailable
+const MAX_TEXT_BASE64_CHARS = 90000; // keep text-mode base64 under typical MCP text limits
+const DEFAULT_TEXT_BASE64_MAX_WIDTH = 420;
+const DEFAULT_GRID_MAX_WIDTH = 640;
+const DEFAULT_TEXT_BASE64_QUALITY = 50;
+const MAX_IMAGE_GRID_ITEMS = 4;
+const MAX_IMAGE_CACHE_ENTRIES = 10;
+const imageEncodeCache = new Map();
+
+const WEBP_RESIZE_PY = [
+  'import sys, io, json, base64',
+  'from PIL import Image',
+  'src, max_w, qual, crop_arg = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]',
+  'im = Image.open(src)',
+  'has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)',
+  'im = im.convert("RGBA" if has_alpha else "RGB")',
+  'if crop_arg:',
+  '    cx, cy, cw, ch = [float(v) for v in crop_arg.split(",")]',
+  '    x0 = max(0, min(im.width - 1, int(round(cx * im.width))))',
+  '    y0 = max(0, min(im.height - 1, int(round(cy * im.height))))',
+  '    x1 = max(x0 + 1, min(im.width, int(round((cx + cw) * im.width))))',
+  '    y1 = max(y0 + 1, min(im.height, int(round((cy + ch) * im.height))))',
+  '    im = im.crop((x0, y0, x1, y1))',
+  'if im.width > max_w:',
+  '    new_h = max(1, int(round(im.height * max_w / im.width)))',
+  '    im = im.resize((max_w, new_h), Image.LANCZOS)',
+  'buf = io.BytesIO()',
+  'im.save(buf, format="WEBP", quality=qual, method=4)',
+  'raw = buf.getvalue()',
+  'print(json.dumps({"mimeType": "image/webp", "width": im.width, "height": im.height, "bytes": len(raw), "base64": base64.b64encode(raw).decode("ascii")}))'
+].join('\n');
+
+const WEBP_GRID_PY = [
+  'import sys, io, json, base64',
+  'from PIL import Image, ImageDraw',
+  'items = json.loads(sys.argv[1])',
+  'max_w, qual = int(sys.argv[2]), int(sys.argv[3])',
+  'cols = 2',
+  'rows = (len(items) + cols - 1) // cols',
+  'gap = 6',
+  'header_h = 18',
+  'bg = (18, 20, 24)',
+  'hdr_bg = (32, 36, 44)',
+  'txt_fg = (235, 238, 244)',
+  'cell_w = max(64, (max_w - gap * (cols + 1)) // cols)',
+  'max_cell_h = cell_w * 2',
+  'tiles = []',
+  'for idx, item in enumerate(items):',
+  '    im = Image.open(item["path"])',
+  '    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):',
+  '        im = im.convert("RGBA")',
+  '        flat = Image.new("RGB", im.size, bg)',
+  '        flat.paste(im, mask=im.split()[-1])',
+  '        im = flat',
+  '    else:',
+  '        im = im.convert("RGB")',
+  '    scale = min(cell_w / max(1, im.width), max_cell_h / max(1, im.height))',
+  '    if scale < 1.0 or im.width > cell_w:',
+  '        nw = max(1, int(round(im.width * scale)))',
+  '        nh = max(1, int(round(im.height * scale)))',
+  '        im = im.resize((nw, nh), Image.LANCZOS)',
+  '    lbl = f"#{idx + 1} " + str(item.get("label", ""))',
+  '    max_chars = max(8, (cell_w - 10) // 6)',
+  '    if len(lbl) > max_chars:',
+  '        lbl = lbl[:max_chars - 1] + "~"',
+  '    tiles.append((im, lbl))',
+  'row_heights = []',
+  'for r in range(rows):',
+  '    sl = tiles[r * cols:(r + 1) * cols]',
+  '    row_heights.append(header_h + max((t[0].height for t in sl), default=1))',
+  'canvas_w = cols * cell_w + gap * (cols + 1)',
+  'canvas_h = sum(row_heights) + gap * (rows + 1)',
+  'canvas = Image.new("RGB", (canvas_w, canvas_h), bg)',
+  'draw = ImageDraw.Draw(canvas)',
+  'y = gap',
+  'for r in range(rows):',
+  '    rh = row_heights[r]',
+  '    for c in range(cols):',
+  '        i = r * cols + c',
+  '        if i >= len(tiles):',
+  '            break',
+  '        im, lbl = tiles[i]',
+  '        x = gap + c * (cell_w + gap)',
+  '        draw.rectangle([x, y, x + cell_w - 1, y + header_h - 1], fill=hdr_bg)',
+  '        draw.text((x + 5, y + 3), lbl, fill=txt_fg)',
+  '        px = x + (cell_w - im.width) // 2',
+  '        py = y + header_h + (rh - header_h - im.height) // 2',
+  '        canvas.paste(im, (px, py))',
+  '    y += rh + gap',
+  'buf = io.BytesIO()',
+  'canvas.save(buf, format="WEBP", quality=qual, method=4)',
+  'raw = buf.getvalue()',
+  'print(json.dumps({"mimeType": "image/webp", "width": canvas.width, "height": canvas.height, "bytes": len(raw), "base64": base64.b64encode(raw).decode("ascii")}))'
+].join('\n');
+
+function parseNormalizedCrop(crop) {
+  if (crop === undefined || crop === null) return null;
+  if (!Array.isArray(crop) || crop.length !== 4) {
+    throw new Error('crop must be a 4-number array [x, y, width, height] with normalized values in 0..1');
+  }
+  const nums = crop.map(Number);
+  if (nums.some(n => !Number.isFinite(n))) {
+    throw new Error('crop values must be finite numbers in 0..1');
+  }
+  const [x, y, w, h] = nums;
+  if (x < 0 || x >= 1 || y < 0 || y >= 1 || w <= 0 || h <= 0) {
+    throw new Error('crop [x, y, width, height] must satisfy 0 <= x,y < 1 and width,height > 0');
+  }
+  const cw = Math.min(w, 1 - x);
+  const ch = Math.min(h, 1 - y);
+  return [x, y, cw, ch];
+}
+
+function encodeCompactWebpBase64Async(absPath, maxWidth, quality, cropNorm = null) {
+  const cropArg = cropNorm ? cropNorm.map(n => n.toFixed(6)).join(',') : '';
+  const runBin = (bin) => new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      ['-c', WEBP_RESIZE_PY, absPath, String(maxWidth), String(quality), cropArg],
+      { windowsHide: true, timeout: 15000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          err.stderr = stderr;
+          return reject(err);
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || '').trim());
+          if (!parsed || typeof parsed.base64 !== 'string') {
+            return reject(new Error('Invalid WebP encoder output'));
+          }
+          resolve(parsed);
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      }
+    );
+  });
+  return runBin(process.platform === 'win32' ? 'python' : 'python3')
+    .catch((err) => {
+      if (err && err.code === 'ENOENT') {
+        return runBin(process.platform === 'win32' ? 'python3' : 'python');
+      }
+      throw err;
+    });
+}
+
+function encodeImageGridWebpAsync(items, maxWidth, quality) {
+  const itemsJson = JSON.stringify(items);
+  const runBin = (bin) => new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      ['-c', WEBP_GRID_PY, itemsJson, String(maxWidth), String(quality)],
+      { windowsHide: true, timeout: 20000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          err.stderr = stderr;
+          return reject(err);
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || '').trim());
+          if (!parsed || typeof parsed.base64 !== 'string') {
+            return reject(new Error('Invalid WebP grid encoder output'));
+          }
+          resolve(parsed);
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      }
+    );
+  });
+  return runBin(process.platform === 'win32' ? 'python' : 'python3')
+    .catch((err) => {
+      if (err && err.code === 'ENOENT') {
+        return runBin(process.platform === 'win32' ? 'python3' : 'python');
+      }
+      throw err;
+    });
+}
+
+function detectImageFormat(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 &&
+    buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A
+  ) {
+    let dims = null;
+    if (buf.length >= 24 && buf.toString('ascii', 12, 16) === 'IHDR') {
+      const width = buf.readUInt32BE(16);
+      const height = buf.readUInt32BE(20);
+      if (width > 0 && height > 0) dims = { width, height };
+    }
+    return { mimeType: 'image/png', dims };
+  }
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) {
+    let dims = null;
+    let offset = 2;
+    while (offset + 4 <= buf.length) {
+      if (buf[offset] !== 0xFF) break;
+      while (offset < buf.length && buf[offset] === 0xFF) offset++;
+      if (offset >= buf.length) break;
+      const marker = buf[offset++];
+      if (marker === 0xD9 || marker === 0xDA) break;
+      if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+      if (
+        (marker >= 0xC0 && marker <= 0xC3) ||
+        (marker >= 0xC5 && marker <= 0xC7) ||
+        (marker >= 0xC9 && marker <= 0xCB) ||
+        (marker >= 0xCD && marker <= 0xCF)
+      ) {
+        if (offset + 7 <= buf.length) {
+          const height = buf.readUInt16BE(offset + 3);
+          const width = buf.readUInt16BE(offset + 5);
+          if (width > 0 && height > 0) dims = { width, height };
+        }
+        break;
+      }
+      offset += segLen;
+    }
+    return { mimeType: 'image/jpeg', dims };
+  }
+
+  // GIF: GIF87a or GIF89a
+  if (
+    buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    const dims = (width > 0 && height > 0) ? { width, height } : null;
+    return { mimeType: 'image/gif', dims };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    let dims = null;
+    if (buf.length >= 30) {
+      const chunk = buf.toString('ascii', 12, 16);
+      if (chunk === 'VP8X') {
+        const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        if (width > 0 && height > 0) dims = { width, height };
+      } else if (chunk === 'VP8 ' && buf[23] === 0x9D && buf[24] === 0x01 && buf[25] === 0x2A) {
+        const width = buf.readUInt16LE(26) & 0x3FFF;
+        const height = buf.readUInt16LE(28) & 0x3FFF;
+        if (width > 0 && height > 0) dims = { width, height };
+      } else if (chunk === 'VP8L' && buf[20] === 0x2F) {
+        const bits = buf.readUInt32LE(21);
+        const width = (bits & 0x3FFF) + 1;
+        const height = ((bits >> 14) & 0x3FFF) + 1;
+        if (width > 0 && height > 0) dims = { width, height };
+      }
+    }
+    return { mimeType: 'image/webp', dims };
+  }
+
+  // BMP: BM
+  if (buf[0] === 0x42 && buf[1] === 0x4D && buf.length >= 26) {
+    const width = Math.abs(buf.readInt32LE(18));
+    const height = Math.abs(buf.readInt32LE(22));
+    const dims = (width > 0 && height > 0) ? { width, height } : null;
+    return { mimeType: 'image/bmp', dims };
+  }
+
+  return null;
 }
 
 const tools = [
@@ -388,6 +666,355 @@ const tools = [
           },
           isError: allFailed,
           error: allFailed ? firstError : ''
+        };
+      }
+    },
+    {
+      name: 'read_image',
+
+      friendlyName: "Read Image",
+
+      summary: "Read 1 image (or 2-4 images as a labeled contact-sheet grid) as MCP ImageContent or compact text base64.",
+
+      annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+
+      formatSummary(a, m, { fileNameOf }) {
+      const gridPaths = Array.isArray(m.paths) && m.paths.length > 0 ? m.paths : (Array.isArray(a.paths) && a.paths.length > 0 ? a.paths : null);
+      if (gridPaths) return `Read ${gridPaths.length} images (grid)`;
+      const p = fileNameOf(m.path || a.path || '(unknown)');
+      return `Read image ${p}`;
+      },
+      category: 'File Read',
+      description: 'Read a raster image file (PNG, JPEG, WebP, GIF, BMP) from the project folder, or pass paths (2-4 images) to stitch them into one labeled contact-sheet grid in a single call. By default returns standard MCP ImageContent (base64 + mimeType) plus metadata. For text-only MCP clients that strip image blocks (such as Gemini), pass as_text_base64: true (defaults: max_width=420 for single image, 640 for grid, quality=50; use crop: [x, y, w, h] in 0..1 on a single image to zoom into fine details instead of passing large widths like 1000+) to get a compact WebP base64 payload in text (MIME + BASE64_START..BASE64_END) to decode and view in your sandbox; if your client can display sandbox images to the user, show the decoded preview inline unless the user asks not to. Max input size: 10 MB per image.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', minLength: 1, description: 'Relative path to a single image file inside the project folder. Mutually exclusive with paths.' },
+          paths: {
+            type: 'array',
+            minItems: 2,
+            maxItems: 4,
+            items: { type: 'string', minLength: 1 },
+            description: 'Optional list of 2-4 relative image paths inside the project folder to stitch into a single labeled 2-column contact-sheet grid. Mutually exclusive with path.'
+          },
+          as_text_base64: { type: 'boolean', description: 'Optional. If true, return a compact WebP base64 payload inside the text response so text-only MCP clients can decode and view it in a sandbox. Default: false.' },
+          max_width: { type: 'number', description: 'Optional max width in pixels (64-1600). Default: 420 for single image, 640 for multi-image grid.' },
+          quality: { type: 'number', description: 'Optional WebP quality (20-95). Default: 50.' },
+          crop: {
+            type: 'array',
+            minItems: 4,
+            maxItems: 4,
+            items: { type: 'number' },
+            description: 'Optional normalized crop box [x, y, width, height] with values in 0..1 (single-image as_text_base64 mode only) to inspect a region at high detail without increasing base64 size.'
+          }
+        }
+      },
+      async run({ path: p, paths, as_text_base64 = false, max_width, quality, crop }, _ctx, deps) {
+        const hasPath = p !== undefined && p !== null && String(p).trim() !== '';
+        const hasPaths = Array.isArray(paths) && paths.length > 0;
+        if (hasPath && hasPaths) {
+          throw new Error('Provide either path or paths, not both');
+        }
+        if (!hasPath && !hasPaths) {
+          throw new Error('Provide either path (single image) or paths (2-4 images)');
+        }
+
+        if (hasPaths) {
+          if (paths.length < 2 || paths.length > MAX_IMAGE_GRID_ITEMS) {
+            throw new Error(`paths must contain between 2 and ${MAX_IMAGE_GRID_ITEMS} image paths`);
+          }
+          if (crop !== undefined && crop !== null) {
+            throw new Error('crop is only supported for single-image path, not multi-image paths');
+          }
+          const validated = [];
+          for (const rawPath of paths) {
+            if (!rawPath || !String(rawPath).trim()) {
+              throw new Error('Every entry in paths must be a non-empty string');
+            }
+            const absItem = deps.pathGuard.resolveInProject(rawPath);
+            deps.pathGuard.assertNotSensitive(absItem);
+            const relItem = deps.pathGuard.relOf(absItem);
+            let stItem;
+            try {
+              stItem = await fs.promises.stat(absItem);
+            } catch (err) {
+              if (err && err.code === 'ENOENT') {
+                throw new Error(`Not found: ${rawPath}.${await deps.fs.suggestNearbyFilesAsync(absItem)}`);
+              }
+              throw deps.fs.wrapFsErr(err, relItem);
+            }
+            if (stItem.isDirectory()) {
+              const err = new Error('Path is a directory, not an image file');
+              err.code = 'EISDIR';
+              throw deps.fs.wrapFsErr(err, relItem);
+            }
+            if (stItem.size === 0) {
+              throw new Error(`Image file is empty: ${relItem}`);
+            }
+            if (stItem.size > MAX_IMAGE_BYTES) {
+              throw new Error(`Image file too large (${(stItem.size / 1048576).toFixed(1)} MB; max ${(MAX_IMAGE_BYTES / 1048576).toFixed(0)} MB): ${relItem}`);
+            }
+            let bufItem;
+            try {
+              bufItem = await fs.promises.readFile(absItem);
+            } catch (err) {
+              throw deps.fs.wrapFsErr(err, relItem);
+            }
+            const detectedItem = detectImageFormat(bufItem);
+            if (!detectedItem) {
+              throw new Error(`Unsupported or invalid image format for "${relItem}". Supported formats: PNG, JPEG, WebP, GIF, BMP.`);
+            }
+            validated.push({
+              abs: absItem,
+              rel: relItem,
+              label: path.basename(relItem),
+              mtimeMs: stItem.mtimeMs,
+              size: stItem.size
+            });
+          }
+
+          const targetWidth = max_width !== undefined
+            ? Math.min(1600, Math.max(200, Math.floor(Number(max_width) || DEFAULT_GRID_MAX_WIDTH)))
+            : DEFAULT_GRID_MAX_WIDTH;
+          const targetQuality = quality !== undefined
+            ? Math.min(95, Math.max(20, Math.floor(Number(quality) || DEFAULT_TEXT_BASE64_QUALITY)))
+            : DEFAULT_TEXT_BASE64_QUALITY;
+
+          const cacheKey = `grid|${validated.map(v => `${v.abs}:${v.mtimeMs}:${v.size}`).join('|')}|${targetWidth}|${targetQuality}`;
+          let outMime = 'image/webp';
+          let outBase64 = '';
+          let outWidth = null;
+          let outHeight = null;
+          let outBytes = 0;
+          let cached = false;
+          let encodeMs = 0;
+
+          const hit = imageEncodeCache.get(cacheKey);
+          if (hit) {
+            imageEncodeCache.delete(cacheKey);
+            imageEncodeCache.set(cacheKey, hit);
+            outMime = hit.mimeType;
+            outBase64 = hit.base64;
+            outWidth = hit.width;
+            outHeight = hit.height;
+            outBytes = hit.bytes;
+            cached = true;
+          } else {
+            const tEnc0 = Date.now();
+            try {
+              const encoded = await encodeImageGridWebpAsync(
+                validated.map(v => ({ path: v.abs, label: v.label })),
+                targetWidth,
+                targetQuality
+              );
+              encodeMs = Date.now() - tEnc0;
+              outMime = encoded.mimeType;
+              outBase64 = encoded.base64;
+              outWidth = encoded.width;
+              outHeight = encoded.height;
+              outBytes = encoded.bytes;
+            } catch (encErr) {
+              encodeMs = Date.now() - tEnc0;
+              throw new Error(`Multi-image contact-sheet grid requires Python + Pillow: ${encErr.message}`);
+            }
+            if (as_text_base64 && outBase64.length > MAX_TEXT_BASE64_CHARS) {
+              throw new Error(`Encoded grid base64 payload too large (${outBase64.length} chars > ${MAX_TEXT_BASE64_CHARS}). Retry with a smaller max_width (e.g. 560) or lower quality (e.g. 45).`);
+            }
+            imageEncodeCache.set(cacheKey, {
+              mimeType: outMime,
+              base64: outBase64,
+              width: outWidth,
+              height: outHeight,
+              bytes: outBytes,
+              transcoded: true
+            });
+            if (imageEncodeCache.size > MAX_IMAGE_CACHE_ENTRIES) {
+              const oldestKey = imageEncodeCache.keys().next().value;
+              imageEncodeCache.delete(oldestKey);
+            }
+          }
+
+          const rels = validated.map(v => v.rel);
+          const outDimsStr = (outWidth && outHeight) ? `, ${outWidth}x${outHeight}` : '';
+          const timingStr = cached ? 'cached' : `${encodeMs}ms`;
+          const labelsList = validated.map((v, idx) => `#${idx + 1} ${v.label}`).join(', ');
+          const textSummary = `Image grid (${validated.length} images: ${labelsList}) (${outMime}${outDimsStr}, ${formatBytesShort(outBytes)}, base64=${outBase64.length} chars, ${timingStr})`;
+
+          if (as_text_base64) {
+            const payloadText = `${textSummary}\nMIME: ${outMime}\nBASE64_START\n${outBase64}\nBASE64_END`;
+            return {
+              text: textSummary,
+              content: [
+                { type: 'text', text: payloadText }
+              ],
+              meta: {
+                paths: rels,
+                grid: true,
+                mimeType: outMime,
+                bytes: outBytes,
+                asTextBase64: true,
+                encodeMs,
+                cached,
+                ...(outWidth && outHeight ? { width: outWidth, height: outHeight } : {})
+              }
+            };
+          }
+
+          return {
+            text: textSummary,
+            content: [
+              { type: 'image', data: outBase64, mimeType: outMime },
+              { type: 'text', text: textSummary }
+            ],
+            meta: {
+              paths: rels,
+              grid: true,
+              mimeType: outMime,
+              bytes: outBytes,
+              encodeMs,
+              cached,
+              ...(outWidth && outHeight ? { width: outWidth, height: outHeight } : {})
+            }
+          };
+        }
+
+        const cropNorm = parseNormalizedCrop(crop);
+        const abs = deps.pathGuard.resolveInProject(p);
+        deps.pathGuard.assertNotSensitive(abs);
+        const rel = deps.pathGuard.relOf(abs);
+        let st;
+        try {
+          st = await fs.promises.stat(abs);
+        } catch (err) {
+          if (err && err.code === 'ENOENT') {
+            throw new Error(`Not found: ${p}.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
+          }
+          throw deps.fs.wrapFsErr(err, rel);
+        }
+        if (st.isDirectory()) {
+          const err = new Error('Path is a directory, not an image file');
+          err.code = 'EISDIR';
+          throw deps.fs.wrapFsErr(err, rel);
+        }
+        if (st.size === 0) {
+          throw new Error(`Image file is empty: ${rel}`);
+        }
+        if (st.size > MAX_IMAGE_BYTES) {
+          throw new Error(`Image file too large (${(st.size / 1048576).toFixed(1)} MB; max ${(MAX_IMAGE_BYTES / 1048576).toFixed(0)} MB): ${rel}`);
+        }
+        let buf;
+        try {
+          buf = await fs.promises.readFile(abs);
+        } catch (err) {
+          throw deps.fs.wrapFsErr(err, rel);
+        }
+        const detected = detectImageFormat(buf);
+        if (!detected) {
+          throw new Error(`Unsupported or invalid image format for "${rel}". Supported formats: PNG, JPEG, WebP, GIF, BMP.`);
+        }
+        const { mimeType, dims } = detected;
+        const dimsStr = dims ? `, ${dims.width}x${dims.height}` : '';
+        const summaryText = `Image: ${rel} (${mimeType}${dimsStr}, ${formatBytesShort(buf.length)})`;
+
+        if (as_text_base64) {
+          const targetWidth = max_width !== undefined
+            ? Math.min(1600, Math.max(64, Math.floor(Number(max_width) || DEFAULT_TEXT_BASE64_MAX_WIDTH)))
+            : DEFAULT_TEXT_BASE64_MAX_WIDTH;
+          const targetQuality = quality !== undefined
+            ? Math.min(95, Math.max(20, Math.floor(Number(quality) || DEFAULT_TEXT_BASE64_QUALITY)))
+            : DEFAULT_TEXT_BASE64_QUALITY;
+          const cropKey = cropNorm ? cropNorm.map(n => n.toFixed(4)).join(',') : '';
+          const cacheKey = `${abs}|${st.mtimeMs}|${st.size}|${targetWidth}|${targetQuality}|${cropKey}`;
+          let outMime = mimeType;
+          let outBase64 = '';
+          let outWidth = dims ? dims.width : null;
+          let outHeight = dims ? dims.height : null;
+          let outBytes = buf.length;
+          let transcoded = false;
+          let cached = false;
+          let encodeMs = 0;
+
+          const hit = imageEncodeCache.get(cacheKey);
+          if (hit) {
+            imageEncodeCache.delete(cacheKey);
+            imageEncodeCache.set(cacheKey, hit);
+            outMime = hit.mimeType;
+            outBase64 = hit.base64;
+            outWidth = hit.width;
+            outHeight = hit.height;
+            outBytes = hit.bytes;
+            transcoded = hit.transcoded;
+            cached = true;
+          } else {
+            const tEnc0 = Date.now();
+            try {
+              const encoded = await encodeCompactWebpBase64Async(abs, targetWidth, targetQuality, cropNorm);
+              encodeMs = Date.now() - tEnc0;
+              outMime = encoded.mimeType;
+              outBase64 = encoded.base64;
+              outWidth = encoded.width;
+              outHeight = encoded.height;
+              outBytes = encoded.bytes;
+              transcoded = true;
+            } catch (encErr) {
+              encodeMs = Date.now() - tEnc0;
+              if (!cropNorm && buf.length <= MAX_TEXT_BASE64_RAW_FALLBACK_BYTES) {
+                outBase64 = buf.toString('base64');
+              } else {
+                throw new Error(`as_text_base64${cropNorm ? ' with crop' : ''} requires Python + Pillow${cropNorm ? '' : ` for images larger than 45 KB (${formatBytesShort(buf.length)})`}: ${encErr.message}`);
+              }
+            }
+            if (outBase64.length > MAX_TEXT_BASE64_CHARS) {
+              throw new Error(`Encoded base64 payload too large (${outBase64.length} chars > ${MAX_TEXT_BASE64_CHARS}). Retry with a smaller max_width (e.g. 420), lower quality (e.g. 50), or use crop.`);
+            }
+            imageEncodeCache.set(cacheKey, {
+              mimeType: outMime,
+              base64: outBase64,
+              width: outWidth,
+              height: outHeight,
+              bytes: outBytes,
+              transcoded
+            });
+            if (imageEncodeCache.size > MAX_IMAGE_CACHE_ENTRIES) {
+              const oldestKey = imageEncodeCache.keys().next().value;
+              imageEncodeCache.delete(oldestKey);
+            }
+          }
+          const outDimsStr = (outWidth && outHeight) ? `, ${outWidth}x${outHeight}` : '';
+          const timingStr = cached ? 'cached' : `${encodeMs}ms`;
+          const cropStr = cropNorm ? `, crop=[${cropNorm.map(n => Number(n.toFixed(2))).join(',')}]` : '';
+          const textSummary = `Image: ${rel} (${outMime}${outDimsStr}, ${formatBytesShort(outBytes)}, base64=${outBase64.length} chars, ${timingStr}${cropStr}${transcoded ? `, from ${mimeType}${dimsStr}` : ''})`;
+          const payloadText = `${textSummary}\nMIME: ${outMime}\nBASE64_START\n${outBase64}\nBASE64_END`;
+          return {
+            text: textSummary,
+            content: [
+              { type: 'text', text: payloadText }
+            ],
+            meta: {
+              path: rel,
+              mimeType: outMime,
+              bytes: outBytes,
+              asTextBase64: true,
+              encodeMs,
+              cached,
+              ...(cropNorm ? { crop: cropNorm } : {}),
+              ...(outWidth && outHeight ? { width: outWidth, height: outHeight } : {})
+            }
+          };
+        }
+
+        return {
+          text: summaryText,
+          content: [
+            { type: 'image', data: buf.toString('base64'), mimeType },
+            { type: 'text', text: summaryText }
+          ],
+          meta: {
+            path: rel,
+            mimeType,
+            bytes: buf.length,
+            ...(dims ? { width: dims.width, height: dims.height } : {})
+          }
         };
       }
     },

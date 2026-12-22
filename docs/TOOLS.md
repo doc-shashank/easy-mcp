@@ -4,7 +4,7 @@
 
 | Category | Tools |
 |---|---|
-| **File Read (8)** | `read_file`, `read_files`, `file_outline`, `list_directory`, `search_files`, `find_files`, `get_file_info`, `project_summary` |
+| **File Read (9)** | `read_file`, `read_files`, `read_image`, `file_outline`, `list_directory`, `search_files`, `find_files`, `get_file_info`, `project_summary` |
 | **File Write (8)** | `write_file`, `write_files`, `edit_file`, `edit_files`, `delete_file`, `move_file`, `create_directory`, `set_project` *(only when jail is off)* |
 | **Git (1)** | `git` (`action`: `status`, `diff`, `log`, `show`, `branches`) |
 | **Web (1)** | `fetch_url` |
@@ -24,6 +24,7 @@
 
 ## Key Capabilities
 
+- **Visual image reading (`read_image`):** Reads PNG, JPEG, WebP, GIF, and BMP files (up to 10 MB) via `path`, or stitches 2–4 images into a single labeled contact-sheet grid via `paths`. Returns standard MCP `ImageContent` (`type: "image"`) by default; pass `as_text_base64: true` (defaults: `max_width: 420` single / `640` grid, `quality: 50`, optional normalized `crop: [x, y, w, h]`) for text-only MCP bridges so the agent receives a fast, cached WebP base64 payload (`BASE64_START..BASE64_END`) with `encodeMs` timing.
 - **4-pass `edit_file` & atomic `edit_files`:** Exact, CRLF-normalized, trailing-whitespace, and uniform leading-indentation-delta matching (preserving file indentation), plus line-range mode with automatic line-offset shifting and unified 1-click Undo snapshots.
 - **Context-safe reading:** Compact `N|line` output with 350-line / 25 KB default cap (`read_file`) and 60 KB total budget (`read_files`).
 - **Mandatory auto-detach:** All command-running tools clamp `detach_after_ms` to `100–25000` ms (default `10000` ms; cannot be disabled) and detach into `background_job`.

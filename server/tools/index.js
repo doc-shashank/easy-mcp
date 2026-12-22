@@ -49,7 +49,7 @@ for (const mod of [
 }
 
 const ORDERED_TOOL_NAMES = [
-  'read_file', 'read_files', 'file_outline',
+  'read_file', 'read_files', 'read_image', 'file_outline',
   'write_file', 'write_files', 'edit_file', 'edit_files',
   'list_directory', 'search_files', 'get_file_info',
   'delete_file', 'move_file', 'create_directory', 'find_files',
@@ -320,13 +320,14 @@ function createToolRegistry({
     if (tool.write || tool.name === 'set_project') {
       runner.clearCommandDedupCache();
     }
-    const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';
-    const text = isRich ? raw.text : String(raw);
+    const isRich = raw && typeof raw === 'object' && (typeof raw.text === 'string' || Array.isArray(raw.content));
+    const text = (isRich && typeof raw.text === 'string') ? raw.text : String(raw);
+    const content = (isRich && Array.isArray(raw.content)) ? raw.content : null;
     const meta = isRich ? (raw.meta || null) : null;
     const isError = !!(isRich && raw.isError);
     const extraRootsForRedact = fsHelpers.getExtraRootsForRedaction();
     const error = isError ? redactProjectRoot(raw.error || text, projectRoot, canonicalRoot, extraRootsForRedact) : '';
-    return { text, meta, isError, error };
+    return { text, ...(content ? { content } : {}), meta, isError, error };
   }
 
   const deps = {
@@ -535,9 +536,9 @@ function createToolRegistry({
         onBatchProgress,
         recordSnapshot: (entries, unavailableReason) => snapshots.recordCallSnapshot(id, name, entries, unavailableReason)
       };
-      const { text, meta, isError, error } = await runSingleToolCore(tool, normalizedArgs, ctx, projectRoot, canonicalRoot);
+      const { text, content, meta, isError, error } = await runSingleToolCore(tool, normalizedArgs, ctx, projectRoot, canonicalRoot);
       onCallCompleted(name, !isError, Date.now() - t0, { id, ts, startedAt: t0, args: normalizedArgs, meta, result: text, error, sessionId, source, userAgent });
-      return { text, meta, isError, error };
+      return { text, ...(content ? { content } : {}), meta, isError, error };
     } catch (err) {
       const safeMsg = redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot, fsHelpers.getExtraRootsForRedaction());
       onCallCompleted(name, false, Date.now() - t0, { id, ts, startedAt: t0, args: toolArgs, error: safeMsg, sessionId, source, userAgent });

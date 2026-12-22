@@ -269,8 +269,12 @@ function createMcpRouter({
         const hasBatchSearch = exposedTools.some(t => t.name === 'batch_search');
         const hasBatchRead = exposedTools.some(t => t.name === 'batch_read');
         const hasBatch = exposedTools.some(t => t.name === 'batch');
+        const hasReadImage = exposedTools.some(t => t.name === 'read_image');
         const protocolRules = [
           'Always read files (read_file/read_files) before editing them',
+          hasReadImage
+            ? 'Use read_image to inspect local images (PNG/JPEG/WebP/GIF/BMP) or compare 2-4 images in one labeled contact-sheet grid via paths; pass as_text_base64: true if your MCP client strips image blocks'
+            : '',
           'For edit_file/edit_files, prefer old_text + new_text with 2–3 lines of surrounding context and never combine old_text with start_line/end_line/insert_after_line',
           hasBatchSearch
             ? 'Prefer batch_search instead of batch_read for parallel search_files/find_files queries'
@@ -370,7 +374,10 @@ function createMcpRouter({
         const execPromise = (async () => {
           try {
             const res = await ws.toolRegistry.callToolDetailed(params.name, params.arguments, sessionId, source, userAgent, authCtx, { signal });
-            return { content: [{ type: 'text', text: res.text }], isError: !!res.isError };
+            const content = Array.isArray(res.content) && res.content.length > 0
+              ? res.content
+              : [{ type: 'text', text: res.text }];
+            return { content, isError: !!res.isError };
           } catch (err) {
             return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
           } finally {
