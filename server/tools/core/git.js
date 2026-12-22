@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { isSensitiveRelPath, codedError } = require('../../security');
 const { LOCKFILE_EXCLUDES } = require('../shared/fs-helpers');
-const { stripAnsi, safePrefix } = require('../shared/output');
+const { safePrefix } = require('../shared/output');
 
 /**
  * Parses `git ... --name-status -z` output and returns any unique touched

@@ -2,13 +2,12 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFile, spawn } = require('child_process');
+const { spawn } = require('child_process');
 const { isSensitiveRelPath, buildSafeChildEnv } = require('../../security');
 const {
   SKIP_DIRS,
   MAX_WALK_FILES,
   MAX_WALK_DEPTH,
-  MAX_READ_BYTES,
   NOISY_SEARCH_BASENAMES,
   LOCKFILE_EXCLUDES,
   isNoisySearchFile,
@@ -303,12 +302,8 @@ const { formatBytesShort, safePrefix } = require('../shared/output');
       }
       for (const noisy of NOISY_SEARCH_BASENAMES) rgArgs.push('--glob', `!${noisy}`);
       rgArgs.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map', '--glob', '!*.bundle.js');
-      if (filePattern) {
-        if (/[*?]/.test(filePattern)) {
-          rgArgs.push('--iglob', filePattern);
-        } else if (!/[[\]{}!]/.test(filePattern)) {
-          rgArgs.push('--iglob', filePattern.includes('/') ? `**/*${filePattern}*` : `*${filePattern}*`);
-        }
+      if (filePattern && /[*?]/.test(filePattern)) {
+        rgArgs.push('--iglob', filePattern);
       }
       if (case_insensitive) rgArgs.push('-i');
       if (!regex) rgArgs.push('-F');
@@ -470,6 +465,7 @@ const tools = [
           throw new Error('depth must be an integer between 1 and 4');
         }
         const abs = deps.pathGuard.resolveInProject(p || '.');
+        deps.pathGuard.assertNotSensitive(abs);
         const d = depth !== undefined ? depth : 1;
         const rel = deps.pathGuard.relOf(abs);
         let st;
@@ -484,6 +480,7 @@ const tools = [
         const extraSection = (isRootPathArg(p) && extraRoots.length > 0)
           ? `\n\nMounted extra folders (use path "@<alias>" to inspect):\n` + extraRoots.map(r => `- @${r.alias} -> ${r.path} [${r.readOnly ? 'read-only' : 'read-write'}]`).join('\n')
           : '';
+        const protectSecrets = deps.isProtectSecrets();
         if (d === 1) {
           let entries;
           try {
@@ -495,18 +492,33 @@ const tools = [
           } catch (err) {
             throw deps.fs.wrapFsErr(err, rel);
           }
-          const lines = await Promise.all(entries.map(async e => {
+          let skippedSecrets = 0;
+          const visibleEntries = [];
+          for (const e of entries) {
+            const full = path.join(abs, e.name);
+            if (protectSecrets && (isSensitiveRelPath(e.name) || deps.pathGuard.isSensitivePath(full))) {
+              skippedSecrets++;
+              continue;
+            }
+            visibleEntries.push(e);
+          }
+          const lines = await Promise.all(visibleEntries.map(async e => {
             if (e.isDirectory()) return `${e.name}/`;
             let size = 0;
             try { size = (await fs.promises.stat(path.join(abs, e.name))).size; } catch {}
             return `${e.name} (${formatBytesShort(size)})`;
           }));
+          const secretNote = skippedSecrets > 0
+            ? `\n\n[note: skipped ${skippedSecrets} protected secret ${skippedSecrets === 1 ? 'entry' : 'entries'}]`
+            : '';
           return {
-            text: `Directory: ${rel}\n\n${lines.join('\n') || '(empty)'}${extraSection}`,
-            meta: { path: rel, depth: 1, count: entries.length }
+            text: `Directory: ${rel}\n\n${lines.join('\n') || '(empty)'}${secretNote}${extraSection}`,
+            meta: { path: rel, depth: 1, count: visibleEntries.length }
           };
         }
-        const lines = await deps.fs.listDirectoryTreeAsync(abs, d);
+        const lines = await deps.fs.listDirectoryTreeAsync(abs, d, undefined, {
+          isSensitive: protectSecrets ? (full) => deps.pathGuard.isSensitivePath(full) : null
+        });
         return {
           text: `Directory: ${rel} (depth ${d})\n\n${lines.join('\n') || '(empty)'}${extraSection}`,
           meta: { path: rel, depth: d, count: lines.length }
@@ -851,6 +863,7 @@ const tools = [
           throw new Error('limit must be an integer between 1 and 500');
         }
         const base = deps.pathGuard.resolveInProject(p || '.');
+        deps.pathGuard.assertNotSensitive(base);
         let st;
         try {
           st = await fs.promises.stat(base);
@@ -904,15 +917,22 @@ const tools = [
         const wildcard = /[*?]/.test(String(pattern));
         const re = wildcard ? globToRegExp(pattern) : null;
         const needle = String(pattern).toLowerCase();
+        const protectSecrets = deps.isProtectSecrets();
+        let skippedSecrets = 0;
         const hits = [];
         for (const f of files) {
           const rel = deps.pathGuard.relOf(f);
+          if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(f))) {
+            skippedSecrets++;
+            continue;
+          }
           const name = path.basename(f);
           const matched = re ? re.test(rel) || re.test(name) : rel.toLowerCase().includes(needle);
           if (matched) hits.push(rel);
           if (hits.length >= cap) break;
         }
         const notes = [];
+        if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
         if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
         if (extraRootsHint) notes.push(extraRootsHint);
         const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
@@ -948,7 +968,9 @@ const tools = [
         }
         const exts = Object.entries(extCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)
           .map(([e, n]) => `${e}: ${n}`).join(', ') || '(none)';
-        const treeLines = await deps.fs.listDirectoryTreeAsync(projectRoot, 2, 80);
+        const treeLines = await deps.fs.listDirectoryTreeAsync(projectRoot, 2, 80, {
+          isSensitive: deps.isProtectSecrets() ? (full) => deps.pathGuard.isSensitivePath(full) : null
+        });
         const manifests = await deps.fs.detectProjectManifestsAsync(projectRoot);
         const git = await deps.runner.runGit(['status', '--short', '--branch']);
         const extraRoots = getMountedExtraRoots(deps);

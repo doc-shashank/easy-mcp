@@ -297,4 +297,29 @@ describe('createTunnelManager lifecycle', () => {
     await mgr.stopProvider('cloudflare');
     assert.equal(getToken(), 'persistent_token_123456');
   });
+
+  it('fails closed when tailscale funnel --bg exits non-zero even if tailscale status --json returns a valid DNSName', async (t) => {
+    const execFileFn = (_file, args, _opts, cb) => {
+      if (args[0] === 'funnel' && args[1] === '--bg') {
+        const err = new Error('Command failed');
+        err.stderr = 'Funnel not enabled on tailnet';
+        return cb(err, '', 'Funnel not enabled on tailnet');
+      }
+      if (args[0] === 'status' && args[1] === '--json') {
+        return cb(null, JSON.stringify({ Self: { DNSName: 'dead-funnel.tailnet.ts.net.' } }), '');
+      }
+      return cb(null, '', '');
+    };
+
+    const { mgr } = makeTunnelHarness(t, { execFileFn, env: { EASY_MCP_TUNNEL: 'none' } });
+    await mgr.startTunnel('funnel');
+
+    const st = mgr.getProviderState('funnel');
+    assert.equal(st.active, false);
+    assert.equal(st.url, '');
+    assert.equal(st.severity, 'error');
+    assert.equal(st.errorCode, 'FUNNEL_FAILED');
+    assert.match(st.error, /Funnel not enabled on tailnet/);
+    assert.equal(mgr.getPublicUrl('funnel'), '');
+  });
 });

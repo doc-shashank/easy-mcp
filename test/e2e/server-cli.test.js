@@ -133,4 +133,51 @@ describe('CLI server process E2E smoke tests', () => {
 
     await proc.stop();
   });
+
+  it('preserves saved Default Workspace primaryRoot when started without an explicit folder argument', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-e2e-defroot-home-');
+    const savedDir = createTempDir(t, 'emcp-e2e-defroot-saved-');
+    const fallbackDir = createTempDir(t, 'emcp-e2e-defroot-fallback-');
+    writeFiles(savedDir, { 'marker.txt': 'SAVED_PRIMARY_ROOT_OK\n' });
+    writeFiles(fallbackDir, { 'marker.txt': 'WRONG_FALLBACK_ROOT\n' });
+
+    fs.writeFileSync(path.join(homeDir, 'workspaces.json'), JSON.stringify({
+      version: 1,
+      workspaces: [
+        {
+          id: 'default',
+          name: 'Default Workspace',
+          primaryRoot: savedDir,
+          extraRoots: []
+        }
+      ]
+    }, null, 2), 'utf8');
+
+    const token = 'e2e_defroot_master_token_123456';
+    const proc = await spawnServerProcess(t, {
+      entry: 'server/index.js',
+      args: ['--port', '0', '--no-tunnel'],
+      env: {
+        EASY_MCP_HOME: homeDir,
+        EASY_MCP_TOKEN: token,
+        EASY_MCP_TOKEN_EXPLICIT: '1',
+        EASY_MCP_TUNNEL: 'none',
+        EASY_MCP_PROJECT: fallbackDir,
+        EASY_MCP_PROJECT_EXPLICIT: '0'
+      }
+    });
+
+    const { baseUrl } = await proc.waitUntilListening();
+    const rpcRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'marker.txt' } } })
+    });
+    assert.equal(rpcRes.status, 200);
+    const rpcJson = await rpcRes.json();
+    assert.equal(rpcJson.result.isError, false);
+    assert.match(rpcJson.result.content[0].text, /SAVED_PRIMARY_ROOT_OK/);
+
+    await proc.stop();
+  });
 });

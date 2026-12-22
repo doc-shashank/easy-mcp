@@ -7,19 +7,6 @@ const crypto = require('crypto');
 const { spawn, spawnSync, execFile } = require('child_process');
 const { safeEqual } = require('./security');
 
-function execFileAsync(file, fargs, opts = {}) {
-  return new Promise((resolve, reject) => {
-    execFile(file, fargs, opts, (err, stdout, stderr) => {
-      if (err) {
-        err.stdout = stdout;
-        err.stderr = stderr;
-        return reject(err);
-      }
-      resolve({ stdout: stdout || '', stderr: stderr || '' });
-    });
-  });
-}
-
 const CF_QUIC_UDP_ERR_RE = /Serve tunnel error|Failed to dial a quic connection|failed to dial to edge with quic|datagram manager error|unreachable network/i;
 const CF_BENIGN_STREAM_CANCEL_RE = /\bcanceled by remote with error code 0\b/i;
 
@@ -544,34 +531,42 @@ function createTunnelManager({
       pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${port}...`);
       const tsBin = resolveTailscaleBin() || 'tailscale';
       let funnelStartErr = '';
+      let funnelFailed = false;
       let funnelNotInstalled = false;
       try {
         await runExecFileAsync(tsBin, ['funnel', '--bg', String(port)], { timeout: 20000, windowsHide: true });
       } catch (err) {
+        funnelFailed = true;
         if (err && err.code === 'ENOENT') funnelNotInstalled = true;
-        funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0];
-        pushServerLog('warn', 'tunnel', `tailscale funnel --bg ${port} failed: ${funnelStartErr}`);
-        origConsoleWarn(`Tailscale Funnel warning: ${funnelStartErr}`);
+        funnelStartErr = String(err.stderr || err.stdout || err.message || '').trim().split(/\r?\n/)[0] || 'command failed';
       }
       if (gen !== slot.gen || !slot.active) return;
+      if (funnelFailed) {
+        slot.active = false;
+        slot.url = '';
+        const msg = funnelNotInstalled
+          ? 'Tailscale is not installed on this machine. Install it from https://tailscale.com/download or switch to Cloudflare / Local Only.'
+          : `Tailscale Funnel failed: ${funnelStartErr}`;
+        setProviderStatus('funnel', msg, 'error', funnelNotInstalled ? 'TAILSCALE_NOT_INSTALLED' : 'FUNNEL_FAILED');
+        pushServerLog('error', 'tunnel', msg);
+        origConsoleError(msg);
+        return;
+      }
       let dnsName = '';
-      if (!funnelNotInstalled) {
-        try {
-          const { stdout } = await runExecFileAsync(tsBin, ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
-          dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
-        } catch (err) {
-          if (err && err.code === 'ENOENT') funnelNotInstalled = true;
-        }
+      try {
+        const { stdout } = await runExecFileAsync(tsBin, ['status', '--json'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+        dnsName = JSON.parse(stdout || '{}').Self?.DNSName?.replace(/\.$/, '') || '';
+      } catch (err) {
+        if (err && err.code === 'ENOENT') funnelNotInstalled = true;
       }
       if (gen !== slot.gen || !slot.active) return;
       dnsName = dnsName || env.EASY_MCP_FUNNEL_HOST || '';
       if (!dnsName) {
         slot.active = false;
+        slot.url = '';
         const msg = funnelNotInstalled
           ? 'Tailscale is not installed on this machine. Install it from https://tailscale.com/download or switch to Cloudflare / Local Only.'
-          : (funnelStartErr
-            ? `Tailscale Funnel failed: ${funnelStartErr}`
-            : 'Tailscale not found or not signed in. Install: https://tailscale.com/download');
+          : 'Tailscale not found or not signed in. Install: https://tailscale.com/download';
         setProviderStatus('funnel', msg, 'error', funnelNotInstalled ? 'TAILSCALE_NOT_INSTALLED' : '');
         pushServerLog('error', 'tunnel', msg);
         origConsoleError(msg);
@@ -581,9 +576,6 @@ function createTunnelManager({
       try { onStateChanged('tunnel'); } catch {}
       try { saveConfig({ lastFunnelHost: dnsName }); }
       catch (err) { pushServerLog('warn', 'tunnel', `Could not persist lastFunnelHost: ${err?.message || err}`); }
-      if (funnelStartErr) {
-        setProviderStatus('funnel', `Tailscale Funnel warning: ${funnelStartErr}`, 'warn');
-      }
       pushServerLog('ok', 'tunnel', `Tailscale Funnel ready: ${slot.url}`);
       const tok = getToken();
       console.log(`MCP link (Tailscale):  ${slot.url}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);

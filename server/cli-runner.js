@@ -38,6 +38,7 @@ function createCliRunner({
 } = {}) {
   const ONESHOT_DEDUP_COOLDOWN_MS = 8000;
   const replSessions = new Map();
+  const pendingSessionSpawns = new Map();
   const activeOneshotLaunches = new Map();
   const recentCompletedOneshot = new Map();
 
@@ -57,12 +58,15 @@ function createCliRunner({
     recentCompletedOneshot.clear();
   }
 
-  function acquireOneshotLaunchGuard(identifier, fullArgs, { force = false, input = null, projectRoot = '' } = {}) {
+  function acquireOneshotLaunchGuard(identifier, fullArgs, { force = false, input = null, command = '', projectRoot = '' } = {}) {
     const rootKey = process.platform === 'win32' ? String(projectRoot || '').toLowerCase() : String(projectRoot || '');
     const inputTag = (input !== undefined && input !== null)
       ? crypto.createHash('sha256').update(String(input)).digest('hex').slice(0, 16)
       : '';
-    const dupKey = `${rootKey}::${String(identifier || '').toLowerCase()}::${JSON.stringify(fullArgs || [])}::in:${inputTag}`;
+    const cmdTag = (typeof command === 'string' && command.length > 0)
+      ? crypto.createHash('sha256').update(command).digest('hex').slice(0, 16)
+      : '';
+    const dupKey = `${rootKey}::${String(identifier || '').toLowerCase()}::${JSON.stringify(fullArgs || [])}::in:${inputTag}${cmdTag ? `::cmd:${cmdTag}` : ''}`;
     const startedAt = Date.now();
     pruneCompletedOneshot();
     if (!force) {
@@ -978,15 +982,36 @@ function createCliRunner({
     });
   }
 
-  async function runAutoFresh(profileId, entry, callArgs, command, { timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
+  async function runAutoFresh(profileId, entry, callArgs, command, { timeoutMs, detachAfterMs, signal = null, appendLiveOutput = null, onDetachedJob = null, onProbeSettled = null, force = false } = {}) {
+    let probeSettledNotified = false;
+    const notifyProbeSettled = () => {
+      if (probeSettledNotified) return;
+      probeSettledNotified = true;
+      if (typeof onProbeSettled === 'function') {
+        try { onProbeSettled(); } catch {}
+      }
+    };
     if (signal && signal.aborted) {
+      notifyProbeSettled();
       throw new Error('Request aborted before CLI execution started');
     }
     const projectRoot = getProjectRoot();
-    await assertExecutableFileAsync(entry.executablePath, entry.identifier);
+    try {
+      await assertExecutableFileAsync(entry.executablePath, entry.identifier);
+    } catch (err) {
+      notifyProbeSettled();
+      throw err;
+    }
     const fullArgs = [...(entry.defaultArgs || []), ...(callArgs || [])];
-    const guard = acquireOneshotLaunchGuard(entry.identifier, fullArgs, { force, projectRoot });
+    let guard;
+    try {
+      guard = acquireOneshotLaunchGuard(entry.identifier, fullArgs, { force, command, projectRoot });
+    } catch (err) {
+      notifyProbeSettled();
+      throw err;
+    }
     if (guard.cached) {
+      notifyProbeSettled();
       return { promoted: false, mode: 'oneshot', ...guard.result, cached: true, ageMs: guard.ageMs };
     }
     const { release: releaseDup, recordCompleted, startedAt: spawnStartedAt } = guard;
@@ -995,6 +1020,7 @@ function createCliRunner({
       spec = await resolveWin32PresetSpawn(entry.executablePath, fullArgs, projectRoot);
     } catch (err) {
       releaseDup();
+      notifyProbeSettled();
       throw err;
     }
 
@@ -1017,6 +1043,7 @@ function createCliRunner({
       });
     } catch (err) {
       releaseDup();
+      notifyProbeSettled();
       throw err;
     }
     if (child.stdin) child.stdin.on('error', () => {});
@@ -1059,6 +1086,7 @@ function createCliRunner({
         if (forceTimer) clearTimeout(forceTimer);
         if (!keepListeners) cleanupListeners();
         releaseDup();
+        notifyProbeSettled();
         resolve(res);
       };
 
@@ -1067,6 +1095,7 @@ function createCliRunner({
         if (replSessions.size >= MAX_REPL_SESSIONS) {
           // Cannot promote — fall back to oneshot
           decidedOneshot = true;
+          notifyProbeSettled();
           try { child.stdin?.end(); } catch {}
           return;
         }
@@ -1095,6 +1124,7 @@ function createCliRunner({
         };
         attachSessionHandlers(session);
         replSessions.set(key, session);
+        notifyProbeSettled();
         try { onReplStateChanged(); } catch {}
         const cleanBanner = promptRe ? stripTrailingMatchedPrompt(stripAnsi(out), promptRe) : out;
         finish({ promoted: true, session, banner: cleanBanner, triggerReason }, { keepListeners: true });
@@ -1186,6 +1216,7 @@ function createCliRunner({
         }
         // Stay in oneshot mode — close stdin so it cannot hang waiting for EOF
         decidedOneshot = true;
+        notifyProbeSettled();
         try { child.stdin?.end(); } catch {}
         const remainingDetach = effDetach > 0 ? Math.max(50, effDetach - (Date.now() - spawnStartedAt)) : 0;
         if (effDetach > 0 && effDetach < effTimeout && typeof promoteChildToJob === 'function') {
@@ -1432,13 +1463,25 @@ function createCliRunner({
     }
 
     if (mode === 'repl') {
+      while (!replSessions.has(key) && pendingSessionSpawns.has(key)) {
+        try { await pendingSessionSpawns.get(key); } catch {}
+      }
       let session = replSessions.get(key);
       let bannerText = '';
       if (!session) {
-        const spawned = await spawnReplSession(profileId, entry, hasArgs ? args : [], projectRoot, {
-          appendLiveOutput: ctx.appendLiveOutput,
-          signal: ctx.signal
-        });
+        let resolveSpawnGate;
+        const spawnGate = new Promise((r) => { resolveSpawnGate = r; });
+        pendingSessionSpawns.set(key, spawnGate);
+        let spawned;
+        try {
+          spawned = await spawnReplSession(profileId, entry, hasArgs ? args : [], projectRoot, {
+            appendLiveOutput: ctx.appendLiveOutput,
+            signal: ctx.signal
+          });
+        } finally {
+          if (pendingSessionSpawns.get(key) === spawnGate) pendingSessionSpawns.delete(key);
+          resolveSpawnGate();
+        }
         session = spawned.session;
         bannerText = spawned.banner || '';
         if (spawned.exited) {
@@ -1499,6 +1542,9 @@ function createCliRunner({
     }
 
     // mode === 'auto'
+    while (!replSessions.has(key) && pendingSessionSpawns.has(key)) {
+      try { await pendingSessionSpawns.get(key); } catch {}
+    }
     const existingSession = replSessions.get(key);
     if (existingSession) {
       if (hasArgs) {
@@ -1572,20 +1618,36 @@ function createCliRunner({
       };
     }
 
-    const r = await runAutoFresh(profileId, entry, hasArgs ? args : [], hasCmd ? command : '', {
-      timeoutMs,
-      detachAfterMs,
-      signal: ctx.signal,
-      appendLiveOutput: ctx.appendLiveOutput,
-      onDetachedJob: ctx.onDetachedJob,
-      force: !!force
-    });
+    let resolveProbeGate;
+    const probeGate = new Promise((r) => { resolveProbeGate = r; });
+    const releaseProbeGate = () => {
+      if (pendingSessionSpawns.get(key) === probeGate) pendingSessionSpawns.delete(key);
+      resolveProbeGate();
+    };
+    pendingSessionSpawns.set(key, probeGate);
+    let r;
+    try {
+      r = await runAutoFresh(profileId, entry, hasArgs ? args : [], hasCmd ? command : '', {
+        timeoutMs,
+        detachAfterMs,
+        signal: ctx.signal,
+        appendLiveOutput: ctx.appendLiveOutput,
+        onDetachedJob: ctx.onDetachedJob,
+        onProbeSettled: releaseProbeGate,
+        force: !!force
+      });
+    } finally {
+      releaseProbeGate();
+    }
 
+    const ignoredCmdNote = (!hasArgs && hasCmd)
+      ? '\n\n[auto-mode: process exited before promoting to REPL, so "command" was not sent; pass "args" for one-shot invocations or use mode: "oneshot"]'
+      : '';
     if (r.cached) {
-      const text = wrapOut(`[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`, r.output);
+      const text = wrapOut(`[Deduplicated: CLI "${entry.identifier}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`, r.output, ignoredCmdNote);
       return {
         text,
-        meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode },
+        meta: { identifier: entry.identifier, action, mode: 'oneshot', coalesced: true, cached: true, exitCode: r.exitCode, ...(ignoredCmdNote ? { commandIgnored: true } : {}) },
         isError: r.exitCode !== 0,
         error: r.exitCode !== 0 ? text : ''
       };
@@ -1608,17 +1670,20 @@ function createCliRunner({
       };
     }
     if (r.detached) {
-      const text = wrapOut(`CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`, r.output, '', '(no output yet)');
+      const detachedIgnoredNote = (!hasArgs && hasCmd)
+        ? '\n\n[auto-mode: running as one-shot, so "command" was not sent; pass "args" for one-shot invocations or use mode: "oneshot"]'
+        : '';
+      const text = wrapOut(`CLI "${entry.identifier}" is still running — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`, r.output, detachedIgnoredNote, '(no output yet)');
       return {
         text,
-        meta: { identifier: entry.identifier, action, mode: 'oneshot', detached: true, jobId: r.jobId, pid: r.pid },
+        meta: { identifier: entry.identifier, action, mode: 'oneshot', detached: true, jobId: r.jobId, pid: r.pid, ...(detachedIgnoredNote ? { commandIgnored: true } : {}) },
         isError: false
       };
     }
-    const text = wrapOut(`Exit code: ${r.exitCode}\n\n`, r.output);
+    const text = wrapOut(`Exit code: ${r.exitCode}\n\n`, r.output, ignoredCmdNote);
     return {
       text,
-      meta: { identifier: entry.identifier, action, mode: 'oneshot', exitCode: r.exitCode },
+      meta: { identifier: entry.identifier, action, mode: 'oneshot', exitCode: r.exitCode, ...(ignoredCmdNote ? { commandIgnored: true } : {}) },
       isError: r.exitCode !== 0,
       error: r.exitCode !== 0 ? text : ''
     };

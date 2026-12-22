@@ -1,7 +1,6 @@
 'use strict';
 
 const path = require('path');
-const { formatWrappedCommandOutput } = require('../shared/output');
 
 const tools = [
     {

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { createTestRegistry, createGitRepo, createTempDir, createGitHelper, writeFiles } = require('../helpers/workspace');
-const { assertNoSecretLeak, assertWithinBudget } = require('../helpers/assertions');
+const { assertNoSecretLeak, assertWithinBudget, assertRejectsCode } = require('../helpers/assertions');
 const { requireCapability } = require('../helpers/capabilities');
 
 describe('search_files and find_files integration', () => {
@@ -117,5 +117,60 @@ describe('search_files and find_files integration', () => {
     const subSearch = await registry.callToolDetailed('search_files', { query: 'SUB_NEEDLE', path: 'modules/sub' });
     assert.match(subSearch.text, /modules\/sub\/subfile\.js/);
     assertNoSecretLeak(subSearch.text, ['secret_in_sub']);
+  });
+
+  it('enforces Secret Guard in list_directory and find_files and matches directory-segment file_pattern substrings under fast backends', async (t) => {
+    const { registry, state } = createTestRegistry(t, {
+      files: {
+        '.env': 'SECRET=1\n',
+        '.env.example': 'EXAMPLE=1\n',
+        '.ssh/id_rsa': 'PRIVATE_KEY\n',
+        '.aws/credentials': 'AWS_SECRET=1\n',
+        'certs/server.key': 'KEY_DATA\n',
+        'src/nested/service.js': 'export const DIR_SUBSTR_TOKEN = 7;\n'
+      },
+      protectSecrets: true
+    });
+
+    // list_directory blocks .ssh and omits sensitive files at depth 1 & depth 3 while preserving .env.example
+    await assertRejectsCode(() => registry.callTool('list_directory', { path: '.ssh' }), 'SECRET_GUARD');
+    const d1 = await registry.callTool('list_directory', { path: '.', depth: 1 });
+    assert.equal(/\n\.env \(/.test(d1), false);
+    assert.equal(d1.includes('.ssh/'), false);
+    assert.match(d1, /\.env\.example/);
+    const d3 = await registry.callTool('list_directory', { path: '.', depth: 3 });
+    assert.equal(d3.includes('id_rsa'), false);
+    assert.equal(d3.includes('credentials'), false);
+    assert.equal(d3.includes('server.key'), false);
+    assert.match(d3, /\.env\.example/);
+
+    // find_files blocks .ssh and omits .env / *.key
+    await assertRejectsCode(() => registry.callTool('find_files', { pattern: '*', path: '.ssh' }), 'SECRET_GUARD');
+    const foundAll = await registry.callTool('find_files', { pattern: '*' });
+    assert.equal(/\n\.env(\n|$)/.test(foundAll), false);
+    assert.equal(foundAll.includes('server.key'), false);
+    assert.equal(foundAll.includes('id_rsa'), false);
+    assert.match(foundAll, /\.env\.example/);
+    assert.match(foundAll, /skipped \d+ protected secret file/);
+
+    // Disabling protectSecrets restores visibility
+    state.protectSecrets = false;
+    const foundUnprotected = await registry.callTool('find_files', { pattern: '*.key' });
+    assert.match(foundUnprotected, /certs\/server\.key/);
+
+    // Plain substring file_pattern matching directory segments works under fast backend (rg / git-grep)
+    if (!requireCapability(t, 'git')) return;
+    const { dir } = createGitRepo(t, {
+      'src/nested/service.js': 'export const DIR_SUBSTR_TOKEN = 7;\n',
+      'other/file.js': 'export const DIR_SUBSTR_TOKEN = 9;\n'
+    });
+    const repoReg = createTestRegistry(t, { dir }).registry;
+    const byDir = await repoReg.callToolDetailed('search_files', { query: 'DIR_SUBSTR_TOKEN', file_pattern: 'src' });
+    assert.match(byDir.text, /src\/nested\/service\.js/);
+    assert.equal(byDir.text.includes('other/file.js'), false);
+
+    const byNested = await repoReg.callToolDetailed('search_files', { query: 'DIR_SUBSTR_TOKEN', file_pattern: 'src/nested' });
+    assert.match(byNested.text, /src\/nested\/service\.js/);
+    assert.equal(byNested.text.includes('other/file.js'), false);
   });
 });

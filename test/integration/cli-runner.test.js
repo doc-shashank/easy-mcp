@@ -242,4 +242,51 @@ describe('CLI Sandbox access control and 3-mode execution engine', () => {
     assert.ok(promRes.meta.jobId);
     await registry.callToolDetailed('background_job', { action: 'stop', id: promRes.meta.jobId });
   });
+
+  it('serializes concurrent initial repl/auto spawns without leaking child processes and avoids auto-mode command dedup poisoning', async (t) => {
+    const { registry } = setupCliSandbox(t, ({ oneshotScript, replScript }) => [
+      { identifier: 'repl-prompt', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, noOutputSettleMs: 1500, exitCommand: 'exit', enabled: true },
+      { identifier: 'auto-repl', executablePath: process.execPath, mode: 'auto', defaultArgs: [replScript], probeMs: 450, idleTimeoutMs: 250, exitCommand: 'exit', enabled: true },
+      { identifier: 'auto-fast', executablePath: process.execPath, mode: 'auto', defaultArgs: [oneshotScript], probeMs: 600, enabled: true }
+    ]);
+
+    // Concurrent initial REPL calls must share a single spawned session & PID
+    const [rc1, rc2] = await Promise.all([
+      registry.callToolDetailed('execute', { identifier: 'repl-prompt', command: 'pid' }, '', 'TEST', '', SHELL_AUTH),
+      registry.callToolDetailed('execute', { identifier: 'repl-prompt', command: 'pid' }, '', 'TEST', '', SHELL_AUTH)
+    ]);
+    const rPid1 = Number(rc1.text.match(/PID:(\d+)/)?.[1]);
+    const rPid2 = Number(rc2.text.match(/PID:(\d+)/)?.[1]);
+    assert.ok(rPid1 > 0);
+    assert.equal(rPid1, rPid2);
+    assert.equal(registry.cliRunner.getRunningCount(), 1);
+    await registry.callToolDetailed('execute', { identifier: 'repl-prompt', action: 'close_session' }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(await waitForPidExit(rPid1), true);
+    assert.equal(registry.cliRunner.getRunningCount(), 0);
+
+    // Concurrent initial auto-REPL calls must also share a single spawned session & PID
+    const [ac1, ac2] = await Promise.all([
+      registry.callToolDetailed('execute', { identifier: 'auto-repl', command: 'pid' }, '', 'TEST', '', SHELL_AUTH),
+      registry.callToolDetailed('execute', { identifier: 'auto-repl', command: 'pid' }, '', 'TEST', '', SHELL_AUTH)
+    ]);
+    const aPid1 = Number(ac1.text.match(/PID:(\d+)/)?.[1]);
+    const aPid2 = Number(ac2.text.match(/PID:(\d+)/)?.[1]);
+    assert.ok(aPid1 > 0);
+    assert.equal(aPid1, aPid2);
+    assert.equal(registry.cliRunner.getRunningCount(), 1);
+    await registry.callToolDetailed('execute', { identifier: 'auto-repl', action: 'close_session' }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(await waitForPidExit(aPid1), true);
+    assert.equal(registry.cliRunner.getRunningCount(), 0);
+
+    // auto-mode one-shot with distinct command strings must not collide in dedup cache and must warn clearly
+    const c1 = await registry.callToolDetailed('execute', { identifier: 'auto-fast', command: 'alpha' }, '', 'TEST', '', SHELL_AUTH);
+    assert.equal(c1.meta.mode, 'oneshot');
+    assert.equal(c1.meta.commandIgnored, true);
+    assert.match(c1.text, /command.*was not sent/i);
+
+    const c2 = await registry.callToolDetailed('execute', { identifier: 'auto-fast', command: 'beta' }, '', 'TEST', '', SHELL_AUTH);
+    assert.notEqual(c2.meta.cached, true);
+    assert.equal(c2.meta.commandIgnored, true);
+    assert.match(c2.text, /command.*was not sent/i);
+  });
 });

@@ -502,6 +502,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     oauthCodes.clear();
     pendingOAuthRequests.clear();
     saveOAuth();
+    try { onStateChanged('oauth'); } catch {}
     return { revokedClients, revokedTokens };
   }
 
@@ -540,6 +541,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     if (decision === 'deny') {
       pending.status = 'denied';
       pending.exp = Date.now() + 60000;
+      try { onStateChanged('oauth'); } catch {}
       return { ok: true, status: 'denied', pending };
     }
     const pendingWsId = normWs(pending.workspaceId);
@@ -569,6 +571,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     pending.code = code;
     pending.exp = Date.now() + 60000;
     saveOAuth();
+    try { onStateChanged('oauth'); } catch {}
     return { ok: true, status: 'approved', pending, client };
   }
 
@@ -912,6 +915,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 
         if (decision !== 'approve') {
           pendingOAuthRequests.delete(reqId);
+          try { onStateChanged('oauth'); } catch {}
           res.writeHead(302, { Location: buildOAuthRedirectUrl(pending, req, { error: 'access_denied' }), 'Cache-Control': 'no-store' });
           res.end();
           return true;
@@ -921,6 +925,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           const failRes = authorizeFailLimiter.record(rateKey);
           if (!failRes.allowed) {
             pendingOAuthRequests.delete(reqId);
+            try { onStateChanged('oauth'); } catch {}
             sendRateLimited(res, failRes.retryAfterSec, 'Too many failed authorization attempts, try again in a minute');
             return true;
           }
@@ -946,6 +951,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         pendingOAuthRequests.delete(reqId);
         const client = oauthClients.get(pending.clientId);
         if (!client || normWs(client.workspaceId) !== wsId) {
+          try { onStateChanged('oauth'); } catch {}
           sendJson(res, 400, { error: 'invalid_client', error_description: 'Client registration no longer exists' });
           return true;
         }
@@ -966,6 +972,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         if (oauthCodes.size > 100) {
           for (const [k, v] of oauthCodes) { if (v.exp < Date.now()) oauthCodes.delete(k); }
         }
+        try { onStateChanged('oauth'); } catch {}
 
         res.writeHead(302, { Location: buildOAuthRedirectUrl(pending, req, { code }), 'Cache-Control': 'no-store' });
         res.end();

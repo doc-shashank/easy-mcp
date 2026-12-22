@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { resolveSafeRelPathArg, readTextFileAsync } = require('../shared/fs-helpers');
+const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
 
 function resolveNodeWorkspaceDir(deps, rawDir, profile) {
@@ -12,10 +12,9 @@ function resolveNodeWorkspaceDir(deps, rawDir, profile) {
   if (!picked || picked === '.' || picked === './') {
     return { cwdAbs: deps.getProjectRoot(), relDir: '' };
   }
-  const rel = resolveSafeRelPathArg(deps.pathGuard, picked, 'dir');
-  if (rel === '.') return { cwdAbs: deps.getProjectRoot(), relDir: '' };
-  const abs = deps.pathGuard.resolveInProject(rel);
-  return { cwdAbs: abs, relDir: rel };
+  const resolved = resolveToolPathArg(deps.pathGuard, picked, 'dir', { cwd: deps.getProjectRoot() });
+  if (resolved.displayRel === '.') return { cwdAbs: deps.getProjectRoot(), relDir: '' };
+  return { cwdAbs: resolved.abs, relDir: resolved.displayRel };
 }
 
 async function resolveLocalNodeBin(deps, cwdAbs, binName) {
@@ -174,7 +173,9 @@ const tools = [
         const pm = profile?.nodeConfig?.packageManager || 'npm';
         const validatedPaths = [];
         if (Array.isArray(paths) && paths.length) {
-          for (const p of paths) validatedPaths.push(resolveSafeRelPathArg(deps.pathGuard, p, 'paths'));
+          for (const p of paths) {
+            validatedPaths.push(resolveToolPathArg(deps.pathGuard, p, 'paths', { baseDir: cwdAbs, cwd: cwdAbs }).cliArg);
+          }
         }
         let cleanPat = '';
         if (test_name_pattern !== undefined) {
@@ -223,15 +224,15 @@ const tools = [
       async run({ project, dir, timeout_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
         const { cwdAbs, relDir } = resolveNodeWorkspaceDir(deps, dir, profile);
-        const relProject = project ? resolveSafeRelPathArg(deps.pathGuard, project, 'project') : '';
+        const projParts = project ? resolveToolPathArg(deps.pathGuard, project, 'project', { baseDir: cwdAbs, cwd: cwdAbs }) : null;
         const pm = profile?.nodeConfig?.packageManager || 'npm';
         const localTsc = await resolveLocalNodeBin(deps, cwdAbs, 'tsc');
         const pmBin = localTsc ? '' : await deps.runner.resolveProfileBinary(profile?.nodeConfig?.pmPath || pm, pm, 'Node.js / TS');
-        const argv = buildNodeArgv('typecheck', { localTsc, pm, pmBin, relProject });
+        const argv = buildNodeArgv('typecheck', { localTsc, pm, pmBin, relProject: projParts?.cliArg || '' });
         return deps.runner.runStructuredCommand(argv, {
           toolLabel: 'node_typecheck', binName: localTsc || pmBin, profileLabel: 'Node.js / TS', settingKey: 'pmPath',
           cwd: cwdAbs, timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars, force: !!force,
-          metaExtra: { project: relProject, dir: relDir, packageManager: pm },
+          metaExtra: { project: projParts?.displayRel || '', dir: relDir, packageManager: pm },
           ctx
         });
       }

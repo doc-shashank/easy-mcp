@@ -637,8 +637,3 @@ async function confirmDeleteOrResetWorkspace(btn){
     }
   }
 }
-
-function deleteActiveWorkspace(){
-  if (!lastDashboard || lastDashboard.isDefaultWorkspace) return;
-  openDeleteOrResetWorkspaceModal(selectedWorkspaceId, 'delete');
-}

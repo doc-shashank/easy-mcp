@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { startTestServer } = require('../helpers/server');
+const { startTestServer, pkcePair } = require('../helpers/server');
 const { assertMcpToolOk, assertMcpToolError } = require('../helpers/assertions');
 
 describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and rate limits (in-process)', () => {
@@ -256,5 +256,50 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     }
     assert.ok(mcp429);
     assert.ok(Number(mcp429.headers.get('retry-after')) >= 1);
+  });
+
+  it('pushes /api/events SSE dirty event with "oauth" when fallback POST /oauth/authorize approves a request', async (t) => {
+    const app = await startTestServer(t);
+    const sse = await app.openSse('/api/events', { headers: { 'X-Easy-Mcp-Admin': app.adminSecret } });
+    await sse.nextEvent('ready');
+
+    const reg = await fetch(`${app.baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Fallback Form Client',
+        redirect_uris: ['https://client.example.com/cb'],
+        token_endpoint_auth_method: 'none'
+      })
+    });
+    assert.equal(reg.status, 201);
+    const client = await reg.json();
+    const { challenge } = pkcePair();
+    const authUrl = new URL(`${app.baseUrl}/oauth/authorize`);
+    authUrl.searchParams.set('client_id', client.client_id);
+    authUrl.searchParams.set('redirect_uri', 'https://client.example.com/cb');
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('code_challenge', challenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    authUrl.searchParams.set('scope', 'mcp:read');
+    const authHtml = await (await fetch(authUrl)).text();
+    const reqId = authHtml.match(/name="req_id" value="([^"]+)"/)?.[1];
+    assert.ok(reqId);
+
+    // Drain initial dirty event from GET /oauth/authorize
+    const firstDirty = await sse.nextEvent('dirty', 3000);
+    assert.ok(firstDirty.json?.reasons?.includes('oauth'));
+
+    // Submit fallback token form -> must emit another SSE dirty event with "oauth"
+    const postRes = await fetch(`${app.baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ req_id: reqId, decision: 'approve', token: app.masterToken }).toString()
+    });
+    assert.equal(postRes.status, 302);
+
+    const postDirty = await sse.nextEvent('dirty', 3000);
+    assert.ok(postDirty.json?.reasons?.includes('oauth'));
   });
 });

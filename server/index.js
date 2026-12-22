@@ -398,7 +398,12 @@ let SKIP_JAIL = options.skipJail !== undefined
 let PROTECT_SECRETS = options.allowSecrets !== undefined
   ? !options.allowSecrets
   : (!args.includes('--allow-secrets') && env.EASY_MCP_PROTECT_SECRETS !== '0');
-const HAS_EXPLICIT_PROJECT_ROOT = Boolean(options.projectRoot !== undefined || env.EASY_MCP_PROJECT || findPositionalArg(args));
+const HAS_EXPLICIT_PROJECT_ROOT = Boolean(
+  options.projectRoot !== undefined
+  || env.EASY_MCP_PROJECT_EXPLICIT === '1'
+  || (Boolean(env.EASY_MCP_PROJECT) && env.EASY_MCP_PROJECT_EXPLICIT !== '0')
+  || findPositionalArg(args)
+);
 let projectRoot = options.projectRoot !== undefined
   ? (options.projectRoot ? path.resolve(options.projectRoot) : '')
   : path.resolve(env.EASY_MCP_PROJECT || findPositionalArg(args) || process.cwd());

@@ -165,8 +165,17 @@ describe('file tools integration', () => {
     await assertRejectsCode(() => registry.callTool('create_directory', { path: '.ssh/keys' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('move_file', { from: 'vendor_repo', to: 'vendor_renamed' }), 'GIT_INTERNALS');
 
+    // Secret Guard also blocks get_file_info on sensitive paths
+    fs.mkdirSync(path.join(dir, '.ssh'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.ssh', 'id_rsa'), 'PRIVATE_KEY_DATA\n', 'utf8');
+    await assertRejectsCode(() => registry.callTool('get_file_info', { path: '.env' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('get_file_info', { path: '.ssh/id_rsa' }), 'SECRET_GUARD');
+
     // Disabling Protect Secrets lifts Secret Guard
     state.protectSecrets = false;
+    const envInfo = await registry.callToolDetailed('get_file_info', { path: '.env' });
+    assert.equal(envInfo.isError, false);
+    assert.match(envInfo.text, /"\.env"/);
     await registry.callTool('write_file', { path: '.env', content: 'UPDATED=1\n' });
     assert.equal(fs.readFileSync(path.join(dir, '.env'), 'utf8'), 'UPDATED=1\n');
     await registry.callTool('move_file', { from: '.env', to: 'env_tmp.txt' });

@@ -1,17 +1,13 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
 const { sha256Buf } = require('../../security');
 const {
-  countLineDiff,
-  applySingleEdit,
   formatLineContext,
-  applyLineRangeEdit,
   applyFileEditBatch,
   formatEditShiftBullets
 } = require('../shared/edit-engine');
-const { bufferToUtf8Text, readTextFileAsync } = require('../shared/fs-helpers');
+const { readTextFileAsync } = require('../shared/fs-helpers');
 const { formatBytesShort } = require('../shared/output');
 
 const tools = [

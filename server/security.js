@@ -5,15 +5,6 @@ const path = require('path');
 const net = require('net');
 const crypto = require('crypto');
 
-class DomainError extends Error {
-  constructor(code, message, extra = null) {
-    super(message);
-    this.name = 'DomainError';
-    this.code = code;
-    if (extra && typeof extra === 'object') Object.assign(this, extra);
-  }
-}
-
 function codedError(code, message, extra = null) {
   const err = new Error(message);
   err.code = code;
@@ -202,7 +193,7 @@ function validateRootAlias(raw) {
   return lower;
 }
 
-function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail, isDisableShell, isProtectSecrets }) {
+function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryReadOnly = () => false, isSkipJail, isDisableShell, isProtectSecrets }) {
   function pathsEqual(a, b) {
     const na = path.resolve(a);
     const nb = path.resolve(b);
@@ -244,7 +235,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
         alias: '',
         path: resolvedPrimary,
         canonicalPath: primaryCanonical,
-        readOnly: false,
+        readOnly: !!(typeof isPrimaryReadOnly === 'function' && isPrimaryReadOnly()),
         missing: primaryMissing,
         unset: false
       };
@@ -309,7 +300,10 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isSkipJail,
 
   function assertWritable(abs) {
     const entry = rootOf(abs);
-    if (entry && !entry.isPrimary && entry.readOnly) {
+    if (entry && entry.readOnly) {
+      if (entry.isPrimary) {
+        throw codedError('READ_ONLY', 'Access denied: primary workspace folder is read-only.');
+      }
       throw codedError('READ_ONLY', `Access denied: mounted root "@${entry.alias}" is read-only.`, { alias: entry.alias });
     }
   }
@@ -947,7 +941,6 @@ function validatePresetEntry(name, rawSpec, { strict = false } = {}) {
 }
 
 module.exports = {
-  DomainError,
   codedError,
   HttpError,
   ScopeError,

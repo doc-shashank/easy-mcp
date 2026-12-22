@@ -551,16 +551,10 @@ function createToolRegistry({
     getExtraRoots,
     pathGuard,
     isProtectSecrets,
-    isReadOnly,
-    isDisableShell,
-    getDisabledTools,
     loadPresets,
     resolveActiveProfile,
-    getEffectivePolicy,
-    permittedProfileExecTools,
     fsHelpers,
     runner,
-    redactSecrets,
     getTools: () => TOOLS
   });
 

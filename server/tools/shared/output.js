@@ -37,14 +37,6 @@ function formatWrappedCommandOutput(prefix, rawOutput, maxOut, emptyFallback, re
   return pfx + sliceCommandOutput(cleanRaw, avail);
 }
 
-function sliceHeadTail(str, headChars = 3000, tailChars = 12000) {
-  const clean = stripAnsi(str);
-  if (clean.length <= headChars + tailChars + 200) return clean;
-  const omitted = clean.slice(headChars, clean.length - tailChars);
-  const omittedLines = omitted.split('\n').length;
-  return `${clean.slice(0, headChars)}\n\n[... omitted ${omitted.length.toLocaleString('en-US')} chars (${omittedLines.toLocaleString('en-US')} lines) ...]\n\n${clean.slice(clean.length - tailChars)}`;
-}
-
 const DIAGNOSTIC_LINE_PATTERNS = [
   /:\s*(?:fatal\s+)?error(?:\s+[A-Z0-9]+)?:/i,
   /\berror\s+TS\d+:/i,
@@ -219,7 +211,6 @@ module.exports = {
   safePrefix,
   safeSuffix,
   formatWrappedCommandOutput,
-  sliceHeadTail,
   DIAGNOSTIC_LINE_PATTERNS,
   isDiagnosticLine,
   sliceCommandOutput,

@@ -375,12 +375,6 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     return content;
   }
 
-  const SHELL_DEDUP_COOLDOWN_MS = 8000;
-  const SHELL_DEDUP_MAX = 100;
-  const activeShellRuns = new Map();
-  const recentCompletedShellRuns = new Map();
-  let shellRunSeq = 0;
-
   async function loadGitignoreMatcherAsync(root) {
     let raw = '';
     try { raw = await fs.promises.readFile(path.join(root, '.gitignore'), 'utf8'); } catch { return null; }
@@ -450,10 +444,12 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     return state;
   }
 
-  async function listDirectoryTreeAsync(rootDir, maxDepth, maxEntries = MAX_TREE_ENTRIES) {
+  async function listDirectoryTreeAsync(rootDir, maxDepth, maxEntries = MAX_TREE_ENTRIES, opts = {}) {
     const lines = [];
     let count = 0;
     let truncated = false;
+    let skippedSecrets = 0;
+    const isSensitive = opts && typeof opts.isSensitive === 'function' ? opts.isSensitive : null;
     const walk = async (dir, depth) => {
       let entries;
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -464,9 +460,13 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
       });
       const indent = '  '.repeat(depth);
       for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (isSensitive && isSensitive(full)) {
+          skippedSecrets++;
+          continue;
+        }
         if (count >= maxEntries) { truncated = true; return; }
         count++;
-        const full = path.join(dir, e.name);
         if (e.isDirectory()) {
           if (SKIP_DIRS.has(e.name)) {
             lines.push(`${indent}${e.name}/ (skipped)`);
@@ -482,6 +482,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
       }
     };
     await walk(rootDir, 0);
+    if (skippedSecrets > 0) lines.push(`\n[note: skipped ${skippedSecrets} protected secret ${skippedSecrets === 1 ? 'entry' : 'entries'}]`);
     if (truncated) lines.push(`\n[note: output capped at ${maxEntries} entries]`);
     return lines;
   }
@@ -619,6 +620,48 @@ function resolveSafeRelPathArg(pathGuard, rawPath, fieldName, { forMutation = fa
   return rel.startsWith('-') ? `./${rel}` : rel;
 }
 
+function resolveToolPathArg(pathGuard, rawPath, fieldName, { baseDir = null, cwd = null, forMutation = false } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || /[\r\n\0]/.test(rawPath)) {
+    throw new Error(`Invalid ${fieldName}: must be a single-line non-empty relative path`);
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.startsWith('-')) {
+    throw new Error(`Invalid ${fieldName} "${trimmed}": paths must not start with "-"`);
+  }
+  let inputForResolve = trimmed;
+  if (baseDir && !trimmed.startsWith('@') && !path.isAbsolute(trimmed)) {
+    inputForResolve = path.resolve(baseDir, trimmed);
+  }
+  const abs = pathGuard.resolveInProject(inputForResolve, { write: !!forMutation });
+  if (forMutation && typeof pathGuard.assertWritable === 'function') pathGuard.assertWritable(abs);
+  pathGuard.assertNotSensitive(abs);
+  if (forMutation) pathGuard.assertNotGitInternal(abs);
+  const displayRel = pathGuard.relOf(abs) || '.';
+  let effCwd = cwd || baseDir || '';
+  if (!effCwd) {
+    try { effCwd = pathGuard.resolveInProject('.'); } catch { effCwd = ''; }
+  }
+  let cliArg;
+  if (effCwd) {
+    const effCwdCanon = typeof pathGuard.realpathOrAncestor === 'function' ? pathGuard.realpathOrAncestor(effCwd) : path.resolve(effCwd);
+    const relFromCwd = path.relative(effCwdCanon, abs);
+    const escapesCwd = relFromCwd === '..' || relFromCwd.startsWith('..' + path.sep) || path.isAbsolute(relFromCwd);
+    if (!escapesCwd) {
+      if (relFromCwd === '' || relFromCwd === '.') {
+        cliArg = '.';
+      } else {
+        const norm = relFromCwd.split(path.sep).join('/');
+        cliArg = norm.startsWith('-') ? `./${norm}` : norm;
+      }
+    } else {
+      cliArg = abs;
+    }
+  } else {
+    cliArg = displayRel.startsWith('@') ? abs : (displayRel.startsWith('-') ? `./${displayRel}` : displayRel);
+  }
+  return { abs, displayRel, cliArg };
+}
+
 module.exports = {
   SKIP_DIRS,
   MAX_WALK_FILES,
@@ -637,5 +680,6 @@ module.exports = {
   movePathCrossDevice,
   extractFileOutline,
   resolveSafeRelPathArg,
+  resolveToolPathArg,
   createFsHelpers
 };

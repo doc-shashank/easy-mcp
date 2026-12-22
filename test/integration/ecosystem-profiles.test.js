@@ -278,4 +278,141 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
 
     await assert.rejects(() => registry.callToolDetailed('python_test', { paths: ['../outside'] }), /outside|escapes/i);
   });
+
+  it('resolves @alias extra roots to real OS paths, resolves node_test/node_typecheck relative to dir, and preserves explicit timeout_ms after auto-detach', async (t) => {
+    const fs = require('node:fs');
+    const binDir = createTempDir(t, 'emcp-mock-eco2-');
+    const extDir = createTempDir(t, 'emcp-eco-ext-');
+    fs.writeFileSync(path.join(extDir, 'App.csproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>\n', 'utf8');
+    fs.writeFileSync(path.join(extDir, 'Cargo.toml'), '[package]\nname = "ext"\n', 'utf8');
+    fs.mkdirSync(path.join(extDir, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(extDir, 'tests', 'test_ext.py'), 'def test_x(): assert True\n', 'utf8');
+
+    const recordFile = path.join(binDir, 'last-invocation.json');
+    const inspectScript = path.join(binDir, 'inspect-tool.js');
+    fs.writeFileSync(inspectScript, [
+      "'use strict';",
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }));`,
+      "console.log('INSPECT_OK');"
+    ].join('\n'), 'utf8');
+    const makeShim = (name, jsFile) => {
+      const p = path.join(binDir, process.platform === 'win32' ? `${name}.cmd` : `${name}.sh`);
+      if (process.platform === 'win32') {
+        fs.writeFileSync(p, `@echo off\r\n"${process.execPath}" "${jsFile}" %*\r\n`, 'utf8');
+      } else {
+        fs.writeFileSync(p, `#!/bin/sh\nexec "${process.execPath}" "${jsFile}" "$@"\n`, 'utf8');
+        fs.chmodSync(p, 0o755);
+      }
+      return p;
+    };
+    const inspectBin = makeShim('inspect-bin', inspectScript);
+
+    const slowScript = path.join(binDir, 'slow-tool.js');
+    fs.writeFileSync(slowScript, "'use strict';\nconsole.log('SLOW_STARTED');\nsetTimeout(() => process.exit(0), 10000);\n", 'utf8');
+    const slowBin = makeShim('slow-bin', slowScript);
+
+    const { dir, registry, profileManager } = createTestRegistry(t, {
+      withProfiles: true,
+      disableShell: false,
+      extraRoots: [{ alias: 'ext', path: extDir, readOnly: true }],
+      files: {
+        'sub/package.json': JSON.stringify({ name: 'sub-pkg', scripts: { test: 'node --test' } }),
+        'sub/tsconfig.json': '{}\n',
+        'sub/unit.test.js': '// test\n'
+      }
+    });
+
+    // 1. dotnet_build receives real OS path for @ext/App.csproj while meta keeps @ext/App.csproj; mutating dotnet_format blocked on read-only @ext
+    profileManager.saveProfile({
+      ...profileManager.getProfile('csharp'),
+      id: 'ctm21111201',
+      builtIn: false,
+      name: 'C# Ext',
+      csharpConfig: { dotnetPath: inspectBin, defaultConfiguration: 'Debug', defaultTarget: '' }
+    });
+    profileManager.activateProfile('ctm21111201');
+    const dnRes = await registry.callToolDetailed('dotnet_build', { target: '@ext/App.csproj' });
+    assert.equal(dnRes.isError, false);
+    assert.equal(dnRes.meta.target, '@ext/App.csproj');
+    let rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.equal(fs.realpathSync(rec.argv[1]).toLowerCase(), fs.realpathSync(path.join(extDir, 'App.csproj')).toLowerCase());
+    await assertRejectsCode(() => registry.callToolDetailed('dotnet_format', { target: '@ext/App.csproj' }), 'READ_ONLY');
+
+    // 2. cargo_check receives real OS path for @ext/Cargo.toml while meta keeps @ext/Cargo.toml
+    profileManager.saveProfile({
+      ...profileManager.getProfile('rust'),
+      id: 'ctm21111202',
+      builtIn: false,
+      name: 'Rust Ext',
+      rustConfig: { cargoPath: inspectBin, defaultManifestPath: '' }
+    });
+    profileManager.activateProfile('ctm21111202');
+    const cgRes = await registry.callToolDetailed('cargo_check', { manifest_path: '@ext/Cargo.toml' });
+    assert.equal(cgRes.isError, false);
+    assert.equal(cgRes.meta.manifestPath, '@ext/Cargo.toml');
+    rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.equal(rec.argv[1], '--manifest-path');
+    assert.equal(fs.realpathSync(rec.argv[2]).toLowerCase(), fs.realpathSync(path.join(extDir, 'Cargo.toml')).toLowerCase());
+
+    // 3. python_test receives real OS path for @ext/tests while meta keeps @ext/tests; python_lint format blocked on read-only @ext
+    profileManager.saveProfile({
+      ...profileManager.getProfile('python'),
+      id: 'ctm21111203',
+      builtIn: false,
+      name: 'Py Ext',
+      pythonConfig: { pythonPath: inspectBin, defaultTestPath: '', typechecker: 'mypy' }
+    });
+    profileManager.activateProfile('ctm21111203');
+    const pyRes = await registry.callToolDetailed('python_test', { paths: ['@ext/tests'] });
+    assert.equal(pyRes.isError, false);
+    assert.deepEqual(pyRes.meta.paths, ['@ext/tests']);
+    rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.equal(fs.realpathSync(rec.argv[2]).toLowerCase(), fs.realpathSync(path.join(extDir, 'tests')).toLowerCase());
+    await assertRejectsCode(() => registry.callToolDetailed('python_lint', { action: 'format', paths: ['@ext/tests'] }), 'READ_ONLY');
+
+    // 4. node_test and node_typecheck resolve paths/project relative to dir (cwdAbs), without double-prefixing
+    profileManager.saveProfile({
+      ...profileManager.getProfile('node'),
+      id: 'ctm21111204',
+      builtIn: false,
+      name: 'Node Sub',
+      nodeConfig: { packageManager: 'npm', pmPath: inspectBin, nodePath: inspectBin }
+    });
+    profileManager.activateProfile('ctm21111204');
+    const ntRes = await registry.callToolDetailed('node_test', { dir: 'sub', paths: ['unit.test.js'] });
+    assert.equal(ntRes.isError, false);
+    rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.equal(fs.realpathSync(rec.cwd).toLowerCase(), fs.realpathSync(path.join(dir, 'sub')).toLowerCase());
+    assert.deepEqual(rec.argv, ['--test', 'unit.test.js']);
+
+    const ntcRes = await registry.callToolDetailed('node_typecheck', { dir: 'sub', project: 'tsconfig.json' });
+    assert.equal(ntcRes.isError, false);
+    assert.equal(ntcRes.meta.project, 'sub/tsconfig.json');
+    rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.equal(fs.realpathSync(rec.cwd).toLowerCase(), fs.realpathSync(path.join(dir, 'sub')).toLowerCase());
+    assert.deepEqual(rec.argv, ['exec', '--', 'tsc', '--noEmit', '-p', 'tsconfig.json']);
+
+    // 5. Explicit timeout_ms is preserved after auto-detach in runStructuredCommand
+    profileManager.saveProfile({
+      ...profileManager.getProfile('csharp'),
+      id: 'ctm21111205',
+      builtIn: false,
+      name: 'C# Slow',
+      csharpConfig: { dotnetPath: slowBin, defaultConfiguration: 'Debug', defaultTarget: '' }
+    });
+    profileManager.activateProfile('ctm21111205');
+    const detached = await registry.callToolDetailed('dotnet_build', { detach_after_ms: 100, timeout_ms: 1000 });
+    assert.equal(detached.meta.detached, true);
+    assert.ok(detached.meta.jobId);
+    const deadline = Date.now() + 5000;
+    let jobStatus = null;
+    while (Date.now() < deadline) {
+      const log = registry.getJobLog(detached.meta.jobId);
+      jobStatus = log?.status || null;
+      if (jobStatus && jobStatus !== 'running') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(jobStatus, 'timed_out');
+  });
 });

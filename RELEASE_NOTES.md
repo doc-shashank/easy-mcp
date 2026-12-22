@@ -1,10 +1,21 @@
 # Easy MCP Release Notes
 
-## Unstable Pre-Release (`v3.0.0-alpha.2`)
+## Unstable Pre-Release (`v3.0.0-alpha.3`)
 
 **Status:** Unstable alpha preview for testing and feedback. Expect rough edges and breaking changes before `v3.0.0` reaches general availability.
 
 **Latest Stable Release:** Stay on **[v2.7.1 on GitHub Releases](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use. You can run it directly with `npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz`.
+
+## Changes in 3rd Alpha for v3.0.0
+
+- **Dead Code & Orphaned CSS Cleanup:** Removed unused backend helpers, exports, and imports across `server/security.js`, `server/tunnel.js`, `server/tools/**`, and `server/tools/prompts-resources.js`, deleted dead v2 dashboard functions in `dashboard/js/views/profiles-editor.js` and `dashboard/js/views/navigation.js`, and pruned orphaned rules from `dashboard/style.css`.
+- **Secret Guard Coverage for Discovery Tools:** Enforced Secret Guard in `get_file_info`, `list_directory` (depth 1 and recursive tree views), `find_files`, and `project_summary` so protected files and secret directories (such as `.env`, `.ssh/*`, `.aws/credentials`, and `*.key`) cannot be probed or listed while Secret Guard is enabled.
+- **Read-Only Promotion Preservation:** Preserved `readOnly: true` when removing a workspace's primary folder promotes a read-only extra root to primary, enforcing primary-root read-only locks in `createPathGuard` and persisting `primaryReadOnly` across restarts.
+- **Default Workspace Folder Persistence:** Propagated explicit CLI folder flags from `easy-mcp.js` to `server/index.js` and restored non-empty (as well as folder-less) saved Default Workspace `primaryRoot` paths on startup when no explicit folder argument is passed.
+- **Search `file_pattern` Backend Parity:** Omitted `--iglob` for plain substring `file_pattern` filters under `ripgrep` so directory-segment substring filtering matches `git-grep` and the JS fallback identically.
+- **Ecosystem Profile `@alias` & Subdirectory Path Fixes:** Added `resolveToolPathArg` so `dotnet_*`, `cargo_*`, `node_*`, and `python_*` pass real OS paths for mounted `@alias` roots while preserving `@alias/...` in metadata, fixed double-prefixed `dir` path resolution in `node_test` and `node_typecheck`, and preserved explicit `timeout_ms` limits after auto-detach in `runStructuredCommand`.
+- **CLI Sandbox Concurrency & `auto`-Mode Reliability:** Added per-session spawn serialization in `server/cli-runner.js` to prevent concurrent initial `repl`/`auto` calls from leaking orphaned child processes, included `command` in `auto`-mode dedup keys to prevent cache poisoning, and added an explicit notice when an `auto`-mode one-shot process exits before promoting to REPL.
+- **Tailscale Funnel Fail-Closed & OAuth SSE Sync:** Failed closed (`active: false`, empty URL, `FUNNEL_FAILED`) when `tailscale funnel --bg` fails instead of advertising an unreachable Tailscale DNS URL, and emitted `onStateChanged('oauth')` across `decidePendingRequest`, fallback `POST /oauth/authorize` approvals/denials/lockouts, and `revokeAllOAuthState` so open dashboards clear stale OAuth modals immediately.
 
 ## Changes in 2nd Alpha (`v3.0.0-alpha.2`)
 

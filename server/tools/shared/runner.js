@@ -1037,7 +1037,7 @@ function createProcessRunner({
     const effDetach = clampDetachAfterMs(detachAfterMs);
     const maxOut = maxOutputChars !== undefined ? Math.min(Math.max(2000, Number(maxOutputChars) || 20000), 60000) : 20000;
     const label = `${toolLabel} (${argv.join(' ')})`;
-    const r = await runPresetArgv(argv, effTimeout, effDetach, label, false, {
+    const r = await runPresetArgv(argv, effTimeout, effDetach, label, timeoutMs !== undefined, {
       signal: ctx?.signal || null,
       appendLiveOutput: ctx?.appendLiveOutput || null,
       onDetachedJob: ctx?.onDetachedJob || null,

@@ -148,13 +148,6 @@
     right: 12%;
     height: 1px;
   }
-  .logo-mk-xs {
-    font-size: 15px;
-    letter-spacing: 0.14em;
-    margin-bottom: 0;
-    filter: drop-shadow(0 2px 8px rgba(217, 72, 15, 0.25));
-  }
-  .logo-mk-xs::after { display: none; }
 
   .hero-subtitle {
     font-size: 14.5px;
@@ -1526,16 +1519,6 @@
     font-family: 'JetBrains Mono', monospace;
   }
 
-  /* Section Sub-labels */
-  .recents-label {
-    font-size: 10.5px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-    color: var(--muted);
-    margin: 16px 0 8px;
-  }
-
   /* Toggle Settings */
   .toggle-group {
     display: flex;
@@ -2475,16 +2458,6 @@
     font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em;
     color: var(--muted); margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .key-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
-  .key-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 12px; border-radius: 10px; background: var(--input-bg); border: 1px solid var(--border);
-  }
-  .key-item.active { border-color: var(--gold); background: rgba(245,158,11,.08); }
-  .key-meta { min-width: 0; flex: 1; }
-  .key-name { font-size: 12.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .key-preview { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--muted); margin-top: 3px; }
-  .key-actions { display: flex; gap: 6px; flex-shrink: 0; }
   .key-form {
     background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
     padding: 14px; display: flex; flex-direction: column; gap: 10px;
@@ -2492,8 +2465,6 @@
   .key-form .input-text { padding: 9px 12px; font-size: 12px; }
   .key-form .input-row { align-items: stretch; }
   .key-form-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-top: 2px; }
-  #keyFormMsg { font-size: 11.5px; line-height: 1.4; }
-  #keyFormMsg:empty { display: none; }
   .lifetime-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2774,14 +2745,6 @@
 
   /* Profiles Left Drawer & Security Override Badges */
   .profile-override-pill { margin-left: 6px; font-size: 9.5px; text-transform: none; letter-spacing: 0.02em; vertical-align: middle; }
-  .profile-banner {
-    background: var(--input-bg); border: 1px solid rgba(245,158,11,.4); border-radius: 10px;
-    padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px;
-  }
-  .profile-banner-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .profile-banner-name { font-size: 14px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  .profile-banner-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--muted); }
-  .profile-binding-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
   .profile-select { appearance: auto; cursor: pointer; }
   .profile-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
   .profile-field-label { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 4px; display: block; }
@@ -2869,10 +2832,6 @@
     padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
     color: var(--pill-cli-text); background: rgba(45,212,191,.15); border: 1px solid rgba(45,212,191,.35);
   }
-  .cli-form-box {
-    background: var(--input-bg); border: 1px solid var(--border); border-radius: 9px;
-    padding: 11px 12px; display: flex; flex-direction: column; gap: 9px;
-  }
   .cli-mode-hint {
     font-size: 11px; color: var(--muted); line-height: 1.45;
     padding: 7px 9px; border-radius: 7px; background: var(--card); border: 1px solid var(--border);
@@ -2883,21 +2842,12 @@
     color: var(--err-text); font-size: 11.5px; line-height: 1.45;
     display: flex; flex-direction: column; gap: 7px;
   }
-  .cli-adv-details {
-    background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
-  }
-  .cli-adv-details > summary {
-    padding: 7px 10px; font-size: 11.5px; font-weight: 600; color: var(--muted); cursor: pointer;
-    list-style: none; display: flex; align-items: center; justify-content: space-between;
-  }
   .cli-adv-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
   }
   @media (max-width: 520px) {
     .cli-adv-grid { grid-template-columns: 1fr; }
     .mcp-controls-card .sec-control-row { grid-template-columns: 1fr; gap: 6px; }
-    .profile-card-head { flex-wrap: wrap; }
-    .profile-card-actions { flex-wrap: wrap; }
   }
 
   /* Tools Drawer search & filter bar */
@@ -3007,17 +2957,6 @@
     0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); }
     50% { transform: scale(1.06); box-shadow: 0 0 0 5px rgba(245, 158, 11, 0); }
   }
-  .workspace-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-    flex-wrap: wrap;
-  }
-  .ws-action-btn {
-    padding: 5px 10px;
-    font-size: 11px;
-  }
 
   /* Streamlined Workspace Folders List */
   .ws-folders-list {
@@ -3113,11 +3052,6 @@
   }
 
   /* Workspace & Mount Modals */
-  .ws-modal-form {
-    display: flex;
-    flex-direction: column;
-    gap: 11px;
-  }
   .ws-modal-msg {
     font-size: 12px;
     color: var(--err-text);

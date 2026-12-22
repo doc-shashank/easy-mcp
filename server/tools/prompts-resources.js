@@ -3,31 +3,22 @@
 const fs = require('fs');
 const path = require('path');
 const { isSensitiveRelPath, NO_ACTIVE_FOLDER_ERROR } = require('../security');
-const {
-  readTextFileAsync,
-  extractFileOutline
-} = require('./shared/fs-helpers');
-const { stripAnsi, safePrefix } = require('./shared/output');
+const { readTextFileAsync } = require('./shared/fs-helpers');
+const { safePrefix } = require('./shared/output');
 
 function createPromptsAndResources({
   getProjectRoot,
   getExtraRoots = () => [],
   pathGuard,
   isProtectSecrets,
-  isReadOnly,
-  isDisableShell,
-  getDisabledTools,
   loadPresets,
   resolveActiveProfile,
-  getEffectivePolicy,
-  permittedProfileExecTools,
   fsHelpers,
   runner,
-  redactSecrets,
   getTools
 }) {
-  const { walkFiles, listDirectoryTreeAsync, detectProjectManifestsAsync, wrapFsErr } = fsHelpers;
-  const { runGit, isRegularFileAsync } = runner;
+  const { wrapFsErr } = fsHelpers;
+  const { isRegularFileAsync } = runner;
 
   const PROMPTS = [
     {

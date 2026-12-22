@@ -76,9 +76,10 @@ function makeOAuthHarness(t, opts = {}) {
   };
   const readJsonBody = async (req) => JSON.parse((await readTextBody(req)) || '{}');
 
+  const stateChanges = [];
   const mgr = createOAuthManager({
     easyMcpHome: homeDir,
-    version: '3.0.0-alpha.2',
+    version: '3.0.0-alpha.3',
     port: 9494,
     getPort: () => 9494,
     getPublicUrl: () => '',
@@ -90,6 +91,7 @@ function makeOAuthHarness(t, opts = {}) {
     getWorkspacePublicUrl: () => '',
     getWorkspaceToken: (id) => workspaces.get(id)?.instantToken || '',
     pushServerLog: () => {},
+    onStateChanged: (reason) => stateChanges.push(reason),
     sendJson,
     readBody: readTextBody,
     readTextBody,
@@ -103,7 +105,7 @@ function makeOAuthHarness(t, opts = {}) {
     return { handled, ...result() };
   }
 
-  return { homeDir, mgr, invoke, token };
+  return { homeDir, mgr, invoke, token, stateChanges };
 }
 
 describe('OAuth scope helpers and path classification', () => {
@@ -435,5 +437,65 @@ describe('createOAuthManager direct unit flows', () => {
     assert.ok(revAll.revokedTokens >= 2);
     assert.equal(mgr.verifyOAuthBearer(cB.accessToken, 'default'), null);
     assert.equal(mgr.verifyOAuthBearer(cBeta.accessToken, 'ws_112233'), null);
+  });
+
+  it('emits onStateChanged("oauth") on decidePendingRequest, POST /oauth/authorize approve/deny, and revokeAllOAuthState', async (t) => {
+    const { invoke, mgr, token, stateChanges } = makeOAuthHarness(t);
+    const reg = await invoke('POST', '/oauth/register', {
+      body: JSON.stringify({
+        client_name: 'SSE Sync Client',
+        redirect_uris: ['https://app.example.com/cb'],
+        token_endpoint_auth_method: 'none'
+      })
+    });
+    const clientId = reg.json.client_id;
+    const startAuth = async () => {
+      const { challenge } = pkcePair();
+      const q = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: 'https://app.example.com/cb',
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'mcp:read'
+      });
+      const res = await invoke('GET', `/oauth/authorize?${q.toString()}`);
+      return res.text.match(/name="req_id" value="([^"]+)"/)?.[1];
+    };
+
+    // 1. decidePendingRequest deny & approve
+    const r1 = await startAuth();
+    stateChanges.length = 0;
+    assert.equal(mgr.decidePendingRequest(r1, 'deny').ok, true);
+    assert.deepEqual(stateChanges, ['oauth']);
+
+    const r2 = await startAuth();
+    stateChanges.length = 0;
+    assert.equal(mgr.decidePendingRequest(r2, 'approve').ok, true);
+    assert.deepEqual(stateChanges, ['oauth']);
+
+    // 2. POST /oauth/authorize deny & approve
+    const r3 = await startAuth();
+    stateChanges.length = 0;
+    const postDeny = await invoke('POST', '/oauth/authorize', {
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ req_id: r3, decision: 'deny' }).toString()
+    });
+    assert.equal(postDeny.status, 302);
+    assert.deepEqual(stateChanges, ['oauth']);
+
+    const r4 = await startAuth();
+    stateChanges.length = 0;
+    const postApprove = await invoke('POST', '/oauth/authorize', {
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ req_id: r4, decision: 'approve', token }).toString()
+    });
+    assert.equal(postApprove.status, 302);
+    assert.deepEqual(stateChanges, ['oauth']);
+
+    // 3. revokeAllOAuthState
+    stateChanges.length = 0;
+    mgr.revokeAllOAuthState();
+    assert.deepEqual(stateChanges, ['oauth']);
   });
 });

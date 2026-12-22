@@ -212,4 +212,68 @@ describe('createWorkspaceManager unit behavior', () => {
     t.after(() => mgr.stopAll());
     assert.equal(mgr.resetWorkspace, undefined);
   });
+
+  it('preserves readOnly flag when promoting a read-only extra root to primary and persists it across reload', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-promo-home-');
+    const base = createTempDir(t, 'emcp-promo-base-');
+    const primary = path.join(base, 'primary');
+    const specs = path.join(base, 'specs');
+    const rw2 = path.join(base, 'rw2');
+    fs.mkdirSync(primary, { recursive: true });
+    fs.mkdirSync(specs, { recursive: true });
+    fs.mkdirSync(rw2, { recursive: true });
+    writeFiles(specs, { 'spec.md': 'immutable\n' });
+    writeFiles(rw2, { 'note.txt': 'mutable\n' });
+
+    const mgr1 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: primary });
+    const ws = mgr1.createWorkspace({
+      name: 'Promotion Test',
+      primaryRoot: primary,
+      extraRoots: [
+        { alias: 'specs', path: specs, readOnly: true },
+        { alias: 'rw2', path: rw2, readOnly: false }
+      ]
+    });
+    const removed = mgr1.removeFolder(ws.id, { index: 0 });
+    assert.equal(removed.project, path.resolve(specs));
+    assert.equal(removed.folders[0].readOnly, true);
+    assert.equal(ws.primaryReadOnly, true);
+
+    await assertRejectsCode(() => ws.toolRegistry.callTool('write_file', { path: 'blocked.txt', content: 'no' }), 'READ_ONLY');
+    await ws.toolRegistry.callTool('write_file', { path: '@rw2/allowed.txt', content: 'yes\n' });
+    assert.equal(fs.readFileSync(path.join(rw2, 'allowed.txt'), 'utf8'), 'yes\n');
+    mgr1.stopAll();
+
+    const mgr2 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: primary });
+    t.after(() => mgr2.stopAll());
+    const reloaded = mgr2.getWorkspace(ws.id);
+    assert.equal(reloaded.projectRoot, path.resolve(specs));
+    assert.equal(reloaded.primaryReadOnly, true);
+    assert.equal(reloaded.getFoldersList()[0].readOnly, true);
+    await assertRejectsCode(() => reloaded.toolRegistry.callTool('write_file', { path: 'still-blocked.txt', content: 'no' }), 'READ_ONLY');
+    await reloaded.toolRegistry.callTool('write_file', { path: '@rw2/still-allowed.txt', content: 'ok\n' });
+  });
+
+  it('preserves Default Workspace saved primaryRoot (non-empty and empty) across reload when hasExplicitProjectRoot is false', async (t) => {
+    const homeDir = createTempDir(t, 'emcp-defpers-home-');
+    const initialDir = createTempDir(t, 'emcp-defpers-init-');
+    const changedDir = createTempDir(t, 'emcp-defpers-changed-');
+
+    const mgr1 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: initialDir, hasExplicitProjectRoot: false });
+    await mgr1.getDefaultWorkspace().setProjectAsync(changedDir);
+    mgr1.stopAll();
+
+    // Without explicit CLI root, saved primaryRoot must win over fallback initialProjectRoot
+    const mgr2 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: initialDir, hasExplicitProjectRoot: false });
+    assert.equal(mgr2.getDefaultWorkspace().projectRoot, path.resolve(changedDir));
+
+    // Removing the only folder makes Default Workspace folder-less and persists across reload
+    mgr2.removeFolder(DEFAULT_WORKSPACE_ID, { index: 0 });
+    assert.equal(mgr2.getDefaultWorkspace().projectRoot, '');
+    mgr2.stopAll();
+
+    const mgr3 = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: initialDir, hasExplicitProjectRoot: false });
+    t.after(() => mgr3.stopAll());
+    assert.equal(mgr3.getDefaultWorkspace().projectRoot, '');
+  });
 });

@@ -292,6 +292,7 @@ function createWorkspaceManager({
       id: ws.id,
       name: ws.name,
       primaryRoot: ws.projectRoot,
+      ...(ws.primaryReadOnly ? { primaryReadOnly: true } : {}),
       extraRoots: ws.extraRoots.map(r => ({
         alias: r.alias,
         path: r.path,
@@ -336,6 +337,7 @@ function createWorkspaceManager({
       name: cfg.name,
       createdAt: cfg.createdAt || new Date().toISOString(),
       projectRoot: resolvedRoot,
+      primaryReadOnly: Boolean(resolvedRoot && cfg.primaryReadOnly),
       rootMissing: resolvedRoot ? !dirExistsSync(resolvedRoot) : false,
       extraRoots: Array.isArray(cfg.extraRoots) ? cfg.extraRoots : [],
       profileId: resolveValidProfileId(cfg.profileId, 'default'),
@@ -403,7 +405,7 @@ function createWorkspaceManager({
           alias: '',
           name: rawFolderDisplayName(ws.projectRoot, ws.projectRoot),
           path: ws.projectRoot,
-          readOnly: !!ws.readOnly,
+          readOnly: !!(ws.readOnly || ws.primaryReadOnly),
           missing
         });
       } else {
@@ -581,6 +583,7 @@ function createWorkspaceManager({
       const prevRoot = ws.projectRoot;
       const changed = abs !== prevRoot;
       ws.projectRoot = abs;
+      ws.primaryReadOnly = false;
       ws.rootMissing = false;
       if (typeof onRecentProjectAdded === 'function') {
         onRecentProjectAdded(abs);
@@ -722,6 +725,7 @@ function createWorkspaceManager({
     ws.pathGuard = createPathGuard({
       getProjectRoot: () => ws.projectRoot,
       getExtraRoots: () => ws.extraRoots,
+      isPrimaryReadOnly: () => !!ws.primaryReadOnly,
       isSkipJail: () => ws.skipJail,
       isDisableShell: () => ws.disableShell,
       isProtectSecrets: () => ws.protectSecrets
@@ -787,8 +791,11 @@ function createWorkspaceManager({
 
     // 1. Always ensure 'default' exists first.
     const fallbackDefaultRoot = path.resolve(String(initialProjectRoot || process.cwd()));
-    const savedDefaultEmpty = !hasExplicitProjectRoot && savedDefault && typeof savedDefault.primaryRoot === 'string' && savedDefault.primaryRoot.trim() === '';
-    const defaultRoot = savedDefaultEmpty ? '' : fallbackDefaultRoot;
+    const hasSavedDefaultRoot = !hasExplicitProjectRoot && savedDefault && typeof savedDefault.primaryRoot === 'string';
+    const savedDefaultTrimmed = hasSavedDefaultRoot ? savedDefault.primaryRoot.trim() : '';
+    const defaultRoot = hasSavedDefaultRoot
+      ? (savedDefaultTrimmed ? path.resolve(savedDefaultTrimmed) : '')
+      : fallbackDefaultRoot;
     const defaultProfileSeed = (profileManager && typeof profileManager.getActiveProfile === 'function')
       ? (profileManager.getActiveProfile()?.id || 'default')
       : 'default';
@@ -802,6 +809,7 @@ function createWorkspaceManager({
       id: DEFAULT_WORKSPACE_ID,
       name: DEFAULT_WORKSPACE_NAME,
       primaryRoot: defaultRoot,
+      primaryReadOnly: Boolean(defaultRoot && !hasExplicitProjectRoot && savedDefault?.primaryReadOnly),
       extraRoots: defaultRoot ? sanitizePersistedExtraRoots(savedDefault?.extraRoots, defaultRoot) : [],
       profileId: resolvedDefaultProfileId,
       readOnly: (hasReadOnlyOverride || initialReadOnly === true)
@@ -856,6 +864,7 @@ function createWorkspaceManager({
         id,
         name: sanitizePersistedName(item.name, absPrimary ? folderBaseName(absPrimary, id) : id),
         primaryRoot: absPrimary,
+        primaryReadOnly: Boolean(absPrimary && item.primaryReadOnly),
         extraRoots: absPrimary ? sanitizePersistedExtraRoots(item.extraRoots, absPrimary) : [],
         profileId: resolvedWsProfileId,
         readOnly: !!item.readOnly,
@@ -1295,9 +1304,11 @@ function createWorkspaceManager({
       if (ws.extraRoots.length > 0) {
         const promoted = ws.extraRoots.shift();
         ws.projectRoot = promoted.path;
+        ws.primaryReadOnly = !!promoted.readOnly;
         ws.rootMissing = !dirExistsSync(ws.projectRoot);
       } else {
         ws.projectRoot = '';
+        ws.primaryReadOnly = false;
         ws.rootMissing = false;
       }
     } else {

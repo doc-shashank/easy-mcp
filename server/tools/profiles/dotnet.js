@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { resolveSafeRelPathArg } = require('../shared/fs-helpers');
+const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
 
   async function resolveDotnetBinary(profile) {
@@ -27,13 +27,18 @@ const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
     return bin;
   }
 
-function resolveDotnetTarget(pathGuard, rawTarget, profile, { forMutation = false } = {}) {
+function resolveDotnetTargetParts(pathGuard, rawTarget, profile, { forMutation = false, cwd = null } = {}) {
   const picked = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim())
     ? String(rawTarget).trim()
     : String(profile?.csharpConfig?.defaultTarget || '').trim();
   if (!picked) return null;
-  const rel = resolveSafeRelPathArg(pathGuard, picked, 'target', { forMutation });
-  return rel === '.' ? null : rel;
+  const resolved = resolveToolPathArg(pathGuard, picked, 'target', { forMutation, cwd });
+  return resolved.displayRel === '.' ? null : resolved;
+}
+
+function resolveDotnetTarget(pathGuard, rawTarget, profile, { forMutation = false, cwd = null } = {}) {
+  const parts = resolveDotnetTargetParts(pathGuard, rawTarget, profile, { forMutation, cwd });
+  return parts ? parts.displayRel : null;
 }
 
   function buildDotnetArgv(kind, opts = {}) {
@@ -126,10 +131,10 @@ const tools = [
       async run({ target, configuration, no_restore, verbosity, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
-        const relTarget = resolveDotnetTarget(deps.pathGuard, target, profile);
+        const targetParts = resolveDotnetTargetParts(deps.pathGuard, target, profile, { cwd: deps.getProjectRoot() });
         const cfg = configuration || profile?.csharpConfig?.defaultConfiguration || 'Debug';
         const verb = verbosity || 'minimal';
-        const argv = buildDotnetArgv('build', { dotnetBin, relTarget, configuration: cfg, noRestore: !!no_restore, verbosity: verb });
+        const argv = buildDotnetArgv('build', { dotnetBin, relTarget: targetParts?.cliArg || null, configuration: cfg, noRestore: !!no_restore, verbosity: verb });
         return runDotnetCommand(deps, argv, {
           toolLabel: 'dotnet_build',
           dotnetBin,
@@ -137,7 +142,7 @@ const tools = [
           detachAfterMs: detach_after_ms,
           maxOutputChars: max_output_chars,
           force: !!force,
-          metaExtra: { target: relTarget || '', configuration: cfg, noRestore: !!no_restore, verbosity: verb },
+          metaExtra: { target: targetParts?.displayRel || '', configuration: cfg, noRestore: !!no_restore, verbosity: verb },
           ctx
         });
       }
@@ -175,7 +180,7 @@ const tools = [
       async run({ target, filter, configuration, no_build, verbosity, blame_hang_timeout, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
-        const relTarget = resolveDotnetTarget(deps.pathGuard, target, profile);
+        const targetParts = resolveDotnetTargetParts(deps.pathGuard, target, profile, { cwd: deps.getProjectRoot() });
         const cfg = configuration || profile?.csharpConfig?.defaultConfiguration || 'Debug';
         const verb = verbosity || 'minimal';
         if (filter !== undefined) {
@@ -190,7 +195,7 @@ const tools = [
         }
         const argv = buildDotnetArgv('test', {
           dotnetBin,
-          relTarget,
+          relTarget: targetParts?.cliArg || null,
           configuration: cfg,
           verbosity: verb,
           noBuild: !!no_build,
@@ -204,7 +209,7 @@ const tools = [
           detachAfterMs: detach_after_ms,
           maxOutputChars: max_output_chars,
           force: !!force,
-          metaExtra: { target: relTarget || '', configuration: cfg, filter: filter ? filter.trim() : '', noBuild: !!no_build },
+          metaExtra: { target: targetParts?.displayRel || '', configuration: cfg, filter: filter ? filter.trim() : '', noBuild: !!no_build },
           ctx
         });
       }
@@ -245,16 +250,17 @@ const tools = [
         const profile = deps.resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
         const forMutation = !verify_no_changes;
-        const relTarget = resolveDotnetTarget(deps.pathGuard, target, profile, { forMutation });
+        const cwd = deps.getProjectRoot();
+        const targetParts = resolveDotnetTargetParts(deps.pathGuard, target, profile, { forMutation, cwd });
         const validatedIncludes = [];
         if (Array.isArray(include) && include.length) {
           for (const rawInc of include) {
-            validatedIncludes.push(resolveSafeRelPathArg(deps.pathGuard, rawInc, 'include', { forMutation }));
+            validatedIncludes.push(resolveToolPathArg(deps.pathGuard, rawInc, 'include', { forMutation, cwd }).cliArg);
           }
         }
         const argv = buildDotnetArgv('format', {
           dotnetBin,
-          relTarget,
+          relTarget: targetParts?.cliArg || null,
           verifyNoChanges: !!verify_no_changes,
           severity: severity || '',
           include: validatedIncludes
@@ -266,7 +272,7 @@ const tools = [
           detachAfterMs: DEFAULT_DETACH_AFTER_MS,
           maxOutputChars: max_output_chars,
           force: !!force,
-          metaExtra: { target: relTarget || '', verifyNoChanges: !!verify_no_changes, severity: severity || '', includeCount: validatedIncludes.length },
+          metaExtra: { target: targetParts?.displayRel || '', verifyNoChanges: !!verify_no_changes, severity: severity || '', includeCount: validatedIncludes.length },
           ctx
         });
       }
@@ -303,11 +309,12 @@ const tools = [
         }
         const profile = deps.resolveActiveProfile();
         const dotnetBin = await resolveDotnetBinary(profile);
-        const relTarget = action === 'info' ? null : resolveDotnetTarget(deps.pathGuard, target, profile);
+        const forMutation = action === 'restore' || action === 'clean';
+        const targetParts = action === 'info' ? null : resolveDotnetTargetParts(deps.pathGuard, target, profile, { forMutation, cwd: deps.getProjectRoot() });
         const argv = buildDotnetArgv('project', {
           dotnetBin,
           action,
-          relTarget,
+          relTarget: targetParts?.cliArg || null,
           outdated: !!outdated
         });
         return runDotnetCommand(deps, argv, {
@@ -317,7 +324,7 @@ const tools = [
           detachAfterMs: DEFAULT_DETACH_AFTER_MS,
           maxOutputChars: max_output_chars,
           force: !!force,
-          metaExtra: { action, target: relTarget || '', outdated: !!outdated },
+          metaExtra: { action, target: targetParts?.displayRel || '', outdated: !!outdated },
           ctx
         });
       }

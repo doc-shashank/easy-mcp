@@ -469,6 +469,7 @@ const tools = [
       async run({ path: p }, _ctx, deps) {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
         const abs = deps.pathGuard.resolveInProject(p);
+        deps.pathGuard.assertNotSensitive(abs);
         const rel = deps.pathGuard.relOf(abs);
         let st;
         try {

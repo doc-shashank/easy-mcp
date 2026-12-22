@@ -196,17 +196,6 @@ async function refreshProfilesMetaFromApi(){
   } catch {}
 }
 
-function slugifyProfileId(name){
-  const base = String(name || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
-  if (base && /^[a-z0-9]/.test(base)) return base;
-  return 'profile-' + Math.random().toString(36).slice(2, 8);
-}
-
 function getProfilesState(d){
   if (d && d.profilesState && typeof d.profilesState === 'object') return d.profilesState;
   return { activeProfileId: 'default', autoSwitchByProject: false, projectDefaults: {}, profiles: {}, profilesList: [] };
@@ -488,12 +477,6 @@ function setProfileEditorMsg(text, isOk){
   if (typeof showToast === 'function') showToast(String(text), kind);
 }
 
-function setNewProfileMsg(text, isOk){
-  if (!text) return;
-  const kind = isOk === 'warn' ? 'warn' : (isOk === 'info' ? 'info' : (isOk ? 'ok' : 'err'));
-  if (typeof showToast === 'function') showToast(String(text), kind);
-}
-
 function renderProfilesDrawer(d, opts){
   if (!d) return;
   const st = getProfilesState(d);
@@ -612,17 +595,6 @@ function getEffectiveAllowSet(draft, eligible){
     return new Set(eligible.map(t => t.name));
   }
   return new Set(Array.isArray(draft.toolPolicy?.tools) ? draft.toolPolicy.tools : []);
-}
-
-function getToolPolicySummaryLabel(draft, d){
-  const eligible = getEligibleToolsForDraft(draft, d);
-  const mode = draft.toolPolicy?.mode || 'all_except_disabled';
-  if (mode === 'allowlist') {
-    const allowSet = new Set(Array.isArray(draft.toolPolicy?.tools) ? draft.toolPolicy.tools : []);
-    const cnt = eligible.length ? eligible.filter(t => allowSet.has(t.name)).length : allowSet.size;
-    return 'Allowlist (' + cnt + (eligible.length ? '/' + eligible.length : '') + ' tools)';
-  }
-  return 'All Eligible (' + eligible.length + ' tools)';
 }
 
 function getSortedEligibleTools(draft, d){
@@ -943,10 +915,6 @@ function renderProfileEditor(){
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => syncProfileScrollBlurs());
 }
 
-function closeProfileEditor(){
-  closeProfileDetailDrawer();
-}
-
 function syncDraftFromEditorInputs(){
   if (!profileEditorDraft) return;
   if (profileEditorDraft.builtIn && profileDetailMode !== 'fork') return;
@@ -1231,40 +1199,4 @@ async function deleteProfileById(id, btn){
 async function deleteSelectedProfile(btn){
   if (!selectedProfileEditId) return;
   return deleteProfileById(selectedProfileEditId, btn);
-}
-
-async function resetProfileById(id, btn){
-  if (!id) return;
-  if (!confirm('Reset built-in profile "' + id + '" to factory defaults?')) return;
-  if (btn) btn.disabled = true;
-  try {
-    const res = await apiFetch('/api/profiles/reset', {
-      method: 'POST',
-      json: { id }
-    });
-    const d = await res.json();
-    if (!res.ok || !d.success) throw new Error(d.error || 'Reset failed');
-    showToast('Reset "' + (d.profile?.name || id) + '" to factory defaults.', 'ok');
-    if (selectedProfileEditId === id) {
-      profileEditorDraft = JSON.parse(JSON.stringify(d.profile));
-      profileEditorCleanSnapshot = getProfileEditorSnapshot();
-    }
-    prevProfilesDrawerKey = '';
-    await tick();
-    renderProfilesDrawer(lastDashboard, { force: true });
-    if (selectedProfileEditId === id) {
-      renderProfileEditor();
-      setProfileEditorMsg('Restored factory defaults.', true);
-    }
-  } catch (e) {
-    showToast('Reset failed: ' + e.message, 'err');
-  } finally {
-    if (btn) btn.disabled = false;
-    syncProfileHeaderButtons(lastDashboard);
-  }
-}
-
-async function resetSelectedProfile(btn){
-  if (!selectedProfileEditId) return;
-  return resetProfileById(selectedProfileEditId, btn);
 }

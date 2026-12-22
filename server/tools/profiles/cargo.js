@@ -1,6 +1,6 @@
 'use strict';
 
-const { resolveSafeRelPathArg } = require('../shared/fs-helpers');
+const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
 
   function validateCargoIdent(raw, fieldName) {
@@ -26,13 +26,18 @@ const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
     return out;
   }
 
-function resolveCargoManifest(pathGuard, rawManifest, profile, { forMutation = false } = {}) {
+function resolveCargoManifestParts(pathGuard, rawManifest, profile, { forMutation = false, cwd = null } = {}) {
   const picked = (rawManifest !== undefined && rawManifest !== null && String(rawManifest).trim())
     ? String(rawManifest).trim()
     : String(profile?.rustConfig?.defaultManifestPath || '').trim();
   if (!picked) return null;
-  const rel = resolveSafeRelPathArg(pathGuard, picked, 'manifest_path', { forMutation });
-  return rel === '.' ? null : rel;
+  const resolved = resolveToolPathArg(pathGuard, picked, 'manifest_path', { forMutation, cwd });
+  return resolved.displayRel === '.' ? null : resolved;
+}
+
+function resolveCargoManifest(pathGuard, rawManifest, profile, { forMutation = false, cwd = null } = {}) {
+  const parts = resolveCargoManifestParts(pathGuard, rawManifest, profile, { forMutation, cwd });
+  return parts ? parts.displayRel : null;
 }
 
   function buildCargoArgv(kind, opts = {}) {
@@ -118,18 +123,18 @@ const tools = [
       async run({ manifest_path, package: pkg, release, all_targets, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
         const cargoBin = await deps.runner.resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
-        const relManifest = resolveCargoManifest(deps.pathGuard, manifest_path, profile);
+        const manifestParts = resolveCargoManifestParts(deps.pathGuard, manifest_path, profile, { cwd: deps.getProjectRoot() });
         const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
         const effAllTargets = all_targets !== undefined ? !!all_targets : !!profile?.rustConfig?.allTargets;
         const cleanPkg = validateCargoIdent(pkg, 'package');
         const cleanFeats = validateCargoFeatures(features);
         const argv = buildCargoArgv('check', {
-          cargoBin, relManifest, package: cleanPkg, release: effRelease, allTargets: effAllTargets, features: cleanFeats, noDefaultFeatures: !!no_default_features
+          cargoBin, relManifest: manifestParts?.cliArg || null, package: cleanPkg, release: effRelease, allTargets: effAllTargets, features: cleanFeats, noDefaultFeatures: !!no_default_features
         });
         return deps.runner.runStructuredCommand(argv, {
           toolLabel: 'cargo_check', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
           timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
-          metaExtra: { manifestPath: relManifest || '', package: cleanPkg, release: effRelease, allTargets: effAllTargets },
+          metaExtra: { manifestPath: manifestParts?.displayRel || '', package: cleanPkg, release: effRelease, allTargets: effAllTargets },
           ctx
         });
       }
@@ -167,18 +172,18 @@ const tools = [
       async run({ manifest_path, package: pkg, bin, release, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
         const cargoBin = await deps.runner.resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
-        const relManifest = resolveCargoManifest(deps.pathGuard, manifest_path, profile);
+        const manifestParts = resolveCargoManifestParts(deps.pathGuard, manifest_path, profile, { cwd: deps.getProjectRoot() });
         const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
         const cleanPkg = validateCargoIdent(pkg, 'package');
         const cleanBin = validateCargoIdent(bin, 'bin');
         const cleanFeats = validateCargoFeatures(features);
         const argv = buildCargoArgv('build', {
-          cargoBin, relManifest, package: cleanPkg, bin: cleanBin, release: effRelease, features: cleanFeats, noDefaultFeatures: !!no_default_features
+          cargoBin, relManifest: manifestParts?.cliArg || null, package: cleanPkg, bin: cleanBin, release: effRelease, features: cleanFeats, noDefaultFeatures: !!no_default_features
         });
         return deps.runner.runStructuredCommand(argv, {
           toolLabel: 'cargo_build', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
           timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
-          metaExtra: { manifestPath: relManifest || '', package: cleanPkg, bin: cleanBin, release: effRelease },
+          metaExtra: { manifestPath: manifestParts?.displayRel || '', package: cleanPkg, bin: cleanBin, release: effRelease },
           ctx
         });
       }
@@ -216,7 +221,7 @@ const tools = [
       async run({ manifest_path, package: pkg, filter, release, nocapture, lib_only, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
         const cargoBin = await deps.runner.resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
-        const relManifest = resolveCargoManifest(deps.pathGuard, manifest_path, profile);
+        const manifestParts = resolveCargoManifestParts(deps.pathGuard, manifest_path, profile, { cwd: deps.getProjectRoot() });
         const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
         const cleanPkg = validateCargoIdent(pkg, 'package');
         let cleanFilter = '';
@@ -227,12 +232,12 @@ const tools = [
           cleanFilter = filter.trim();
         }
         const argv = buildCargoArgv('test', {
-          cargoBin, relManifest, package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture, libOnly: !!lib_only
+          cargoBin, relManifest: manifestParts?.cliArg || null, package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture, libOnly: !!lib_only
         });
         return deps.runner.runStructuredCommand(argv, {
           toolLabel: 'cargo_test', binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
           timeoutMs: timeout_ms, detachAfterMs: detach_after_ms, maxOutputChars: max_output_chars, force: !!force,
-          metaExtra: { manifestPath: relManifest || '', package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture },
+          metaExtra: { manifestPath: manifestParts?.displayRel || '', package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture },
           ctx
         });
       }
@@ -268,16 +273,16 @@ const tools = [
         const profile = deps.resolveActiveProfile();
         const cargoBin = await deps.runner.resolveProfileBinary(profile?.rustConfig?.cargoPath, 'cargo', 'Rust / Cargo');
         const forMutation = action === 'fmt';
-        const relManifest = resolveCargoManifest(deps.pathGuard, manifest_path, profile, { forMutation });
+        const manifestParts = resolveCargoManifestParts(deps.pathGuard, manifest_path, profile, { forMutation, cwd: deps.getProjectRoot() });
         const cleanPkg = validateCargoIdent(pkg, 'package');
         const effAllTargets = all_targets !== undefined ? !!all_targets : !!profile?.rustConfig?.allTargets;
         const argv = buildCargoArgv('lint', {
-          cargoBin, action, relManifest, package: cleanPkg, allTargets: effAllTargets, denyWarnings: !!deny_warnings
+          cargoBin, action, relManifest: manifestParts?.cliArg || null, package: cleanPkg, allTargets: effAllTargets, denyWarnings: !!deny_warnings
         });
         return deps.runner.runStructuredCommand(argv, {
           toolLabel: `cargo_lint:${action}`, binName: cargoBin, profileLabel: 'Rust / Cargo', settingKey: 'cargoPath',
           timeoutMs: timeout_ms, detachAfterMs: DEFAULT_DETACH_AFTER_MS, maxOutputChars: max_output_chars, force: !!force,
-          metaExtra: { action, manifestPath: relManifest || '', package: cleanPkg, denyWarnings: !!deny_warnings },
+          metaExtra: { action, manifestPath: manifestParts?.displayRel || '', package: cleanPkg, denyWarnings: !!deny_warnings },
           ctx
         });
       }

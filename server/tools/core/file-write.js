@@ -3,8 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { sha256Buf } = require('../../security');
-const { countLineDiff } = require('../shared/edit-engine');
-const { pathExists, movePathCrossDevice, readTextFileAsync } = require('../shared/fs-helpers');
+const { pathExists, movePathCrossDevice } = require('../shared/fs-helpers');
 const { formatBytesShort } = require('../shared/output');
 
 function isWorkspaceRootPath(pathGuard, abs, getProjectRoot) {
