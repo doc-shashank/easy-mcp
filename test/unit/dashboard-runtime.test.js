@@ -1230,4 +1230,242 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.match(errHtml, /diff-block is-unapplied is-collapsed/);
     assert.equal(drawer.classList.contains('is-wide'), false);
   });
+
+  it('de-bloats Call Detail Drawer header, sticky Revert, relative time, fallback Summary, and collapsed Technical details', async (t) => {
+    const nowIso = new Date(Date.now() - 120_000).toISOString();
+    const callDetailsById = {
+      601: {
+        running: false, workspaceId: 'default', id: 601, tool: 'edit_file', ok: true, ms: 18,
+        ts: nowIso, summary: 'Edited app.js +1 -1', source: 'MCP', sessionId: 'sess-601', ua: 'undici/6.19.0',
+        args: JSON.stringify({ path: 'src/app.js', old_text: 'old()', new_text: 'new()' }),
+        result: 'Edited src/app.js (1 edit applied)',
+        canRevert: true, canPartialRevert: false, reverted: false, totalEntryCount: 1, revertedCount: 0,
+        meta: { path: 'src/app.js', edits: [{ startLine: 5, endLine: 5, origStartLine: 5, finalStartLine: 5, removedText: 'old()', insertedText: 'new()' }] },
+        entries: [{ index: 0, kind: 'file', rel: 'src/app.js', reverted: false }]
+      },
+      602: {
+        running: false, workspaceId: 'default', id: 602, tool: 'project_summary', ok: true, ms: 6,
+        ts: nowIso, summary: 'Summarized workspace', source: 'MCP', ua: 'node-fetch',
+        args: '{}', result: 'Project: demo\nFiles: 12', meta: {}
+      },
+      603: {
+        running: false, workspaceId: 'default', id: 603, tool: 'edit_file', ok: true, ms: 7,
+        ts: nowIso, summary: 'Edited b.js', source: 'MCP',
+        args: JSON.stringify({ path: 'src/b.js', old_text: 'a', new_text: 'b' }),
+        canRevert: false, reverted: true, revertedAt: nowIso,
+        meta: { path: 'src/b.js', edits: [{ startLine: 1, endLine: 1, removedText: 'a', insertedText: 'b' }] },
+        entries: [{ index: 0, kind: 'file', rel: 'src/b.js', reverted: true }]
+      }
+    };
+
+    const app = loadDashboardApp({
+      fetchHandler: (url) => {
+        if (url.startsWith('/api/dashboard')) {
+          return {
+            status: 200,
+            json: sampleDashboardPayload({ toolLabels: { edit_file: 'Edit File', project_summary: 'Project Summary' } })
+          };
+        }
+        if (url.startsWith('/api/call-details')) {
+          const m = url.match(/id=(\d+)/);
+          const rec = m && callDetailsById[Number(m[1])];
+          return rec ? { status: 200, json: rec } : { status: 404, json: { error: 'Not found' } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    const titleEl = app.document.getElementById('callDrawerTitle');
+    const headActions = app.document.getElementById('callDrawerHeadActions');
+    const headMeta = app.document.getElementById('callDrawerHeaderMeta');
+    const body = app.document.getElementById('callDrawerBody');
+
+    // Call #601: inline Friendly · raw title, Revert in sticky header, relative time in meta, no top-level Summary/Time/UA/Output
+    await app.eval('openCallDetail(601)');
+    await app.flush();
+    assert.match(titleEl.innerHTML, /Edit File/);
+    assert.match(titleEl.innerHTML, /call-head-raw[^>]*>· edit_file</);
+    assert.match(headActions.innerHTML, /call-head-revert-btn[^>]*>Revert</);
+    assert.match(headMeta.innerHTML, /data-time-ago=/);
+    assert.equal(headMeta.innerHTML.includes('call-head-pills'), false);
+
+    const bodyHtml601 = body.innerHTML;
+    const techIdx = bodyHtml601.indexOf('<details class="raw-json tech-details"');
+    assert.ok(techIdx > 0, 'Expected collapsed Technical details footer');
+    const mainBody = bodyHtml601.slice(0, techIdx);
+    const techBody = bodyHtml601.slice(techIdx);
+    assert.equal(mainBody.includes('Undo / Snapshot'), false);
+    assert.equal(mainBody.includes('>Summary<'), false);
+    assert.equal(mainBody.includes('>Time<'), false);
+    assert.equal(mainBody.includes('Client (User-Agent)'), false);
+    assert.equal(mainBody.includes('>Output<'), false);
+    assert.match(mainBody, /detail-meta-grid/);
+    assert.match(mainBody, /diff-block/);
+    assert.match(techBody, /undici\/6\.19\.0/);
+    assert.match(techBody, /sess-601/);
+    assert.match(techBody, /Raw JSON arguments/);
+    assert.match(techBody, /Raw response/);
+    assert.match(techBody, /Edited src\/app\.js \(1 edit applied\)/);
+
+    // Call #602: tool without structured args keeps Summary as fallback and auto-sizes 2-line textarea
+    await app.eval('openCallDetail(602)');
+    await app.flush();
+    assert.equal(headActions.innerHTML, '');
+    assert.match(body.innerHTML, />Summary<[\s\S]*Summarized workspace/);
+    assert.match(body.innerHTML, /rows="2"[\s\S]*Project: demo/);
+
+    // Call #603: reverted call shows Reverted pill in sticky header actions
+    await app.eval('openCallDetail(603)');
+    await app.flush();
+    assert.match(headActions.innerHTML, /call-head-rev-badge[^>]*>Reverted</);
+    assert.equal(body.innerHTML.slice(0, body.innerHTML.indexOf('tech-details')).includes('Undo / Snapshot'), false);
+  });
+
+  it('drives Batch Details Upgrade interactions (per-step outputs, filters, Expand/Collapse all, and live batch step polling)', async (t) => {
+    const nowIso = new Date().toISOString();
+    let livePollCount = 0;
+    const completedBatch701 = {
+      running: false, workspaceId: 'default', id: 701, tool: 'batch', ok: false, ms: 80,
+      ts: nowIso, summary: 'Batch (3 calls)', source: 'MCP',
+      args: JSON.stringify({
+        mode: 'parallel_reads',
+        calls: [
+          { id: 'r1', tool: 'read_file', arguments: { path: 'src/a.js' } },
+          { id: 'e1', tool: 'edit_file', arguments: { path: 'src/b.js', old_text: 'old', new_text: 'new' } },
+          { id: 's1', tool: 'search_files', arguments: { query: 'boom' } }
+        ]
+      }),
+      result: 'batch: 2/3 succeeded (1 failed, 0 skipped) in 80ms\n\n=== [1/3] read_file (r1) · ok (20ms) ===\nFile: src/a.js (1 lines)\n1|const alpha = 42;\n\n=== [2/3] edit_file (e1) · ok (30ms) ===\nEdited src/b.js\n\n=== [3/3] search_files (s1) · ERROR (10ms) ===\nError: Regex error',
+      meta: {
+        mode: 'parallel_reads', totalCount: 3, okCount: 2, failedCount: 1, skippedCount: 0,
+        steps: [
+          { index: 1, id: 'r1', tool: 'read_file', ok: true, skipped: false, ms: 20, offsetMs: 0, args: { path: 'src/a.js' }, meta: { path: 'src/a.js' }, output: 'File: src/a.js (1 lines)\n1|const alpha = 42;' },
+          { index: 2, id: 'e1', tool: 'edit_file', ok: true, skipped: false, ms: 30, offsetMs: 20, args: { path: 'src/b.js' }, meta: { path: 'src/b.js', addedLines: 1, removedLines: 1, edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] } },
+          { index: 3, id: 's1', tool: 'search_files', ok: false, skipped: false, ms: 10, offsetMs: 50, args: { query: 'boom' }, error: 'Regex error' }
+        ]
+      },
+      entries: [{ index: 0, kind: 'file', rel: 'src/b.js', reverted: true }]
+    };
+
+    const liveBatchArgs = JSON.stringify({
+      mode: 'parallel_reads',
+      calls: [
+        { id: 'r1', tool: 'read_file', arguments: { path: 'src/one.js' } },
+        { id: 'r2', tool: 'read_file', arguments: { path: 'src/two.js' } }
+      ]
+    });
+
+    const app = loadDashboardApp({
+      fetchHandler: (url) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
+        if (url.startsWith('/api/call-details?id=701')) return { status: 200, json: completedBatch701 };
+        if (url.startsWith('/api/call-details?id=702')) {
+          livePollCount++;
+          if (livePollCount === 1) {
+            return {
+              status: 200,
+              json: {
+                running: true, workspaceId: 'default', id: 702, tool: 'batch_read', ts: nowIso,
+                elapsedMs: 120, source: 'MCP', args: liveBatchArgs, output: '[1/2] Starting read_file...\n',
+                totalSteps: 2,
+                liveSteps: [
+                  { index: 1, id: 'r1', tool: 'read_file', status: 'running', running: true, ok: true, offsetMs: 0 }
+                ]
+              }
+            };
+          }
+          if (livePollCount === 2) {
+            return {
+              status: 200,
+              json: {
+                running: true, workspaceId: 'default', id: 702, tool: 'batch_read', ts: nowIso,
+                elapsedMs: 260, source: 'MCP', args: liveBatchArgs, output: '[1/2] read_file done\n[2/2] Starting read_file...\n',
+                totalSteps: 2,
+                liveSteps: [
+                  { index: 1, id: 'r1', tool: 'read_file', status: 'ok', running: false, ok: true, ms: 40, offsetMs: 0, meta: { path: 'src/one.js' } },
+                  { index: 2, id: 'r2', tool: 'read_file', status: 'running', running: true, ok: true, offsetMs: 42 }
+                ]
+              }
+            };
+          }
+          return {
+            status: 200,
+            json: {
+              running: false, workspaceId: 'default', id: 702, tool: 'batch_read', ok: true, ms: 310,
+              ts: nowIso, summary: 'Batch Read (2 calls)', source: 'MCP', args: liveBatchArgs,
+              meta: {
+                mode: 'parallel_reads', totalCount: 2, okCount: 2, failedCount: 0, skippedCount: 0,
+                steps: [
+                  { index: 1, id: 'r1', tool: 'read_file', ok: true, skipped: false, ms: 40, offsetMs: 0, args: { path: 'src/one.js' }, meta: { path: 'src/one.js' }, output: '1|one' },
+                  { index: 2, id: 'r2', tool: 'read_file', ok: true, skipped: false, ms: 55, offsetMs: 42, args: { path: 'src/two.js' }, meta: { path: 'src/two.js' }, output: '1|two' }
+                ]
+              }
+            }
+          };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    const body = app.document.getElementById('callDrawerBody');
+    const clickDoc = (target) => app.document.dispatchEvent({ type: 'click', target });
+
+    // Completed batch #701: step outputs inside step cards, reverted badge, smart auto-open, filters, Expand/Collapse all
+    await app.eval('openCallDetail(701)');
+    await app.flush();
+    const cards701 = body.querySelectorAll('.batch-step-card');
+    assert.equal(cards701.length, 3);
+    assert.equal(cards701[0].open, false, 'read_file step starts collapsed');
+    assert.equal(cards701[1].open, true, 'single write step auto-opens');
+    assert.equal(cards701[2].open, true, 'error step auto-opens');
+    assert.match(cards701[0].textContent, /const alpha = 42;/);
+    const revBadge = cards701[1].querySelector('.batch-step-rev');
+    assert.ok(revBadge && revBadge.textContent.includes('reverted'));
+
+    // Filter to Writes -> only step 2 visible
+    const writesBtn = body.querySelector('button[data-batch-filter="writes"]');
+    clickDoc(writesBtn);
+    assert.equal(cards701[0].style.display, 'none');
+    assert.equal(cards701[1].style.display, '');
+    assert.equal(cards701[2].style.display, 'none');
+
+    // Reset filter to All -> Expand all -> Collapse all
+    clickDoc(body.querySelector('button[data-batch-filter="all"]'));
+    assert.equal(cards701[0].style.display, '');
+    clickDoc(body.querySelector('button[data-batch-toggle-all="expand"]'));
+    assert.equal(cards701.every(c => c.open), true);
+    clickDoc(body.querySelector('button[data-batch-toggle-all="collapse"]'));
+    assert.equal(cards701.every(c => !c.open), true);
+
+    // Live batch #702: initial running state -> poll updates step statuses in place while preserving open card -> completes to final detail
+    await app.eval('openLiveCall(702)');
+    await app.flush();
+    const liveContainer = app.document.getElementById('liveBatchStepsContainer');
+    assert.ok(liveContainer, 'Expected live batch step container');
+    let liveCards = liveContainer.querySelectorAll('.batch-step-card');
+    assert.equal(liveCards.length, 2);
+    assert.match(liveCards[0].textContent, /RUNNING/);
+    assert.match(liveCards[1].textContent, /PENDING/);
+
+    // User opens step #1 manually, then poll runs
+    liveCards[0].open = true;
+    await app.eval('activeDrawerPoll && activeDrawerPoll.poll()');
+    await app.flush();
+    liveCards = liveContainer.querySelectorAll('.batch-step-card');
+    assert.equal(liveCards[0].open, true, 'Live batch re-render must preserve user-opened step card');
+    assert.match(liveCards[0].textContent, /OK/);
+    assert.match(liveCards[0].textContent, /40 ms/);
+    assert.match(liveCards[1].textContent, /RUNNING/);
+
+    // Final poll transitions to completed detail view with per-step outputs
+    await app.eval('activeDrawerPoll && activeDrawerPoll.poll()');
+    await app.flush();
+    assert.match(body.innerHTML, /1\|one/);
+    assert.match(body.innerHTML, /1\|two/);
+    app.eval('closeCallDetail()');
+  });
 });

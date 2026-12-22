@@ -281,7 +281,7 @@ describe('dashboard pure UI helper functions', () => {
       'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'shellWarnCollapse', 'shellWarn',
-      'callDrawer', 'callDrawerWideBtn', 'callDrawerHeaderMeta', 'callDrawerBody',
+      'callDrawer', 'callDrawerTitle', 'callDrawerHeadActions', 'callDrawerWideBtn', 'callDrawerHeaderMeta', 'callDrawerBody',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
       'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
       'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesListWrap', 'profilesSelectorFoot', 'newProfileBtn',
@@ -577,5 +577,163 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(gitResultHtml, /<mark class="diff-word-add">hello<\/mark>/);
     assert.match(gitResultHtml, /Binary files \/dev\/null and b\/assets\/logo\.png differ/);
     assert.match(gitResultHtml, /omitted 1 protected secret file/);
+  });
+
+  it('covers Call Detail Drawer de-bloating helpers (compact scalar grid, auto-sized textareas, result suppression, Technical details footer)', () => {
+    // Static TOOL CALL DETAIL eyebrow removed from #callDrawer HTML
+    const html = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'index.html'), 'utf8');
+    assert.doesNotMatch(html, /TOOL CALL DETAIL/);
+
+    // textareaRowMarkup auto-sizes rows clamped to [2, 14] unless explicit rows passed
+    assert.match(ui.textareaRowMarkup('one line'), /rows="2"/);
+    assert.match(ui.textareaRowMarkup('a\nb\nc\nd\ne'), /rows="5"/);
+    assert.match(ui.textareaRowMarkup(Array.from({ length: 30 }, (_, i) => `l${i}`).join('\n')), /rows="14"/);
+    assert.match(ui.textareaRowMarkup('one line', { rows: 6 }), /rows="6"/);
+
+    // detailMetaGrid compacts scalar params and skips empty items
+    const searchArgs = ui.renderStructuredArgs('search_files', { query: 'foo', path: 'src', file_pattern: '*.js' }, { matchCount: 7 });
+    assert.match(searchArgs, /class="detail-meta-grid"/);
+    assert.equal(searchArgs.includes('class="detail-row"'), false);
+    assert.match(searchArgs, /Query[\s\S]*foo/);
+    assert.match(searchArgs, /Scope[\s\S]*src/);
+    assert.match(searchArgs, /File Pattern[\s\S]*\*\.js/);
+    assert.match(searchArgs, /Matches[\s\S]*7/);
+
+    // Redundant Output suppressed for diff-backed write/edit/delete tools and step-backed batches
+    assert.equal(ui.isToolResultSuppressed({ ok: true, tool: 'edit_file', result: 'Edited a.js' }), true);
+    assert.equal(ui.renderToolResult({ ok: true, tool: 'edit_file', result: 'Edited a.js' }), '');
+    assert.equal(ui.renderToolResult({ ok: true, tool: 'write_file', result: 'Wrote a.js (10 lines)' }), '');
+    assert.equal(ui.renderToolResult({ ok: true, tool: 'delete_file', result: 'Deleted a.js' }), '');
+    assert.equal(ui.renderToolResult({ ok: true, tool: 'batch', meta: { steps: [{ index: 1, tool: 'read_file' }] }, result: '=== [1/1] ===' }), '');
+    // Batch without steps still falls back to Output
+    assert.match(ui.renderToolResult({ ok: true, tool: 'batch', meta: {}, result: 'raw fallback' }), /raw fallback/);
+    // Regular read/command tools still render Output
+    assert.match(ui.renderToolResult({ ok: true, tool: 'read_file', result: '1|hello' }), /rows="2"[\s\S]*1\|hello/);
+
+    // Technical details footer consolidates metadata, UA, raw JSON, and suppressed raw response
+    const footer = ui.renderTechnicalDetailsFooter({
+      source: 'MCP',
+      sessionId: 'sess-abc',
+      ts: '2026-12-22T12:00:00.000Z',
+      ms: 14,
+      ua: 'undici/6.0',
+      args: '{"path":"a.js"}'
+    }, { showRawJson: true, rawResponse: 'Wrote a.js (1 line)', open: false });
+    assert.match(footer, /<details class="raw-json tech-details">/);
+    assert.match(footer, /<summary>Technical details<\/summary>/);
+    assert.match(footer, /sess-abc/);
+    assert.match(footer, /undici\/6\.0/);
+    assert.match(footer, /Raw JSON arguments/);
+    assert.match(footer, /Raw response/);
+    assert.match(footer, /Wrote a\.js \(1 line\)/);
+  });
+
+  it('covers Batch Tool Call Details Upgrade helpers (per-step outputs, fallback parsing, live merge, smart auto-open, chevrons, tokenized headers, waterfall, per-step revert)', () => {
+    // parseBatchStepOutputs extracts per-step text from deterministic batch delimiters
+    const rawBatchOut = [
+      'batch_read: 2/2 succeeded (0 failed, 0 skipped) in 25ms',
+      '',
+      '=== [1/2] read_file (r1) · ok (10ms) ===',
+      'File: src/a.js (2 lines)',
+      '1|const a = 1;',
+      '',
+      '=== [2/2] search_files (s1) · ok (12ms) ===',
+      'src/a.js:1: const a = 1;'
+    ].join('\n');
+    const parsedOut = ui.parseBatchStepOutputs(rawBatchOut);
+    assert.match(parsedOut[1], /1\|const a = 1;/);
+    assert.equal(parsedOut[2], 'src/a.js:1: const a = 1;');
+
+    // mergeLiveBatchSteps combines planned calls with live progress (ok, running, pending)
+    const merged = ui.mergeLiveBatchSteps(
+      {
+        calls: [
+          { id: 'r1', tool: 'read_file', arguments: { path: 'src/a.js' } },
+          { id: 's1', tool: 'search_files', arguments: { query: 'hello' } },
+          { id: 'e1', tool: 'edit_file', arguments: { path: 'src/b.js', old_text: 'x', new_text: 'y' } }
+        ]
+      },
+      [
+        { index: 1, id: 'r1', tool: 'read_file', status: 'ok', running: false, ok: true, ms: 8, offsetMs: 0, meta: { path: 'src/a.js' } },
+        { index: 2, id: 's1', tool: 'search_files', status: 'running', running: true, ok: true, ms: null, offsetMs: 2 }
+      ],
+      3
+    );
+    assert.equal(merged.length, 3);
+    assert.equal(merged[0].status, 'ok');
+    assert.equal(merged[0].ms, 8);
+    assert.equal(merged[1].status, 'running');
+    assert.equal(merged[1].offsetMs, 2);
+    assert.equal(merged[2].status, 'pending');
+    assert.equal(merged[2].args.path, 'src/b.js');
+
+    // getBatchStepRevertState distinguishes all, partial, and none
+    const entries = [
+      { rel: 'src/a.js', reverted: true },
+      { rel: 'src/b.js', reverted: false }
+    ];
+    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_file', ok: true, meta: { path: 'src/a.js' } }, entries, false), 'all');
+    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_file', ok: true, meta: { path: 'src/b.js' } }, entries, false), '');
+    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/a.js' }, { path: 'src/b.js' }] } }, entries, false), 'partial');
+    assert.equal(ui.getBatchStepRevertState({ tool: 'read_file', ok: true, meta: { path: 'src/a.js' } }, entries, true), '');
+
+    // Smart auto-open: 3+ write steps stay collapsed while errors stay open; per-step outputs, git diffs, chevrons, tokenized summaries, waterfall, and revert badges render
+    const richBatchHtml = ui.renderStructuredArgs('batch', { mode: 'parallel_reads' }, {
+      mode: 'parallel_reads',
+      totalCount: 5,
+      okCount: 4,
+      failedCount: 1,
+      skippedCount: 0,
+      steps: [
+        {
+          index: 1, id: 'r1', tool: 'read_file', ok: true, skipped: false, ms: 15, offsetMs: 0,
+          args: { path: 'src/a.js' }, meta: { path: 'src/a.js' },
+          output: 'File: src/a.js (1 lines)\n1|export const ok = true;'
+        },
+        {
+          index: 2, id: 'w1', tool: 'edit_file', ok: true, skipped: false, ms: 20, offsetMs: 15,
+          args: { path: 'src/a.js' },
+          meta: { path: 'src/a.js', addedLines: 1, removedLines: 1, edits: [{ startLine: 1, endLine: 1, removedText: 'a', insertedText: 'b' }] },
+          output: 'Edited src/a.js (1 edit applied)'
+        },
+        {
+          index: 3, id: 'w2', tool: 'write_file', ok: true, skipped: false, ms: 10, offsetMs: 35,
+          args: { path: 'src/b.js', content: 'hi' },
+          meta: { path: 'src/b.js', lines: 1, created: true, removedText: '', insertedText: 'hi' }
+        },
+        {
+          index: 4, id: 'w3', tool: 'delete_file', ok: true, skipped: false, ms: 5, offsetMs: 45,
+          args: { path: 'src/c.js' },
+          meta: { path: 'src/c.js', removedText: 'bye', removedLines: 1 }
+        },
+        {
+          index: 5, id: 'err1', tool: 'search_files', ok: false, skipped: false, ms: 10, offsetMs: 50,
+          args: { query: 'bad[' }, error: 'Invalid regex'
+        }
+      ]
+    }, {
+      ok: false,
+      totalMs: 60,
+      entries: [{ rel: 'src/a.js', reverted: true }]
+    });
+
+    assert.match(richBatchHtml, /batch-summary-bar/);
+    assert.match(richBatchHtml, /data-batch-toggle-all="expand"/);
+    assert.match(richBatchHtml, /data-batch-toggle-all="collapse"/);
+    assert.match(richBatchHtml, /data-batch-filter="writes"/);
+    assert.match(richBatchHtml, /data-batch-filter="errors"/);
+    assert.match(richBatchHtml, /batch-step-chevron/);
+    assert.match(richBatchHtml, /class="sum-verb ico-read">Read</);
+    assert.match(richBatchHtml, /class="sum-add">\+1</);
+    assert.match(richBatchHtml, /batch-step-rev[^>]*>reverted</);
+    assert.match(richBatchHtml, /batch-step-wf-bar/);
+    assert.match(richBatchHtml, /export const ok = true;/);
+    // Diff-backed edit_file step must not duplicate its confirmation text as Output
+    assert.equal(richBatchHtml.includes('Edited src/a.js (1 edit applied)'), false);
+    // 3 write steps -> writes are NOT auto-opened, while error step #5 IS auto-opened
+    assert.doesNotMatch(richBatchHtml, /data-step-index="2"[^>]*\bopen>/);
+    assert.doesNotMatch(richBatchHtml, /data-step-index="3"[^>]*\bopen>/);
+    assert.doesNotMatch(richBatchHtml, /data-step-index="4"[^>]*\bopen>/);
+    assert.match(richBatchHtml, /data-step-index="5"[^>]*\bopen>/);
   });
 });

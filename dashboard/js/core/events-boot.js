@@ -1034,7 +1034,7 @@ if (typeof document !== 'undefined') {
     }
     const copyTaBtn = e.target.closest('#callDrawerBody button[data-copy-textarea]');
     if (copyTaBtn) {
-      const detail = copyTaBtn.closest('.detail-row');
+      const detail = copyTaBtn.closest('.detail-row, .tech-detail-block');
       const ta = detail && detail.querySelector('textarea');
       if (ta) {
         if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
@@ -1045,6 +1045,39 @@ if (typeof document !== 'undefined') {
           flashButtonLabel(copyTaBtn, 'Copied!', 1200, false);
         }).catch(() => {
           showToast('Copy failed — clipboard permission denied.', 'err');
+        });
+      }
+      return;
+    }
+    const batchToggleBtn = e.target.closest('#callDrawerBody button[data-batch-toggle-all]');
+    if (batchToggleBtn) {
+      const wrap = batchToggleBtn.closest('.batch-steps-wrap');
+      if (wrap) {
+        const expand = (batchToggleBtn.dataset?.batchToggleAll || batchToggleBtn.getAttribute('data-batch-toggle-all')) === 'expand';
+        wrap.querySelectorAll('.batch-step-card').forEach(card => {
+          if (card.style.display === 'none') return;
+          card.open = expand;
+        });
+        if (typeof syncCallDrawerAutoWideFromDom === 'function') syncCallDrawerAutoWideFromDom();
+        if (expand && typeof syncAllSplitDiffHeights === 'function') syncAllSplitDiffHeights();
+      }
+      return;
+    }
+    const batchFilterBtn = e.target.closest('#callDrawerBody button[data-batch-filter]');
+    if (batchFilterBtn) {
+      const wrap = batchFilterBtn.closest('.batch-steps-wrap');
+      if (wrap) {
+        const mode = batchFilterBtn.dataset?.batchFilter || batchFilterBtn.getAttribute('data-batch-filter') || 'all';
+        wrap.querySelectorAll('button[data-batch-filter]').forEach(btn => {
+          const isCur = btn === batchFilterBtn;
+          btn.classList.toggle('is-active', isCur);
+          btn.setAttribute('aria-pressed', isCur ? 'true' : 'false');
+        });
+        wrap.querySelectorAll('.batch-step-card').forEach(card => {
+          const isWrite = (card.dataset?.stepWrite || card.getAttribute('data-step-write')) === '1';
+          const isErr = (card.dataset?.stepError || card.getAttribute('data-step-error')) === '1';
+          const show = mode === 'all' || (mode === 'writes' && isWrite) || (mode === 'errors' && isErr);
+          card.style.display = show ? '' : 'none';
         });
       }
       return;
@@ -1168,6 +1201,14 @@ if (typeof document !== 'undefined') {
         requestAnimationFrame(() => { split._syncingScroll = false; });
       } else {
         split._syncingScroll = false;
+      }
+    }, true);
+    callDrawerBodyEl.addEventListener('toggle', (e) => {
+      const card = e.target;
+      if (!card || !card.classList || !card.classList.contains('batch-step-card')) return;
+      if (typeof syncCallDrawerAutoWideFromDom === 'function') syncCallDrawerAutoWideFromDom();
+      if (card.open && typeof syncSplitDiffRowHeights === 'function') {
+        card.querySelectorAll('.diff-block').forEach(b => syncSplitDiffRowHeights(b));
       }
     }, true);
   }

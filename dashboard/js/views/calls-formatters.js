@@ -731,6 +731,387 @@ function renderGitDiffResult(resultStr, meta){
   return out;
 }
 
+const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_file', 'edit_files', 'write_file', 'write_files', 'delete_file']);
+
+function parseBatchStepOutputs(resultStr){
+  const out = {};
+  if (typeof resultStr !== 'string' || !resultStr) return out;
+  const headerRe = /(?:^|\r?\n)=== \[(\d+)\/\d+\][^\r\n]* ===\r?\n/g;
+  const matches = [];
+  let m;
+  while ((m = headerRe.exec(resultStr)) !== null) {
+    matches.push({
+      stepNum: Number(m[1]),
+      headerStart: m.index,
+      bodyStart: m.index + m[0].length
+    });
+  }
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].headerStart : resultStr.length;
+    let body = resultStr.slice(cur.bodyStart, nextStart);
+    if (i + 1 < matches.length) {
+      body = body.replace(/\r?\n$/, '');
+    }
+    if (Number.isInteger(cur.stepNum) && cur.stepNum > 0) {
+      out[cur.stepNum] = body;
+    }
+  }
+  return out;
+}
+
+function mergeLiveBatchSteps(parsedArgs, liveSteps, totalSteps){
+  const calls = (parsedArgs && Array.isArray(parsedArgs.calls)) ? parsedArgs.calls : [];
+  const liveList = Array.isArray(liveSteps) ? liveSteps : [];
+  const liveByIdx = new Map();
+  let maxLiveIdx = 0;
+  for (const ls of liveList) {
+    if (!ls) continue;
+    const idx = Number(ls.index);
+    if (Number.isInteger(idx) && idx > 0) {
+      liveByIdx.set(idx, ls);
+      if (idx > maxLiveIdx) maxLiveIdx = idx;
+    }
+  }
+  const count = Math.max(calls.length, Number(totalSteps) || 0, maxLiveIdx);
+  const out = [];
+  for (let i = 1; i <= count; i++) {
+    const planned = calls[i - 1] || null;
+    const live = liveByIdx.get(i) || null;
+    const plannedArgs = (planned && planned.arguments && typeof planned.arguments === 'object') ? planned.arguments : {};
+    const liveArgs = (live && live.argsObj && typeof live.argsObj === 'object') ? live.argsObj : {};
+    const mergedArgs = Object.keys(plannedArgs).length ? { ...liveArgs, ...plannedArgs } : liveArgs;
+    if (live) {
+      const running = !!(live.running || live.status === 'running');
+      const skipped = !running && !!(live.skipped || live.status === 'skipped');
+      const ok = running ? null : (skipped ? false : (live.ok !== false));
+      out.push({
+        index: i,
+        id: live.id || planned?.id || '',
+        tool: live.tool || planned?.tool || '(unknown)',
+        status: running ? 'running' : (skipped ? 'skipped' : (ok ? 'ok' : 'error')),
+        running,
+        ok,
+        skipped,
+        ms: live.ms != null ? live.ms : null,
+        offsetMs: live.offsetMs != null ? live.offsetMs : null,
+        summary: live.summary || '',
+        error: live.error || '',
+        args: mergedArgs,
+        meta: (live.meta && typeof live.meta === 'object') ? live.meta : null
+      });
+    } else {
+      out.push({
+        index: i,
+        id: planned?.id || '',
+        tool: planned?.tool || '(unknown)',
+        status: 'pending',
+        running: false,
+        ok: null,
+        skipped: false,
+        ms: null,
+        offsetMs: null,
+        summary: '',
+        error: '',
+        args: mergedArgs,
+        meta: null
+      });
+    }
+  }
+  return out;
+}
+
+function getBatchStepRevertState(step, entries, callReverted){
+  if (!step || !WRITE_TOOL_NAMES.has(step.tool) || step.ok === false || step.skipped) return '';
+  if (callReverted) return 'all';
+  if (!Array.isArray(entries) || !entries.length) return '';
+  const m = (step.meta && typeof step.meta === 'object') ? step.meta : {};
+  const a = (step.args && typeof step.args === 'object') ? step.args : {};
+  const rawPaths = [];
+  if (m.path) rawPaths.push(m.path);
+  else if (a.path) rawPaths.push(a.path);
+  if (Array.isArray(m.files)) {
+    for (const f of m.files) if (f && f.path) rawPaths.push(f.path);
+  }
+  if (Array.isArray(a.files)) {
+    for (const f of a.files) if (f && f.path) rawPaths.push(f.path);
+  }
+  if (Array.isArray(a.edits)) {
+    for (const e of a.edits) if (e && e.path) rawPaths.push(e.path);
+  }
+  if (step.tool === 'move_file') {
+    if (m.from || a.from) rawPaths.push(m.from || a.from);
+    if (m.to || a.to) rawPaths.push(m.to || a.to);
+  }
+  const seen = new Set();
+  const uniquePaths = [];
+  for (const p of rawPaths) {
+    const s = String(p || '').trim();
+    if (!s) continue;
+    const key = s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniquePaths.push(s);
+    }
+  }
+  if (!uniquePaths.length) return '';
+  let revCnt = 0;
+  for (const p of uniquePaths) {
+    if (isPathRevertedInEntries(p, entries, false)) revCnt++;
+  }
+  if (revCnt === uniquePaths.length) return 'all';
+  if (revCnt > 0) return 'partial';
+  return '';
+}
+
+function renderBatchStepsSection(tool, parsedArgs, meta, ctx){
+  const a = (parsedArgs && typeof parsedArgs === 'object') ? parsedArgs : {};
+  const m = (meta && typeof meta === 'object') ? meta : {};
+  const c = (ctx && typeof ctx === 'object') ? ctx : {};
+  const isLive = !!c.isLive;
+  const stepsForView = isLive
+    ? mergeLiveBatchSteps(a, c.liveSteps || m.steps || [], c.totalSteps ?? m.totalCount)
+    : (Array.isArray(m.steps) && m.steps.length
+      ? m.steps
+      : (Array.isArray(a.calls)
+        ? a.calls.map((call, idx) => ({
+            index: idx + 1,
+            id: call?.id || '',
+            tool: call?.tool || '(unknown)',
+            ok: null,
+            skipped: false,
+            ms: null,
+            offsetMs: null,
+            summary: '',
+            args: call?.arguments || {},
+            meta: null
+          }))
+        : []));
+
+  const modeLabel = m.mode || a.mode || 'parallel_reads';
+  if (!stepsForView.length) {
+    return detailMetaGrid([
+      { k: 'Mode', v: modeLabel + (m.stopOnError != null ? ' · stop_on_error: ' + m.stopOnError : '') }
+    ]);
+  }
+
+  const needsFallbackParse = !isLive && typeof c.result === 'string' && c.result.length > 0 &&
+    stepsForView.some(st => st && st.ok === true && !st.skipped && typeof st.output !== 'string');
+  const parsedFallbackOutputs = needsFallbackParse ? parseBatchStepOutputs(c.result) : {};
+
+  let okCount = 0;
+  let errCount = 0;
+  let skipCount = 0;
+  let runCount = 0;
+  let writeCount = 0;
+  let autoOpenWriteCount = 0;
+  let hasOffsetData = false;
+  let maxStepEndMs = 0;
+
+  for (const st of stepsForView) {
+    if (!st) continue;
+    const stTool = st.tool || '';
+    const isRunning = !!(st.running || st.status === 'running');
+    if (isRunning) runCount++;
+    else if (st.skipped) skipCount++;
+    else if (st.ok === true) okCount++;
+    else if (st.ok === false) errCount++;
+    if (WRITE_TOOL_NAMES.has(stTool)) writeCount++;
+    if (BATCH_AUTO_OPEN_WRITE_TOOLS.has(stTool)) autoOpenWriteCount++;
+    if (st.offsetMs != null && Number.isFinite(Number(st.offsetMs))) {
+      hasOffsetData = true;
+      const endMs = Math.max(0, Number(st.offsetMs)) + Math.max(0, Number(st.ms || 0));
+      if (endMs > maxStepEndMs) maxStepEndMs = endMs;
+    }
+  }
+
+  const totalCount = stepsForView.length;
+  const doneCount = okCount + errCount + skipCount;
+  const timelineTotalMs = Math.max(
+    Number(c.totalMs || m.totalMs || c.elapsedMs || 0),
+    maxStepEndMs
+  );
+  const showWaterfall = hasOffsetData && timelineTotalMs > 0 && totalCount > 1;
+  const autoOpenWrites = !isLive && autoOpenWriteCount > 0 && autoOpenWriteCount <= 2;
+  const activeFilter = (c.activeFilter === 'writes' && writeCount > 0)
+    ? 'writes'
+    : ((c.activeFilter === 'errors' && errCount > 0) ? 'errors' : 'all');
+  const preservedOpen = c.preservedOpenIndices instanceof Set ? c.preservedOpenIndices : null;
+
+  const statParts = ['<span class="batch-bar-mode mono">' + esc(modeLabel) + '</span>'];
+  if (isLive) {
+    statParts.push('<span>' + doneCount + '/' + totalCount + ' done</span>');
+    if (runCount > 0) statParts.push('<span class="batch-bar-run">' + runCount + ' running</span>');
+  } else if (m.totalCount != null || doneCount > 0) {
+    const okNum = m.okCount != null ? m.okCount : okCount;
+    const totNum = m.totalCount != null ? m.totalCount : totalCount;
+    statParts.push('<span class="' + (errCount > 0 ? '' : 'batch-bar-ok') + '">' + esc(okNum) + '/' + esc(totNum) + ' succeeded</span>');
+  } else {
+    statParts.push('<span>' + totalCount + ' step' + (totalCount === 1 ? '' : 's') + '</span>');
+  }
+  if (errCount > 0) statParts.push('<span class="batch-bar-err">' + errCount + ' failed</span>');
+  if (skipCount > 0) statParts.push('<span class="muted">' + skipCount + ' skipped</span>');
+
+  const showFilters = (writeCount > 0 && writeCount < totalCount) || (errCount > 0 && errCount < totalCount);
+  const filterBtnsHtml = showFilters
+    ? '<span class="batch-filter-group" role="group" aria-label="Filter batch steps">' +
+      '<button type="button" class="diff-tool-btn' + (activeFilter === 'all' ? ' is-active' : '') + '" data-batch-filter="all" aria-pressed="' + (activeFilter === 'all' ? 'true' : 'false') + '">All (' + totalCount + ')</button>' +
+      (writeCount > 0 ? '<button type="button" class="diff-tool-btn' + (activeFilter === 'writes' ? ' is-active' : '') + '" data-batch-filter="writes" aria-pressed="' + (activeFilter === 'writes' ? 'true' : 'false') + '">Writes (' + writeCount + ')</button>' : '') +
+      (errCount > 0 ? '<button type="button" class="diff-tool-btn' + (activeFilter === 'errors' ? ' is-active' : '') + '" data-batch-filter="errors" aria-pressed="' + (activeFilter === 'errors' ? 'true' : 'false') + '">Errors (' + errCount + ')</button>' : '') +
+      '</span>'
+    : '';
+
+  const controlsHtml =
+    '<div class="batch-summary-controls">' +
+    filterBtnsHtml +
+    '<button type="button" class="diff-tool-btn" data-batch-toggle-all="expand">Expand all</button>' +
+    '<button type="button" class="diff-tool-btn" data-batch-toggle-all="collapse">Collapse all</button>' +
+    '</div>';
+
+  const summaryBarHtml =
+    '<div class="batch-summary-bar">' +
+    '<div class="batch-summary-stats">' + statParts.join('<span class="batch-bar-sep">·</span>') + '</div>' +
+    controlsHtml +
+    '</div>';
+
+  const cardsHtml = stepsForView.map((st, idx) => {
+    const stTool = st.tool || '(unknown)';
+    const stepNum = st.index || (idx + 1);
+    const isRunning = !!(st.running || st.status === 'running');
+    const isSkipped = !isRunning && !!st.skipped;
+    const isErr = !isRunning && !isSkipped && st.ok === false;
+    const isOk = !isRunning && !isSkipped && st.ok === true;
+    const isPending = !isRunning && !isSkipped && st.ok !== true && st.ok !== false;
+    const isWrite = WRITE_TOOL_NAMES.has(stTool);
+
+    const pillHtml = isRunning
+      ? '<span class="pill run">' + spinnerIconSvg() + '<span>RUNNING</span></span>'
+      : (isSkipped
+        ? '<span class="pill info">SKIPPED</span>'
+        : (isOk
+          ? '<span class="pill ok">OK</span>'
+          : (isErr
+            ? '<span class="pill err">ERROR</span>'
+            : '<span class="pill info batch-step-pending">PENDING</span>')));
+
+    const revState = getBatchStepRevertState(st, c.entries, !!c.reverted);
+    const revPillHtml = revState === 'all'
+      ? '<span class="pill info batch-step-rev">reverted</span>'
+      : (revState === 'partial' ? '<span class="pill info batch-step-rev">partial revert</span>' : '');
+
+    const idTag = st.id ? '<span class="batch-step-id mono" title="Step ID: ' + esc(st.id) + '">' + esc(st.id) + '</span>' : '';
+    const msTag = st.ms != null ? '<span class="batch-step-ms">' + esc(formatDurationShort(st.ms)) + '</span>' : '';
+
+    const stArgs = (st.args && typeof st.args === 'object') ? st.args : {};
+    const stMeta = (st.meta && typeof st.meta === 'object') ? st.meta : {};
+
+    let summaryHtml;
+    if (isSkipped) {
+      summaryHtml = '<span class="muted">Skipped ' + esc(stTool) + '</span>';
+    } else if (isErr) {
+      summaryHtml = formatCallTableSummaryHtml({
+        tool: stTool,
+        ok: false,
+        error: st.error || st.summary || 'Error',
+        argsObj: stArgs,
+        meta: stMeta
+      });
+    } else {
+      summaryHtml = formatCallTableSummaryHtml({
+        tool: stTool,
+        ok: true,
+        summary: st.summary || '',
+        argsObj: stArgs,
+        meta: stMeta
+      });
+    }
+    const plainSumTitle = st.summary || (isErr ? (st.error || stTool) : stTool);
+
+    let wfHtml = '';
+    if (showWaterfall && st.offsetMs != null && Number.isFinite(Number(st.offsetMs))) {
+      const off = Math.max(0, Number(st.offsetMs));
+      const dur = isRunning
+        ? Math.max(0, timelineTotalMs - off)
+        : Math.max(0, Number(st.ms || 0));
+      const leftPct = Math.min(96, (off / timelineTotalMs) * 100);
+      const widthPct = Math.max(4, Math.min(100 - leftPct, (dur / timelineTotalMs) * 100));
+      const wfCls = isErr ? 'is-err' : (isRunning ? 'is-run' : (isWrite ? 'is-write' : 'is-ok'));
+      const wfTip = 'Started +' + Math.round(off) + ' ms · Duration ' + Math.round(dur) + ' ms';
+      wfHtml = '<span class="batch-step-wf" title="' + esc(wfTip) + '">' +
+        '<span class="batch-step-wf-bar ' + wfCls + '" style="left:' + leftPct.toFixed(1) + '%;width:' + widthPct.toFixed(1) + '%;"></span>' +
+        '</span>';
+    }
+
+    let bodyHtml = '';
+    if (st.error) {
+      bodyHtml += detailTextareaRow('Error', st.error, { variant: 'err', wrap: true, copyable: true });
+    }
+    if (!isBatchToolName(stTool)) {
+      bodyHtml += renderStructuredArgs(stTool, stArgs, stMeta, {
+        ok: st.ok,
+        reverted: !!c.reverted,
+        entries: c.entries
+      });
+      if (isOk) {
+        const stepOut = (typeof st.output === 'string' && st.output)
+          ? st.output
+          : (parsedFallbackOutputs[stepNum] || '');
+        if (stepOut) {
+          bodyHtml += renderToolResult({
+            ok: true,
+            tool: stTool,
+            meta: stMeta,
+            result: stepOut
+          });
+        }
+      }
+    }
+    if (!bodyHtml) {
+      const emptyNote = isRunning
+        ? 'Running…'
+        : (isPending ? 'Waiting to run…' : (isSkipped ? 'Skipped.' : 'No additional step details.'));
+      bodyHtml = '<div class="muted mono" style="font-size:11px;padding:4px 0;">' + emptyNote + '</div>';
+    }
+
+    const shouldOpen = preservedOpen
+      ? (preservedOpen.has(stepNum) || isErr)
+      : (isErr ||
+        (c.focusStepIndex != null && Number(c.focusStepIndex) === Number(stepNum)) ||
+        (autoOpenWrites && BATCH_AUTO_OPEN_WRITE_TOOLS.has(stTool)));
+    const hiddenByFilter = (activeFilter === 'writes' && !isWrite) || (activeFilter === 'errors' && !isErr);
+    const cardCls = 'batch-step-card' +
+      (isRunning ? ' is-running' : '') +
+      (isErr ? ' is-error' : '') +
+      (isSkipped ? ' is-skipped' : '');
+
+    return '<details class="' + cardCls + '" data-step-index="' + esc(stepNum) + '" data-step-tool="' + esc(stTool) + '"' +
+      (isWrite ? ' data-step-write="1"' : '') +
+      (isErr ? ' data-step-error="1"' : '') +
+      (hiddenByFilter ? ' style="display:none"' : '') +
+      (shouldOpen ? ' open' : '') + '>' +
+      '<summary class="batch-step-head">' +
+      '<span class="batch-step-chevron" aria-hidden="true">' + renderDiffChevronSvg() + '</span>' +
+      '<span class="batch-step-idx">#' + esc(stepNum) + '</span>' +
+      (isRunning ? spinnerIconSvg() : toolIconSvg(stTool, isErr ? 'ico-err' : '')) +
+      '<span class="batch-step-summary mono" title="' + esc(plainSumTitle) + '">' + summaryHtml + '</span>' +
+      idTag +
+      '<span class="batch-step-right">' +
+      revPillHtml +
+      pillHtml +
+      wfHtml +
+      msTag +
+      '</span>' +
+      '</summary>' +
+      '<div class="batch-step-body">' + bodyHtml + '</div>' +
+      '</details>';
+  }).join('');
+
+  return '<div class="batch-steps-wrap">' +
+    summaryBarHtml +
+    '<div class="batch-steps-list">' + cardsHtml + '</div>' +
+    '</div>';
+}
+
 function renderStructuredArgs(tool, parsedArgs, meta, ctx){
   const a = (parsedArgs && typeof parsedArgs === 'object') ? parsedArgs : {};
   const m = (meta && typeof meta === 'object') ? meta : {};
@@ -739,7 +1120,7 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
   let html = '';
   if (tool === 'edit_file') {
     const p = m.path || a.path || '';
-    if (p) html += detailRow('Target File', p, false, p, p);
+    if (p) html += detailMetaGrid([{ k: 'Target File', v: p, title: p, copyValue: p, wide: true }]);
     const parsedItems = Array.isArray(a.edits) && a.edits.length
       ? a.edits
       : ((a.old_text !== undefined || a.new_text !== undefined || a.start_line !== undefined || a.insert_after_line !== undefined)
@@ -825,7 +1206,7 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
           return [...byPath.values()];
         })();
     if (filesForView.length) {
-      html += detailRow('Target Files', filesForView.map(f => f.path).join(', '));
+      html += detailMetaGrid([{ k: 'Target Files', v: filesForView.map(f => f.path).join(', '), wide: true }]);
       const totalBlocks = filesForView.reduce((sum, f) => sum + (Array.isArray(f.edits) ? f.edits.length : 0), 0);
       const allBlocks = [];
       for (const f of filesForView) {
@@ -880,7 +1261,10 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
     }
   } else if (tool === 'write_file') {
     const p = m.path || a.path || '';
-    if (p) html += detailRow('Target File', p + (m.lines != null ? ' (' + m.lines + ' lines)' : ''), false, p, p);
+    html += detailMetaGrid([
+      p ? { k: 'Target File', v: p, title: p, copyValue: p, wide: m.lines == null } : null,
+      m.lines != null ? { k: 'Lines', v: String(m.lines) } : null
+    ]);
     const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
     const badges = [];
     if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
@@ -972,7 +1356,7 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
     if (blocks.length) html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', blocks.join(''));
   } else if (tool === 'delete_file') {
     const p = m.path || a.path || '';
-    if (p) html += detailRow('Target File', p, false, p, p);
+    if (p) html += detailMetaGrid([{ k: 'Target File', v: p, title: p, copyValue: p, wide: true }]);
     const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
     const badges = [];
     if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
@@ -998,179 +1382,191 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
       }));
     }
   } else if (tool === 'execute_command' || (tool === 'background_job' && a.action === 'start')) {
-    if (a.command) html += detailTextareaRow('Shell Command', '$ ' + a.command, { wrap: true, rows: 2, copyable: true });
-    if (a.shell && a.shell !== 'auto') html += detailRow('Shell', a.shell);
-    if (a.timeout_ms) html += detailRow('Timeout', a.timeout_ms + ' ms');
+    if (a.command) html += detailTextareaRow('Shell Command', '$ ' + a.command, { wrap: true, copyable: true });
+    html += detailMetaGrid([
+      (a.shell && a.shell !== 'auto') ? { k: 'Shell', v: a.shell } : null,
+      a.timeout_ms ? { k: 'Timeout', v: a.timeout_ms + ' ms' } : null
+    ]);
   } else if (tool === 'background_job') {
-    if (a.action) html += detailRow('Action', a.action);
-    if (a.id) html += detailRow('Job ID', a.id);
-    if (a.active_only) html += detailRow('Filter', 'active_only');
+    html += detailMetaGrid([
+      a.action ? { k: 'Action', v: a.action } : null,
+      a.id ? { k: 'Job ID', v: a.id } : null,
+      a.active_only ? { k: 'Filter', v: 'active_only' } : null
+    ]);
   } else if (tool === 'git') {
-    if (a.action) html += detailRow('Action', a.action);
-    if (a.repo_path && a.repo_path !== '.' && a.repo_path !== './') html += detailRow('Repo Path', a.repo_path);
-    if (a.path && a.path !== '.' && a.path !== './') html += detailRow('Path', a.path);
-    if (a.ref) html += detailRow('Ref', a.ref);
-    if (a.limit != null) html += detailRow('Limit', String(a.limit));
+    html += detailMetaGrid([
+      a.action ? { k: 'Action', v: a.action } : null,
+      (a.repo_path && a.repo_path !== '.' && a.repo_path !== './') ? { k: 'Repo Path', v: a.repo_path } : null,
+      (a.path && a.path !== '.' && a.path !== './') ? { k: 'Path', v: a.path } : null,
+      a.ref ? { k: 'Ref', v: a.ref } : null,
+      a.limit != null ? { k: 'Limit', v: String(a.limit) } : null,
+      a.staged ? { k: 'Staged', v: 'yes' } : null,
+      a.stat_only ? { k: 'Stat Only', v: 'yes' } : null,
+      a.patch ? { k: 'Patch', v: 'yes' } : null
+    ]);
   } else if (tool === 'fetch_url' && a.url) {
     const safeUrl = /^https:\/\//i.test(String(a.url)) ? String(a.url) : '';
-    if (safeUrl) {
-      html += detailHtmlRow('URL', '<a class="tool-link mono" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(safeUrl) + '</a>');
-    } else {
-      html += detailRow('URL', String(a.url));
-    }
+    html += detailMetaGrid([
+      safeUrl
+        ? { k: 'URL', html: '<a class="tool-link mono" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(safeUrl) + '</a>', copyValue: safeUrl, wide: true }
+        : { k: 'URL', v: String(a.url), wide: true }
+    ]);
   } else if (tool === 'read_file') {
-    if (a.path) html += detailRow('File', a.path, false, a.path, a.path);
-    if (a.start_line != null || a.end_line != null) {
-      html += detailRow('Line Range', (a.start_line ?? 1) + ' – ' + (a.end_line ?? 'end'));
-    }
+    html += detailMetaGrid([
+      a.path ? { k: 'File', v: a.path, title: a.path, copyValue: a.path } : null,
+      (a.start_line != null || a.end_line != null)
+        ? { k: 'Line Range', v: (a.start_line ?? 1) + ' – ' + (a.end_line ?? 'end') }
+        : null
+    ]);
   } else if (tool === 'read_files' && (Array.isArray(a.paths) || Array.isArray(a.ranges))) {
     const list = Array.isArray(a.ranges)
       ? a.ranges.map(r => (r?.path || '?') + (r?.start_line != null || r?.end_line != null ? ' (lines ' + (r?.start_line ?? 1) + '–' + (r?.end_line ?? 'end') + ')' : ''))
       : a.paths;
     html += detailTextareaRow('Files (' + list.length + ')', list.join('\n'), { wrap: false });
   } else if (tool === 'file_outline') {
-    if (a.path) html += detailRow('File', a.path, false, a.path, a.path);
-    if (m.symbolCount != null) html += detailRow('Symbols', String(m.symbolCount) + (m.totalLines != null ? ' (' + m.totalLines + ' lines)' : ''));
+    html += detailMetaGrid([
+      a.path ? { k: 'File', v: a.path, title: a.path, copyValue: a.path } : null,
+      m.symbolCount != null ? { k: 'Symbols', v: String(m.symbolCount) + (m.totalLines != null ? ' (' + m.totalLines + ' lines)' : '') } : null
+    ]);
   } else if (tool === 'search_files') {
-    if (a.query) html += detailRow('Query', a.query);
-    if (a.path) html += detailRow('Scope', a.path);
-    if (a.file_pattern) html += detailRow('File Pattern', a.file_pattern);
-    if (m.matchCount != null) html += detailRow('Matches', String(m.matchCount));
+    html += detailMetaGrid([
+      a.query ? { k: 'Query', v: a.query } : null,
+      a.path ? { k: 'Scope', v: a.path } : null,
+      a.file_pattern ? { k: 'File Pattern', v: a.file_pattern } : null,
+      m.matchCount != null ? { k: 'Matches', v: String(m.matchCount) } : null
+    ]);
   } else if (tool === 'find_files') {
-    if (a.pattern) html += detailRow('Pattern', a.pattern);
-    if (a.path && a.path !== '.' && a.path !== './') html += detailRow('Scope', a.path);
-    if (m.matchCount != null) html += detailRow('Matches', String(m.matchCount));
+    html += detailMetaGrid([
+      a.pattern ? { k: 'Pattern', v: a.pattern } : null,
+      (a.path && a.path !== '.' && a.path !== './') ? { k: 'Scope', v: a.path } : null,
+      m.matchCount != null ? { k: 'Matches', v: String(m.matchCount) } : null
+    ]);
   } else if (isBatchToolName(tool)) {
-    const modeLabel = m.mode || a.mode || 'parallel_reads';
-    html += detailRow('Mode', modeLabel + (m.stopOnError != null ? ' · stop_on_error: ' + m.stopOnError : ''));
-    if (m.totalCount != null) {
-      const parts = [m.okCount + '/' + m.totalCount + ' succeeded'];
-      if (m.failedCount) parts.push(m.failedCount + ' failed');
-      if (m.skippedCount) parts.push(m.skippedCount + ' skipped');
-      html += detailRow('Outcome', parts.join(', '));
-    }
-    const stepsForView = Array.isArray(m.steps) && m.steps.length
-      ? m.steps
-      : (Array.isArray(a.calls)
-        ? a.calls.map((c, idx) => ({
-            index: idx + 1,
-            id: c?.id || '',
-            tool: c?.tool || '(unknown)',
-            ok: null,
-            skipped: false,
-            ms: null,
-            summary: '',
-            args: c?.arguments || {},
-            meta: null
-          }))
-        : []);
-    if (stepsForView.length) {
-      const cardsHtml = stepsForView.map((st, idx) => {
-        const stTool = st.tool || '(unknown)';
-        const stepNum = st.index || (idx + 1);
-        const pillHtml = st.skipped
-          ? '<span class="pill info">SKIPPED</span>'
-          : (st.ok === true
-            ? '<span class="pill ok">OK</span>'
-            : (st.ok === false
-              ? '<span class="pill err">ERROR</span>'
-              : '<span class="pill run">PENDING</span>'));
-        const idTag = st.id ? ' <span class="muted mono">(' + esc(st.id) + ')</span>' : '';
-        const msTag = st.ms != null ? '<span class="batch-step-ms">' + esc(st.ms) + ' ms</span>' : '';
-        const sumText = st.summary || '';
-        const stArgs = (st.args && typeof st.args === 'object') ? st.args : {};
-        const stMeta = (st.meta && typeof st.meta === 'object') ? st.meta : {};
-        let bodyHtml = '';
-        if (st.error) {
-          bodyHtml += detailTextareaRow('Error', st.error, { variant: 'err', wrap: true, rows: 3 });
-        }
-        if (!isBatchToolName(stTool)) {
-          bodyHtml += renderStructuredArgs(stTool, stArgs, stMeta, {
-            ok: st.ok,
-            reverted: c.reverted,
-            entries: c.entries
-          });
-        }
-        if (!bodyHtml) {
-          bodyHtml = '<div class="muted mono" style="font-size:11px;">No additional step details.</div>';
-        }
-        const openAttr = (st.ok === false || stTool === 'edit_file' || stTool === 'edit_files' || stTool === 'write_file' || stTool === 'write_files' || stTool === 'delete_file') ? ' open' : '';
-        return '<details class="batch-step-card" data-step-index="' + esc(stepNum) + '"' + openAttr + '>' +
-          '<summary class="batch-step-head">' +
-          '<span class="batch-step-idx">#' + esc(stepNum) + '</span>' +
-          toolIconSvg(stTool, st.ok === false ? 'ico-err' : '') +
-          '<strong>' + esc(stTool) + '</strong>' + idTag +
-          pillHtml +
-          '<span class="batch-step-summary" title="' + esc(sumText) + '">' + esc(sumText) + '</span>' +
-          msTag +
-          '</summary>' +
-          '<div class="batch-step-body">' + bodyHtml + '</div>' +
-          '</details>';
-      }).join('');
-      html += detailHtmlRow('Steps (' + stepsForView.length + ')', '<div class="batch-steps-list">' + cardsHtml + '</div>');
-    }
+    html += renderBatchStepsSection(tool, a, m, c);
   } else if (tool === 'dotnet_build' || tool === 'dotnet_test' || tool === 'dotnet_format' || tool === 'dotnet_project') {
-    if (a.action) html += detailRow('Action', a.action);
-    if (m.target || a.target) html += detailRow('Target', m.target || a.target, false, m.target || a.target, m.target || a.target);
-    if (m.configuration || a.configuration) html += detailRow('Configuration', m.configuration || a.configuration);
-    if (a.filter) html += detailRow('Filter', a.filter);
-    if (a.severity) html += detailRow('Severity', a.severity);
-    if (a.verify_no_changes) html += detailRow('Mode', 'verify_no_changes');
-    if (a.no_restore) html += detailRow('Restore', 'skipped (--no-restore)');
-    if (a.no_build) html += detailRow('Build', 'skipped (--no-build)');
-    if (a.outdated) html += detailRow('Packages', 'outdated only');
-    if (Array.isArray(a.include) && a.include.length) html += detailRow('Include', a.include.join(', '));
-    if (a.blame_hang_timeout) html += detailRow('Hang Timeout', a.blame_hang_timeout);
+    const targetVal = m.target || a.target;
+    html += detailMetaGrid([
+      a.action ? { k: 'Action', v: a.action } : null,
+      targetVal ? { k: 'Target', v: targetVal, title: targetVal, copyValue: targetVal } : null,
+      (m.configuration || a.configuration) ? { k: 'Configuration', v: m.configuration || a.configuration } : null,
+      a.filter ? { k: 'Filter', v: a.filter } : null,
+      a.severity ? { k: 'Severity', v: a.severity } : null,
+      a.verify_no_changes ? { k: 'Mode', v: 'verify_no_changes' } : null,
+      a.no_restore ? { k: 'Restore', v: 'skipped (--no-restore)' } : null,
+      a.no_build ? { k: 'Build', v: 'skipped (--no-build)' } : null,
+      a.outdated ? { k: 'Packages', v: 'outdated only' } : null,
+      (Array.isArray(a.include) && a.include.length) ? { k: 'Include', v: a.include.join(', ') } : null,
+      a.blame_hang_timeout ? { k: 'Hang Timeout', v: a.blame_hang_timeout } : null
+    ]);
   } else if (tool === 'cargo_check' || tool === 'cargo_build' || tool === 'cargo_test' || tool === 'cargo_lint') {
-    if (a.action) html += detailRow('Action', a.action);
-    if (m.manifestPath || a.manifest_path) html += detailRow('Manifest', m.manifestPath || a.manifest_path);
-    if (m.package || a.package) html += detailRow('Package', m.package || a.package);
-    if (m.bin || a.bin) html += detailRow('Binary', m.bin || a.bin);
-    if (m.release ?? a.release) html += detailRow('Profile', 'release (--release)');
-    if (m.allTargets ?? a.all_targets) html += detailRow('Targets', 'all (--all-targets)');
-    if (a.filter) html += detailRow('Filter', a.filter);
-    if (a.nocapture) html += detailRow('Output', '--nocapture');
-    if (a.deny_warnings) html += detailRow('Warnings', 'denied (-D warnings)');
-    if (Array.isArray(a.features) && a.features.length) html += detailRow('Features', a.features.join(', '));
+    html += detailMetaGrid([
+      a.action ? { k: 'Action', v: a.action } : null,
+      (m.manifestPath || a.manifest_path) ? { k: 'Manifest', v: m.manifestPath || a.manifest_path } : null,
+      (m.package || a.package) ? { k: 'Package', v: m.package || a.package } : null,
+      (m.bin || a.bin) ? { k: 'Binary', v: m.bin || a.bin } : null,
+      (m.release ?? a.release) ? { k: 'Profile', v: 'release (--release)' } : null,
+      (m.allTargets ?? a.all_targets) ? { k: 'Targets', v: 'all (--all-targets)' } : null,
+      a.filter ? { k: 'Filter', v: a.filter } : null,
+      a.nocapture ? { k: 'Output', v: '--nocapture' } : null,
+      a.deny_warnings ? { k: 'Warnings', v: 'denied (-D warnings)' } : null,
+      (Array.isArray(a.features) && a.features.length) ? { k: 'Features', v: a.features.join(', ') } : null
+    ]);
   } else if (tool === 'node_script' || tool === 'node_test' || tool === 'node_typecheck') {
-    if (m.packageManager) html += detailRow('Package Manager', m.packageManager);
-    if (m.script || a.script) html += detailRow('Script', m.script || a.script);
-    if (a.runner) html += detailRow('Runner', a.runner);
-    if (m.project || a.project) html += detailRow('Project', m.project || a.project);
-    if (m.dir || a.dir) html += detailRow('Directory', m.dir || a.dir);
-    if (a.test_name_pattern) html += detailRow('Test Pattern', a.test_name_pattern);
-    if (Array.isArray(a.paths) && a.paths.length) html += detailRow('Paths', a.paths.join(', '));
-    if (Array.isArray(a.args) && a.args.length) html += detailRow('Args', a.args.join(' '));
+    html += detailMetaGrid([
+      m.packageManager ? { k: 'Package Manager', v: m.packageManager } : null,
+      (m.script || a.script) ? { k: 'Script', v: m.script || a.script } : null,
+      a.runner ? { k: 'Runner', v: a.runner } : null,
+      (m.project || a.project) ? { k: 'Project', v: m.project || a.project } : null,
+      (m.dir || a.dir) ? { k: 'Directory', v: m.dir || a.dir } : null,
+      a.test_name_pattern ? { k: 'Test Pattern', v: a.test_name_pattern } : null,
+      (Array.isArray(a.paths) && a.paths.length) ? { k: 'Paths', v: a.paths.join(', ') } : null,
+      (Array.isArray(a.args) && a.args.length) ? { k: 'Args', v: a.args.join(' ') } : null
+    ]);
   } else if (tool === 'python_test' || tool === 'python_lint' || tool === 'python_typecheck') {
-    if (a.action) html += detailRow('Action', a.action);
-    if (m.tool || a.tool) html += detailRow('Typechecker', m.tool || a.tool);
-    if (a.k_expr) html += detailRow('Filter (-k)', a.k_expr);
-    if (a.marker) html += detailRow('Marker (-m)', a.marker);
-    if (a.fix) html += detailRow('Auto-fix', 'enabled (--fix)');
-    if (Array.isArray(m.paths) && m.paths.length) html += detailRow('Paths', m.paths.join(', '));
-    else if (Array.isArray(a.paths) && a.paths.length) html += detailRow('Paths', a.paths.join(', '));
+    const pyPaths = (Array.isArray(m.paths) && m.paths.length) ? m.paths : (Array.isArray(a.paths) && a.paths.length ? a.paths : null);
+    html += detailMetaGrid([
+      a.action ? { k: 'Action', v: a.action } : null,
+      (m.tool || a.tool) ? { k: 'Typechecker', v: m.tool || a.tool } : null,
+      a.k_expr ? { k: 'Filter (-k)', v: a.k_expr } : null,
+      a.marker ? { k: 'Marker (-m)', v: a.marker } : null,
+      a.fix ? { k: 'Auto-fix', v: 'enabled (--fix)' } : null,
+      pyPaths ? { k: 'Paths', v: pyPaths.join(', ') } : null
+    ]);
   } else if (tool === 'available_paths') {
-    if (m.count != null) html += detailRow('Configured CLIs', String(m.count));
-    if (a.include_status === false) html += detailRow('Status Check', 'skipped');
+    html += detailMetaGrid([
+      m.count != null ? { k: 'Configured CLIs', v: String(m.count) } : null,
+      a.include_status === false ? { k: 'Status Check', v: 'skipped' } : null
+    ]);
   } else if (tool === 'execute') {
-    if (m.identifier || a.identifier) html += detailRow('CLI Identifier', m.identifier || a.identifier);
-    if (a.action && a.action !== 'run') html += detailRow('Action', a.action);
-    if (m.mode) html += detailRow('Execution Mode', m.mode + (m.promoted ? ' (auto-promoted)' : ''));
-    if (m.pid != null) html += detailRow('PID', String(m.pid));
-    if (Array.isArray(a.args) && a.args.length) html += detailRow('Arguments', a.args.join(' '), false, a.args.join(' '), a.args.join(' '));
-    if (a.command) html += detailTextareaRow('Command', a.command, { wrap: true, rows: 2, copyable: true });
-    if (a.input) html += detailTextareaRow('Stdin Input', a.input, { wrap: true, rows: 2, copyable: true });
-    if (a.timeout_ms) html += detailRow('Timeout', a.timeout_ms + ' ms');
+    const argsJoined = (Array.isArray(a.args) && a.args.length) ? a.args.join(' ') : '';
+    html += detailMetaGrid([
+      (m.identifier || a.identifier) ? { k: 'CLI Identifier', v: m.identifier || a.identifier } : null,
+      (a.action && a.action !== 'run') ? { k: 'Action', v: a.action } : null,
+      m.mode ? { k: 'Execution Mode', v: m.mode + (m.promoted ? ' (auto-promoted)' : '') } : null,
+      m.pid != null ? { k: 'PID', v: String(m.pid) } : null,
+      a.timeout_ms ? { k: 'Timeout', v: a.timeout_ms + ' ms' } : null,
+      argsJoined ? { k: 'Arguments', v: argsJoined, title: argsJoined, copyValue: argsJoined, wide: true } : null
+    ]);
+    if (a.command) html += detailTextareaRow('Command', a.command, { wrap: true, copyable: true });
+    if (a.input) html += detailTextareaRow('Stdin Input', a.input, { wrap: true, copyable: true });
   } else if (tool === 'move_file') {
-    if (a.from || a.to) html += detailRow('Move', (a.from || '?') + ' → ' + (a.to || '?'));
+    if (a.from || a.to) html += detailMetaGrid([{ k: 'Move', v: (a.from || '?') + ' → ' + (a.to || '?'), wide: true }]);
   } else if (a.path && a.path !== '.' && a.path !== './') {
-    html += detailRow('Path', a.path, false, a.path, a.path);
+    html += detailMetaGrid([{ k: 'Path', v: a.path, title: a.path, copyValue: a.path, wide: true }]);
   }
   return html;
 }
 
+const DIFF_STRUCTURED_TOOLS = new Set(['edit_file', 'edit_files', 'write_file', 'write_files', 'delete_file']);
+
+function isToolResultSuppressed(d){
+  if (!d || !d.ok) return false;
+  if (DIFF_STRUCTURED_TOOLS.has(d.tool)) return true;
+  if (isBatchToolName(d.tool)) {
+    const m = (d.meta && typeof d.meta === 'object') ? d.meta : {};
+    if (Array.isArray(m.steps) && m.steps.length > 0) return true;
+  }
+  return false;
+}
+
+function renderTechnicalDetailsFooter(d, opts){
+  if (!d || typeof d !== 'object') return '';
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const metaItems = [];
+  if (d.source) metaItems.push({ k: 'Source', v: d.source });
+  if (d.sessionId) metaItems.push({ k: 'Session ID', v: d.sessionId, title: d.sessionId, copyValue: d.sessionId });
+  if (d.ts) metaItems.push({ k: 'Timestamp', html: formatCallTimeHtml(d.ts), title: d.ts });
+  if (d.ms != null) metaItems.push({ k: 'Duration', v: String(d.ms) + ' ms' });
+  if (d.revertedAt) metaItems.push({ k: 'Reverted At', html: formatCallTimeHtml(d.revertedAt), title: d.revertedAt });
+  if (d.revertNote && !d.canRevert && !d.reverted) metaItems.push({ k: 'Undo / Snapshot', v: d.revertNote, wide: true });
+  if (d.ua) metaItems.push({ k: 'Client (User-Agent)', v: d.ua, title: d.ua, wide: true });
+
+  let inner = '';
+  if (metaItems.length) inner += detailMetaGrid(metaItems);
+  if (o.showRawJson) {
+    inner += '<div class="tech-detail-block">' +
+      '<div class="detail-head-row"><div class="k">Raw JSON arguments</div>' +
+      '<button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
+      '<div class="v">' + textareaRowMarkup(prettyJson(d.args || ''), { wrap: false }) + '</div>' +
+      '</div>';
+  }
+  if (o.rawResponse) {
+    inner += '<div class="tech-detail-block">' +
+      '<div class="detail-head-row"><div class="k">Raw response</div>' +
+      '<button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
+      '<div class="v">' + textareaRowMarkup(o.rawResponse, { wrap: true }) + '</div>' +
+      '</div>';
+  }
+  if (!inner) return '';
+  return '<details class="raw-json tech-details"' + (o.open ? ' open' : '') + '>' +
+    '<summary>Technical details</summary>' +
+    '<div class="tech-details-body">' + inner + '</div>' +
+    '</details>';
+}
+
 function renderToolResult(d){
   if (!d || !d.ok) return '';
+  if (isToolResultSuppressed(d)) return '';
   const m = (d.meta && typeof d.meta === 'object') ? d.meta : {};
   const resultStr = String(d.result ?? '');
   const STRUCTURED_EXEC_TOOLS = new Set([
@@ -1186,9 +1582,9 @@ function renderToolResult(d){
     const outBody = match ? match[2] : resultStr;
     let out = '';
     if (exitCode !== null) {
-      out += detailHtmlRow('Exit Code', '<span class="pill ' + (exitCode === 0 ? 'ok' : 'err') + '">Exit ' + esc(exitCode) + '</span>');
+      out += detailMetaGrid([{ k: 'Exit Code', html: '<span class="pill ' + (exitCode === 0 ? 'ok' : 'err') + '">Exit ' + esc(exitCode) + '</span>' }]);
     } else if (d.tool === 'execute' && m.mode === 'repl') {
-      out += detailHtmlRow('REPL Session', '<span class="pill ok">Live · PID ' + esc(m.pid ?? '—') + '</span>');
+      out += detailMetaGrid([{ k: 'REPL Session', html: '<span class="pill ok">Live · PID ' + esc(m.pid ?? '—') + '</span>' }]);
     }
     if (outBody || resultStr) {
       out += detailTextareaRow('Output', outBody || '(no output)', { wrap: true, copyable: true });
@@ -1228,11 +1624,12 @@ function renderToolResult(d){
     const sizeLabel = info.size != null
       ? fmtBytesShort(info.size) + ' (' + Number(info.size).toLocaleString('en-US') + ' bytes)'
       : '—';
-    let out = detailRow('Type', info.type || '—');
-    out += detailRow('Size', sizeLabel);
-    if (info.modified) out += detailHtmlRow('Modified', '<span class="mono" title="' + esc(info.modified) + '">' + formatCallTimeHtml(info.modified) + '</span>');
-    if (info.created) out += detailHtmlRow('Created', '<span class="mono" title="' + esc(info.created) + '">' + formatCallTimeHtml(info.created) + '</span>');
-    return out;
+    return detailMetaGrid([
+      { k: 'Type', v: info.type || '—' },
+      { k: 'Size', v: sizeLabel },
+      info.modified ? { k: 'Modified', html: formatCallTimeHtml(info.modified), title: info.modified } : null,
+      info.created ? { k: 'Created', html: formatCallTimeHtml(info.created), title: info.created } : null
+    ]);
   }
   if (resultStr) {
     return detailTextareaRow('Output', resultStr, { wrap: true, copyable: true });

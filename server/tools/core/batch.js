@@ -277,6 +277,7 @@ const tools = [
             ok: !!r.ok,
             skipped: !!r.skipped,
             ms: r.ms ?? null,
+            offsetMs: r.offsetMs ?? null,
             summary: r.summary || '',
             error: r.error ? String(r.error).split(/\r?\n/)[0].slice(0, 160) : '',
             argsObj: extractLightBatchArgs(a),
@@ -290,7 +291,7 @@ const tools = [
           ctx.onBatchProgress({ totalSteps: totalCount, liveSteps: ordered });
         };
 
-        const recordRunningBatchStep = (st) => {
+        const recordRunningBatchStep = (st, offsetMs) => {
           if (!st) return;
           const stepNum = st.index + 1;
           liveStepsMap.set(stepNum, {
@@ -302,6 +303,7 @@ const tools = [
             ok: true,
             skipped: false,
             ms: null,
+            offsetMs: offsetMs ?? null,
             summary: '',
             error: '',
             argsObj: extractLightBatchArgs(compactStepArgs(st.toolName, st.args)),
@@ -423,12 +425,12 @@ const tools = [
         const runStep = async (st) => {
           const stepNum = st.index + 1;
           const label = st.id ? `${st.toolName} (${st.id})` : st.toolName;
-          recordRunningBatchStep(st);
+          const stT0 = nowFn();
+          const offsetMs = stT0 - batchT0;
+          recordRunningBatchStep(st, offsetMs);
           if (ctx?.appendLiveOutput) {
             ctx.appendLiveOutput(`[${stepNum}/${totalCount}] Starting ${label}...\n`);
           }
-          const stT0 = nowFn();
-          const offsetMs = stT0 - batchT0;
           lastSubcallMarkAt = Math.max(lastSubcallMarkAt, stT0);
           let detachedJobId = null;
           const subCtx = {
@@ -656,6 +658,13 @@ const tools = [
         });
         const outText = headerLine + sections.map(s => s.stepHeader + s.body).join('');
         const batchIsError = okCount === 0 || (stopOnError && failedCount > 0);
+        const BATCH_STEP_OUTPUT_PREVIEW_CAP = 6000;
+        const previewMarker = '\n[... truncated for preview]';
+        const capStepOutputPreview = (raw) => {
+          if (!raw) return '';
+          if (raw.length <= BATCH_STEP_OUTPUT_PREVIEW_CAP) return raw;
+          return safePrefix(raw, BATCH_STEP_OUTPUT_PREVIEW_CAP - previewMarker.length) + previewMarker;
+        };
         const meta = {
           mode: effMode,
           stopOnError,
@@ -669,7 +678,7 @@ const tools = [
           addedLines: totalAddedLines,
           removedLines: totalRemovedLines,
           stepSummaries: stepResults.filter(Boolean).map(buildCompactBatchStepPreview),
-          steps: stepResults.map(r => ({
+          steps: stepResults.map((r, i) => ({
             index: r.index,
             id: r.id,
             tool: r.tool,
@@ -679,6 +688,7 @@ const tools = [
             offsetMs: r.offsetMs ?? null,
             summary: r.summary,
             error: r.error ? String(r.error).slice(0, 600) : '',
+            ...(r.ok && !r.skipped && sections[i]?.body ? { output: capStepOutputPreview(sections[i].body) } : {}),
             args: r.compactArgs,
             meta: r.stepMeta
           }))

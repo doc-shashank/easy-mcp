@@ -25,9 +25,37 @@ function detailHtmlRow(k, html){
   return '<div class="detail-row"><div class="k">' + esc(k) + '</div><div class="v">' + html + '</div></div>';
 }
 
+function detailMetaGrid(items){
+  const list = (Array.isArray(items) ? items : []).filter(it =>
+    it && (it.html != null ? it.html !== '' : (it.v !== undefined && it.v !== null && it.v !== ''))
+  );
+  if (!list.length) return '';
+  const cells = list.map(it => {
+    const valHtml = it.html != null ? String(it.html) : esc(String(it.v));
+    const titleAttr = it.title ? ' title="' + esc(it.title) + '"' : '';
+    const copyBtn = it.copyValue
+      ? '<button type="button" class="copy-mini meta-copy-btn" data-copy-text="' + esc(it.copyValue) + '">Copy</button>'
+      : '';
+    const cls = 'detail-meta-item' + (it.wide ? ' is-wide' : '');
+    return '<div class="' + cls + '">' +
+      '<div class="detail-meta-head"><span class="k">' + esc(it.k) + '</span>' + copyBtn + '</div>' +
+      '<div class="v mono"' + titleAttr + '>' + valHtml + '</div>' +
+      '</div>';
+  }).join('');
+  return '<div class="detail-meta-grid">' + cells + '</div>';
+}
+
 function textareaRowMarkup(value, opts){
   const str = String(value ?? '');
-  const rows = (opts && Number.isInteger(opts.rows) && opts.rows > 0) ? opts.rows : 7;
+  let rows;
+  if (opts && Number.isInteger(opts.rows) && opts.rows > 0) {
+    rows = opts.rows;
+  } else {
+    const lineCount = str ? str.split(/\r?\n/).length : 1;
+    const minRows = (opts && Number.isInteger(opts.minRows) && opts.minRows > 0) ? opts.minRows : 2;
+    const maxRows = (opts && Number.isInteger(opts.maxRows) && opts.maxRows > 0) ? opts.maxRows : 14;
+    rows = Math.max(minRows, Math.min(maxRows, lineCount));
+  }
   const cls = 'detail-textarea mono' +
     (opts && opts.wrap ? ' wrap' : '') +
     (opts && opts.variant === 'err' ? ' err' : '');

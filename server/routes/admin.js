@@ -541,7 +541,9 @@ function createAdminRouter({
             ua: live.ua,
             args: live.argsFull || live.args || '{}',
             output: redactLogSecrets(stripAnsi(live.liveLog || '')),
-            detachedJobId: live.detachedJobId || null
+            detachedJobId: live.detachedJobId || null,
+            ...(live.totalSteps != null ? { totalSteps: live.totalSteps } : {}),
+            ...(Array.isArray(live.liveSteps) ? { liveSteps: live.liveSteps } : {})
           });
           return true;
         }

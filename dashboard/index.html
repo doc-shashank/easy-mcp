@@ -715,8 +715,9 @@
 <aside id="callDrawer" aria-hidden="true">
   <div class="call-drawer-head">
     <div class="call-drawer-top">
-      <span class="drawer-eyebrow">TOOL CALL DETAIL</span>
+      <div id="callDrawerTitle" class="call-drawer-title"></div>
       <div class="call-drawer-top-actions">
+        <span id="callDrawerHeadActions" class="call-drawer-head-actions"></span>
         <button class="btn call-drawer-wide-btn" id="callDrawerWideBtn" type="button" onclick="toggleCallDrawerWide()" title="Toggle wide drawer view" aria-pressed="false">Wide</button>
         <button class="btn" type="button" onclick="closeCallDetail()">Close</button>
       </div>

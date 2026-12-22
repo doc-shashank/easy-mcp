@@ -214,9 +214,13 @@ function syncCallDrawerWidth(){
 function syncCallDrawerAutoWideFromDom(){
   if (typeof document === 'undefined') return;
   const body = document.getElementById('callDrawerBody');
-  const hasOpenSplit = !!(body && [...body.querySelectorAll('.diff-block')].some(
-    b => (b.dataset?.diffModeCur || b.getAttribute('data-diff-mode-cur')) === 'split' && !b.classList.contains('is-collapsed')
-  ));
+  const hasOpenSplit = !!(body && [...body.querySelectorAll('.diff-block')].some(b => {
+    if ((b.dataset?.diffModeCur || b.getAttribute('data-diff-mode-cur')) !== 'split') return false;
+    if (b.classList.contains('is-collapsed')) return false;
+    const stepCard = b.closest('.batch-step-card');
+    if (stepCard && !stepCard.open && !stepCard.hasAttribute('open')) return false;
+    return true;
+  }));
   callDrawerWideAuto = hasOpenSplit;
   syncCallDrawerWidth();
 }
@@ -283,9 +287,13 @@ async function openLiveCall(id, opts){
   const reqWsId = (opts && opts.workspaceId) || '';
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
+  const titleEl = document.getElementById('callDrawerTitle');
+  const headActions = document.getElementById('callDrawerHeadActions');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
   const body = document.getElementById('callDrawerBody');
-  if (headMeta) headMeta.innerHTML = '<div class="muted mono" style="font-size:11px;">Loading live output…</div>';
+  if (titleEl) titleEl.innerHTML = '<span class="muted mono" style="font-size:12px;">Loading live output…</span>';
+  if (headActions) headActions.innerHTML = '';
+  if (headMeta) headMeta.innerHTML = '';
   body.innerHTML = '';
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
@@ -303,37 +311,78 @@ async function openLiveCall(id, opts){
 
     const labels = (lastDashboard && lastDashboard.toolLabels) || {};
     const canonicalName = labels[d.tool] || d.tool;
-    if (headMeta) {
-      const sessMeta = d.sessionId ? '<span>·</span><span>Session ' + esc(d.sessionId) + '</span>' : '';
-      headMeta.innerHTML =
-        '<div class="call-head-title">' +
-        '<div class="call-head-title-row">' +
+    if (titleEl) {
+      const rawSuffix = canonicalName !== d.tool
+        ? '<span class="call-head-raw mono" title="' + esc(d.tool) + '">· ' + esc(d.tool) + '</span>'
+        : '';
+      titleEl.innerHTML =
         toolIconSvg(d.tool) +
-        '<strong>' + esc(canonicalName) + '</strong>' +
-        '</div>' +
-        '<div class="call-head-pills"><span class="pill info">' + esc(d.tool) + '</span></div>' +
-        '</div>' +
+        '<strong class="call-head-name" title="' + esc(canonicalName) + '">' + esc(canonicalName) + '</strong>' +
+        rawSuffix;
+    }
+    if (headActions) headActions.innerHTML = '';
+    if (headMeta) {
+      const timeMeta = d.ts
+        ? '<span>·</span><span title="' + esc(formatCallTime(d.ts)) + '" data-time-ago="' + esc(d.ts) + '">' + esc(timeAgo(d.ts)) + '</span>'
+        : '';
+      headMeta.innerHTML =
         '<div class="call-head-meta">' +
         '<span>#' + d.id + '</span><span>·</span>' +
         '<span class="pill run" id="liveDrawerStatus">' + spinnerIconSvg() + '<span>running</span></span><span>·</span>' +
-        '<span id="liveDrawerElapsed">' + (d.elapsedMs ?? 0) + ' ms</span><span>·</span>' +
-        '<span>' + esc(d.source || 'MCP') + '</span>' +
-        sessMeta +
+        '<span id="liveDrawerElapsed">' + esc(formatDurationShort(d.elapsedMs ?? 0)) + '</span>' +
+        timeMeta +
         '</div>';
     }
 
     let parsedArgs = null;
     try { parsedArgs = JSON.parse(d.args || '{}'); } catch (e) {}
-    const structured = renderStructuredArgs(d.tool, parsedArgs, null);
+    const isLiveBatch = isBatchToolName(d.tool);
+    const makeLiveBatchKey = (payload) => {
+      const steps = Array.isArray(payload && payload.liveSteps) ? payload.liveSteps : [];
+      return String(payload && payload.totalSteps != null ? payload.totalSteps : '') + '|' +
+        steps.map(s => [
+          s?.index ?? '',
+          batchStepStateCode(s),
+          s?.ms ?? '',
+          s?.offsetMs ?? '',
+          s?.error ? '1' : '0'
+        ].join(':')).join(',');
+    };
+    const renderLiveBatchHtml = (payload, preservedOpenIndices, activeFilter) => {
+      const liveSteps = Array.isArray(payload && payload.liveSteps) ? payload.liveSteps : [];
+      const totalSteps = (payload && payload.totalSteps != null)
+        ? Number(payload.totalSteps)
+        : (Array.isArray(parsedArgs && parsedArgs.calls) ? parsedArgs.calls.length : liveSteps.length);
+      return renderStructuredArgs(d.tool, parsedArgs, {
+        mode: (parsedArgs && parsedArgs.mode) || 'parallel_reads',
+        totalCount: totalSteps
+      }, {
+        isLive: true,
+        liveSteps,
+        totalSteps,
+        elapsedMs: (payload && payload.elapsedMs) ?? 0,
+        preservedOpenIndices,
+        activeFilter
+      });
+    };
+    let liveBatchKey = isLiveBatch ? makeLiveBatchKey(d) : '';
+    const structured = isLiveBatch
+      ? ('<div id="liveBatchStepsContainer">' + renderLiveBatchHtml(d, null, 'all') + '</div>')
+      : renderStructuredArgs(d.tool, parsedArgs, null);
+    const fallbackSummaryHtml = (!structured && d.summary) ? detailRow('Summary', d.summary) : '';
+    const techFooterHtml = renderTechnicalDetailsFooter(d, {
+      showRawJson: shouldShowRawJsonArgs(d.tool, parsedArgs, d.args)
+    });
     let lastOutput = d.output || '';
+    const liveLogRows = isLiveBatch ? 6 : 14;
     body.innerHTML =
-      (d.summary ? detailRow('Summary', d.summary) : '') +
-      detailHtmlRow('Time', '<span class="mono" title="' + esc(d.ts || '') + '">' + formatCallTimeHtml(d.ts) + '</span>') +
+      fallbackSummaryHtml +
       structured +
       '<div class="detail-row">' +
       '<div class="detail-head-row"><div class="k">Live Output</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
-      '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="14" spellcheck="false">' +
-      esc(lastOutput || '(waiting for output…)') + '</textarea></div></div>';
+      '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="' + liveLogRows + '" spellcheck="false">' +
+      esc(lastOutput || '(waiting for output…)') + '</textarea></div></div>' +
+      techFooterHtml;
 
     const initTa = document.getElementById('liveLogOutput');
     if (initTa) initTa.scrollTop = initTa.scrollHeight;
@@ -352,7 +401,24 @@ async function openLiveCall(id, opts){
         if (pd.detachedJobId) { stopDrawerPoll(); return openJobLogs(pd.detachedJobId, nextWsId); }
         if (!pd.running) { stopDrawerPoll(); return openCallDetail(id, { workspaceId: nextWsId }); }
         const elEl = document.getElementById('liveDrawerElapsed');
-        if (elEl) elEl.textContent = (pd.elapsedMs ?? 0) + ' ms';
+        if (elEl) elEl.textContent = formatDurationShort(pd.elapsedMs ?? 0);
+        if (isLiveBatch) {
+          const nextBatchKey = makeLiveBatchKey(pd);
+          const container = document.getElementById('liveBatchStepsContainer');
+          if (container && nextBatchKey !== liveBatchKey) {
+            const preservedOpen = new Set();
+            container.querySelectorAll('.batch-step-card').forEach(card => {
+              if (card.open || card.hasAttribute('open')) {
+                const idx = Number(card.dataset?.stepIndex || card.getAttribute('data-step-index'));
+                if (Number.isInteger(idx) && idx > 0) preservedOpen.add(idx);
+              }
+            });
+            const activeFilterBtn = container.querySelector('button[data-batch-filter].is-active');
+            const activeFilter = activeFilterBtn ? (activeFilterBtn.dataset?.batchFilter || activeFilterBtn.getAttribute('data-batch-filter') || 'all') : 'all';
+            liveBatchKey = nextBatchKey;
+            container.innerHTML = renderLiveBatchHtml(pd, preservedOpen, activeFilter);
+          }
+        }
         const nextOut = pd.output || '';
         if (nextOut !== lastOutput) {
           lastOutput = nextOut;
@@ -375,7 +441,9 @@ async function openLiveCall(id, opts){
     };
   } catch (e) {
     if (seq !== callDrawerOpenSeq) return;
-    if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
+    if (titleEl) titleEl.innerHTML = '<span class="pill err">Error</span>';
+    if (headActions) headActions.innerHTML = '';
+    if (headMeta) headMeta.innerHTML = '';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }
@@ -389,9 +457,13 @@ async function openCallDetail(id, opts){
   currentCallDetailData = null;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
+  const titleEl = document.getElementById('callDrawerTitle');
+  const headActions = document.getElementById('callDrawerHeadActions');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
   const body = document.getElementById('callDrawerBody');
-  if (headMeta) headMeta.innerHTML = '<div class="muted mono" style="font-size:11px;">Loading…</div>';
+  if (titleEl) titleEl.innerHTML = '<span class="muted mono" style="font-size:12px;">Loading…</span>';
+  if (headActions) headActions.innerHTML = '';
+  if (headMeta) headMeta.innerHTML = '';
   body.innerHTML = '';
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
@@ -409,26 +481,46 @@ async function openCallDetail(id, opts){
 
     const labels = (lastDashboard && lastDashboard.toolLabels) || {};
     const canonicalName = labels[d.tool] || d.tool;
+    if (titleEl) {
+      const rawSuffix = canonicalName !== d.tool
+        ? '<span class="call-head-raw mono" title="' + esc(d.tool) + '">· ' + esc(d.tool) + '</span>'
+        : '';
+      titleEl.innerHTML =
+        toolIconSvg(d.tool, d.ok ? '' : 'ico-err') +
+        '<strong class="call-head-name" title="' + esc(canonicalName) + '">' + esc(canonicalName) + '</strong>' +
+        rawSuffix;
+    }
+    if (headActions) {
+      if (d.reverted) {
+        const revTitle = d.revertedAt ? ('Reverted ' + formatCallTime(d.revertedAt)) : 'Reverted';
+        headActions.innerHTML = '<span class="pill info call-head-rev-badge" title="' + esc(revTitle) + '">Reverted</span>';
+      } else if (d.canRevert) {
+        const remainingCnt = Math.max(0, (d.totalEntryCount || 0) - (d.revertedCount || 0));
+        const btnLabel = d.partialReverted
+          ? ('Revert (' + remainingCnt + ')')
+          : (d.canPartialRevert ? ('Revert (' + d.totalEntryCount + ')') : 'Revert');
+        const btnTitle = d.partialReverted
+          ? ('Partially reverted (' + d.revertedCount + '/' + d.totalEntryCount + ') — click to revert remaining ' + remainingCnt)
+          : (d.canPartialRevert ? ('Choose files to revert (' + d.totalEntryCount + ' total)') : 'Revert this change');
+        headActions.innerHTML = '<button type="button" class="btn btn-danger-ghost call-head-revert-btn" title="' + esc(btnTitle) + '" onclick="revertCall(' + d.id + ', this)">' + esc(btnLabel) + '</button>';
+      } else {
+        headActions.innerHTML = '';
+      }
+    }
     if (headMeta) {
       const statusPill = '<span class="pill ' + (d.ok ? 'ok' : 'err') + '">' + (d.ok ? 'OK' : 'ERROR') + '</span>';
-      const revPill = d.reverted
-        ? '<span>·</span><span class="pill info">reverted</span>'
-        : (d.partialReverted ? '<span>·</span><span class="pill info">reverted ' + esc(d.revertedCount) + '/' + esc(d.totalEntryCount) + '</span>' : '');
-      const sessMeta = d.sessionId ? '<span>·</span><span>Session ' + esc(d.sessionId) + '</span>' : '';
+      const timeMeta = d.ts
+        ? '<span>·</span><span title="' + esc(formatCallTime(d.ts)) + '" data-time-ago="' + esc(d.ts) + '">' + esc(timeAgo(d.ts)) + '</span>'
+        : '';
+      const revPill = (!d.reverted && d.partialReverted)
+        ? '<span>·</span><span class="pill info">reverted ' + esc(d.revertedCount) + '/' + esc(d.totalEntryCount) + '</span>'
+        : '';
       headMeta.innerHTML =
-        '<div class="call-head-title">' +
-        '<div class="call-head-title-row">' +
-        toolIconSvg(d.tool, d.ok ? '' : 'ico-err') +
-        '<strong>' + esc(canonicalName) + '</strong>' +
-        '</div>' +
-        '<div class="call-head-pills"><span class="pill info">' + esc(d.tool) + '</span></div>' +
-        '</div>' +
         '<div class="call-head-meta">' +
         '<span>#' + d.id + '</span><span>·</span>' +
         statusPill + '<span>·</span>' +
-        '<span>' + d.ms + ' ms</span><span>·</span>' +
-        '<span>' + esc(d.source || 'MCP') + '</span>' +
-        sessMeta + revPill +
+        '<span title="' + esc(String(d.ms ?? 0) + ' ms') + '">' + esc(formatDurationShort(d.ms ?? 0)) + '</span>' +
+        timeMeta + revPill +
         '</div>';
     }
 
@@ -437,43 +529,28 @@ async function openCallDetail(id, opts){
     const structured = renderStructuredArgs(d.tool, parsedArgs, d.meta, {
       ok: d.ok,
       reverted: !!d.reverted,
-      entries: d.entries
+      entries: d.entries,
+      result: d.result || '',
+      totalMs: d.ms,
+      focusStepIndex: (opts && opts.focusStepIndex != null) ? opts.focusStepIndex : null
     });
     const resultHtml = renderToolResult(d);
     const showRawJson = shouldShowRawJsonArgs(d.tool, parsedArgs, d.args);
-
-    let undoHtml = '';
-    if (d.reverted) {
-      undoHtml = detailHtmlRow('Undo / Snapshot', '<span class="pill info">Reverted</span> <span class="mono muted">' + (d.revertedAt ? formatCallTimeHtml(d.revertedAt) : '') + '</span>');
-    } else if (d.canRevert) {
-      const remainingCnt = Math.max(0, (d.totalEntryCount || 0) - (d.revertedCount || 0));
-      const partialTag = d.partialReverted
-        ? '<span class="pill info" style="margin-right:8px;">Partially reverted (' + esc(d.revertedCount) + '/' + esc(d.totalEntryCount) + ')</span>'
-        : '';
-      const btnLabel = d.partialReverted
-        ? ('Revert remaining (' + remainingCnt + ')…')
-        : (d.canPartialRevert ? ('Revert files (' + d.totalEntryCount + ')…') : 'Revert this change');
-      undoHtml = detailHtmlRow('Undo / Snapshot', partialTag + '<button type="button" class="btn btn-danger-ghost" style="padding:6px 12px;font-size:11.5px;" onclick="revertCall(' + d.id + ', this)">' + esc(btnLabel) + '</button>');
-    } else if (d.revertNote) {
-      undoHtml = detailRow('Undo / Snapshot', d.revertNote);
-    }
-
-    const rawJsonHtml = showRawJson
-      ? '<details class="raw-json"' + ((structured || resultHtml) ? '' : ' open') + '>' +
-        '<summary>Raw JSON arguments</summary>' +
-        '<div style="margin-top:6px;">' + textareaRowMarkup(prettyJson(d.args || ''), { wrap: false }) + '</div></details>'
-      : '';
-
     const errorHtml = d.ok ? '' : detailTextareaRow('Error', d.error || '(no error message)', { variant: 'err', wrap: true, copyable: true });
+    const fallbackSummaryHtml = (!structured && d.summary) ? detailRow('Summary', d.summary) : '';
+    const rawResponse = (d.ok && !resultHtml && d.result) ? String(d.result) : '';
+    const techFooterHtml = renderTechnicalDetailsFooter(d, {
+      showRawJson,
+      rawResponse,
+      open: !structured && !resultHtml && !errorHtml
+    });
+
     body.innerHTML =
-      undoHtml +
-      (d.summary ? detailRow('Summary', d.summary) : '') +
-      detailHtmlRow('Time', '<span class="mono" title="' + esc(d.ts || '') + '">' + formatCallTimeHtml(d.ts) + '</span>') +
-      (d.ua ? detailRow('Client (User-Agent)', d.ua, false) : '') +
       errorHtml +
+      fallbackSummaryHtml +
       structured +
       resultHtml +
-      rawJsonHtml;
+      techFooterHtml;
     syncCallDrawerAutoWideFromDom();
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => syncAllSplitDiffHeights());
@@ -494,7 +571,9 @@ async function openCallDetail(id, opts){
     }
   } catch (e) {
     if (seq !== callDrawerOpenSeq) return;
-    if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
+    if (titleEl) titleEl.innerHTML = '<span class="pill err">Error</span>';
+    if (headActions) headActions.innerHTML = '';
+    if (headMeta) headMeta.innerHTML = '';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }
@@ -638,9 +717,13 @@ async function openJobLogs(jobId, wsId){
   const targetWsId = wsId || selectedWorkspaceId;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
+  const titleEl = document.getElementById('callDrawerTitle');
+  const headActions = document.getElementById('callDrawerHeadActions');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
   const body = document.getElementById('callDrawerBody');
-  if (headMeta) headMeta.innerHTML = '<div class="muted mono" style="font-size:11px;">Loading job logs…</div>';
+  if (titleEl) titleEl.innerHTML = '<span class="muted mono" style="font-size:12px;">Loading job logs…</span>';
+  if (headActions) headActions.innerHTML = '';
+  if (headMeta) headMeta.innerHTML = '';
   body.innerHTML = '';
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
@@ -651,8 +734,8 @@ async function openJobLogs(jobId, wsId){
     : ((d.status === 'exited' && (d.exitCode === 0 || d.exitCode == null)) ? 'ok' : (d.status === 'stopped' ? 'info' : 'err'));
   const jobTimingMarkup = (d) =>
     (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
-    (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
-    (d.finishedAt ? '<span>·</span><span>Finished <span data-time-ago="' + esc(d.finishedAt) + '">' + esc(timeAgo(d.finishedAt)) + '</span></span>' : '');
+    (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '" title="' + esc(formatCallTime(d.startedAt)) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
+    (d.finishedAt ? '<span>·</span><span>Finished <span data-time-ago="' + esc(d.finishedAt) + '" title="' + esc(formatCallTime(d.finishedAt)) + '">' + esc(timeAgo(d.finishedAt)) + '</span></span>' : '');
   const jobStatusLabel = (d) =>
     (d.status === 'running' ? spinnerIconSvg() : '') +
     '<span>' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>';
@@ -663,15 +746,15 @@ async function openJobLogs(jobId, wsId){
     if (seq !== callDrawerOpenSeq) return;
     if (!r.ok || !d.success) throw new Error(d.error || 'Job not found');
     const pillCls = jobPillClass(d);
+    if (titleEl) {
+      titleEl.innerHTML =
+        toolIconSvg('background_job') +
+        '<strong class="call-head-name">Background Job</strong>' +
+        '<span class="call-head-raw mono" title="' + esc(d.id) + '">· ' + esc(d.id) + '</span>';
+    }
+    if (headActions) headActions.innerHTML = '';
     if (headMeta) {
       headMeta.innerHTML =
-        '<div class="call-head-title">' +
-        '<div class="call-head-title-row">' +
-        toolIconSvg('background_job') +
-        '<strong>Background Job</strong>' +
-        '</div>' +
-        '<div class="call-head-pills"><span class="pill info">' + esc(d.id) + '</span></div>' +
-        '</div>' +
         '<div class="call-head-meta">' +
         '<span class="pill ' + pillCls + '" id="jobDrawerStatus">' + jobStatusLabel(d) + '</span>' +
         '<span id="jobDrawerTiming" style="display:inline-flex;align-items:center;gap:6px;">' + jobTimingMarkup(d) + '</span>' +
@@ -679,7 +762,7 @@ async function openJobLogs(jobId, wsId){
     }
     let lastLog = d.log || '';
     body.innerHTML =
-      detailTextareaRow('Command', d.command || '', { rows: 2, wrap: true, copyable: true }) +
+      detailTextareaRow('Command', d.command || '', { wrap: true, copyable: true }) +
       '<div class="detail-row">' +
       '<div class="detail-head-row"><div class="k">Output Log</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
       '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="14" spellcheck="false">' +
@@ -730,7 +813,9 @@ async function openJobLogs(jobId, wsId){
     }
   } catch (e) {
     if (seq !== callDrawerOpenSeq) return;
-    if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
+    if (titleEl) titleEl.innerHTML = '<span class="pill err">Error</span>';
+    if (headActions) headActions.innerHTML = '';
+    if (headMeta) headMeta.innerHTML = '';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }
@@ -743,9 +828,13 @@ async function openReplLogs(key, wsId){
   const targetWsId = wsId || selectedWorkspaceId;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
+  const titleEl = document.getElementById('callDrawerTitle');
+  const headActions = document.getElementById('callDrawerHeadActions');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
   const body = document.getElementById('callDrawerBody');
-  if (headMeta) headMeta.innerHTML = '<div class="muted mono" style="font-size:11px;">Loading REPL transcript…</div>';
+  if (titleEl) titleEl.innerHTML = '<span class="muted mono" style="font-size:12px;">Loading REPL transcript…</span>';
+  if (headActions) headActions.innerHTML = '';
+  if (headMeta) headMeta.innerHTML = '';
   body.innerHTML = '';
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
@@ -759,8 +848,8 @@ async function openReplLogs(key, wsId){
   };
   const replTimingMarkup = (d) =>
     (d.pid ? '<span>·</span><span>PID ' + esc(d.pid) + '</span>' : '') +
-    (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
-    (d.lastActivityAt ? '<span>·</span><span>Active <span data-time-ago="' + esc(d.lastActivityAt) + '">' + esc(timeAgo(d.lastActivityAt)) + '</span></span>' : '');
+    (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '" title="' + esc(formatCallTime(d.startedAt)) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
+    (d.lastActivityAt ? '<span>·</span><span>Active <span data-time-ago="' + esc(d.lastActivityAt) + '" title="' + esc(formatCallTime(d.lastActivityAt)) + '">' + esc(timeAgo(d.lastActivityAt)) + '</span></span>' : '');
   try {
     const r = await apiFetch(withCallWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key), targetWsId));
     if (seq !== callDrawerOpenSeq) return;
@@ -768,16 +857,19 @@ async function openReplLogs(key, wsId){
     if (seq !== callDrawerOpenSeq) return;
     if (!r.ok || !d.success) throw new Error(d.error || 'REPL session not found');
     const st = replStateBadge(d);
+    if (titleEl) {
+      titleEl.innerHTML =
+        toolIconSvg('execute') +
+        '<strong class="call-head-name">CLI REPL</strong>' +
+        '<span class="call-head-raw mono" title="' + esc(d.identifier) + '">· ' + esc(d.identifier) + '</span>';
+    }
+    if (headActions) {
+      headActions.innerHTML = !d.exited
+        ? '<button type="button" class="btn btn-danger-ghost call-head-revert-btn" id="replDrawerStopBtn">Stop REPL</button>'
+        : '';
+    }
     if (headMeta) {
       headMeta.innerHTML =
-        '<div class="call-head-title">' +
-        '<div class="call-head-title-row">' +
-        toolIconSvg('execute') +
-        '<strong>CLI REPL Console</strong>' +
-        (!d.exited ? '<button type="button" class="btn btn-danger-ghost" id="replDrawerStopBtn" style="padding:3px 9px;font-size:10.5px;margin-left:auto;">Stop REPL</button>' : '') +
-        '</div>' +
-        '<div class="call-head-pills"><span class="pill info">' + esc(d.identifier) + '</span></div>' +
-        '</div>' +
         '<div class="call-head-meta">' +
         '<span class="pill ' + st.cls + '" id="replDrawerStatus">' + st.html + '</span>' +
         '<span id="replDrawerTiming" style="display:inline-flex;align-items:center;gap:6px;">' + replTimingMarkup(d) + '</span>' +
@@ -795,8 +887,10 @@ async function openReplLogs(key, wsId){
     }
     let lastLog = d.log || '';
     body.innerHTML =
-      detailRow('Profile / Mode', (d.profileId || 'default') + ' · ' + (d.mode || 'repl')) +
-      (d.cwd ? detailRow('Working Directory', d.cwd, false, d.cwd, d.cwd) : '') +
+      detailMetaGrid([
+        { k: 'Profile / Mode', v: (d.profileId || 'default') + ' · ' + (d.mode || 'repl') },
+        d.cwd ? { k: 'Working Directory', v: d.cwd, title: d.cwd, copyValue: d.cwd, wide: true } : null
+      ]) +
       '<div class="detail-row">' +
       '<div class="detail-head-row"><div class="k">Live Transcript (read-only)</div><button type="button" class="copy-mini" data-copy-textarea="1">Copy</button></div>' +
       '<div class="v"><textarea id="liveLogOutput" class="detail-textarea mono wrap" readonly rows="16" spellcheck="false">' +
@@ -857,7 +951,9 @@ async function openReplLogs(key, wsId){
     }
   } catch (e) {
     if (seq !== callDrawerOpenSeq) return;
-    if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
+    if (titleEl) titleEl.innerHTML = '<span class="pill err">Error</span>';
+    if (headActions) headActions.innerHTML = '';
+    if (headMeta) headMeta.innerHTML = '';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }

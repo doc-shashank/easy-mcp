@@ -98,7 +98,7 @@ class FakeElement {
     this.value = '';
     this.checked = false;
     this.disabled = false;
-    this.open = false;
+    this._open = false;
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this.style = {
@@ -150,6 +150,13 @@ class FakeElement {
   get name() { return this._attrs.get('name') || ''; }
   set name(v) { this._attrs.set('name', String(v || '')); }
 
+  get open() { return !!this._open; }
+  set open(v) {
+    this._open = !!v;
+    if (this._open) this._attrs.set('open', '');
+    else this._attrs.delete('open');
+  }
+
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children[this.children.length - 1] || null; }
 
@@ -192,6 +199,7 @@ class FakeElement {
     if (k === 'value') this.value = v;
     if (k === 'checked') this.checked = true;
     if (k === 'disabled') this.disabled = true;
+    if (k === 'open') this._open = true;
     if (k === 'style') {
       for (const decl of v.split(';')) {
         const colon = decl.indexOf(':');
@@ -212,6 +220,7 @@ class FakeElement {
     const k = String(name).toLowerCase();
     if (k === 'disabled') this.disabled = false;
     if (k === 'checked') this.checked = false;
+    if (k === 'open') this._open = false;
     this._attrs.delete(k);
   }
 

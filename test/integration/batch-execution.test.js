@@ -283,5 +283,9 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     assert.equal(fast.isError, false);
     assert.match(fast.text, /BATCH_CMD_1/);
     assert.match(fast.text, /BATCH_CMD_2/);
+    assert.match(fast.meta.steps[0].output, /BATCH_CMD_1/);
+    assert.match(fast.meta.steps[1].output, /BATCH_CMD_2/);
+    assert.equal(typeof fast.meta.steps[0].offsetMs, 'number');
+    assert.equal(typeof fast.meta.steps[1].offsetMs, 'number');
   });
 });
