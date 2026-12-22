@@ -15,6 +15,9 @@ function createLifecycleController({
   isExplicitTokenOverride,
   getToken,
   getDesiredTunnelProviders,
+  isHeadless = () => false,
+  isSupervised = () => false,
+  closeServer,
   resetObservability,
   scheduleDashboardPush
 }) {
@@ -37,37 +40,116 @@ function createLifecycleController({
     scheduleDashboardPush('restart');
   }
 
-  function scheduleFullRestart() {
+  function performProcessExit(signal) {
+    if (typeof closeServer === 'function') {
+      closeServer({ exitProcess: true, signal });
+      return;
+    }
     const workspaceManager = getWorkspaceManager();
     const tunnel = getTunnel();
     const oauth = getOAuth();
     const adminRouter = getAdminRouter();
     const server = getServer();
 
+    workspaceManager.stopAll();
+    if (adminRouter) adminRouter.closeAllDashboardSse();
+    try { tunnel.stopTunnel(); } catch {}
+    tunnel.clearPidFile();
+    oauth.saveOAuthSync();
+    try {
+      server.close(() => process.exit(0));
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    } catch { process.exit(0); }
+    setTimeout(() => process.exit(0), 500).unref();
+  }
+
+  function scheduleShutdown(reason = 'dashboard') {
+    const adminRouter = getAdminRouter();
+    if (adminRouter && typeof adminRouter.suppressAutoShutdown === 'function') {
+      adminRouter.suppressAutoShutdown();
+    }
+
+    const supervised = isSupervised() && typeof process.send === 'function' && process.connected;
+    if (supervised) {
+      try {
+        process.send({ type: 'shutdown-requested', reason: String(reason || 'dashboard') });
+      } catch {}
+    }
+
+    console.log(`Easy MCP: server shutdown requested (${reason}) — process will exit`);
+    setTimeout(() => performProcessExit(reason), 150).unref();
+  }
+
+  function scheduleFullRestart() {
+    const workspaceManager = getWorkspaceManager();
+    const adminRouter = getAdminRouter();
+    if (adminRouter && typeof adminRouter.suppressAutoShutdown === 'function') {
+      adminRouter.suppressAutoShutdown();
+    }
+
     const defaultWs = workspaceManager.getDefaultWorkspace();
-    const launcher = path.join(__dirname, '..', '..', 'easy-mcp.js');
     const desiredTunnels = getDesiredTunnelProviders();
+    const port = getBoundPort() || defaultPort;
+    const token = getToken();
+    const tokenOverride = isExplicitTokenOverride() && token ? token : null;
+    const headless = !!isHeadless();
+
+    // Preferred path: when running under easy-mcp.js supervisor with IPC, hand off
+    // the restart parameters in-place so the supervisor respawns server/index.js
+    // in the same terminal (or headless supervisor) without opening a new console window.
+    const supervised = isSupervised() && typeof process.send === 'function' && process.connected;
+    if (supervised) {
+      try {
+        process.send({
+          type: 'full-restart',
+          port,
+          projectRoot: defaultWs.projectRoot || '',
+          readOnly: !!defaultWs.readOnly,
+          enableShell: !defaultWs.disableShell,
+          allowSecrets: !defaultWs.protectSecrets,
+          skipJail: !!defaultWs.skipJail,
+          noTunnel: desiredTunnels.size === 0,
+          headless,
+          tokenOverride
+        });
+        console.log('Dashboard: full restart requested — handing off to supervisor');
+        setTimeout(() => performProcessExit('full-restart'), 150).unref();
+        return;
+      } catch (err) {
+        console.error('IPC restart handoff failed, falling back to detached spawn:', err.message);
+      }
+    }
+
+    // Fallback path: unsupervised direct launch (e.g. `node server.js`)
+    const launcher = path.join(__dirname, '..', '..', 'easy-mcp.js');
     const cmd = fs.existsSync(launcher)
       ? [
           process.execPath,
           launcher,
           ...(defaultWs.projectRoot ? [defaultWs.projectRoot] : []),
-          '--port', String(getBoundPort() || defaultPort),
+          '--port', String(port),
           '--no-open',
           ...(defaultWs.readOnly ? ['--read-only'] : []),
           ...(!defaultWs.disableShell ? ['--enable-shell'] : []),
           ...(!defaultWs.protectSecrets ? ['--allow-secrets'] : []),
           ...(defaultWs.skipJail ? ['--dangerously-skip-jail'] : []),
-          ...(desiredTunnels.size === 0 ? ['--no-tunnel'] : [])
+          ...(desiredTunnels.size === 0 ? ['--no-tunnel'] : []),
+          ...(headless ? ['--headless', '--headless-child'] : [])
         ]
       : [process.execPath, path.join(__dirname, '..', 'index.js'), ...process.argv.slice(2)];
 
     const restartEnv = { ...process.env };
     delete restartEnv.EASY_MCP_TUNNEL;
     delete restartEnv.EASY_MCP_TUNNEL_EXPLICIT;
-    const token = getToken();
-    if (isExplicitTokenOverride() && token) {
-      restartEnv.EASY_MCP_TOKEN = token;
+    delete restartEnv.EASY_MCP_SUPERVISED;
+    delete restartEnv.EASY_MCP_SUPERVISOR_PID;
+    if (headless) {
+      restartEnv.EASY_MCP_HEADLESS = '1';
+    } else {
+      delete restartEnv.EASY_MCP_HEADLESS;
+    }
+    if (tokenOverride) {
+      restartEnv.EASY_MCP_TOKEN = tokenOverride;
       restartEnv.EASY_MCP_TOKEN_EXPLICIT = '1';
     } else {
       delete restartEnv.EASY_MCP_TOKEN;
@@ -94,24 +176,14 @@ function createLifecycleController({
     }
 
     console.log('Dashboard: full restart requested — process will exit');
-    workspaceManager.stopAll();
-    if (adminRouter) adminRouter.closeAllDashboardSse();
-    setTimeout(() => {
-      try { tunnel.stopTunnel(); } catch {}
-      tunnel.clearPidFile();
-      oauth.saveOAuthSync();
-      try {
-        server.close(() => process.exit(0));
-        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-      } catch { process.exit(0); }
-      setTimeout(() => process.exit(0), 500).unref();
-    }, 300);
+    setTimeout(() => performProcessExit('full-restart'), 300).unref();
   }
 
   return {
     softRestart,
     softRestartAll,
-    scheduleFullRestart
+    scheduleFullRestart,
+    scheduleShutdown
   };
 }
 

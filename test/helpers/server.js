@@ -63,6 +63,8 @@ async function startTestServer(t, options = {}) {
     readOnly: options.readOnly,
     skipJail: options.skipJail,
     allowSecrets: options.allowSecrets,
+    headless: options.headless,
+    headlessGraceMs: options.headlessGraceMs,
     interceptConsole: false,
     registerSignalHandlers: false,
     writePidFile: false,

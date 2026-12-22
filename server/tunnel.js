@@ -110,6 +110,9 @@ function createTunnelManager({
   easyMcpHome,
   pidFile,
   port,
+  getBoundPort = null,
+  supervisorPid = null,
+  headless = false,
   loadConfig,
   saveConfig,
   getProjectRoot,
@@ -197,7 +200,14 @@ function createTunnelManager({
     try {
       fs.mkdirSync(easyMcpHome, { recursive: true, mode: 0o700 });
       const tmp = pidFile + '.tmp.' + process.pid;
-      const payload = { serverPid: process.pid, tunnelPid: providers.cloudflare.proc?.pid || null, port };
+      const actualPort = (typeof getBoundPort === 'function' && getBoundPort()) || port;
+      const payload = {
+        serverPid: process.pid,
+        tunnelPid: providers.cloudflare.proc?.pid || null,
+        port: actualPort,
+        ...(supervisorPid ? { supervisorPid } : {}),
+        ...(headless ? { headless: true } : {})
+      };
       fs.writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, pidFile);
       if (process.platform !== 'win32') fs.chmodSync(pidFile, 0o600);

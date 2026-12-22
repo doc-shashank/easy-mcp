@@ -22,7 +22,8 @@ function buildDashboardData(wsId = 'default', ctx) {
     presets,
     serverLogs,
     transportErrors,
-    isNoTunnelBoot
+    isNoTunnelBoot,
+    isHeadless
   } = ctx;
 
   const workspaceManager = getWorkspaceManager();
@@ -214,6 +215,7 @@ function buildDashboardData(wsId = 'default', ctx) {
     },
     workspaceTunnelMode: ws.tunnelMode,
     noTunnelBoot,
+    headless: typeof isHeadless === 'function' ? !!isHeadless() : false,
     tunnelExposed: wsTunnelExposed,
     tailscaleInstalled,
     cloudflareProtocol: tunnel.getCloudflareProtocol(),

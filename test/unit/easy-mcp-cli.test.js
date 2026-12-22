@@ -58,6 +58,27 @@ describe('easy-mcp launcher CLI parsing and helpers', () => {
     assertThrowsCode(() => parseCliArgs(['--port', 'abc']), 'INVALID_PORT');
   });
 
+  it('parseCliArgs parses status/stop subcommands and headless flags', () => {
+    const st = parseCliArgs(['status'], process.cwd());
+    assert.equal(st.command, 'status');
+    assert.equal(st.projectArg, '');
+
+    const stop = parseCliArgs(['stop'], process.cwd());
+    assert.equal(stop.command, 'stop');
+    assert.equal(stop.projectArg, '');
+
+    const hl = parseCliArgs(['--headless', '--port', '9500', '--no-tunnel'], process.cwd());
+    assert.equal(hl.command, '');
+    assert.equal(hl.headless, true);
+    assert.equal(hl.headlessChild, false);
+    assert.equal(hl.port, 9500);
+    assert.equal(hl.noTunnel, true);
+
+    const bg = parseCliArgs(['--background', '--headless-child'], process.cwd());
+    assert.equal(bg.headless, true);
+    assert.equal(bg.headlessChild, true);
+  });
+
   it('buildRestartArgs strips --rotate-token and replaces --port with the resolved port', () => {
     assert.deepEqual(
       buildRestartArgs(['./proj', '--port', '9494', '--rotate-token', '--no-open'], 9501),

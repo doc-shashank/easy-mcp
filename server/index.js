@@ -121,6 +121,19 @@ function createServer(options = {}) {
   const shouldWritePidFile = !!options.writePidFile;
   const scrubBootstrapEnv = !!options.scrubBootstrapEnv;
 
+  const isHeadless = options.headless !== undefined
+    ? !!options.headless
+    : (args.includes('--headless') || env.EASY_MCP_HEADLESS === '1');
+  const isSupervised = options.supervised !== undefined
+    ? !!options.supervised
+    : (env.EASY_MCP_SUPERVISED === '1');
+  const supervisorPid = Number.isInteger(Number(env.EASY_MCP_SUPERVISOR_PID)) && Number(env.EASY_MCP_SUPERVISOR_PID) > 0
+    ? Number(env.EASY_MCP_SUPERVISOR_PID)
+    : null;
+  const headlessGraceMs = Number.isFinite(options.headlessGraceMs) && options.headlessGraceMs >= 0
+    ? options.headlessGraceMs
+    : 4500;
+
   let shuttingDown = false;
   let adminRouter = null;
 
@@ -335,6 +348,9 @@ function createServer(options = {}) {
     easyMcpHome,
     pidFile,
     port: PORT,
+    getBoundPort: () => boundPort,
+    supervisorPid,
+    headless: isHeadless,
     loadConfig: configStore.loadConfig,
     saveConfig: configStore.saveConfig,
     getProjectRoot: () => workspaceManager.getDefaultWorkspace().projectRoot,
@@ -565,6 +581,9 @@ function createServer(options = {}) {
     isExplicitTokenOverride: () => keyStore.isExplicitOverride(),
     getToken: () => keyStore.getToken(),
     getDesiredTunnelProviders,
+    isHeadless: () => isHeadless,
+    isSupervised: () => isSupervised,
+    closeServer: (opts = {}) => close({ ...opts, exitProcess: registerSignalHandlers && opts.exitProcess !== false }),
     resetObservability: () => logger.resetAll(),
     scheduleDashboardPush
   });
@@ -585,6 +604,8 @@ function createServer(options = {}) {
     transportErrors,
     isShuttingDown: () => shuttingDown,
     isNoTunnelBoot: () => noTunnelBoot,
+    isHeadless: () => isHeadless,
+    headlessGraceMs,
     redactLogSecrets,
     pushServerLog,
     syncActiveTunnels,
@@ -597,6 +618,7 @@ function createServer(options = {}) {
     softRestart: lifecycle.softRestart,
     softRestartAll: lifecycle.softRestartAll,
     scheduleFullRestart: lifecycle.scheduleFullRestart,
+    scheduleShutdown: lifecycle.scheduleShutdown,
     sendJson,
     readJsonBody
   });
@@ -724,6 +746,7 @@ function createServer(options = {}) {
 
   let sigintHandler = null;
   let sigtermHandler = null;
+  let ipcMessageHandler = null;
 
   async function close({ exitProcess = false, signal = '' } = {}) {
     if (shuttingDown) return;
@@ -732,6 +755,7 @@ function createServer(options = {}) {
     clearInterval(cleanupTimer);
     if (sigintHandler) { process.removeListener('SIGINT', sigintHandler); sigintHandler = null; }
     if (sigtermHandler) { process.removeListener('SIGTERM', sigtermHandler); sigtermHandler = null; }
+    if (ipcMessageHandler) { process.removeListener('message', ipcMessageHandler); ipcMessageHandler = null; }
     logger.restoreConsole();
     try { tunnel.stopTunnel(); } catch {}
     if (shouldWritePidFile) tunnel.clearPidFile();
@@ -766,8 +790,14 @@ function createServer(options = {}) {
   if (registerSignalHandlers) {
     sigintHandler = () => shutdown('SIGINT');
     sigtermHandler = () => shutdown('SIGTERM');
+    ipcMessageHandler = (msg) => {
+      if (msg && typeof msg === 'object' && msg.type === 'shutdown') {
+        shutdown('IPC_SHUTDOWN');
+      }
+    };
     process.on('SIGINT', sigintHandler);
     process.on('SIGTERM', sigtermHandler);
+    process.on('message', ipcMessageHandler);
   }
 
   server.requestTimeout = 0;

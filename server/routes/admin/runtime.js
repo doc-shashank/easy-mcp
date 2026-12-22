@@ -20,6 +20,7 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
     softRestart,
     softRestartAll,
     scheduleFullRestart,
+    scheduleShutdown,
     sendJson,
     readJsonBody
   } = ctx;
@@ -113,6 +114,16 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
     }
     sendJson(res, 200, { success: true, mode: 'hard', reload: true, tunnelUrlChanges: tunnel.getProviderState('cloudflare').active });
     scheduleFullRestart();
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+    if (typeof scheduleShutdown !== 'function') {
+      sendJson(res, 501, { success: false, error: 'Shutdown handler unavailable' });
+      return true;
+    }
+    sendJson(res, 200, { success: true, shuttingDown: true });
+    scheduleShutdown('dashboard');
     return true;
   }
 

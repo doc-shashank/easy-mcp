@@ -81,13 +81,17 @@ function restartNote(text){
   if (el) el.textContent = text;
 }
 
+function setServerActionButtonsDisabled(disabled){
+  for (const id of ['restartQuickBtn', 'restartFullBtn', 'shutdownServerBtn']) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !!disabled;
+  }
+}
+
 async function restartServer(mode){
   if (restartPending) return;
   restartPending = true;
-  const qBtn = document.getElementById('restartQuickBtn');
-  const fBtn = document.getElementById('restartFullBtn');
-  if (qBtn) qBtn.disabled = true;
-  if (fBtn) fBtn.disabled = true;
+  setServerActionButtonsDisabled(true);
   restartNote(mode === 'soft' ? 'Restarting all workspaces (keeping active tunnels)…' : 'Restarting server process…');
   try {
     const res = await apiFetch('/api/restart', {
@@ -107,8 +111,7 @@ async function restartServer(mode){
     if (mode === 'soft') {
       restartNote('Restart failed: ' + e.message);
       restartPending = false;
-      if (qBtn) qBtn.disabled = false;
-      if (fBtn) fBtn.disabled = false;
+      setServerActionButtonsDisabled(false);
     } else {
       await waitForRestart();
     }
@@ -127,10 +130,39 @@ async function confirmFullRestart(){
   restartServer('hard');
 }
 
+async function confirmShutdownServer(){
+  const yes = await openConfirmModal({
+    title: 'Shut Down Easy MCP?',
+    body: 'This will stop the Easy MCP server process, close active tunnels, and disconnect all MCP clients.',
+    warning: 'To use Easy MCP again, start it from your launcher or terminal.',
+    confirmLabel: 'Shut Down',
+    variant: 'danger'
+  });
+  if (!yes) return;
+  await shutdownServer();
+}
+
+async function shutdownServer(){
+  if (restartPending) return;
+  restartPending = true;
+  setServerActionButtonsDisabled(true);
+  restartNote('Shutting down Easy MCP server…');
+  try {
+    const res = await apiFetch('/api/shutdown', { method: 'POST', json: {} });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || d.success === false) throw new Error(d.error || ('Shutdown failed (HTTP ' + res.status + ')'));
+    restartNote('Server shut down cleanly. You can close this tab.');
+  } catch (e) {
+    restartNote('Shutdown failed: ' + (e && e.message ? e.message : 'network error'));
+    restartPending = false;
+    setServerActionButtonsDisabled(false);
+  }
+}
+
 async function waitForRestart(){
   const note = document.getElementById('restartMsg');
   // Give the old process time to release its port before probing.
-  await new Promise(r => setTimeout(r, 2500));
+  await new Promise(r => setTimeout(r, 1200));
   const started = Date.now();
   while (Date.now() - started < 20000) {
     try {
@@ -147,8 +179,7 @@ async function waitForRestart(){
   }
   note.textContent = 'Server restarted, but this link may be stale. If the page stops working, open the new dashboard link printed in the launcher/console.';
   restartPending = false;
-  document.getElementById('restartQuickBtn').disabled = false;
-  document.getElementById('restartFullBtn').disabled = false;
+  setServerActionButtonsDisabled(false);
 }
 
 async function pickFolder(btn){

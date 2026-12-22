@@ -31,6 +31,8 @@ function createAdminRouter({
   transportErrors,
   isShuttingDown,
   isNoTunnelBoot = () => false,
+  isHeadless = () => false,
+  headlessGraceMs = 4500,
   redactLogSecrets,
   pushServerLog,
   syncActiveTunnels,
@@ -43,6 +45,7 @@ function createAdminRouter({
   softRestart,
   softRestartAll,
   scheduleFullRestart,
+  scheduleShutdown,
   sendJson,
   readJsonBody
 }) {
@@ -52,10 +55,37 @@ function createAdminRouter({
   let dashboardPushTimer = null;
   const pendingDashboardPushReasons = new Set();
   let isBroadcastingDashboard = false;
+  let hadDashboardSseClient = false;
+  let headlessShutdownTimer = null;
+  let suppressHeadlessAutoShutdown = false;
+
+  function cancelHeadlessShutdownTimer() {
+    if (headlessShutdownTimer) {
+      clearTimeout(headlessShutdownTimer);
+      headlessShutdownTimer = null;
+    }
+  }
+
+  function suppressAutoShutdown() {
+    suppressHeadlessAutoShutdown = true;
+    cancelHeadlessShutdownTimer();
+  }
+
+  function maybeScheduleHeadlessAutoShutdown() {
+    if (!isHeadless() || !hadDashboardSseClient || dashboardSseClients.size > 0) return;
+    if (isShuttingDown() || suppressHeadlessAutoShutdown) return;
+    if (headlessShutdownTimer || typeof scheduleShutdown !== 'function') return;
+    headlessShutdownTimer = setTimeout(() => {
+      headlessShutdownTimer = null;
+      if (dashboardSseClients.size > 0 || isShuttingDown() || suppressHeadlessAutoShutdown) return;
+      scheduleShutdown('dashboard-closed');
+    }, headlessGraceMs);
+    if (typeof headlessShutdownTimer.unref === 'function') headlessShutdownTimer.unref();
+  }
 
   function closeDashboardSseClient(client) {
     if (!client) return;
-    dashboardSseClients.delete(client);
+    const removed = dashboardSseClients.delete(client);
     if (client.keepAlive) {
       clearInterval(client.keepAlive);
       client.keepAlive = null;
@@ -63,9 +93,13 @@ function createAdminRouter({
     try {
       if (client.res && !client.res.writableEnded && !client.res.destroyed) client.res.end();
     } catch {}
+    if (removed) {
+      maybeScheduleHeadlessAutoShutdown();
+    }
   }
 
   function closeAllDashboardSse() {
+    cancelHeadlessShutdownTimer();
     if (dashboardPushTimer) {
       clearTimeout(dashboardPushTimer);
       dashboardPushTimer = null;
@@ -137,6 +171,7 @@ function createAdminRouter({
     serverLogs,
     transportErrors,
     isNoTunnelBoot,
+    isHeadless,
     redactLogSecrets,
     pushServerLog,
     scheduleDashboardPush,
@@ -151,6 +186,7 @@ function createAdminRouter({
     softRestart,
     softRestartAll,
     scheduleFullRestart,
+    scheduleShutdown,
     sendJson,
     readJsonBody
   };
@@ -178,6 +214,8 @@ function createAdminRouter({
     }
     const client = { res, keepAlive: null };
     dashboardSseClients.add(client);
+    hadDashboardSseClient = true;
+    cancelHeadlessShutdownTimer();
     const cleanup = () => closeDashboardSseClient(client);
     req.on('close', cleanup);
     res.on('close', cleanup);
@@ -221,6 +259,7 @@ function createAdminRouter({
     isAdminRoutePath,
     scheduleDashboardPush,
     closeAllDashboardSse,
+    suppressAutoShutdown,
     dashboardData,
     handleAdminRoute
   };

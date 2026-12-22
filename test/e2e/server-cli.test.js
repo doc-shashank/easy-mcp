@@ -180,4 +180,89 @@ describe('CLI server process E2E smoke tests', () => {
 
     await proc.stop();
   });
+
+  it('supervises in-place Full Restart over IPC via easy-mcp.js and supports status/stop CLI subcommands', async (t) => {
+    const net = require('node:net');
+    const { spawnSync } = require('node:child_process');
+    const homeDir = createTempDir(t, 'emcp-e2e-sup-home-');
+    const workDir = createTempDir(t, 'emcp-e2e-sup-work-');
+    writeFiles(workDir, { 'sup.txt': 'SUPERVISOR_OK\n' });
+
+    const freePort = await new Promise((resolve, reject) => {
+      const s = net.createServer();
+      s.once('error', reject);
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const token = 'e2e_sup_master_token_123456';
+    const proc = await spawnServerProcess(t, {
+      entry: 'easy-mcp.js',
+      args: [workDir, '--port', String(freePort), '--no-tunnel', '--no-open'],
+      env: {
+        EASY_MCP_HOME: homeDir,
+        EASY_MCP_TOKEN: token
+      }
+    });
+
+    const { baseUrl } = await proc.waitUntilListening();
+    const pidFile = path.join(homeDir, 'server.pid');
+    assert.equal(fs.existsSync(pidFile), true);
+    const pidBefore = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    assert.equal(pidBefore.supervisorPid, proc.child.pid);
+    assert.ok(pidBefore.serverPid > 0 && pidBefore.serverPid !== proc.child.pid);
+
+    // Trigger Full Restart from admin API
+    const htmlBefore = await (await fetch(`${baseUrl}/`)).text();
+    const adminSecret = htmlBefore.match(/<meta name="easy-mcp-admin" content="([^"]+)">/)?.[1];
+    assert.ok(adminSecret);
+
+    const restartRes = await fetch(`${baseUrl}/api/restart`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': adminSecret },
+      body: JSON.stringify({ mode: 'hard' })
+    });
+    assert.equal(restartRes.status, 200);
+
+    // Wait for supervisor to respawn a NEW serverPid while keeping the SAME supervisorPid
+    let pidAfter = null;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      try {
+        const rec = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+        if (rec && rec.serverPid && rec.serverPid !== pidBefore.serverPid && isPidAlive(rec.serverPid)) {
+          const probe = await fetch(`${baseUrl}/`);
+          if (probe.ok) {
+            pidAfter = rec;
+            break;
+          }
+        }
+      } catch {}
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(pidAfter, 'Supervisor should respawn a new server process after Full Restart');
+    assert.equal(pidAfter.supervisorPid, proc.child.pid, 'Supervisor PID must remain the same across Full Restart');
+    assert.notEqual(pidAfter.serverPid, pidBefore.serverPid, 'Server child PID must change after Full Restart');
+
+    // CLI `status` reports running
+    const statusRun = spawnSync(process.execPath, [path.resolve(__dirname, '..', '..', 'easy-mcp.js'), 'status'], {
+      env: { ...process.env, EASY_MCP_HOME: homeDir },
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(statusRun.status, 0);
+    assert.match(statusRun.stdout, /Easy MCP is running/i);
+
+    // CLI `stop` cleanly stops the running supervisor + server
+    const stopRun = spawnSync(process.execPath, [path.resolve(__dirname, '..', '..', 'easy-mcp.js'), 'stop'], {
+      env: { ...process.env, EASY_MCP_HOME: homeDir },
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(stopRun.status, 0);
+    assert.equal(await waitForPidExit(pidAfter.serverPid, 5000), true, 'Server PID should exit after CLI stop');
+    assert.equal(await waitForPidExit(proc.child.pid, 5000), true, 'Supervisor PID should exit after CLI stop');
+  });
 });

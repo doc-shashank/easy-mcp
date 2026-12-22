@@ -462,6 +462,8 @@ function renderGlobalServer(d){
   if (typeof document === 'undefined' || !d) return;
   const addrEl = document.getElementById('globalServerAddr');
   if (addrEl && d.localPort) addrEl.textContent = '127.0.0.1:' + d.localPort;
+  const modeEl = document.getElementById('globalServerMode');
+  if (modeEl) modeEl.style.display = d.headless ? 'inline-flex' : 'none';
 }
 
 function renderLandingGlobal(d){

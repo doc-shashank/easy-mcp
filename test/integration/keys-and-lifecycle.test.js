@@ -181,4 +181,64 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     assert.equal(noneTun.data.workspaceTunnelMode, 'none');
     assert.equal(noneTun.data.publicUrl, null);
   });
+
+  it('supports /api/shutdown and auto-shuts down on dashboard SSE close in headless mode only', async (t) => {
+    // 1. Non-headless server stays alive when dashboard SSE closes
+    const normalApp = await startTestServer(t, { headless: false, headlessGraceMs: 80 });
+    const dashNormal = (await normalApp.admin('/api/dashboard')).data;
+    assert.equal(dashNormal.headless, false);
+
+    const ac1 = new AbortController();
+    const sse1 = await fetch(`${normalApp.baseUrl}/api/events`, {
+      headers: { 'X-Easy-Mcp-Admin': normalApp.adminSecret },
+      signal: ac1.signal
+    });
+    assert.equal(sse1.status, 200);
+    ac1.abort();
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal((await normalApp.admin('/api/dashboard')).status, 200, 'Non-headless server must stay up after dashboard closes');
+
+    // 2. Headless server shuts down automatically after last dashboard SSE disconnects
+    const headlessApp = await startTestServer(t, { headless: true, headlessGraceMs: 120 });
+    const dashHeadless = (await headlessApp.admin('/api/dashboard')).data;
+    assert.equal(dashHeadless.headless, true);
+
+    const ac2 = new AbortController();
+    const sse2 = await fetch(`${headlessApp.baseUrl}/api/events`, {
+      headers: { 'X-Easy-Mcp-Admin': headlessApp.adminSecret },
+      signal: ac2.signal
+    });
+    assert.equal(sse2.status, 200);
+    ac2.abort();
+
+    // Wait for grace period + shutdown delay (120ms + 150ms)
+    const closedDeadline = Date.now() + 3000;
+    let isListening = true;
+    while (Date.now() < closedDeadline) {
+      if (!headlessApp.srv.server.listening) {
+        isListening = false;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 40));
+    }
+    assert.equal(isListening, false, 'Headless server must shut down automatically when last dashboard SSE closes');
+
+    // 3. Explicit POST /api/shutdown closes the server cleanly
+    const shutApp = await startTestServer(t, { headless: false });
+    const shutRes = await shutApp.admin('/api/shutdown', { method: 'POST', body: {} });
+    assert.equal(shutRes.status, 200);
+    assert.equal(shutRes.data.success, true);
+    assert.equal(shutRes.data.shuttingDown, true);
+
+    const shutDeadline = Date.now() + 3000;
+    let stillListening = true;
+    while (Date.now() < shutDeadline) {
+      if (!shutApp.srv.server.listening) {
+        stillListening = false;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 40));
+    }
+    assert.equal(stillListening, false, 'Server must close after POST /api/shutdown');
+  });
 });

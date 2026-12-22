@@ -303,7 +303,7 @@ describe('dashboard pure UI helper functions', () => {
       'globalCfUrl', 'globalCfRetryBtn', 'globalCfCopyBtn', 'globalCfSettingsBtn', 'globalCfSettingsMenu', 'globalCfEnableTog', 'cfProtoAuto', 'cfProtoHttp2',
       'globalTsUrl', 'globalTsRetryBtn', 'globalTsCopyBtn', 'globalTsDownloadBtn', 'globalTsSettingsBtn', 'globalTsSettingsMenu', 'globalTsEnableTog', 'globalTsSettingsStatus',
       'globalMasterToken', 'globalMasterTokenToggleBtn', 'globalRotateMasterBtn', 'globalCopyMasterBtn', 'globalOAuthSummary', 'globalSeeAllOAuthBtn', 'globalRevokeAllOAuthBtn',
-      'globalServerAddr', 'restartQuickBtn', 'restartFullBtn',
+      'globalServerAddr', 'globalServerMode', 'restartQuickBtn', 'restartFullBtn', 'shutdownServerBtn',
       'workspaceView', 'wsTopbar', 'topbarLogoBtn',
       'topbarWsSwitcher', 'topbarWsBadge', 'statusLine', 'wsSwitcherChevron', 'wsInlineRenameBtn', 'wsNameInput', 'wsStatusFlags', 'wsSwitcherMenu',
       'navMcp', 'navMcpWarnIcon', 'navToolCalls', 'navSecurity', 'navProfiles',
