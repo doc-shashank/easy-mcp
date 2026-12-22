@@ -54,7 +54,7 @@ const RESULT_PREVIEW_TOOLS = new Set([
   'node_script', 'node_test', 'node_typecheck',
   'python_test', 'python_lint', 'python_typecheck',
   'available_paths', 'execute',
-  'batch', 'read_batch', 'batch_search'
+  'batch', 'batch_read', 'batch_search'
 ]);
 
 function dirExistsSync(p) {

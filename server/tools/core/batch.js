@@ -6,7 +6,7 @@ const { sleepAbortable } = require('../shared/runner');
 const { safePrefix, redactProjectRoot } = require('../shared/output');
 
 const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
-const BATCH_TOOL_NAMES = new Set(['batch', 'read_batch', 'batch_search']);
+const BATCH_TOOL_NAMES = new Set(['batch', 'batch_read', 'batch_search']);
 const SEARCH_BATCH_TOOLS = new Set(['search_files', 'find_files']);
 
   function isStepReadOnly(deps, toolName, stepArgs) {
@@ -118,7 +118,7 @@ const tools = [
 
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, and unified 1-click Undo. For purely search-only exploration (search_files / find_files), prefer batch_search; for mixed read-only exploration, prefer read_batch instead (readOnlyHint: true). Do not put long-running commands that need intermediate inspection inside batch.',
+      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, and unified 1-click Undo. For purely search-only exploration (search_files / find_files), prefer batch_search; for mixed read-only exploration, prefer batch_read instead (readOnlyHint: true). Do not put long-running commands that need intermediate inspection inside batch.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -131,7 +131,7 @@ const tools = [
               type: 'object',
               properties: {
                 id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
-                tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch", "read_batch", or "batch_search").' },
+                tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch", "batch_read", or "batch_search").' },
                 arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
               },
               required: ['tool']
@@ -648,7 +648,7 @@ const tools = [
       }
     },
     {
-      name: 'read_batch',
+      name: 'batch_read',
 
       friendlyName: "Batch Read-Only Calls",
 
@@ -665,11 +665,11 @@ const tools = [
       const adds = Number(m.addedLines || 0);
       const dels = Number(m.removedLines || 0);
       const stats = [adds > 0 ? `+${adds}` : '', dels > 0 ? `-${dels}` : ''].filter(Boolean).join(' ');
-      return `Batch (${n} call${n === 1 ? '' : 's'}${preview ? ': ' + preview : ''})${stats ? ' ' + stats : ''}`;
+      return `Batch Read (${n} call${n === 1 ? '' : 's'}${preview ? ': ' + preview : ''})${stats ? ' ' + stats : ''}`;
 
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn. For search-only batches (search_files / find_files), prefer batch_search instead. Prefer read_batch over batch for mixed read-only exploration (reading files, git status/diff, outlines, background_job status/list). Rejects any mutating or command-executing sub-call before execution.',
+      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn. For search-only batches (search_files / find_files), prefer batch_search instead. Prefer batch_read over batch for mixed read-only exploration (reading files, git status/diff, outlines, background_job status/list). Rejects any mutating or command-executing sub-call before execution.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -682,7 +682,7 @@ const tools = [
               type: 'object',
               properties: {
                 id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
-                tool: { type: 'string', minLength: 1, description: 'Name of a read-only tool to invoke (cannot be "batch", "read_batch", or "batch_search").' },
+                tool: { type: 'string', minLength: 1, description: 'Name of a read-only tool to invoke (cannot be "batch", "batch_read", or "batch_search").' },
                 arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
               },
               required: ['tool']
@@ -716,7 +716,7 @@ const tools = [
             { argFieldPrefix: `calls[${i}].arguments`, disallowBatch: true }
           );
           if (!isStepReadOnly(deps, stepToolName, normalizedArgs)) {
-            throw codedError('BATCH_NON_READONLY', `Tool "${stepToolName}" is not read-only and cannot be used inside read_batch (calls[${i}]); use batch instead.`);
+            throw codedError('BATCH_NON_READONLY', `Tool "${stepToolName}" is not read-only and cannot be used inside batch_read (calls[${i}]); use batch instead.`);
           }
         }
         const batchTool = deps.getTools().find(t => t.name === 'batch');
@@ -725,7 +725,7 @@ const tools = [
           mode: 'parallel_reads',
           stop_on_error: stop_on_error ?? false,
           max_output_chars
-        }, { ...ctx, _batchLabel: 'read_batch' });
+        }, { ...ctx, _batchLabel: 'batch_read' });
       }
     },
     {
@@ -747,7 +747,7 @@ const tools = [
 
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 search calls (search_files and find_files) in parallel (up to 5 concurrent workers) in a single turn. Use batch_search instead of read_batch whenever you are running multiple searches. Rejects any non-search sub-call before execution.',
+      description: 'Execute 1 to 15 search calls (search_files and find_files) in parallel (up to 5 concurrent workers) in a single turn. Use batch_search instead of batch_read whenever you are running multiple searches. Rejects any non-search sub-call before execution.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -788,7 +788,7 @@ const tools = [
             throw codedError('NESTED_BATCH', `Nested batch calls are not allowed (calls[${i}])`);
           }
           if (!SEARCH_BATCH_TOOLS.has(stepToolName)) {
-            throw codedError('BATCH_NON_SEARCH', `Tool "${stepToolName}" is not a search tool and cannot be used inside batch_search (calls[${i}]); only search_files and find_files are allowed — use read_batch or batch instead.`);
+            throw codedError('BATCH_NON_SEARCH', `Tool "${stepToolName}" is not a search tool and cannot be used inside batch_search (calls[${i}]); only search_files and find_files are allowed — use batch_read or batch instead.`);
           }
           deps.validateToolInvocation(
             stepToolName,

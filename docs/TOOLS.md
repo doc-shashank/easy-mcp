@@ -14,11 +14,11 @@
 | **Node.js / TS (3)** | `node_script`, `node_test`, `node_typecheck` *(active in `Node.js / TS` profile)* |
 | **Python (3)** | `python_test`, `python_lint`, `python_typecheck` *(active in `Python` profile)* |
 | **CLI (2)** | `available_paths`, `execute` *(active in `CLI Sandbox` profile)* |
-| **Workflow (3)** | `batch_search` *(1–15 parallel `search_files`/`find_files` calls)*, `read_batch` *(1–15 read-only calls)*, `batch` *(1–15 mixed/mutating calls)* |
+| **Workflow (3)** | `batch_search` *(1–15 parallel `search_files`/`find_files` calls)*, `batch_read` *(1–15 read-only calls)*, `batch` *(1–15 mixed/mutating calls)* |
 
 ## MCP Annotations (`v2.7.0`)
 
-- **Read-only tools** (including `batch_search`, `read_batch`): `{ readOnlyHint: true, destructiveHint: false, idempotentHint: true }`
+- **Read-only tools** (including `batch_search`, `batch_read`): `{ readOnlyHint: true, destructiveHint: false, idempotentHint: true }`
 - **Reversible writes & structured check/test/lint tools** (`edit_file`, `edit_files`, `write_file`, `write_files`, `create_directory`, `background_job`, `dotnet_*`, `cargo_*`, `node_*`, `python_*`): `destructiveHint: false`
 - **High-risk / destructive tools** (`delete_file`, `move_file`, `execute_command`, `run_preset`, `execute`, `batch`): `destructiveHint: true`
 

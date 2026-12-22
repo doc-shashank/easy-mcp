@@ -23,13 +23,13 @@ function makeBudgetRegistry(t, files, redactSecrets) {
   }).registry;
 }
 
-describe('batch and read_batch output budgeting', () => {
+describe('batch and batch_read output budgeting', () => {
   it('retains all reads without truncation when the total reply fits in either order', async (t) => {
     const registry = makeBudgetRegistry(t, { 'long.txt': 'L'.repeat(7300) + '-end', 'short.txt': 'short' });
     const pair = [readStep('long.txt'), readStep('short.txt')];
     const originals = await Promise.all(pair.map(r => registry.callTool(r.tool, r.arguments)));
 
-    for (const [tool, mode] of [['batch', 'parallel_reads'], ['batch', 'sequential'], ['read_batch']]) {
+    for (const [tool, mode] of [['batch', 'parallel_reads'], ['batch', 'sequential'], ['batch_read']]) {
       for (const calls of [pair, [...pair].reverse()]) {
         const text = await registry.callTool(tool, { calls, ...(mode ? { mode } : {}), max_output_chars: 8000 });
         assertWithinBudget(text, 8000);
@@ -39,17 +39,17 @@ describe('batch and read_batch output budgeting', () => {
     }
   });
 
-  it('charges headers, ids, separators, and markers strictly inside max_output_chars for batch and read_batch', async (t) => {
+  it('charges headers, ids, separators, and markers strictly inside max_output_chars for batch and batch_read', async (t) => {
     const registry = makeBudgetRegistry(t, { 'long.txt': 'x'.repeat(12000) });
 
     const bText = await registry.callTool('batch', { calls: [readStep('long.txt', 'n'.repeat(80))], max_output_chars: 8000 });
     assertWithinBudget(bText, 8000);
     assert.ok(bText.endsWith(MARKER));
 
-    const rbText = await registry.callTool('read_batch', { calls: [readStep('long.txt')], max_output_chars: 8000 });
-    assertWithinBudget(rbText, 8000);
-    assert.match(rbText, /^read_batch: 1\/1 succeeded/);
-    assert.ok(rbText.endsWith(MARKER));
+    const brText = await registry.callTool('batch_read', { calls: [readStep('long.txt')], max_output_chars: 8000 });
+    assertWithinBudget(brText, 8000);
+    assert.match(brText, /^batch_read: 1\/1 succeeded/);
+    assert.ok(brText.endsWith(MARKER));
 
     const bsText = await registry.callTool('batch_search', {
       calls: [{ tool: 'search_files', arguments: { query: 'x' } }],

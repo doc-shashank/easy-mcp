@@ -34,12 +34,12 @@ describe('dashboard pure UI helper functions', () => {
     });
     assert.match(sBatch, />Batch<\/span>.*3 calls.*\+5.*-2/);
 
-    const sReadBatch = ui.formatCallTableSummaryHtml({
-      tool: 'read_batch',
+    const sBatchRead = ui.formatCallTableSummaryHtml({
+      tool: 'batch_read',
       ok: true,
       meta: { totalCount: 2, tools: ['read_file', 'search_files'] }
     });
-    assert.match(sReadBatch, />Read Batch<\/span>.*2 calls/);
+    assert.match(sBatchRead, />Batch Read<\/span>.*2 calls/);
 
     const sBatchSearch = ui.formatCallTableSummaryHtml({
       tool: 'batch_search',

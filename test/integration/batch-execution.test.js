@@ -9,7 +9,7 @@ const { createTestRegistry } = require('../helpers/workspace');
 const { createFakeClock } = require('../helpers/clock');
 const { assertRejectsCode } = require('../helpers/assertions');
 
-describe('batch and read_batch execution, snapshots, and pacing', () => {
+describe('batch and batch_read execution, snapshots, and pacing', () => {
   it('executes mixed read/write waves, records a single top-level call, and preserves project_summary path', async (t) => {
     const clock = createFakeClock();
     const { dir, registry, completedCalls } = createTestRegistry(t, {
@@ -43,7 +43,7 @@ describe('batch and read_batch execution, snapshots, and pacing', () => {
     assert.ok(projSum.text.includes(`Project: ${dir}`));
   });
 
-  it('rejects nested batches, non-read-only calls in read_batch, and invalid sub-calls before side effects', async (t) => {
+  it('rejects nested batches, non-read-only calls in batch_read, and invalid sub-calls before side effects', async (t) => {
     const { dir, registry } = createTestRegistry(t, { files: { 'a.txt': 'ok\n' } });
 
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
@@ -54,7 +54,7 @@ describe('batch and read_batch execution, snapshots, and pacing', () => {
     }), 'NESTED_BATCH');
     assert.equal(fs.existsSync(path.join(dir, 'never1.txt')), false);
 
-    await assertRejectsCode(() => registry.callToolDetailed('read_batch', {
+    await assertRejectsCode(() => registry.callToolDetailed('batch_read', {
       calls: [{ tool: 'write_file', arguments: { path: 'never2.txt', content: 'x' } }]
     }), 'BATCH_NON_READONLY');
 
