@@ -205,6 +205,28 @@ function sanitizeFsError(err, relLabel, projectRoot, canonicalRoot, extraRoots =
   return redactProjectRoot(err && err.message ? err.message : String(err), projectRoot, canonicalRoot, extraRoots);
 }
 
+function allocateWaterFillingBudget(items, totalBudget, getDesiredLength, applyWithShare = null) {
+  const n = Array.isArray(items) ? items.length : 0;
+  const usedByIndex = new Array(n).fill(0);
+  if (n === 0) return usedByIndex;
+  let remBudget = Math.max(0, Math.floor(Number(totalBudget) || 0));
+  const order = items.map((item, idx) => ({
+    item,
+    idx,
+    desired: Math.max(0, Math.floor(Number(getDesiredLength(item, idx)) || 0))
+  }));
+  order.sort((a, b) => a.desired - b.desired);
+  for (let i = 0; i < n; i++) {
+    const share = Math.max(0, Math.floor(remBudget / (n - i)));
+    const used = typeof applyWithShare === 'function'
+      ? Math.max(0, Math.floor(Number(applyWithShare(order[i].item, share, order[i].idx)) || 0))
+      : Math.min(order[i].desired, share);
+    usedByIndex[order[i].idx] = used;
+    remBudget = Math.max(0, remBudget - used);
+  }
+  return usedByIndex;
+}
+
 module.exports = {
   formatBytesShort,
   stripAnsi,
@@ -216,5 +238,6 @@ module.exports = {
   sliceCommandOutput,
   escapeRegExpStr,
   redactProjectRoot,
-  sanitizeFsError
+  sanitizeFsError,
+  allocateWaterFillingBudget
 };

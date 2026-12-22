@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { sha256Buf } = require('../../security');
+const { sha256Buf, codedError } = require('../../security');
 const {
   formatLineContext,
   applyFileEditBatch,
@@ -9,6 +9,40 @@ const {
 } = require('../shared/edit-engine');
 const { readTextFileAsync } = require('../shared/fs-helpers');
 const { formatBytesShort } = require('../shared/output');
+
+function buildPostEditSnippets(text, applied, maxChars = 2000) {
+  const updatedLines = text.replace(/\r\n/g, '\n').split('\n');
+  if (!updatedLines.length) return '';
+  const blocks = [];
+  let used = 0;
+  let omitted = 0;
+  for (let i = 0; i < applied.length; i++) {
+    const e = applied[i];
+    if (!e || e.occurrences > 1) continue;
+    const rawStart = e.finalStartLine != null ? e.finalStartLine : (e.mode === 'insert-after' ? (e.afterLine + 1) : (e.startLine || 1));
+    const start = Math.max(1, Math.min(updatedLines.length, rawStart));
+    const rawEnd = e.finalEndLine != null ? e.finalEndLine : (start + Math.max(0, (e.newLines || 1) - 1));
+    const spanEnd = Math.min(updatedLines.length, Math.max(start, Math.min(rawEnd, start + 5)));
+    const snippet = formatLineContext(updatedLines, start, spanEnd);
+    if (!snippet) continue;
+    const block = applied.length > 1 ? `[Edit #${i + 1}]\n${snippet}` : snippet;
+    const addLen = block.length + (blocks.length ? 2 : 0);
+    if (used + addLen > maxChars) {
+      if (blocks.length === 0) {
+        blocks.push(block.slice(0, maxChars) + '\n[...]');
+        used = maxChars;
+      } else {
+        omitted++;
+      }
+      continue;
+    }
+    blocks.push(block);
+    used += addLen;
+  }
+  if (!blocks.length) return '';
+  if (omitted > 0) blocks.push(`[... ${omitted} more hunk snippet${omitted === 1 ? '' : 's'} omitted]`);
+  return blocks.join('\n\n');
+}
 
 const tools = [
     {
@@ -110,6 +144,9 @@ const tools = [
         const cacheKey = deps.fs.makeEditCacheKey(ctx?.sessionId, 'edit_file', { path: rel, list, replace_all: !!replace_all, line_coords: lineCoordsMode });
 
         return await deps.fs.withFileLock(abs, async () => {
+          const preIdemp = await deps.fs.tryGetIdempotentEditResult(cacheKey);
+          if (preIdemp) return preIdemp;
+
           let origText;
           try {
             origText = await readTextFileAsync(abs);
@@ -166,6 +203,8 @@ const tools = [
             const netNote = netDelta !== 0 ? `, net ${netDelta > 0 ? `+${netDelta}` : netDelta} line${Math.abs(netDelta) === 1 ? '' : 's'}` : '';
             const bullets = formatEditShiftBullets(applied);
             msg = `Edited ${rel} (${applied.length} edits applied${netNote})\n${bullets.join('\n')}`;
+            const multiSnippets = buildPostEditSnippets(text, applied, 2000);
+            if (multiSnippets) msg += `\n\n${multiSnippets}`;
           } else {
             const e = applied[0];
             if (e.mode === 'insert-after') {
@@ -302,7 +341,12 @@ const tools = [
         const lockPaths = [...fileGroups.values()].map(g => g.abs);
 
         return await deps.fs.withFileLock(lockPaths, async () => {
+          const preIdemp = await deps.fs.tryGetIdempotentEditResult(cacheKey);
+          if (preIdemp) return preIdemp;
+
           const prepared = [];
+          const fileNotFoundErrors = [];
+          let totalNotFoundFiles = 0;
           try {
             for (const grp of fileGroups.values()) {
               const { abs, rel, items } = grp;
@@ -316,12 +360,22 @@ const tools = [
                 throw deps.fs.wrapFsErr(err, rel);
               }
 
-              const batchRes = applyFileEditBatch(origText, items.map(e => e.item), rel, {
-                defaultReplaceAll: false,
-                prefixOf: (idx) => `Edit #${items[idx].globalIdx + 1} (${rel}): `,
-                labelOf: (idx) => `Edit #${items[idx].globalIdx + 1}`,
-                lineCoordsMode
-              });
+              let batchRes;
+              try {
+                batchRes = applyFileEditBatch(origText, items.map(e => e.item), rel, {
+                  defaultReplaceAll: false,
+                  prefixOf: (idx) => `Edit #${items[idx].globalIdx + 1} (${rel}): `,
+                  labelOf: (idx) => `Edit #${items[idx].globalIdx + 1}`,
+                  lineCoordsMode
+                });
+              } catch (err) {
+                if (fileGroups.size > 1 && err && err.code === 'EDIT_NOT_FOUND') {
+                  totalNotFoundFiles++;
+                  if (fileNotFoundErrors.length < 5) fileNotFoundErrors.push(err);
+                  continue;
+                }
+                throw err;
+              }
               let text = batchRes.text;
               const applied = batchRes.applied;
 
@@ -335,6 +389,7 @@ const tools = [
               prepared.push({
                 abs,
                 rel,
+                text,
                 prevBuf,
                 newBuf,
                 postHash: sha256Buf(newBuf),
@@ -342,6 +397,16 @@ const tools = [
                 addedLines: applied.reduce((s, e) => s + (e.addedLines || 0), 0),
                 removedLines: applied.reduce((s, e) => s + (e.removedLines || 0), 0)
               });
+            }
+            if (fileNotFoundErrors.length === 1) throw fileNotFoundErrors[0];
+            if (fileNotFoundErrors.length > 1) {
+              const more = totalNotFoundFiles > fileNotFoundErrors.length
+                ? `\n\n... (+${totalNotFoundFiles - fileNotFoundErrors.length} more failed files)`
+                : '';
+              throw codedError(
+                'EDIT_NOT_FOUND',
+                `Multiple edits failed across files (${totalNotFoundFiles} files failed, showing ${fileNotFoundErrors.length}):\n\n${fileNotFoundErrors.map(e => e.message).join('\n\n---\n\n')}${more}`
+              );
             }
           } catch (editErr) {
             const msg = String(editErr?.message || '');
@@ -396,8 +461,21 @@ const tools = [
             if (!hasShift) return headerLine;
             return `${headerLine}\n${formatEditShiftBullets(f.edits, '  ').join('\n')}`;
           });
+          const snippetBlocks = [];
+          let snippetBudget = 2400;
+          for (const f of prepared) {
+            if (snippetBudget < 120) break;
+            const perFileCap = Math.min(snippetBudget, Math.max(300, Math.floor(2400 / prepared.length)));
+            const snip = buildPostEditSnippets(f.text, f.edits, perFileCap);
+            if (!snip) continue;
+            const block = `--- ${f.rel} ---\n${snip}`;
+            if (block.length > snippetBudget && snippetBlocks.length > 0) break;
+            snippetBlocks.push(block.length > snippetBudget ? block.slice(0, snippetBudget) + '\n[...]' : block);
+            snippetBudget -= block.length + 2;
+          }
+          const summaryText = linesOut.join('\n') + (snippetBlocks.length ? `\n\n${snippetBlocks.join('\n\n')}` : '');
           const resObj = {
-            text: linesOut.join('\n'),
+            text: summaryText,
             meta: {
               files: prepared.map(f => ({
                 path: f.rel,

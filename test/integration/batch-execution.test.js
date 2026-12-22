@@ -198,6 +198,18 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     assert.equal(singleRes.isError, false);
     assert.deepEqual(clock.sleeps, []);
 
+    // Parallel local read-only waves (batch_read / batch_search) skip 100ms pacing
+    clock.sleeps.length = 0;
+    const fastReadBatch = await registry.callToolDetailed('batch_read', {
+      calls: [
+        { tool: 'read_file', arguments: { path: 'p1.txt' } },
+        { tool: 'read_file', arguments: { path: 'p2.txt' } },
+        { tool: 'read_file', arguments: { path: 'p3.txt' } }
+      ]
+    });
+    assert.equal(fastReadBatch.isError, false);
+    assert.deepEqual(clock.sleeps, []);
+
     // Abort during sleep skips remaining steps immediately
     const ac = new AbortController();
     let sleepCount = 0;

@@ -542,9 +542,14 @@ function createWorkspaceManager({
       const summaryTokens = formatCallSummaryTokens(tool, extra.args, extra.meta);
       const summary = extra.summary || formatCallSummary(tool, extra.args, extra.meta);
       const callId = extra.id || allocateCallId();
-      ws.recentCalls.unshift({
+      const tsVal = extra.ts || new Date().toISOString();
+      const startedAtVal = typeof extra.startedAt === 'number' && Number.isFinite(extra.startedAt)
+        ? extra.startedAt
+        : (Date.parse(tsVal) || Date.now());
+      const entry = {
         id: callId,
-        ts: extra.ts || new Date().toISOString(),
+        ts: tsVal,
+        startedAt: startedAtVal,
         tool,
         ok,
         ms,
@@ -560,7 +565,14 @@ function createWorkspaceManager({
         source: extra.source || 'MCP',
         ua: String(extra.userAgent || '').slice(0, 200),
         workspaceId: ws.id
-      });
+      };
+      // Maintain strict descending call-id (start-time) order even when long calls finish after later ones
+      let insertIdx = 0;
+      const numericCallId = Number(callId);
+      while (insertIdx < ws.recentCalls.length && Number(ws.recentCalls[insertIdx].id) > numericCallId) {
+        insertIdx++;
+      }
+      ws.recentCalls.splice(insertIdx, 0, entry);
       if (ws.recentCalls.length > MAX_RECENT_CALLS) {
         ws.recentCalls.length = MAX_RECENT_CALLS;
       }

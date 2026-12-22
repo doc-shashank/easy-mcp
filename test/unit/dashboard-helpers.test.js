@@ -345,4 +345,17 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(dom.getElementById('profilesScrollPrev'), null);
     assert.equal(dom.getElementById('profilesScrollNext'), null);
   });
+
+  it('exports audit log Markdown in descending call-id order with detached job labels', () => {
+    const md = ui.formatAuditLogMarkdown([
+      { id: 119, ts: '2026-12-22T09:53:00.000Z', source: 'MCP', ms: 10050, ok: true, tool: 'execute_command', summary: 'Ran Command: npm test', meta: { detached: true, jobId: 'job#1' } },
+      { id: 123, ts: '2026-12-22T09:53:20.000Z', source: 'MCP', ms: 12, ok: true, tool: 'read_file', summary: 'Read app.js' },
+      { id: 121, ts: '2026-12-22T09:53:10.000Z', source: 'MCP', ms: 8, ok: true, tool: 'background_job', summary: 'Checked job status for job#1' }
+    ], { project: 'C:\\repo', filterMode: 'all', exportedAt: '2026-12-22T09:54:00.000Z' });
+    const idx123 = md.indexOf('| #123 |');
+    const idx121 = md.indexOf('| #121 |');
+    const idx119 = md.indexOf('| #119 |');
+    assert.ok(idx123 > 0 && idx121 > idx123 && idx119 > idx121, 'Audit rows must be ordered by id descending');
+    assert.match(md, /\| #119 \|[^\n]*Ran Command: npm test · Dispatched to Job#1 \|/);
+  });
 });

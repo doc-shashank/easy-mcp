@@ -158,4 +158,73 @@ describe('applyFileEditBatch', () => {
       { insert_after_line: 1, start_line: 1, new_text: 'x' }
     ], 'combo.txt'), 'VALIDATION_ERROR');
   });
+
+  it('includes 3-line disambiguation snippets on multi-match errors', () => {
+    const src = [
+      'function alpha() {',
+      '  return target();',
+      '}',
+      'function beta() {',
+      '  return target();',
+      '}',
+      'function gamma() {',
+      '  return target();',
+      '}'
+    ].join('\n') + '\n';
+    assert.throws(
+      () => applyFileEditBatch(src, [{ old_text: '  return target();', new_text: '  return 0;' }], 'dup.js'),
+      (err) => {
+        assert.match(err.message, /matched 3 times/);
+        assert.match(err.message, /Match 1 \(line 2\):/);
+        assert.match(err.message, /function alpha\(\)/);
+        assert.match(err.message, /Match 2 \(line 5\):/);
+        assert.match(err.message, /function beta\(\)/);
+        assert.match(err.message, /Match 3 \(line 8\):/);
+        return true;
+      }
+    );
+  });
+
+  it('matches tab-vs-space indentation via Pass 5 and normalizes new_text to the file indent style', () => {
+    const tabSrc = 'function f() {\n\tconst a = 1;\n\tif (a) {\n\t\treturn 2;\n\t}\n}\n';
+    const tabRes = applyFileEditBatch(tabSrc, [{
+      old_text: '  const a = 1;\n  if (a) {\n    return 2;\n  }',
+      new_text: '  const a = 10;\n  if (a) {\n    return 20;\n  }'
+    }], 'tabs.js');
+    assert.equal(tabRes.applied[0].mode, 'tab-space-normalized');
+    assert.equal(tabRes.text, 'function f() {\n\tconst a = 10;\n\tif (a) {\n\t\treturn 20;\n\t}\n}\n');
+
+    const space4Src = 'function g() {\n    const x = 1;\n        return x;\n}\n';
+    const spaceRes = applyFileEditBatch(space4Src, [{
+      old_text: '\tconst x = 1;\n\t\treturn x;',
+      new_text: '\tconst x = 42;\n\t\treturn x + 1;'
+    }], 'spaces.js');
+    assert.equal(spaceRes.applied[0].mode, 'tab-space-normalized');
+    assert.equal(spaceRes.text, 'function g() {\n    const x = 42;\n        return x + 1;\n}\n');
+  });
+
+  it('uses majority-EOL detection so a stray CRLF does not flip an LF file to CRLF', () => {
+    const mostlyLf = 'line 1\r\nline 2\nline 3\nline 4\nline 5\nline 6\n';
+    const res = applyFileEditBatch(mostlyLf, [
+      { old_text: 'line 4\nline 5', new_text: 'LINE 4\nLINE 5' }
+    ], 'mixed.txt');
+    assert.equal(res.text.includes('LINE 4\nLINE 5'), true);
+    assert.equal(res.text.includes('LINE 4\r\nLINE 5'), false);
+
+    const lineRangeRes = applyFileEditBatch(mostlyLf, [
+      { start_line: 3, end_line: 3, new_text: 'LINE 3' }
+    ], 'mixed.txt');
+    assert.equal(lineRangeRes.text.includes('\r\n'), false);
+    assert.equal(lineRangeRes.text.includes('LINE 3\nline 4\n'), true);
+  });
+
+  it('aggregates up to 5 EDIT_NOT_FOUND mismatches in a multi-edit old_text batch', () => {
+    const src = 'a\nb\nc\nd\n';
+    assertThrowsCode(() => applyFileEditBatch(src, [
+      { old_text: 'MISSING_1', new_text: 'x' },
+      { old_text: 'b', new_text: 'B' },
+      { old_text: 'MISSING_2', new_text: 'y' },
+      { old_text: 'MISSING_3', new_text: 'z' }
+    ], 'agg.txt'), 'EDIT_NOT_FOUND', /Multiple edits failed.*Edit #1:.*Edit #3:.*Edit #4:/s);
+  });
 });

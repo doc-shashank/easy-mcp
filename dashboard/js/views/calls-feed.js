@@ -453,24 +453,34 @@ function setCallsSearch(val){
   if (lastDashboard) renderCallsTable(lastDashboard);
 }
 
-function exportCallHistory(btn){
-  const calls = filterRecentCalls((lastDashboard && lastDashboard.recentCalls) || [], callsFilterMode, callsSearchQuery);
-  const project = (lastDashboard && lastDashboard.project) || '';
+function formatAuditLogMarkdown(calls, { project = '', filterMode = 'all', exportedAt = new Date().toISOString() } = {}) {
+  const ordered = (Array.isArray(calls) ? calls.slice() : []).sort((a, b) => Number(b?.id || 0) - Number(a?.id || 0));
   const lines = [
     '# Easy MCP Tool Call Audit Log',
     '',
     '- **Project:** `' + project + '`',
-    '- **Exported:** ' + new Date().toISOString(),
-    '- **Entries:** ' + calls.length + (callsFilterMode !== 'all' ? ' (filter: ' + callsFilterMode + ')' : ''),
+    '- **Exported:** ' + exportedAt,
+    '- **Entries:** ' + ordered.length + (filterMode !== 'all' ? ' (filter: ' + filterMode + ')' : ''),
     '',
     '| # | Time | Source | Duration | Status | Summary |',
     '|---|---|---|---|---|---|',
-    ...calls.map(c => {
-      const sum = String(c.ok ? (c.summary || c.tool) : (c.error || c.summary || 'Error')).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+    ...ordered.map(c => {
+      let rawSum = String(c.ok ? (c.summary || c.tool) : (c.error || c.summary || 'Error'));
+      if (c.ok && c.meta && c.meta.detached && c.meta.jobId && !rawSum.includes('Dispatched to ')) {
+        rawSum += ' · Dispatched to ' + formatDetachedJobLabel(c.meta.jobId);
+      }
+      const sum = rawSum.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
       return '| #' + c.id + ' | ' + (c.ts || '') + ' | ' + (c.source || 'MCP') + ' | ' + (c.ms ?? 0) + ' ms | ' + (c.ok ? 'OK' : 'ERROR') + ' | ' + sum + ' |';
     })
   ];
-  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/markdown;charset=utf-8' });
+  return lines.join('\n') + '\n';
+}
+
+function exportCallHistory(btn){
+  const calls = filterRecentCalls((lastDashboard && lastDashboard.recentCalls) || [], callsFilterMode, callsSearchQuery);
+  const project = (lastDashboard && lastDashboard.project) || '';
+  const md = formatAuditLogMarkdown(calls, { project, filterMode: callsFilterMode });
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'easy-mcp-audit-' + new Date().toISOString().replace(/[:.]/g, '-') + '.md';

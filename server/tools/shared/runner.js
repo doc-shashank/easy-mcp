@@ -76,6 +76,8 @@ function createProcessRunner({
   const activeShellRuns = new Map();
   const recentCompletedShellRuns = new Map();
   let shellRunSeq = 0;
+  let lastWorkspaceMutationAt = 0;
+  let workspaceMutationEpoch = 0;
 
   function pruneCompletedShellRuns() {
     const now = nowFn();
@@ -115,6 +117,8 @@ function createProcessRunner({
   }
 
   function clearCommandDedupCache() {
+    workspaceMutationEpoch++;
+    lastWorkspaceMutationAt = nowFn();
     recentCompletedShellRuns.clear();
     const cr = getCliRunner();
     if (cr && typeof cr.clearCompletedCache === 'function') {
@@ -132,10 +136,20 @@ function createProcessRunner({
       if (entry.cmdNorm === cmdNorm && (!latestSame || entry.startedAt > latestSame.startedAt)) latestSame = entry;
     }
     if (!force && latestSame) {
+      const isStalePreEdit = latestSame.mutationEpoch < workspaceMutationEpoch || latestSame.startedAt < lastWorkspaceMutationAt;
       if (!latestSame.jobId && typeof latestSame.promoteNow === 'function') {
         try { latestSame.promoteNow(); } catch {}
       }
       const elapsedMs = now - latestSame.startedAt;
+      if (isStalePreEdit) {
+        const ref = latestSame.jobId
+          ? ` as ${latestSame.jobId}. Stop it with background_job(action: "stop", id: "${latestSame.jobId}") before re-running, or pass force: true to run concurrently.`
+          : `. Wait for it to finish, inspect background_job(action: "list"), or pass force: true to run concurrently.`;
+        throw codedError(
+          'STALE_COMMAND_RUNNING',
+          `Stale pre-edit command ("${String(latestSame.rawCmd || '').slice(0, 80)}") started ${formatDurationMs(elapsedMs)} ago before recent file edits is still running${ref}`
+        );
+      }
       const partial = typeof latestSame.getPartialOutput === 'function' ? latestSame.getPartialOutput() : '';
       return {
         coalesced: true,
@@ -161,10 +175,18 @@ function createProcessRunner({
         };
       }
     }
+    let overlapWarning = '';
     if (latestAny && latestAny.cmdNorm !== cmdNorm) {
       const elapsed = now - latestAny.startedAt;
       if (elapsed < 500) {
         throw codedError('RATE_LIMITED', `Rate limited: another command ("${String(latestAny.rawCmd || '').slice(0, 60)}") started ${elapsed}ms ago and is still running. Wait ${500 - elapsed}ms before starting a new command.`);
+      }
+      if (!latestAny.jobId) {
+        if (typeof latestAny.promoteNow === 'function') {
+          try { latestAny.promoteNow(); } catch {}
+        }
+        const jobRef = latestAny.jobId ? ` (promoted to ${latestAny.jobId})` : '';
+        overlapWarning = `[Notice: another command ("${String(latestAny.rawCmd || '').slice(0, 80)}") was still running in the foreground${jobRef}, started ${formatDurationMs(elapsed)} ago. Both commands are now running concurrently — avoid overlapping heavy builds/tests.]`;
       }
     }
     const runId = ++shellRunSeq;
@@ -173,13 +195,14 @@ function createProcessRunner({
       cmdNorm,
       rawCmd: String(rawCmd || ''),
       startedAt: now,
+      mutationEpoch: workspaceMutationEpoch,
       pid: null,
       jobId: null,
       promoteNow: null,
       getPartialOutput: null
     };
     activeShellRuns.set(runId, entry);
-    return { coalesced: false, runId, entry, overlapWarning: '' };
+    return { coalesced: false, runId, entry, overlapWarning };
   }
 
   function notifyJobsChanged() {
@@ -454,19 +477,6 @@ function createProcessRunner({
       let detachTimer = null;
       let onAbort = null;
       runEntry.getPartialOutput = () => (detachedJob ? detachedJob.log : out).trim();
-      runEntry.promoteNow = () => {
-        if (detachedJob) return detachedJob;
-        if (settled) return null;
-        const job = promoteChildToJob(child, command, out, runEntry.startedAt);
-        if (!job) return null;
-        detachedJob = job;
-        runEntry.jobId = job.id;
-        if (typeof onDetachedJob === 'function') {
-          try { onDetachedJob(job.id); } catch {}
-        }
-        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
-        return job;
-      };
       const cleanupSignal = () => {
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
@@ -481,6 +491,21 @@ function createProcessRunner({
         if (detachTimer) clearTimeout(detachTimer);
         if (forceTimer) clearTimeout(forceTimer);
         resolve({ ...res, overlapWarning });
+      };
+      runEntry.promoteNow = () => {
+        if (detachedJob) return detachedJob;
+        if (settled) return null;
+        const job = promoteChildToJob(child, command, out, runEntry.startedAt);
+        if (!job) return null;
+        detachedJob = job;
+        runEntry.jobId = job.id;
+        if (typeof onDetachedJob === 'function') {
+          try { onDetachedJob(job.id); } catch {}
+        }
+        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
+        const partial = (detachedJob ? detachedJob.log : out).trim();
+        done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
+        return job;
       };
       const push = d => {
         const s = d.toString();
@@ -569,17 +594,22 @@ function createProcessRunner({
         releaseShellRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
-          if (detachedJob.status === 'running') detachedJob.status = 'exited';
+          const wasRunning = detachedJob.status === 'running';
+          if (wasRunning) detachedJob.status = 'exited';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
           pruneFinishedJobs();
-          if (settled) return;
           const finalOut = detachedJob.log.trim();
-          recordCompletedShellRun(normCmd, code, finalOut);
+          if (wasRunning && detachedJob.status === 'exited' && runEntry.mutationEpoch === workspaceMutationEpoch) {
+            recordCompletedShellRun(normCmd, code, finalOut);
+          }
+          if (settled) return;
           done({ exitCode: code, output: finalOut });
           return;
         }
-        recordCompletedShellRun(normCmd, code, out.trim());
+        if (runEntry.mutationEpoch === workspaceMutationEpoch) {
+          recordCompletedShellRun(normCmd, code, out.trim());
+        }
         done({ exitCode: code, output: out.trim() });
       });
       child.on('error', err => {
@@ -764,19 +794,6 @@ function createProcessRunner({
       let detachTimer = null;
       let onAbort = null;
       runEntry.getPartialOutput = () => (detachedJob ? detachedJob.log : out).trim();
-      runEntry.promoteNow = () => {
-        if (detachedJob) return detachedJob;
-        if (settled) return null;
-        const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
-        if (!job) return null;
-        detachedJob = job;
-        runEntry.jobId = job.id;
-        if (typeof onDetachedJob === 'function') {
-          try { onDetachedJob(job.id); } catch {}
-        }
-        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
-        return job;
-      };
       const cleanupSignal = () => {
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
@@ -791,6 +808,21 @@ function createProcessRunner({
         if (detachTimer) clearTimeout(detachTimer);
         if (forceTimer) clearTimeout(forceTimer);
         resolve({ ...res, overlapWarning });
+      };
+      runEntry.promoteNow = () => {
+        if (detachedJob) return detachedJob;
+        if (settled) return null;
+        const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
+        if (!job) return null;
+        detachedJob = job;
+        runEntry.jobId = job.id;
+        if (typeof onDetachedJob === 'function') {
+          try { onDetachedJob(job.id); } catch {}
+        }
+        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
+        const partial = (detachedJob ? detachedJob.log : out).trim();
+        done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
+        return job;
       };
       const push = d => {
         const s = d.toString();
@@ -879,17 +911,22 @@ function createProcessRunner({
         releaseShellRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
-          if (detachedJob.status === 'running') detachedJob.status = 'exited';
+          const wasRunning = detachedJob.status === 'running';
+          if (wasRunning) detachedJob.status = 'exited';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
           pruneFinishedJobs();
-          if (settled) return;
           const finalOut = detachedJob.log.trim();
-          recordCompletedShellRun(cmdNorm, code, finalOut);
+          if (wasRunning && detachedJob.status === 'exited' && runEntry.mutationEpoch === workspaceMutationEpoch) {
+            recordCompletedShellRun(cmdNorm, code, finalOut);
+          }
+          if (settled) return;
           done({ exitCode: code, output: finalOut });
           return;
         }
-        recordCompletedShellRun(cmdNorm, code, out.trim());
+        if (runEntry.mutationEpoch === workspaceMutationEpoch) {
+          recordCompletedShellRun(cmdNorm, code, out.trim());
+        }
         done({ exitCode: code, output: out.trim() });
       });
       child.on('error', err => {

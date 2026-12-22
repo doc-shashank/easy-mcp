@@ -39,6 +39,7 @@ if (typeof module !== 'undefined' && module.exports && typeof require === 'funct
     'renderStructuredArgs',
     'renderToolResult',
     'filterRecentCalls',
+    'formatAuditLogMarkdown',
     'parsePresetCommand',
     'isPresetShellBinary',
     'computeDisplayedEndpoint',

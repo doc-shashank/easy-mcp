@@ -3,7 +3,7 @@
 const path = require('path');
 const { ScopeError, codedError } = require('../../security');
 const { sleepAbortable } = require('../shared/runner');
-const { safePrefix, redactProjectRoot } = require('../shared/output');
+const { safePrefix, redactProjectRoot, allocateWaterFillingBudget } = require('../shared/output');
 
 const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
 const BATCH_TOOL_NAMES = new Set(['batch', 'batch_read', 'batch_search']);
@@ -522,6 +522,9 @@ const tools = [
                 lastSubcallMarkAt = Math.max(lastSubcallMarkAt, nowFn());
               }
             } else {
+              const waveIsLocalReadOnly = wave.steps.every(
+                st => deps.READ_ONLY_TOOLS.has(st.toolName) && st.toolName !== 'fetch_url'
+              );
               let cursor = 0;
               const workerCount = Math.min(BATCH_MAX_PARALLEL_READS, wave.steps.length);
               const workers = Array.from({ length: workerCount }, async () => {
@@ -537,14 +540,16 @@ const tools = [
                     markSkipped(st, 'stopped on prior error');
                     continue;
                   }
-                  const proceed = await waitForBatchSubcallSlot();
-                  if (!proceed || ctx?.signal?.aborted) {
-                    markSkipped(st, 'aborted');
-                    continue;
-                  }
-                  if (stoppedByError) {
-                    markSkipped(st, 'stopped on prior error');
-                    continue;
+                  if (!waveIsLocalReadOnly) {
+                    const proceed = await waitForBatchSubcallSlot();
+                    if (!proceed || ctx?.signal?.aborted) {
+                      markSkipped(st, 'aborted');
+                      continue;
+                    }
+                    if (stoppedByError) {
+                      markSkipped(st, 'stopped on prior error');
+                      continue;
+                    }
                   }
                   await runStep(st);
                 }
@@ -600,16 +605,14 @@ const tools = [
         // Allocate shortest first so spare space reaches long results in either order.
         // Sort a copy: the reply and error reporting stay in request order.
         const marker = '\n[... truncated for batch budget]';
-        const byLength = sections.slice().sort((a, b) => a.body.length - b.body.length);
-        for (const [i, section] of byLength.entries()) {
-          const share = Math.max(0, Math.floor(remBudget / (totalCount - i)));
+        allocateWaterFillingBudget(sections, remBudget, (s) => s.body.length, (section, share) => {
           if (section.body.length > share) {
             section.body = share < marker.length
               ? safePrefix(marker, share)
               : safePrefix(section.body, share - marker.length) + marker;
           }
-          remBudget -= section.body.length;
-        }
+          return section.body.length;
+        });
         const outText = headerLine + sections.map(s => s.stepHeader + s.body).join('');
         const batchIsError = okCount === 0 || (stopOnError && failedCount > 0);
         const meta = {

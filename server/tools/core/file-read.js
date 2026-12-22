@@ -10,7 +10,14 @@ const {
   readTextFileAsync,
   extractFileOutline
 } = require('../shared/fs-helpers');
-const { formatBytesShort, safePrefix, sanitizeFsError } = require('../shared/output');
+const { formatBytesShort, safePrefix, sanitizeFsError, allocateWaterFillingBudget } = require('../shared/output');
+
+function parsePositiveLineNum(v, fallback) {
+  if (v === undefined || v === null) return fallback;
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n) || n < 1) throw new Error('start_line and end_line must be positive integers');
+  return n;
+}
 
 const tools = [
     {
@@ -61,15 +68,9 @@ const tools = [
         }
         const lines = rawText.replace(/\r\n/g, '\n').split('\n');
         const total = lines.length;
-        const parseLineNum = (v, fallback) => {
-          if (v === undefined || v === null) return fallback;
-          const n = Math.floor(Number(v));
-          if (!Number.isFinite(n) || n < 1) throw new Error('start_line and end_line must be positive integers');
-          return n;
-        };
         const ranged = start_line !== undefined || end_line !== undefined;
-        const start = parseLineNum(start_line, 1);
-        const rawEnd = parseLineNum(end_line, total);
+        const start = parsePositiveLineNum(start_line, 1);
+        const rawEnd = parsePositiveLineNum(end_line, total);
         if (rawEnd < start) throw new Error('end_line must be >= start_line');
         if (start > total) {
           return {
@@ -249,12 +250,10 @@ const tools = [
               fileCache.set(cacheKey, cached);
             }
             const { rel, lines, total } = cached;
-            const start = item.start_line != null ? Math.max(1, Math.floor(Number(item.start_line)) || 1) : 1;
             const ranged = item.start_line != null || item.end_line != null;
-            if (item.end_line != null) {
-              const rawEndCheck = Math.floor(Number(item.end_line));
-              if (!Number.isFinite(rawEndCheck) || rawEndCheck < start) throw new Error('end_line must be >= start_line');
-            }
+            const start = parsePositiveLineNum(item.start_line, 1);
+            const rawEnd = item.end_line != null ? parsePositiveLineNum(item.end_line, total) : total;
+            if (item.end_line != null && rawEnd < start) throw new Error('end_line must be >= start_line');
             if (start > total) {
               successCount++;
               readPaths.push(rel);
@@ -264,7 +263,6 @@ const tools = [
               entries.push({ kind: 'fixed', block, fullLen: block.length, metaObj });
               continue;
             }
-            const rawEnd = item.end_line != null ? Math.floor(Number(item.end_line)) : total;
             const end = Math.min(total, rawEnd);
             successCount++;
             readPaths.push(rel);
@@ -306,18 +304,13 @@ const tools = [
 
         // Pass 2: shortest-first water-filling across all entries within CUMULATIVE_CHARS
         const totalSepLen = entries.length > 1 ? (entries.length - 1) * 2 : 0;
-        let remBudget = Math.max(0, CUMULATIVE_CHARS - header.length - totalSepLen);
-        const byLength = entries.slice().sort((a, b) => a.fullLen - b.fullLen);
-
-        for (let i = 0; i < byLength.length; i++) {
-          const entry = byLength[i];
-          const share = Math.floor(remBudget / (byLength.length - i));
+        const initialBudget = Math.max(0, CUMULATIVE_CHARS - header.length - totalSepLen);
+        allocateWaterFillingBudget(entries, initialBudget, (e) => e.fullLen, (entry, share) => {
           if (entry.kind === 'fixed') {
             if (entry.block.length > share) {
               entry.block = safePrefix(entry.block, share);
             }
-            remBudget -= entry.block.length;
-            continue;
+            return entry.block.length;
           }
           const { rel, lines, total, start, end, ranged, metaObj } = entry;
           if (entry.fullLen <= share) {
@@ -326,8 +319,7 @@ const tools = [
             const rangeLabel = ranged ? ` (lines ${start}-${end} of ${total})` : ` (${total} lines)`;
             entry.block = `===== ${rel}${rangeLabel} =====\n${formatted.join('\n')}`;
             metaObj.endLine = end;
-            remBudget -= entry.block.length;
-            continue;
+            return entry.block.length;
           }
           // Truncate to fit strictly within share
           const buildFileBlock = (outLines, actualEnd, fileChars) => {
@@ -380,8 +372,8 @@ const tools = [
           }
           metaObj.endLine = Math.max(start, actualEnd);
           entry.block = block;
-          remBudget -= entry.block.length;
-        }
+          return entry.block.length;
+        });
 
         const out = entries.map(e => e.block);
         return {

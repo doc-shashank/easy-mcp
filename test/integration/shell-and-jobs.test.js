@@ -75,17 +75,62 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     assert.ok(bgRes.meta.id);
     try { await registry.callTool('background_job', { action: 'stop', id: bgRes.meta.id }); } catch {}
 
-    // promoteNow() coalescing: Call #1 still settles normally if process exits before detach_after_ms
-    const coalCmd = `"${process.execPath}" -e "setTimeout(() => console.log('COAL_OK'), 350)"`;
+    // promoteNow() coalescing: Call #1 settles immediately as detached when Call #2 promotes it
+    const coalCmd = `"${process.execPath}" -e "setTimeout(() => console.log('COAL_OK'), 900)"`;
+    const tCoalStart = Date.now();
     const p1 = registry.callToolDetailed('execute_command', { command: coalCmd, detach_after_ms: 5000 });
     await new Promise(r => setTimeout(r, 80));
     const c2 = await registry.callToolDetailed('execute_command', { command: coalCmd, detach_after_ms: 5000 });
     const c1 = await p1;
+    const settleElapsed = Date.now() - tCoalStart;
     assert.equal(c2.meta.coalesced, true);
     assert.ok(c2.meta.jobId);
     assert.equal(c1.isError, false);
-    assert.equal(c1.meta.exitCode, 0);
-    assert.match(c1.text, /COAL_OK/);
+    assert.equal(c1.meta.detached, true);
+    assert.equal(c1.meta.jobId, c2.meta.jobId);
+    assert.ok(settleElapsed < 750, `Expected Call #1 to settle immediately on promoteNow, took ${settleElapsed}ms`);
+    try { await registry.callTool('background_job', { action: 'stop', id: c2.meta.jobId }); } catch {}
+  });
+
+  it('caches completed detached jobs, rejects stale pre-edit coalescing, and warns on concurrent foreground overlap', async (t) => {
+    const { registry } = createTestRegistry(t, { disableShell: false });
+
+    // (1) Detached job populates 8s completed dedup cache once it exits cleanly
+    const detCmd = `"${process.execPath}" -e "setTimeout(() => console.log('DETACHED_CACHE_OK'), 320)"`;
+    const detStart = await registry.callToolDetailed('execute_command', { command: detCmd, detach_after_ms: 120 });
+    assert.equal(detStart.meta.detached, true);
+    assert.ok(detStart.meta.jobId);
+    await new Promise(r => setTimeout(r, 500));
+    const detReplay = await registry.callToolDetailed('execute_command', { command: detCmd });
+    assert.equal(detReplay.isError, false);
+    assert.equal(detReplay.meta.cached, true);
+    assert.match(detReplay.text, /DETACHED_CACHE_OK/);
+
+    // (2) Post-write execution refuses to coalesce onto a stale pre-edit running job
+    const staleCmd = `"${process.execPath}" -e "setTimeout(() => {}, 4000)"`;
+    const staleDet = await registry.callToolDetailed('execute_command', { command: staleCmd, detach_after_ms: 120 });
+    assert.equal(staleDet.meta.detached, true);
+    const staleJobId = staleDet.meta.jobId;
+    await registry.callTool('write_file', { path: 'edited_midrun.txt', content: 'updated\n' });
+    await assertRejectsCode(
+      () => registry.callTool('execute_command', { command: staleCmd }),
+      'STALE_COMMAND_RUNNING'
+    );
+    await registry.callTool('background_job', { action: 'stop', id: staleJobId });
+
+    // (3) Concurrent distinct foreground command after >500ms promotes Call #1 and warns Call #2
+    const fgCmd1 = `"${process.execPath}" -e "setTimeout(() => console.log('FG1_DONE'), 2500)"`;
+    const fgCmd2 = `"${process.execPath}" -e "console.log('FG2_DONE')"`;
+    const fgP1 = registry.callToolDetailed('execute_command', { command: fgCmd1, detach_after_ms: 5000 });
+    await new Promise(r => setTimeout(r, 600));
+    const fg2 = await registry.callToolDetailed('execute_command', { command: fgCmd2 });
+    const fg1 = await fgP1;
+    assert.equal(fg1.meta.detached, true);
+    assert.ok(fg1.meta.jobId);
+    assert.equal(fg2.isError, false);
+    assert.match(fg2.text, /FG2_DONE/);
+    assert.match(fg2.text, /running in the foreground/);
+    try { await registry.callTool('background_job', { action: 'stop', id: fg1.meta.jobId }); } catch {}
   });
 
   it('exposes background_job when shell is OFF only if detachable presets are enabled', (t) => {

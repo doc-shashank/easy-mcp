@@ -206,21 +206,60 @@ function computeMatchHunkSpan(srcText, pos, normOld, normNew, rawLen = normOld.l
   };
 }
 
+function detectMajorityCrlf(text) {
+  const crlfCount = (text.match(/\r\n/g) || []).length;
+  if (crlfCount === 0) return false;
+  const totalLf = (text.match(/\n/g) || []).length;
+  const lfOnlyCount = totalLf - crlfCount;
+  return crlfCount >= lfOnlyCount;
+}
+
+function formatMultiMatchError(prefix, relPath, fileLines, matchStartLines) {
+  const maxSnippets = Math.min(matchStartLines.length, 5);
+  const blocks = [];
+  for (let i = 0; i < maxSnippets; i++) {
+    const ln = matchStartLines[i];
+    const from = Math.max(1, ln - 1);
+    const to = Math.min(fileLines.length, ln + 1);
+    const ctxLines = [];
+    for (let cur = from; cur <= to; cur++) {
+      const raw = fileLines[cur - 1] ?? '';
+      const clipped = raw.length > 140 ? raw.slice(0, 137) + '...' : raw;
+      const marker = cur === ln ? '>' : ' ';
+      ctxLines.push(`  ${marker} ${String(cur).padStart(4)}|${clipped}`);
+    }
+    blocks.push(`Match ${i + 1} (line ${ln}):\n${ctxLines.join('\n')}`);
+  }
+  const moreNote = matchStartLines.length > maxSnippets
+    ? `\n... (+${matchStartLines.length - maxSnippets} more matches)`
+    : '';
+  return `${prefix}old_text matched ${matchStartLines.length} times in ${relPath} (lines ${matchStartLines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.\n\n${blocks.join('\n\n')}${moreNote}`;
+}
+
+function expandLeadingTabs(indent, tabWidth) {
+  let out = '';
+  for (let i = 0; i < indent.length; i++) {
+    out += indent[i] === '\t' ? ' '.repeat(tabWidth) : indent[i];
+  }
+  return out;
+}
+
 function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
-  const hadCrlf = /\r\n/.test(text);
+  const hadCrlf = detectMajorityCrlf(text);
 
   // Pass 1: Exact match
   const exactPos = findAllOccurrences(text, o);
   if (exactPos.length > 0) {
     if (!replaceAll && exactPos.length > 1) {
       const lines = exactPos.map(pos => text.slice(0, pos).split('\n').length);
-      throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+      const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+      throw new Error(formatMultiMatchError(prefix, relPath, rawLines, lines));
     }
     const normOld1 = o.replace(/\r\n/g, '\n');
     const normNew1 = n.replace(/\r\n/g, '\n');
     const spans = exactPos.map(pos => computeMatchHunkSpan(text, pos, normOld1, normNew1, o.length));
     const { startLine, endLine } = lineSpanAt(text, exactPos[0], o.length);
-    const effNew = hadCrlf ? n.replace(/\r?\n/g, '\r\n') : n;
+    const effNew = hadCrlf ? n.replace(/\r?\n/g, '\r\n') : n.replace(/\r\n/g, '\n');
     const updated = replaceAll ? text.split(o).join(effNew) : (text.slice(0, exactPos[0]) + effNew + text.slice(exactPos[0] + o.length));
     return {
       text: updated,
@@ -237,11 +276,12 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   const normText = text.replace(/\r\n/g, '\n');
   const normOld = o.replace(/\r\n/g, '\n');
   const normNew = n.replace(/\r\n/g, '\n');
+  const fileLines = normText.split('\n');
   const normPos = findAllOccurrences(normText, normOld);
   if (normPos.length > 0) {
     if (!replaceAll && normPos.length > 1) {
       const lines = normPos.map(pos => normText.slice(0, pos).split('\n').length);
-      throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+      throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
     }
     const spans = normPos.map(pos => computeMatchHunkSpan(normText, pos, normOld, normNew, normOld.length));
     const { startLine, endLine } = lineSpanAt(normText, normPos[0], normOld.length);
@@ -259,7 +299,6 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   }
 
   // Pass 3: Trailing-whitespace tolerance (line-by-line trimEnd)
-  const fileLines = normText.split('\n');
   const oldLines = normOld.split('\n');
   const trimmedFileLines = fileLines.map(l => l.replace(/[ \t]+$/g, ''));
   const trimmedOldLines = oldLines.map(l => l.replace(/[ \t]+$/g, ''));
@@ -279,7 +318,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   if (matchedStarts.length > 0) {
     if (!replaceAll && matchedStarts.length > 1) {
       const lines = matchedStarts.map(idx => idx + 1);
-      throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+      throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
     }
     const newLinesArr = normNew.split('\n');
     const spans = matchedStarts.map(st => ({
@@ -365,7 +404,7 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
     if (indentMatches.length > 0) {
       if (!replaceAll && indentMatches.length > 1) {
         const lines = indentMatches.map(m => m.start + 1);
-        throw new Error(`${prefix}old_text matched ${lines.length} times in ${relPath} (lines ${lines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.`);
+        throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
       }
       const rawNewLines = normNew.split('\n');
       const adjustNewLines = (deltaMode, deltaPrefix) => rawNewLines.map(line => {
@@ -411,6 +450,90 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
           )
         }
       };
+    }
+  }
+
+  // Pass 5: Tab-vs-Space indentation equivalence (2-space and 4-space tab widths)
+  if (hasNonEmptyOldLine && strippedOldLines.length <= strippedFileLines.length) {
+    for (const tabWidth of [2, 4]) {
+      const tabMatches = [];
+      for (let i = 0; i <= strippedFileLines.length - strippedOldLines.length; i++) {
+        let ok = true;
+        let sawIndentDiff = false;
+        let fileTabLines = 0;
+        let fileSpaceLines = 0;
+        for (let j = 0; j < strippedOldLines.length; j++) {
+          if (strippedFileLines[i + j] !== strippedOldLines[j]) { ok = false; break; }
+          if (strippedOldLines[j].length === 0) continue;
+          const fIndent = (fileLines[i + j].match(/^[ \t]*/) || [''])[0];
+          const oIndent = (oldLines[j].match(/^[ \t]*/) || [''])[0];
+          if (fIndent !== oIndent) sawIndentDiff = true;
+          if (expandLeadingTabs(fIndent, tabWidth) !== expandLeadingTabs(oIndent, tabWidth)) {
+            ok = false;
+            break;
+          }
+          if (fIndent.includes('\t')) fileTabLines++;
+          else if (fIndent.length > 0) fileSpaceLines++;
+        }
+        if (ok && sawIndentDiff) {
+          tabMatches.push({ start: i, fileUsesTabs: fileTabLines > fileSpaceLines });
+          i += strippedOldLines.length - 1;
+        }
+      }
+      if (tabMatches.length > 0) {
+        if (!replaceAll && tabMatches.length > 1) {
+          const lines = tabMatches.map(m => m.start + 1);
+          throw new Error(formatMultiMatchError(prefix, relPath, fileLines, lines));
+        }
+        const rawNewLines = normNew.split('\n');
+        const normalizeIndentForFile = (fileUsesTabs) => rawNewLines.map(line => {
+          if (!line.trim()) return '';
+          const lead = (line.match(/^[ \t]*/) || [''])[0];
+          const rest = line.slice(lead.length);
+          const expandedWidth = expandLeadingTabs(lead, tabWidth).length;
+          if (fileUsesTabs) {
+            return '\t'.repeat(Math.floor(expandedWidth / tabWidth)) + ' '.repeat(expandedWidth % tabWidth) + rest;
+          }
+          return ' '.repeat(expandedWidth) + rest;
+        });
+        const spans = tabMatches.map(m => ({
+          startLine: m.start + 1,
+          endLine: m.start + strippedOldLines.length,
+          rawStartLine: m.start + 1,
+          rawEndLine: m.start + strippedOldLines.length,
+          oldLines: strippedOldLines.length,
+          newLines: rawNewLines.length,
+          delta: rawNewLines.length - strippedOldLines.length,
+          isInsertOnly: false
+        }));
+        const outLines = [];
+        let cursor = 0;
+        for (const m of tabMatches) {
+          outLines.push(...fileLines.slice(cursor, m.start), ...normalizeIndentForFile(m.fileUsesTabs));
+          cursor = m.start + strippedOldLines.length;
+        }
+        outLines.push(...fileLines.slice(cursor));
+        let updated = outLines.join('\n');
+        if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
+        const firstAdj = normalizeIndentForFile(tabMatches[0].fileUsesTabs).join('\n');
+        return {
+          text: updated,
+          spans,
+          info: {
+            startLine: tabMatches[0].start + 1,
+            endLine: tabMatches[0].start + strippedOldLines.length,
+            oldLines: strippedOldLines.length,
+            newLines: rawNewLines.length,
+            occurrences: tabMatches.length,
+            mode: 'tab-space-normalized',
+            ...buildDiffTextMeta(
+              fileLines.slice(tabMatches[0].start, tabMatches[0].start + strippedOldLines.length).join('\n'),
+              firstAdj,
+              tabMatches.length
+            )
+          }
+        };
+      }
     }
   }
 
@@ -582,7 +705,7 @@ function applyParsedLineEdit(lines, spec) {
 }
 
 function applyLineRangeEdit(text, item, prefix, relPath) {
-  const hadCrlf = /\r\n/.test(text);
+  const hadCrlf = detectMajorityCrlf(text);
   const normText = text.replace(/\r\n/g, '\n');
   const lines = normText.split('\n');
   const spec = parseLineRangeItem(lines, item, prefix, relPath);
@@ -714,6 +837,8 @@ function applyFileEditBatch(origText, items, relPath, {
     let text = origText;
     const applied = [];
     let netDelta = 0;
+    const collectedErrors = [];
+    let totalNotFound = 0;
     for (let i = 0; i < items.length; i++) {
       const item = items[i] || {};
       const prefix = prefixOf(i);
@@ -723,7 +848,17 @@ function applyFileEditBatch(origText, items, relPath, {
         const repAll = !!(item.replace_all ?? defaultReplaceAll);
         if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
         if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
-        const res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+        let res;
+        try {
+          res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+        } catch (err) {
+          if (items.length > 1 && err && err.code === 'EDIT_NOT_FOUND') {
+            totalNotFound++;
+            if (collectedErrors.length < 5) collectedErrors.push(err);
+            continue;
+          }
+          throw err;
+        }
         text = res.text;
         const delta = res.spans.reduce((s, sp) => s + sp.delta, 0);
         netDelta += delta;
@@ -735,6 +870,7 @@ function applyFileEditBatch(origText, items, relPath, {
         res.info.delta = delta;
         applied.push(res.info);
       } else {
+        if (collectedErrors.length > 0) continue;
         const res = applyLineRangeEdit(text, item, prefix, relPath);
         text = res.text;
         const delta = res.info.newLines - res.info.oldLines;
@@ -751,12 +887,17 @@ function applyFileEditBatch(origText, items, relPath, {
         applied.push(res.info);
       }
     }
+    if (collectedErrors.length === 1) throw collectedErrors[0];
+    if (collectedErrors.length > 1) {
+      const more = totalNotFound > collectedErrors.length ? `\n\n... (+${totalNotFound - collectedErrors.length} more failed edits)` : '';
+      throw codedError('EDIT_NOT_FOUND', `Multiple edits failed in ${relPath} (${totalNotFound} failed, showing ${collectedErrors.length}):\n\n${collectedErrors.map(e => e.message).join('\n\n---\n\n')}${more}`);
+    }
     return { text, applied, netDelta };
   }
 
   // Case 1: Pure line-range / insert-after batch in original coordinates (bottom-up splicing)
   if (allLineMode) {
-    const hadCrlf = /\r\n/.test(origText);
+    const hadCrlf = detectMajorityCrlf(origText);
     const origLines = origText.replace(/\r\n/g, '\n').split('\n');
     const parsed = items.map((item, idx) => ({
       idx,
@@ -842,6 +983,8 @@ function applyFileEditBatch(origText, items, relPath, {
   const appliedHunks = [];
   const applied = [];
   const editRecords = [];
+  const collectedErrors = [];
+  let totalNotFound = 0;
 
   const origToCurrentShift = (origAnchor, isInsertAfter) => {
     let shift = 0;
@@ -868,7 +1011,17 @@ function applyFileEditBatch(origText, items, relPath, {
       const repAll = !!(item.replace_all ?? defaultReplaceAll);
       if (typeof o !== 'string' || o.length === 0) throw new Error(`${prefix}old_text must be a non-empty string`);
       if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
-      const res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+      let res;
+      try {
+        res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+      } catch (err) {
+        if (items.length > 1 && err && err.code === 'EDIT_NOT_FOUND') {
+          totalNotFound++;
+          if (collectedErrors.length < 5) collectedErrors.push(err);
+          continue;
+        }
+        throw err;
+      }
       text = res.text;
 
       // Map matched spans descending so lower spans do not disturb current-buffer indices of upper spans
@@ -892,6 +1045,7 @@ function applyFileEditBatch(origText, items, relPath, {
         firstSpanDelta: res.spans[0].delta
       });
     } else {
+      if (collectedErrors.length > 0) continue;
       const hasInsertAfter = item.insert_after_line !== undefined && item.insert_after_line !== null;
       const hasStart = item.start_line !== undefined && item.start_line !== null;
       const hasEnd = item.end_line !== undefined && item.end_line !== null;
@@ -1010,6 +1164,12 @@ function applyFileEditBatch(origText, items, relPath, {
         firstSpanDelta: delta
       });
     }
+  }
+
+  if (collectedErrors.length === 1) throw collectedErrors[0];
+  if (collectedErrors.length > 1) {
+    const more = totalNotFound > collectedErrors.length ? `\n\n... (+${totalNotFound - collectedErrors.length} more failed edits)` : '';
+    throw codedError('EDIT_NOT_FOUND', `Multiple edits failed in ${relPath} (${totalNotFound} failed, showing ${collectedErrors.length}):\n\n${collectedErrors.map(e => e.message).join('\n\n---\n\n')}${more}`);
   }
 
   // Post-pass final coordinate calculation so out-of-order edits reflect shifts from later edits above them

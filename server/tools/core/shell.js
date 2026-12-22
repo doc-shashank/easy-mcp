@@ -19,14 +19,14 @@ const tools = [
 
       },
       category: 'Shell',
-      description: 'Run a shell command in the project folder (pass shell: "powershell" on Windows for pipes/regexes/quoting). Mandatory auto-detach: commands running past detach_after_ms (default 10s, max 25s, cannot be disabled) detach to background_job — poll background_job(action: "status", id) instead of re-running. For dev servers/watchers, call background_job(action: "start") directly. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
+      description: 'Run a shell command in the project folder (pass shell: "powershell" on Windows for pipes/regexes/quoting; note that it falls back to Windows PowerShell 5.1 when pwsh is unavailable, where "&&" is invalid — use ";" or shell: "cmd"). Mandatory auto-detach: commands running past detach_after_ms (default 10s, max 25s, cannot be disabled) detach to background_job — poll background_job(action: "status", id) instead of re-running. For dev servers/watchers, call background_job(action: "start") directly. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
       inputSchema: {
         type: 'object',
         properties: {
           command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
           detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes.' },
+          shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes (uses Windows PowerShell 5.1 if pwsh is absent — chain statements with ";" instead of "&&", or use "cmd").' },
           max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
           force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         },
@@ -80,7 +80,10 @@ const tools = [
             meta: { command, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' }
           };
         }
-        const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, effMaxOut, '(no output)', deps.redactSecrets);
+        const ps51Hint = /not a valid statement separator in this version/i.test(r.output || '')
+          ? '\n\n[Hint: Windows PowerShell 5.1 does not support "&&". Use ";" between statements (or "if ($?) { ... }"), or run with shell: "cmd".]'
+          : '';
+        const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, (r.output || '') + ps51Hint, effMaxOut, '(no output)', deps.redactSecrets);
         return {
           text,
           meta: { command, exitCode: r.exitCode, shell: shell || 'auto' },

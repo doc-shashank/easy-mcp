@@ -331,4 +331,99 @@ describe('file tools integration', () => {
     ]);
     assert.equal(fs.readFileSync(path.join(dir, 'lock.txt'), 'utf8'), 'A_DONE\nB_DONE\nC_DONE\n');
   });
+
+  it('prevents duplicate insert_after_line retries via idempotency pre-check, emits multi-edit snippets, and aggregates edit_files errors', async (t) => {
+    const { dir, registry } = createTestRegistry(t, {
+      files: {
+        'idemp.txt': 'first\nsecond\n',
+        'multi-a.txt': 'a1\na2\na3\na4\n',
+        'multi-b.txt': 'b1\nb2\nb3\n'
+      }
+    });
+
+    // Identical insert_after_line retry within TTL must not duplicate the inserted line
+    const firstIns = await registry.callToolDetailed('edit_file', {
+      path: 'idemp.txt',
+      insert_after_line: 1,
+      new_text: 'INSERTED_ONCE'
+    }, { sessionId: 'sess-idemp' });
+    assert.equal(firstIns.isError, false);
+    assert.equal(fs.readFileSync(path.join(dir, 'idemp.txt'), 'utf8'), 'first\nINSERTED_ONCE\nsecond\n');
+
+    const retryIns = await registry.callToolDetailed('edit_file', {
+      path: 'idemp.txt',
+      insert_after_line: 1,
+      new_text: 'INSERTED_ONCE'
+    }, { sessionId: 'sess-idemp' });
+    assert.equal(retryIns.isError, false);
+    assert.match(retryIns.text, /idempotent retry/);
+    assert.equal(fs.readFileSync(path.join(dir, 'idemp.txt'), 'utf8'), 'first\nINSERTED_ONCE\nsecond\n');
+
+    // Multi-edit edit_file appends bounded post-edit snippets
+    const multiSingleFile = await registry.callToolDetailed('edit_file', {
+      path: 'multi-a.txt',
+      edits: [
+        { old_text: 'a1', new_text: 'A1_UPDATED' },
+        { old_text: 'a4', new_text: 'A4_UPDATED' }
+      ]
+    });
+    assert.equal(multiSingleFile.isError, false);
+    assert.match(multiSingleFile.text, /\[Edit #1\]/);
+    assert.match(multiSingleFile.text, /1\|A1_UPDATED/);
+    assert.match(multiSingleFile.text, /\[Edit #2\]/);
+    assert.match(multiSingleFile.text, /4\|A4_UPDATED/);
+
+    // edit_files aggregates EDIT_NOT_FOUND across multiple files in one retryable error
+    await assertRejectsCode(() => registry.callTool('edit_files', {
+      edits: [
+        { path: 'multi-a.txt', old_text: 'MISSING_IN_A', new_text: 'x' },
+        { path: 'multi-b.txt', old_text: 'MISSING_IN_B', new_text: 'y' }
+      ]
+    }), 'EDIT_NOT_FOUND', /Multiple edits failed across files[\s\S]*multi-a\.txt[\s\S]*multi-b\.txt/);
+
+    // edit_files appends bounded post-edit snippets for modified files
+    const multiFilesOk = await registry.callToolDetailed('edit_files', {
+      edits: [
+        { path: 'multi-a.txt', old_text: 'a2', new_text: 'A2_NEW' },
+        { path: 'multi-b.txt', old_text: 'b2', new_text: 'B2_NEW' }
+      ]
+    });
+    assert.equal(multiFilesOk.isError, false);
+    assert.match(multiFilesOk.text, /--- multi-a\.txt ---/);
+    assert.match(multiFilesOk.text, /2\|A2_NEW/);
+    assert.match(multiFilesOk.text, /--- multi-b\.txt ---/);
+    assert.match(multiFilesOk.text, /2\|B2_NEW/);
+  });
+
+  it('strips UTF-8 BOM on reads/outlines/edits and validates positive line numbers in read_files', async (t) => {
+    const { dir, registry } = createTestRegistry(t, {
+      files: { 'plain.txt': 'l1\nl2\nl3\n' }
+    });
+    fs.writeFileSync(path.join(dir, 'bom.js'), Buffer.concat([
+      Buffer.from([0xEF, 0xBB, 0xBF]),
+      Buffer.from('function greet() {\n  return 1;\n}\n', 'utf8')
+    ]));
+
+    const readBom = await registry.callTool('read_file', { path: 'bom.js' });
+    assert.equal(readBom.includes('\uFEFF'), false);
+    assert.match(readBom, /1\|function greet\(\) \{/);
+
+    const outlineBom = await registry.callTool('file_outline', { path: 'bom.js' });
+    assert.match(outlineBom, /greet/);
+
+    const editBom = await registry.callToolDetailed('edit_file', {
+      path: 'bom.js',
+      old_text: 'function greet() {',
+      new_text: 'function greetUser() {'
+    });
+    assert.equal(editBom.isError, false);
+    assert.match(fs.readFileSync(path.join(dir, 'bom.js'), 'utf8'), /^function greetUser\(\) \{/);
+
+    // Invalid start_line / end_line in read_files reports validation error rather than clamping silently
+    const badRange = await registry.callToolDetailed('read_files', {
+      ranges: [{ path: 'plain.txt', start_line: 0, end_line: 2 }]
+    });
+    assert.equal(badRange.isError, true);
+    assert.match(badRange.text, /positive integers/i);
+  });
 });

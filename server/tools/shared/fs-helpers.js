@@ -46,7 +46,8 @@ function globToRegExp(pattern) {
 
 function bufferToUtf8Text(buf) {
   if (buf.subarray(0, 8192).includes(0)) throw new Error('Binary file, cannot read as text');
-  return buf.toString('utf8');
+  const text = buf.toString('utf8');
+  return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
 
 async function readTextFileAsync(abs, maxBytes = MAX_READ_BYTES) {
