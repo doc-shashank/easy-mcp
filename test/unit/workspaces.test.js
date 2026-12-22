@@ -276,4 +276,49 @@ describe('createWorkspaceManager unit behavior', () => {
     t.after(() => mgr3.stopAll());
     assert.equal(mgr3.getDefaultWorkspace().projectRoot, '');
   });
+
+  it('expires 0-call probes after 15m, keeps active sessions alive past 45m until 8h, protects open SSE-bound sessions, and clears sessions on token rotation', (t) => {
+    const homeDir = createTempDir(t, 'emcp-sess-home-');
+    const dirDef = createTempDir(t, 'emcp-sess-def-');
+    const dirB = createTempDir(t, 'emcp-sess-b-');
+
+    const mgr = createWorkspaceManager({ easyMcpHome: homeDir, initialProjectRoot: dirDef });
+    t.after(() => mgr.stopAll());
+
+    const ws = mgr.getDefaultWorkspace();
+    const now = Date.now();
+    const MIN = 60 * 1000;
+    const HOUR = 60 * MIN;
+
+    // 0-call probe older than 15m should expire
+    ws.mcpSessions.set('probe_old', { createdAt: now - 16 * MIN, lastActivity: now - 16 * MIN, calls: 0 });
+    // 0-call probe within 15m should survive
+    ws.mcpSessions.set('probe_fresh', { createdAt: now - 10 * MIN, lastActivity: now - 10 * MIN, calls: 0 });
+    // Active session (calls > 0) at 2h idle (past legacy 45m, under 8h) should survive
+    ws.mcpSessions.set('active_2h', { createdAt: now - 2 * HOUR, lastActivity: now - 2 * HOUR, calls: 3 });
+    // Active session (calls > 0) past 8h idle should expire
+    ws.mcpSessions.set('active_9h', { createdAt: now - 9 * HOUR, lastActivity: now - 9 * HOUR, calls: 5 });
+    // Active session past 8h idle BUT bound to an open SSE stream must survive
+    ws.mcpSessions.set('active_sse_9h', { createdAt: now - 9 * HOUR, lastActivity: now - 9 * HOUR, calls: 2 });
+    ws.sseSessions.set('active_sse_9h', { writableEnded: false, destroyed: false, end() {} });
+
+    ws.pruneIdleSessions();
+
+    assert.equal(ws.mcpSessions.has('probe_old'), false);
+    assert.equal(ws.mcpSessions.has('probe_fresh'), true);
+    assert.equal(ws.mcpSessions.has('active_2h'), true);
+    assert.equal(ws.mcpSessions.has('active_9h'), false);
+    assert.equal(ws.mcpSessions.has('active_sse_9h'), true);
+
+    // Non-default workspace token rotation clears tracked sessions
+    const wsB = mgr.createWorkspace({ name: 'Rotate Sess', primaryRoot: dirB });
+    wsB.mcpSessions.set('wsb_sess', { createdAt: now, lastActivity: now, calls: 1 });
+    let sseEnded = false;
+    wsB.sseSessions.set('wsb_sse', { writableEnded: false, destroyed: false, end() { sseEnded = true; } });
+    const rot = mgr.rotateWorkspaceToken(wsB.id);
+    assert.equal(rot.closedSessions, 2);
+    assert.equal(wsB.mcpSessions.size, 0);
+    assert.equal(wsB.sseSessions.size, 0);
+    assert.equal(sseEnded, true);
+  });
 });

@@ -461,6 +461,8 @@ function createMcpRouter({
       scopes: authCtx?.scopes || ALL_MASTER_SCOPES
     });
     ws.sseSessionMeta.set(sseId, { kind, createdAt: Date.now(), lastActivity: Date.now(), calls: 0 });
+    const linkedMcp = ws.mcpSessions.get(sseId);
+    if (linkedMcp) linkedMcp.lastActivity = Date.now();
     ws.logSessionEvent(kind, 'opened', sseId);
 
     let closed = false;
@@ -489,6 +491,8 @@ function createMcpRouter({
       try {
         res.write(': ping\n\n');
         if (pingEvent) res.write('event: ping\ndata: {}\n\n');
+        const mcpMeta = ws.mcpSessions.get(sseId);
+        if (mcpMeta) mcpMeta.lastActivity = Date.now();
       } catch {
         cleanup();
       }

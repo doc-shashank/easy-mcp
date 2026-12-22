@@ -19,7 +19,7 @@ const MAX_EXTRA_ROOTS = 12;
 const MAX_RECENT_CALLS = 120;
 const MAX_SESSION_EVENTS = 60;
 const MAX_MCP_SESSIONS = 50;
-const SESSION_IDLE_MS = 45 * 60 * 1000;
+const SESSION_IDLE_MS = 8 * 60 * 60 * 1000;
 const SESSION_PROBE_IDLE_MS = 15 * 60 * 1000;
 const RPC_DEDUP_TTL_MS = 60000;
 const RPC_DEDUP_MAX = 200;
@@ -449,6 +449,7 @@ function createWorkspaceManager({
     ws.pruneIdleSessions = () => {
       const now = Date.now();
       for (const [id, m] of ws.mcpSessions) {
+        if (ws.sseSessions.has(id)) continue;
         const idleLimit = (m.calls || 0) > 0 ? SESSION_IDLE_MS : SESSION_PROBE_IDLE_MS;
         if (now - (m.lastActivity || m.createdAt) > idleLimit) {
           ws.mcpSessions.delete(id);
@@ -457,6 +458,7 @@ function createWorkspaceManager({
       }
       if (ws.mcpSessions.size > MAX_MCP_SESSIONS) {
         const oldest = [...ws.mcpSessions.entries()]
+          .filter(([id]) => !ws.sseSessions.has(id))
           .sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
         for (const [id] of oldest.slice(0, ws.mcpSessions.size - MAX_MCP_SESSIONS)) {
           ws.mcpSessions.delete(id);
@@ -1115,10 +1117,11 @@ function createWorkspaceManager({
     const fresh = generateInstantToken();
     ws.instantToken = fresh;
     registerRedactSecret(fresh);
+    const closedSessions = ws.clearTrackedSessions();
     save();
     pushServerLog('info', 'server', `Rotated instant token for workspace "${ws.name}" (${ws.id})`, { workspaceId: ws.id });
     scheduleDashboardPush('workspaces');
-    return { workspaceId: ws.id, token: fresh };
+    return { workspaceId: ws.id, token: fresh, closedSessions };
   }
 
   function addExtraRoot(id, { alias, path: rootPath, readOnly = false } = {}) {
