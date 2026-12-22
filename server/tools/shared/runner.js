@@ -556,13 +556,15 @@ function createProcessRunner({
             recordCompletedShellRun(normCmd, code, finalOut);
           }
           if (settled) return;
-          done({ exitCode: code, output: finalOut });
+          const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
+          done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: finalOut });
           return;
         }
         if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
           recordCompletedShellRun(normCmd, code, out.trim());
         }
-        done({ exitCode: code, output: out.trim() });
+        const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
+        done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: out.trim() });
       });
       child.on('error', err => {
         releaseShellRun(runId);
@@ -878,13 +880,15 @@ function createProcessRunner({
             recordCompletedShellRun(cmdNorm, code, finalOut);
           }
           if (settled) return;
-          done({ exitCode: code, output: finalOut });
+          const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
+          done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: finalOut });
           return;
         }
         if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
           recordCompletedShellRun(cmdNorm, code, out.trim());
         }
-        done({ exitCode: code, output: out.trim() });
+        const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
+        done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: out.trim() });
       });
       child.on('error', err => {
         releaseShellRun(runId);

@@ -1029,7 +1029,7 @@ function createCliRunner({
         forceTimer = setTimeout(() => {
           try { child.stdout?.destroy(); } catch {}
           try { child.stderr?.destroy(); } catch {}
-          done({ exitCode: -1, output: out.trim() });
+          done({ exitCode: -1, timedOut: true, output: out.trim() });
         }, 2500);
         if (typeof forceTimer.unref === 'function') forceTimer.unref();
       }, effTimeout);
@@ -1082,7 +1082,8 @@ function createCliRunner({
         if (!didTimeout && !wasAborted) {
           recordCompleted({ exitCode: code, output: trimmedOut });
         }
-        done({ exitCode: code, output: trimmedOut });
+        const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
+        done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: trimmedOut });
       });
 
       child.on('error', (err) => {
@@ -1312,7 +1313,8 @@ function createCliRunner({
         if (!didTimeout && !wasAborted) {
           recordCompleted({ exitCode: code, output: trimmedOut });
         }
-        finish({ promoted: false, mode: 'oneshot', exitCode: code, output: trimmedOut });
+        const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
+        finish({ promoted: false, mode: 'oneshot', exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: trimmedOut });
       };
 
       const onError = (err) => {
@@ -1349,7 +1351,7 @@ function createCliRunner({
         forceTimer = setTimeout(() => {
           try { child.stdout?.destroy(); } catch {}
           try { child.stderr?.destroy(); } catch {}
-          finish({ promoted: false, mode: 'oneshot', exitCode: -1, output: out.trim() });
+          finish({ promoted: false, mode: 'oneshot', exitCode: -1, timedOut: true, output: out.trim() });
         }, 2500);
         if (typeof forceTimer.unref === 'function') forceTimer.unref();
       }, effTimeout);
