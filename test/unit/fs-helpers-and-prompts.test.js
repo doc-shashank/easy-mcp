@@ -13,10 +13,10 @@ const { createTestRegistry, createTempDir, writeFiles } = require('../helpers/wo
 describe('extractFileOutline across supported languages', () => {
   it('extracts symbols accurately for JSON, Markdown, Python, Go, Rust, C#, .csproj/.sln, Java, C++, SQL, YAML, and fallback', () => {
     const jsonOut = extractFileOutline('{\n  "name": "demo",\n  "nested": {\n    "inner": 1\n  },\n  "scripts": {}\n}\n', 'package.json');
-    assert.deepEqual(jsonOut.symbols, ['2: "name"', '3: "nested"', '6: "scripts"']);
+    assert.deepEqual(jsonOut.symbols, ['2: "name"', '3-5: "nested"', '6: "scripts"']);
 
     const mdOut = extractFileOutline('# Top\n```md\n# Ignored Inside Fence\n```\n## Section\n', 'README.md');
-    assert.deepEqual(mdOut.symbols, ['1: # Top', '5: ## Section']);
+    assert.deepEqual(mdOut.symbols, ['1-5: # Top', '5: ## Section']);
 
     const pyOut = extractFileOutline('class Service:\n  async def run(self):\n    pass\ndef helper():\n  return 1\n', 'service.py');
     assert.equal(pyOut.symbols.length, 3);
@@ -60,7 +60,7 @@ describe('extractFileOutline across supported languages', () => {
     assert.equal(sqlOut.symbols.length, 2);
 
     const ymlOut = extractFileOutline('services:\n  web:\n    image: node\nvolumes:\n', 'compose.yaml');
-    assert.deepEqual(ymlOut.symbols, ['1: services:', '4: volumes:']);
+    assert.deepEqual(ymlOut.symbols, ['1-3: services:', '4: volumes:']);
 
     const fallbackOut = extractFileOutline('module Helper\nclass Runner\n', 'helper.rb');
     assert.equal(fallbackOut.symbols.length, 2);

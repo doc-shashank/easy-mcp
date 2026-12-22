@@ -223,6 +223,7 @@ const tools = [
       category: 'C# / .NET',
       profileKinds: ['csharp'],
       profileExec: true,
+      isReadOnlyCall: (args) => !!(args && args.verify_no_changes),
       description: 'Format C# code or verify formatting compliance with dotnet format (shell: false).',
       inputSchema: {
         type: 'object',
@@ -286,6 +287,7 @@ const tools = [
       category: 'C# / .NET',
       profileKinds: ['csharp'],
       profileExec: true,
+      isReadOnlyCall: (args) => ['list_packages', 'list_references', 'sln_list', 'info'].includes(args && args.action),
       description: 'Inspect or maintain .NET projects: restore, clean, list_packages (with optional outdated), list_references, sln_list, or info.',
       inputSchema: {
         type: 'object',

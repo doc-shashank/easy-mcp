@@ -2,13 +2,15 @@
 
 const fs = require('fs');
 const path = require('path');
+const { codedError } = require('../../security');
 const {
   MAX_READ_BYTES,
   MAX_READ_FILES_BATCH,
   MAX_READ_FILES_TOTAL_BYTES,
   bufferToUtf8Text,
   readTextFileAsync,
-  extractFileOutline
+  extractFileOutline,
+  findOutlineSymbol
 } = require('../shared/fs-helpers');
 const { formatBytesShort, safePrefix, sanitizeFsError, allocateWaterFillingBudget } = require('../shared/output');
 
@@ -42,18 +44,23 @@ const tools = [
 
       },
       category: 'File Read',
-      description: 'Read a UTF-8 text file from the project folder. Returns compact line-numbered content (N|line). Full reads soft-cap at 350 lines / 25 KB; pass start_line and end_line (1-based inclusive) to read specific slices (capped at 1,000 lines / 60 KB per call).',
+      description: 'Read a UTF-8 text file from the project folder. Returns compact line-numbered content (N|line). Full reads soft-cap at 350 lines / 25 KB; pass start_line/end_line (1-based inclusive) or symbol (resolved via file_outline) to read specific slices (capped at 1,000 lines / 60 KB per call).',
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', minLength: 1, description: 'Relative path to the file inside the project folder.' },
           start_line: { type: 'number', description: 'Optional 1-based starting line number (inclusive).' },
-          end_line: { type: 'number', description: 'Optional 1-based ending line number (inclusive; must be >= start_line).' }
+          end_line: { type: 'number', description: 'Optional 1-based ending line number (inclusive; must be >= start_line).' },
+          symbol: { type: 'string', minLength: 1, description: 'Optional symbol name (function, class, method, heading) resolved via file_outline to read that symbol\'s line span directly. Cannot be combined with start_line/end_line.' }
         },
         required: ['path']
       },
-      async run({ path: p, start_line, end_line }, _ctx, deps) {
+      async run({ path: p, start_line, end_line, symbol }, _ctx, deps) {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
+        const hasSymbol = symbol !== undefined && String(symbol).trim() !== '';
+        if (hasSymbol && (start_line !== undefined || end_line !== undefined)) {
+          throw codedError('VALIDATION_ERROR', 'symbol cannot be combined with start_line or end_line');
+        }
         const abs = deps.pathGuard.resolveInProject(p);
         deps.pathGuard.assertNotSensitive(abs);
         const rel = deps.pathGuard.relOf(abs);
@@ -68,21 +75,35 @@ const tools = [
         }
         const lines = rawText.replace(/\r\n/g, '\n').split('\n');
         const total = lines.length;
-        const ranged = start_line !== undefined || end_line !== undefined;
-        const start = parsePositiveLineNum(start_line, 1);
-        const rawEnd = parsePositiveLineNum(end_line, total);
+        let matchedSymbol = '';
+        let effStartLine = start_line;
+        let effEndLine = end_line;
+        if (hasSymbol) {
+          const { match, candidates } = findOutlineSymbol(rawText, abs, symbol);
+          if (!match) {
+            const hint = candidates.length ? ` Available symbols: ${candidates.join(', ')}` : '';
+            throw codedError('SYMBOL_NOT_FOUND', `Symbol "${String(symbol).trim()}" not found in ${rel}.${hint}`);
+          }
+          matchedSymbol = match.name;
+          effStartLine = match.startLine;
+          effEndLine = match.endLine;
+        }
+        const ranged = effStartLine !== undefined || effEndLine !== undefined;
+        const start = parsePositiveLineNum(effStartLine, 1);
+        const rawEnd = parsePositiveLineNum(effEndLine, total);
         if (rawEnd < start) throw new Error('end_line must be >= start_line');
         if (start > total) {
           return {
             text: `File: ${rel} (${total} lines — requested start_line ${start} is past end of file)`,
-            meta: { path: rel, startLine: start, endLine: start, totalLines: total, ranged }
+            meta: { path: rel, startLine: start, endLine: start, totalLines: total, ranged, ...(matchedSymbol ? { symbol: matchedSymbol } : {}) }
           };
         }
         const maxLines = ranged ? 1000 : 350;
         const maxChars = ranged ? 60000 : 25000;
         const requestedEnd = Math.min(total, rawEnd);
+        const symPrefix = matchedSymbol ? `symbol ${matchedSymbol}, ` : '';
         const buildHeader = (endLn, isCapped) => (ranged || isCapped)
-          ? `File: ${rel} (lines ${start}-${endLn} of ${total})`
+          ? `File: ${rel} (${symPrefix}lines ${start}-${endLn} of ${total})`
           : `File: ${rel} (${total} lines)`;
         const buildFooter = (endLn) => ranged
           ? `\n\n[Showing lines ${start}-${endLn} of ${total} (capped at ${maxLines} lines / ${(maxChars / 1000).toFixed(0)} KB). Pass start_line=${endLn + 1} to continue.]`
@@ -133,7 +154,7 @@ const tools = [
         const footer = capped ? buildFooter(actualEnd) : '';
         return {
           text: `${header}\n\n${outLines.join('\n')}${footer}`,
-          meta: { path: rel, startLine: start, endLine: actualEnd, totalLines: total, ranged }
+          meta: { path: rel, startLine: start, endLine: actualEnd, totalLines: total, ranged, ...(matchedSymbol ? { symbol: matchedSymbol } : {}) }
         };
       }
     },
@@ -177,7 +198,8 @@ const tools = [
               properties: {
                 path: { type: 'string', minLength: 1, description: 'Relative file path inside the project.' },
                 start_line: { type: 'number', description: 'Optional 1-based start line (inclusive).' },
-                end_line: { type: 'number', description: 'Optional 1-based end line (inclusive).' }
+                end_line: { type: 'number', description: 'Optional 1-based end line (inclusive).' },
+                symbol: { type: 'string', minLength: 1, description: 'Optional symbol name resolved via file_outline (cannot be combined with start_line/end_line).' }
               },
               required: ['path']
             }
@@ -194,7 +216,7 @@ const tools = [
         if (hasRanges) {
           for (const r of ranges) {
             if (!r || typeof r.path !== 'string' || !r.path.trim()) throw new Error('Each entry in ranges must have a non-empty string path');
-            items.push({ path: r.path, start_line: r.start_line, end_line: r.end_line });
+            items.push({ path: r.path, start_line: r.start_line, end_line: r.end_line, symbol: r.symbol });
           }
         } else if (hasPaths) {
           for (const p of paths) {
@@ -246,14 +268,28 @@ const tools = [
               const text = bufferToUtf8Text(await fs.promises.readFile(abs));
               totalBytes += st.size;
               const lines = text.replace(/\r\n/g, '\n').split('\n');
-              cached = { rel, lines, total: lines.length };
+              cached = { rel, abs, rawText: text, lines, total: lines.length };
               fileCache.set(cacheKey, cached);
             }
-            const { rel, lines, total } = cached;
-            const ranged = item.start_line != null || item.end_line != null;
-            const start = parsePositiveLineNum(item.start_line, 1);
-            const rawEnd = item.end_line != null ? parsePositiveLineNum(item.end_line, total) : total;
-            if (item.end_line != null && rawEnd < start) throw new Error('end_line must be >= start_line');
+            const { rel, rawText, lines, total } = cached;
+            let effStart = item.start_line;
+            let effEnd = item.end_line;
+            if (item.symbol !== undefined && String(item.symbol).trim() !== '') {
+              if (effStart != null || effEnd != null) {
+                throw codedError('VALIDATION_ERROR', 'symbol cannot be combined with start_line or end_line');
+              }
+              const { match, candidates } = findOutlineSymbol(rawText, abs, item.symbol);
+              if (!match) {
+                const hint = candidates.length ? ` Available symbols: ${candidates.join(', ')}` : '';
+                throw codedError('SYMBOL_NOT_FOUND', `Symbol "${String(item.symbol).trim()}" not found in ${rel}.${hint}`);
+              }
+              effStart = match.startLine;
+              effEnd = match.endLine;
+            }
+            const ranged = effStart != null || effEnd != null;
+            const start = parsePositiveLineNum(effStart, 1);
+            const rawEnd = effEnd != null ? parsePositiveLineNum(effEnd, total) : total;
+            if (effEnd != null && rawEnd < start) throw new Error('end_line must be >= start_line');
             if (start > total) {
               successCount++;
               readPaths.push(rel);

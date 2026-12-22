@@ -259,19 +259,22 @@ function createToolRegistry({
     if (getDisabledTools().has(name)) throw codedError('TOOL_DISABLED', `Tool "${name}" is currently disabled in the Easy MCP dashboard`);
     if (name === 'set_project' && !isSkipJail()) throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
     const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
-    if (name === 'run_preset') {
+    const preValidateForReadOnly = name === 'run_preset' || (tool.profileExec && typeof tool.isReadOnlyCall === 'function');
+    if (preValidateForReadOnly) {
       validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
     }
     if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
-      let allowReadOnlyPreset = false;
+      let allowInReadOnly = false;
       if (tool.preset && name === 'run_preset' && normalizedArgs && typeof normalizedArgs === 'object' && typeof normalizedArgs.name === 'string') {
         const rawMap = loadPresets() || {};
         const rawEntry = rawMap[normalizedArgs.name.trim()];
         if (rawEntry && normalizePresetSpec(rawEntry).readOnly) {
-          allowReadOnlyPreset = true;
+          allowInReadOnly = true;
         }
+      } else if (tool.profileExec && typeof tool.isReadOnlyCall === 'function' && tool.isReadOnlyCall(normalizedArgs)) {
+        allowInReadOnly = true;
       }
-      if (!allowReadOnlyPreset) {
+      if (!allowInReadOnly) {
         if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
           throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
         }
@@ -286,7 +289,7 @@ function createToolRegistry({
       }
       throw codedError('SHELL_DISABLED', 'Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
     }
-    if (name !== 'run_preset') {
+    if (!preValidateForReadOnly) {
       validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
     }
     if (name === 'background_job') {
@@ -388,6 +391,10 @@ function createToolRegistry({
     }));
   }
 
+  function isProfileExecBlockedByReadOnly(t) {
+    return !!(t.profileExec && typeof t.isReadOnlyCall !== 'function');
+  }
+
   function hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly = false) {
     if (visiblePresets.length > 0) {
       const presetTool = TOOLS.find(x => x.name === 'run_preset');
@@ -395,14 +402,16 @@ function createToolRegistry({
         return true;
       }
     }
-    if (effReadOnly) return false;
+    if (effReadOnly) {
+      return TOOLS.some(x => x.profileExec && typeof x.isReadOnlyCall === 'function' && !isToolBlockedByProfile(x, profile) && !disabledTools.has(x.name));
+    }
     return TOOLS.some(x => x.profileExec && !isToolBlockedByProfile(x, profile) && !disabledTools.has(x.name));
   }
 
   function isToolVisibleInProfile(t, { profile, effReadOnly, effDisableShell, disabledTools, skipJail, visiblePresets, scopes }) {
     if (isToolBlockedByProfile(t, profile)) return false;
     if (!skipJail && t.name === 'set_project') return false;
-    if (effReadOnly && (t.write || t.shell || t.profileExec)) return false;
+    if (effReadOnly && (t.write || t.shell || isProfileExecBlockedByReadOnly(t))) return false;
     if (effReadOnly && t.preset && visiblePresets.length === 0) return false;
     if (effDisableShell && t.shell) return false;
     const hasDetachable = hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly);
@@ -418,14 +427,14 @@ function createToolRegistry({
     const visiblePresets = getVisiblePresetEntries(effReadOnly);
     const profileReason = isToolBlockedByProfile(t, profile);
     const profileShellBlocked = !profileReason && profile.shellPolicy === 'disabled' && !!t.shell;
-    const profileReadOnlyBlocked = !profileReason && profile.readOnlyOverride === 'force_read_only' && (!!(t.write || t.shell || t.profileExec) || (!!t.preset && visiblePresets.length === 0));
+    const profileReadOnlyBlocked = !profileReason && profile.readOnlyOverride === 'force_read_only' && (!!(t.write || t.shell || isProfileExecBlockedByReadOnly(t)) || (!!t.preset && visiblePresets.length === 0));
     const profileBlocked = !!(profileReason || profileShellBlocked || profileReadOnlyBlocked);
     const skipJail = isSkipJail();
     const disabledTools = getDisabledTools();
     const hasDetachable = hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly);
     const policyHidden = !profileBlocked && (
       (!skipJail && t.name === 'set_project') ||
-      (effReadOnly && (!!(t.write || t.shell || t.profileExec) || (!!t.preset && visiblePresets.length === 0))) ||
+      (effReadOnly && (!!(t.write || t.shell || isProfileExecBlockedByReadOnly(t)) || (!!t.preset && visiblePresets.length === 0))) ||
       (effDisableShell && !!t.shell) ||
       (t.name === 'background_job' && (effReadOnly ? (runner.jobs.size === 0 && !hasDetachable) : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) ||
       (t.name === 'run_preset' && visiblePresets.length === 0)
