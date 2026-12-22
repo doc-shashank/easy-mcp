@@ -111,16 +111,12 @@ function renderMcpDraftState(){
   if (typeof document === 'undefined') return;
   const draftBanner = document.getElementById('newWsDraftBanner');
   const epCard = document.getElementById('mcpEndpointCard');
-  const cfProtoRow = document.getElementById('cfProtoRow');
-  const serverDiv = document.getElementById('mcpServerDivider');
-  const serverRow = document.getElementById('mcpServerControlsRow');
+  const tunErrRow = document.getElementById('tunErrorRow');
   const draftFoot = document.getElementById('newWsDraftFoot');
 
   if (draftBanner) draftBanner.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
   if (epCard) epCard.style.display = isNewWorkspaceDraft ? 'none' : '';
-  if (cfProtoRow) cfProtoRow.style.display = isNewWorkspaceDraft ? 'none' : '';
-  if (serverDiv) serverDiv.style.display = isNewWorkspaceDraft ? 'none' : '';
-  if (serverRow) serverRow.style.display = isNewWorkspaceDraft ? 'none' : 'flex';
+  if (tunErrRow && isNewWorkspaceDraft) tunErrRow.style.display = 'none';
   if (draftFoot) draftFoot.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
 
   if (isNewWorkspaceDraft) {
@@ -207,6 +203,7 @@ function showLandingView(opts){
   if (typeof prevWorkspacesKey !== 'undefined') prevWorkspacesKey = '';
   if (typeof lastDashboard !== 'undefined' && lastDashboard) {
     renderLandingWorkspaces(lastDashboard);
+    if (typeof renderLandingGlobal === 'function') renderLandingGlobal(lastDashboard);
   }
 }
 

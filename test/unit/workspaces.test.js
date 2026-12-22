@@ -33,7 +33,12 @@ describe('createWorkspaceManager unit behavior', () => {
 
     assertThrowsCode(() => mgr1.deleteWorkspace('default'), 'DEFAULT_WORKSPACE_PROTECTED');
     assertThrowsCode(() => mgr1.renameWorkspace('default', 'Custom Default'), 'DEFAULT_WORKSPACE_PROTECTED');
-    assertThrowsCode(() => mgr1.rotateWorkspaceToken('default'), 'DEFAULT_WORKSPACE_PROTECTED');
+    assert.ok(defWs.instantToken && defWs.instantToken.length >= 24, 'Default Workspace has its own persisted workspace token');
+    const prevDefToken = defWs.instantToken;
+    const rotDef = mgr1.rotateWorkspaceToken('default');
+    assert.equal(rotDef.workspaceId, 'default');
+    assert.notEqual(rotDef.token, prevDefToken);
+    assert.equal(mgr1.getWorkspace('ws_default'), defWs);
     assert.equal(mgr1.getDefaultWorkspace().name, 'Default Workspace');
 
     const wsB = mgr1.createWorkspace({

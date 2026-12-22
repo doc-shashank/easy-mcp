@@ -406,9 +406,15 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     };
     let currentDash = sampleDashboardPayload({
       masterToken: 'super-secret-master-token-xyz',
+      workspaceToken: 'ws-default-secret-token-999',
       workspaceTunnelMode: 'cloudflare',
       tunnelMode: 'cloudflare',
       tailscaleInstalled: false,
+      enabledTunnels: { cloudflare: true, funnel: false },
+      tunnels: {
+        cloudflare: { active: false, enabled: true, url: null, error: 'Cloudflare tunnel error', severity: 'error' },
+        funnel: { active: false, enabled: false, installed: false, url: null, error: null, severity: null }
+      },
       mcpBaseUrl: null,
       tunnelError: 'Cloudflare tunnel error',
       tunnelErrorSeverity: 'error',
@@ -432,28 +438,62 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     t.after(() => app.destroy());
     await app.flush();
 
-    // Master token displays masked bullets in a type="text" input, hides Default Saved Token pill, and toggles eye icon
+    // Workspace token (including Default Workspace) displays masked bullets in #secMasterToken; Global Master Token displays in #globalMasterToken
     const tokInp = app.document.getElementById('secMasterToken');
     const tokToggle = app.document.getElementById('secMasterTokenToggleBtn');
     const tokSource = app.document.getElementById('secTokenSource');
     assert.equal(tokInp.getAttribute('type'), 'text');
-    assert.equal(tokInp.value.includes('super-secret'), false);
+    assert.equal(tokInp.value.includes('ws-default-secret'), false);
     assert.match(tokInp.value, /^•+$/);
-    assert.equal(tokSource.style.display, 'none', 'Default Saved Token pill should be hidden');
+    assert.match(tokSource.innerHTML, /Workspace Token/);
     assert.equal(tokToggle.getAttribute('aria-label'), 'Show token');
     assert.equal(tokToggle.dataset.revealed, 'false');
     assert.match(tokToggle.innerHTML, /<line x1="1" y1="1" x2="23" y2="23"/, 'Masked state shows slashed eye icon');
     app.eval('toggleMaskMasterToken(document.getElementById("secMasterTokenToggleBtn"))');
-    assert.equal(tokInp.value, 'super-secret-master-token-xyz');
+    assert.equal(tokInp.value, 'ws-default-secret-token-999');
     assert.equal(tokToggle.getAttribute('aria-label'), 'Hide token');
     assert.equal(tokToggle.dataset.revealed, 'true');
     assert.equal(tokToggle.innerHTML.includes('x1="1" y1="1"'), false, 'Revealed state shows unslashed eye icon');
 
-    // Fatal tunnel error shows "(tunnel unavailable...)" and disables Copy Link; CF Proto active (not faded) on Cloudflare
-    assert.equal(app.document.getElementById('mcpUrl').value, '(tunnel unavailable — see Tunnel & Server)');
+    // Global Master Token lives in Landing Page -> Security panel
+    const gTokInp = app.document.getElementById('globalMasterToken');
+    assert.match(gTokInp.value, /^•+$/);
+    app.eval('toggleMaskGlobalMasterToken(document.getElementById("globalMasterTokenToggleBtn"))');
+    assert.equal(gTokInp.value, 'super-secret-master-token-xyz');
+
+    // Landing Page MCP Link Management: Tailscale missing shows "Tailscale not installed." + Download button instead of Copy, and Retry probes silently without modal
+    assert.equal(app.document.getElementById('globalTsUrl').value, 'Tailscale not installed.');
+    assert.equal(app.document.getElementById('globalTsCopyBtn').style.display, 'none');
+    assert.equal(app.document.getElementById('globalTsDownloadBtn').style.display, 'inline-flex');
+    await app.eval("retryGlobalTunnel('funnel', document.getElementById('globalTsRetryBtn'))");
+    assert.notEqual(app.document.getElementById('confirmModalOverlay').style.display, 'flex', 'Silent Tailscale probe must not open warning modal');
+    assert.ok(apiPosts.some(p => p.url === '/api/tunnels/refresh' && p.body.provider === 'funnel' && p.body.probeOnly === true));
+
+    // Landing Page Cloudflare Retry opens warning modal before refreshing
+    const cfRetryPromise = app.eval("retryGlobalTunnel('cloudflare', document.getElementById('globalCfRetryBtn'))");
+    assert.equal(app.document.getElementById('confirmModalOverlay').style.display, 'flex');
+    app.eval('resolveConfirmModal(false)');
+    await cfRetryPromise;
+
+    // Landing Page right-side settings dropdown toggles open and closes cleanly
+    app.eval("toggleTunnelSettingsDropdown('cloudflare')");
+    assert.equal(app.document.getElementById('globalCfSettingsMenu').style.display, 'flex');
+    app.eval('closeTunnelSettingsDropdown()');
+    assert.equal(app.document.getElementById('globalCfSettingsMenu').style.display, 'none');
+
+    // Landing Page rail switches between MCP Link Management, Security, and Server panels
+    app.eval("setLandingGlobalTab('security')");
+    assert.equal(app.document.getElementById('landingPanelSecurity').hidden, false);
+    assert.equal(app.document.getElementById('landingPanelLinks').hidden, true);
+    app.eval("setLandingGlobalTab('server')");
+    assert.equal(app.document.getElementById('landingPanelServer').hidden, false);
+    app.eval("setLandingGlobalTab('links')");
+    assert.equal(app.document.getElementById('landingPanelLinks').hidden, false);
+
+    // Fatal tunnel error shows "(tunnel unavailable — see MCP Link Management)" and disables Copy Link
+    assert.equal(app.document.getElementById('mcpUrl').value, '(tunnel unavailable — see MCP Link Management)');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, true);
-    assert.equal(app.document.getElementById('cfProtoRow').classList.contains('is-faded'), false);
-    assert.equal(app.document.getElementById('cfProtoAuto').disabled, false);
+    assert.equal(app.document.getElementById('wsManageTunnelsBtn').style.display, 'inline-flex');
 
     // Default Workspace has no Delete or Reset button and locks inline rename
     assert.equal(app.document.getElementById('wsDeleteBtn'), null);
@@ -462,18 +502,16 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.eval('isRenamingWorkspace'), false);
     assert.notEqual(app.document.getElementById('wsNameInput').style.display, 'inline-block');
 
-    // Clicking Tailscale when tailscaleInstalled=false opens warning modal and does NOT call /api/set-tunnel
+    // Decoupled workspace exposure: clicking Tailscale calls /api/set-tunnel without opening Tailscale missing modal
     await app.eval("setTunnel('funnel')");
-    assert.equal(app.document.getElementById('tailscaleMissingOverlay').style.display, 'flex');
-    assert.equal(apiPosts.some(p => p.url === '/api/set-tunnel'), false);
-    app.eval('closeTailscaleMissingModal()');
-    assert.equal(app.document.getElementById('tailscaleMissingOverlay').style.display, 'none');
+    assert.ok(apiPosts.some(p => p.url === '/api/set-tunnel' && p.body.mode === 'funnel'));
 
-    // Switching to Local Only fades & disables CF Transport (does not collapse it) and shows no Local Only warning dot
+    // Switching to Local Only hides tunnel error row and keeps Copy Link enabled
     currentDash = sampleDashboardPayload({
       workspaceId: 'ws_112233',
       workspaceName: 'Beta App',
       isDefaultWorkspace: false,
+      workspaceToken: 'ws-beta-secret-token-123',
       workspaceTunnelMode: 'none',
       tunnelMode: 'none',
       tailscaleInstalled: false,
@@ -483,10 +521,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     app.eval("selectedWorkspaceId = 'ws_112233'");
     await app.eval('tick()');
     await app.flush();
-    assert.notEqual(app.document.getElementById('cfProtoRow').style.display, 'none');
-    assert.equal(app.document.getElementById('cfProtoRow').classList.contains('is-faded'), true);
-    assert.equal(app.document.getElementById('cfProtoAuto').disabled, true);
-    assert.equal(app.document.getElementById('cfProtoHttp2').disabled, true);
+    assert.equal(app.document.getElementById('tunErrorRow').style.display, 'none');
     assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
     assert.equal(app.document.getElementById('copyLinkBtn').disabled, false);
     assert.equal(app.document.getElementById('secTokenSource').style.display, '');
@@ -577,28 +612,28 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       ];
       renderConsole(lastDashboard);
     `);
-    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), false);
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
     assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
-    assert.equal(app.document.getElementById('consoleFab').title, 'Console');
+    assert.equal(app.document.getElementById('landingRailConsole').title, 'Console');
     app.eval(`
       lastDashboard.serverLogs.push({ id: 2, ts: new Date().toISOString(), level: 'error', source: 'tunnel', text: 'boom' });
       renderConsole(lastDashboard);
     `);
-    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), true);
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), true);
     assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
     assert.notEqual(app.document.getElementById('consoleBadge').style.display, 'none');
     app.eval('openConsoleDrawer()');
-    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), false);
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
     assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
-    assert.equal(app.document.getElementById('consoleFab').title, 'Console');
+    assert.equal(app.document.getElementById('landingRailConsole').title, 'Console');
     app.eval('closeConsoleDrawer(); renderConsole(lastDashboard);');
-    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), false);
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), false);
     assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
     app.eval(`
       lastDashboard.serverLogs.push({ id: 3, ts: new Date().toISOString(), level: 'error', source: 'tunnel', text: 'boom 2' });
       renderConsole(lastDashboard);
     `);
-    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), true);
+    assert.equal(app.document.getElementById('landingRailConsole').classList.contains('has-err'), true);
     assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
 
     // Scroll-edge fade-out classes toggle dynamically on Profile Selector and Configuration scrollpanes
@@ -956,7 +991,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     // Bugs #3-#9: New Workspace Draft mode
     app.eval('openNewWorkspaceDashboard()');
     assert.equal(app.eval('draftWsTunnelMode'), 'none', 'Draft mode must default to none on --no-tunnel server');
-    assert.equal(app.document.getElementById('cfProtoRow').style.display, 'none', 'CF Transport row hidden in Draft mode');
+    assert.equal(app.document.getElementById('tunErrorRow').style.display, 'none', 'Tunnel error row hidden in Draft mode');
     assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
     assert.match(app.location.search, /draft=new/);
     assert.equal(app.document.title, 'Easy MCP · New Workspace [9494]');

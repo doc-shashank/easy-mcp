@@ -1,10 +1,26 @@
 # Easy MCP Release Notes
 
-## Unstable Pre-Release (`v3.0.0-alpha.4`)
+## Beta Pre-Release (`v3.0.0-beta.1`)
 
-**Status:** Unstable alpha preview for testing and feedback. Expect rough edges and breaking changes before `v3.0.0` reaches general availability.
+**Status:** Beta preview for testing and feedback ahead of `v3.0.0` general availability.
 
 **Latest Stable Release:** Stay on **[v2.7.1 on GitHub Releases](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use. You can run it directly with `npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz`.
+
+## Changes in 1st Beta for (v3.0.0)
+
+### Global Landing Page Control Plane
+
+- **Global MCP Link Management:** Moved shared Cloudflare Quick Tunnel and Tailscale Funnel management out of individual workspaces onto the Landing Page below the workspace list. Displays bare Cloudflare and Tailscale base URLs vertically with inline **Retry / Refresh** (warning modal before regenerating or restarting an installed tunnel), **Copy**, and right-side **Settings** dropdowns (`Enable Tunnel` + `Auto (QUIC)` / `HTTP/2 (TCP)` transport for Cloudflare; `Enable Funnel` + live CLI status for Tailscale).
+- **Tailscale Missing UX:** When Tailscale is not installed, the Tailscale field displays `"Tailscale not installed."`, the **Copy** icon turns into a **Download** icon linking to the official Tailscale download page, and clicking **Retry** silently re-checks for Tailscale installation without showing a warning modal.
+- **Hover-Expanding Left Rail (`MCP Link Management` / `Security` / `Server` / `Console`):** Added vertical icon tabs along the lower-left edge of the Landing Page that expand on hover to reveal their labels, switching between **MCP Link Management**, **Security**, and **Server**, plus a dedicated **Console** button (with unread error indicator) that opens the server console drawer.
+- **Global Security & Master Key Management:** Moved Master Token controls (`eye | rotate | copy`, CLI `--token` override badge, and sever-all-workspaces rotation) and cross-workspace OAuth management (**Revoke All Access** + global approved client viewer) into the Landing Page **Security** panel.
+- **Global Server Restarts & Console:** Moved **Quick Restart** (clears sessions, call history, snapshots, jobs, and logs across all workspaces while keeping active tunnels and links alive), **Full Restart**, and the **Console** trigger out of individual workspaces onto the Landing Page.
+
+### Uniform Default Workspace Routing & Token Isolation
+
+- **Uniform `/w/ws_default/mcp` Endpoints:** Switched Default Workspace displayed links and workspace-scoped OAuth 2.1 discovery/issuers to `/w/ws_default/mcp` (matching `/w/ws_<hex>/mcp` for custom workspaces), while keeping legacy `/mcp`, `/sse`, `/messages`, `/call`, and root `/oauth/*` routes working as backwards-compatible aliases.
+- **Isolated Default Workspace Token:** Default Workspace now generates and persists its own rotatable per-workspace token (`Active Workspace Token` in its Security tab) independent from the global Master Token, while continuing to accept the Master Token as a backwards-compatible fallback for Default Workspace / legacy `/mcp` and `--token` CLI overrides.
+- **Decoupled Tunnel Exposure & Cleaner Workspace MCP Tab:** Starting/stopping global tunnels is now persisted in `~/.easy-mcp/config.json` (`enabledTunnels`) via `POST /api/tunnels/set`, `POST /api/tunnels/refresh`, and `POST /api/tunnels/settings`. Selecting a tunnel inside a workspace's **Link & Exposure** card only controls that workspace's exposure without mutating global tunnel processes, while Global Presets and Profiles remain conveniently inside workspaces.
 
 ## Changes in 4th Alpha (`v3.0.0-alpha.4`)
 

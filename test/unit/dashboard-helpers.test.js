@@ -228,23 +228,40 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(ui.isPresetShellBinary('C:\\Windows\\System32\\cmd.exe'), true);
     assert.equal(ui.isPresetShellBinary('npm'), false);
 
-    // Endpoint display helper handles fatal tunnel errors without getting stuck on "(tunnel starting...)"
+    // Endpoint display helper handles fatal tunnel errors & globally disabled providers cleanly
     assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'funnel', mcpBaseUrl: null, tunnelError: 'Tailscale not installed', tunnelErrorSeverity: 'error' }), {
-      value: '(tunnel unavailable — see Tunnel & Server)',
+      value: '(tunnel unavailable — see MCP Link Management)',
+      copyable: false
+    });
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'funnel', mcpBaseUrl: null, tunnelErrorCode: 'TAILSCALE_NOT_INSTALLED' }), {
+      value: '(Tailscale not installed — see MCP Link Management)',
+      copyable: false
+    });
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'cloudflare', mcpBaseUrl: null, tunnelErrorCode: 'PROVIDER_DISABLED' }), {
+      value: '(Cloudflare tunnel is off — enable in MCP Link Management)',
       copyable: false
     });
     assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'cloudflare', mcpBaseUrl: null, tunnelError: null }), {
       value: '(tunnel starting...)',
       copyable: false
     });
-    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'cloudflare', mcpBaseUrl: 'https://demo.trycloudflare.com/mcp' }), {
-      value: 'https://demo.trycloudflare.com/mcp',
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'cloudflare', mcpBaseUrl: 'https://demo.trycloudflare.com/w/ws_default/mcp' }), {
+      value: 'https://demo.trycloudflare.com/w/ws_default/mcp',
       copyable: true
     });
-    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'none', localMcpBaseUrl: 'http://127.0.0.1:9494/mcp' }), {
-      value: 'http://127.0.0.1:9494/mcp',
+    assert.deepEqual(ui.computeDisplayedEndpoint({ workspaceTunnelMode: 'none', localMcpBaseUrl: 'http://127.0.0.1:9494/w/ws_default/mcp' }), {
+      value: 'http://127.0.0.1:9494/w/ws_default/mcp',
       copyable: true
     });
+
+    // Global tunnel row helper formats bare base URLs and Tailscale missing state
+    const tsMissingRow = ui.computeGlobalTunnelRowState('funnel', { tailscaleInstalled: false, tunnels: { funnel: { active: false, enabled: false, installed: false } } });
+    assert.equal(tsMissingRow.value, 'Tailscale not installed.');
+    assert.equal(tsMissingRow.showDownload, true);
+    assert.equal(tsMissingRow.copyable, false);
+    const cfActiveRow = ui.computeGlobalTunnelRowState('cloudflare', { tunnels: { cloudflare: { active: true, enabled: true, url: 'https://abc.trycloudflare.com/' } } });
+    assert.equal(cfActiveRow.value, 'https://abc.trycloudflare.com');
+    assert.equal(cfActiveRow.copyable, true);
 
     // Release notes markdown escapes raw HTML
     const rnHtml = ui.renderReleaseNotesMarkdown('# Release\n\n## New\n- Added **Dual Tunnels** with `cloudflared` and <script>alert(1)</script>');
@@ -269,15 +286,21 @@ describe('dashboard pure UI helper functions', () => {
     const dom = parseDashboardHtml();
     assert.deepEqual(dom.duplicateIds, [], `Duplicate IDs in dashboard/index.html: ${dom.duplicateIds.join(', ')}`);
 
-    // Required top-level views, nav tabs, and drawers/modals
+    // Required top-level views, Landing global control plane, nav tabs, and drawers/modals
     const requiredIds = [
       'landingView', 'landingWorkspaceList', 'landingNewWsBtn', 'landingVersionText', 'landingWhatsNewBtn',
-      'workspaceView', 'wsTopbar', 'consoleFab', 'consoleErrDot', 'consoleBadge', 'topbarLogoBtn',
+      'landingGlobalArea', 'landingRailLinks', 'landingRailSecurity', 'landingRailServer', 'landingRailConsole', 'consoleErrDot', 'consoleBadge',
+      'landingPanelLinks', 'landingPanelSecurity', 'landingPanelServer',
+      'globalCfUrl', 'globalCfRetryBtn', 'globalCfCopyBtn', 'globalCfSettingsBtn', 'globalCfSettingsMenu', 'globalCfEnableTog', 'cfProtoAuto', 'cfProtoHttp2',
+      'globalTsUrl', 'globalTsRetryBtn', 'globalTsCopyBtn', 'globalTsDownloadBtn', 'globalTsSettingsBtn', 'globalTsSettingsMenu', 'globalTsEnableTog', 'globalTsSettingsStatus',
+      'globalMasterToken', 'globalMasterTokenToggleBtn', 'globalRotateMasterBtn', 'globalCopyMasterBtn', 'globalOAuthSummary', 'globalOAuthClientsList', 'globalRevokeAllOAuthBtn',
+      'globalServerAddr', 'globalServerUptime', 'restartQuickBtn', 'restartFullBtn',
+      'workspaceView', 'wsTopbar', 'topbarLogoBtn',
       'topbarWsSwitcher', 'topbarWsBadge', 'statusLine', 'wsSwitcherChevron', 'wsInlineRenameBtn', 'wsNameInput', 'wsStatusFlags', 'wsSwitcherMenu',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
       'errorsCell', 'profileCell', 'stActiveProfile',
-      'mcpUrl', 'cfProtoRow', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
+      'mcpUrl', 'workspaceFoldersList', 'addFolderBtn', 'tunErrorRow', 'wsManageTunnelsBtn',
       'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'shellWarnCollapse', 'shellWarn',
@@ -293,7 +316,10 @@ describe('dashboard pure UI helper functions', () => {
       assert.ok(dom.getElementById(id), `Missing required element #${id} in dashboard/index.html`);
     }
 
-    // Reset Workspace option must be completely removed from dashboard HTML
+    // Moved / removed elements must not linger inside workspace chrome
+    assert.equal(dom.getElementById('consoleFab'), null);
+    assert.equal(dom.getElementById('cfProtoRow'), null);
+    assert.equal(dom.getElementById('mcpServerControlsRow'), null);
     assert.equal(dom.getElementById('wsResetBtn'), null);
 
     // Security page, OAuth modal, and Release Notes wording & ordering checks

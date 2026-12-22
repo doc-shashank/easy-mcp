@@ -10,8 +10,9 @@ const { writePrivateJsonAtomic } = require('../storage/atomic-file');
 
 const WORKSPACES_SCHEMA_VERSION = 1;
 const DEFAULT_WORKSPACE_ID = 'default';
+const DEFAULT_WORKSPACE_ROUTE_ID = 'ws_default';
 const DEFAULT_WORKSPACE_NAME = 'Default Workspace';
-const VALID_WORKSPACE_ID_RE = /^(?:default|ws_[a-f0-9]{6,12})$/;
+const VALID_WORKSPACE_ID_RE = /^(?:default|ws_default|ws_[a-f0-9]{6,12})$/;
 const MAX_WORKSPACES = 20;
 const MAX_EXTRA_ROOTS = 12;
 
@@ -206,7 +207,7 @@ function serializeWorkspaceForDisk(ws) {
     disabledTools: [...ws.disabledTools].sort(),
     tunnelMode: normalizeTunnelMode(ws.tunnelMode, ws.isDefault ? 'cloudflare' : 'none'),
     includeTokenInLink: !!ws.includeTokenInLink,
-    instantToken: ws.isDefault ? null : (ws.instantToken || null),
+    instantToken: ws.instantToken || null,
     createdAt: ws.createdAt
   };
 }
@@ -251,6 +252,7 @@ function persistWorkspacesFile(workspacesFile, workspacesMap) {
 module.exports = {
   WORKSPACES_SCHEMA_VERSION,
   DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_ROUTE_ID,
   DEFAULT_WORKSPACE_NAME,
   VALID_WORKSPACE_ID_RE,
   MAX_WORKSPACES,

@@ -292,12 +292,27 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const renameDef = await app.admin('/api/workspaces/rename', { method: 'POST', body: { workspaceId: 'default', name: 'Hacked Name' } });
     assert.equal(renameDef.status, 400);
 
-    // 2. Attempting to switch to Tailscale when not installed keeps current tunnel mode & returns TAILSCALE_NOT_INSTALLED
-    const tsAttempt = await app.admin('/api/set-tunnel', { method: 'POST', body: { mode: 'funnel', workspaceId: 'default' } });
-    assert.equal(tsAttempt.status, 200);
-    assert.equal(tsAttempt.data.success, false);
-    assert.equal(tsAttempt.data.code, 'TAILSCALE_NOT_INSTALLED');
-    assert.equal(tsAttempt.data.workspaceTunnelMode, 'none');
+    // 2. Global tunnel enablement guards Tailscale when CLI is unavailable; workspace /api/set-tunnel is decoupled
+    const tsGlobalAttempt = await app.admin('/api/tunnels/set', { method: 'POST', body: { provider: 'funnel', enabled: true } });
+    assert.equal(tsGlobalAttempt.status, 200);
+    assert.equal(tsGlobalAttempt.data.success, false);
+    assert.equal(tsGlobalAttempt.data.code, 'TAILSCALE_NOT_INSTALLED');
+    assert.equal(tsGlobalAttempt.data.tailscaleInstalled, false);
+
+    // Silent Tailscale refresh probe when not installed returns TAILSCALE_NOT_INSTALLED without crashing
+    const tsProbe = await app.admin('/api/tunnels/refresh', { method: 'POST', body: { provider: 'funnel', probeOnly: true } });
+    assert.equal(tsProbe.status, 200);
+    assert.equal(tsProbe.data.success, false);
+    assert.equal(tsProbe.data.code, 'TAILSCALE_NOT_INSTALLED');
+    assert.equal(tsProbe.data.probed, true);
+
+    // Workspace exposure selection does not start global tunnels
+    const wsSet = await app.admin('/api/set-tunnel', { method: 'POST', body: { mode: 'funnel', workspaceId: 'default' } });
+    assert.equal(wsSet.status, 200);
+    assert.equal(wsSet.data.success, true);
+    assert.equal(wsSet.data.workspaceTunnelMode, 'funnel');
+    assert.equal(wsSet.data.providerEnabled, false);
+    await app.admin('/api/set-tunnel', { method: 'POST', body: { mode: 'none', workspaceId: 'default' } });
 
     // 3. Legacy projectPresets were silently auto-migrated into Default Workspace
     assert.ok(dash0.workspacePresets.legacy_migrated);
@@ -396,13 +411,16 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const readFileTool = dash0.allTools.find(x => x.name === 'read_file');
     assert.ok(readFileTool && readFileTool.friendlyName === dash0.toolLabels.read_file);
 
-    // Bug #16: POST /api/workspaces/create rejects funnel when Tailscale CLI is unavailable
-    const badFunnel = await app.admin('/api/workspaces/create', {
+    // Decoupled workspace creation allows setting tunnelMode without mutating global tunnels; global /api/tunnels/set enforces Tailscale availability
+    const createdFunnelWs = await app.admin('/api/workspaces/create', {
       method: 'POST',
-      body: { name: 'Funnel Guard WS', path: '', tunnelMode: 'funnel' }
+      body: { name: 'Funnel Exposure WS', path: '', tunnelMode: 'funnel' }
     });
-    assert.equal(badFunnel.status, 400);
-    assert.equal(badFunnel.data.code, 'TAILSCALE_NOT_INSTALLED');
+    assert.equal(createdFunnelWs.status, 200);
+    assert.equal(createdFunnelWs.data.workspace.tunnelMode, 'funnel');
+    const dashFunnelWs = (await app.admin(`/api/dashboard?ws=${createdFunnelWs.data.workspace.id}`)).data;
+    assert.equal(dashFunnelWs.tunnelExposed, false);
+    assert.equal(dashFunnelWs.tunnelErrorCode, 'TAILSCALE_NOT_INSTALLED');
 
     // Bug #28: failed edit_file step inside batch retains old_text / new_text in /api/call-details
     await app.callTool('batch', {

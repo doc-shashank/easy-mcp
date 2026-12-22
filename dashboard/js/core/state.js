@@ -5,6 +5,8 @@ const VALID_WORKSPACE_TABS = new Set(['mcp', 'tool-calls', 'security', 'profiles
 // Navigation & workspace draft state
 let selectedWorkspaceId = 'default';
 let currentView = 'landing'; // 'landing' | 'workspace'
+let currentLandingTab = 'links'; // 'links' | 'security' | 'server'
+let openTunnelDropdown = ''; // '' | 'cloudflare' | 'funnel'
 let currentWorkspaceTab = 'mcp'; // 'mcp' | 'tool-calls' | 'security' | 'profiles'
 let isNewWorkspaceDraft = false;
 let draftWsName = '';
@@ -23,6 +25,7 @@ let prevEventsKey = '';
 let prevJobsKey = '';
 let prevReplKey = '';
 let prevOAuthKey = '';
+let prevGlobalOAuthKey = '';
 let prevTransportKey = '';
 let prevSessionsKey = '';
 let prevToolListKey = '';
@@ -92,6 +95,9 @@ let cliToolDraft = null;
 // Security, tunnel & workspace modal state
 let isMasterTokenRevealed = false;
 let currentDisplayedMasterToken = '';
+let isGlobalMasterTokenRevealed = false;
+let currentGlobalMasterToken = '';
+let oauthDrawerScope = 'workspace'; // 'workspace' | 'global'
 let rotateModalForceMaster = false;
 let restartPending = false;
 let isRenamingWorkspace = false;

@@ -350,7 +350,7 @@ function renderConsole(d){
       badge.style.display = 'none';
     }
   }
-  const fab = document.getElementById('consoleFab');
+  const fab = document.getElementById('landingRailConsole') || document.getElementById('consoleFab');
   if (fab) {
     fab.classList.toggle('has-err', unseenErrCount > 0);
     fab.title = unseenErrCount > 0

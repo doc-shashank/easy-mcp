@@ -11,11 +11,15 @@ function formatLiveElapsed(ms){
 }
 
 function tickUptime(){
-  if (!serverStartedAt) return;
-  const started = new Date(serverStartedAt).getTime();
+  const rawStarted = (lastDashboard && lastDashboard.serverStartedAt) || serverStartedAt;
+  if (!rawStarted) return;
+  const started = new Date(rawStarted).getTime();
   if (!isFinite(started)) return;
+  const secs = Math.max(0, Math.floor((Date.now() - started) / 1000));
   const el = document.getElementById('stUptime');
-  if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(Math.floor((Date.now() - started) / 1000));
+  if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(secs);
+  const gEl = document.getElementById('globalServerUptime');
+  if (gEl) gEl.textContent = 'Uptime: ' + fmtUptime(secs);
 }
 
 function setServerDisconnected(disconnected){
@@ -134,8 +138,9 @@ async function tick(){
       if (lv) lv.textContent = verLabel;
     }
 
-    // Landing workspace list
+    // Landing workspace list & global control plane
     renderLandingWorkspaces(d);
+    if (typeof renderLandingGlobal === 'function') renderLandingGlobal(d);
 
     // If user is currently in New Workspace Draft Mode, preserve draft form inputs & hide live banners
     // while keeping global OAuth approval popups and live Console updates active.
@@ -260,14 +265,18 @@ async function tick(){
       tf.classList.toggle('active', wsTunMode === 'funnel');
       if (tn) tn.classList.toggle('active', wsTunMode === 'none');
     }
-    syncCfProtoFade(wsTunMode === 'cloudflare');
     const te = document.getElementById('tunError');
+    const teRow = document.getElementById('tunErrorRow');
+    const manageBtn = document.getElementById('wsManageTunnelsBtn');
+    const showWsTunErr = !!(wsTunMode !== 'none' && d.tunnelError);
     if (te) {
-      te.textContent = (wsTunMode !== 'none' && d.tunnelError) ? d.tunnelError : '';
+      te.textContent = showWsTunErr ? d.tunnelError : '';
       te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
     }
-    const rb = document.getElementById('tunReconnectBtn');
-    if (rb) rb.style.display = ((wsTunMode === 'cloudflare' || wsTunMode === 'funnel') && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
+    if (teRow) teRow.style.display = showWsTunErr ? 'flex' : 'none';
+    if (manageBtn) {
+      manageBtn.style.display = showWsTunErr ? 'inline-flex' : 'none';
+    }
 
     // Telemetry
     serverStartedAt = d.startedAt || serverStartedAt;
@@ -602,6 +611,7 @@ if (typeof document !== 'undefined') {
     if (isDrawerOpen('consoleDrawer')) { closeConsoleDrawer(); return; }
     if (isDrawerOpen('oauthDrawer')) { closeOAuthDrawer(); return; }
     if (isDrawerOpen('presetsDrawer')) { closePresetsDrawer(); return; }
+    if (openTunnelDropdown && typeof closeTunnelSettingsDropdown === 'function') { closeTunnelSettingsDropdown(); return; }
     if (wsSwitcherOpen && typeof closeWorkspaceSwitcher === 'function') { closeWorkspaceSwitcher(); return; }
   });
   document.addEventListener('mouseover', (e) => {
@@ -791,15 +801,22 @@ if (typeof document !== 'undefined') {
     if (wsSwitcherOpen && !e.target.closest('#topbarWsSwitcher')) {
       closeWorkspaceSwitcher();
     }
+    if (openTunnelDropdown && !e.target.closest('.tunnel-settings-anchor') && typeof closeTunnelSettingsDropdown === 'function') {
+      closeTunnelSettingsDropdown();
+    }
     if (shownToolName && !e.target.closest('#toolHoverCard') && !e.target.closest('#toolDrawerBody [data-tool-hover]')) {
       hideToolHoverCard();
     }
     const openClientBtn = e.target.closest('#oauthClientsList [data-open-oauth-client]');
-    if (openClientBtn) return openOAuthDrawer(openClientBtn.dataset.openOauthClient);
+    if (openClientBtn) return openOAuthDrawer(openClientBtn.dataset.openOauthClient, { scope: 'workspace' });
     const moreClientsBtn = e.target.closest('#oauthClientsList [data-open-oauth-drawer]');
-    if (moreClientsBtn) return openOAuthDrawer();
+    if (moreClientsBtn) return openOAuthDrawer('', { scope: 'workspace' });
+    const openGlobalClientBtn = e.target.closest('#globalOAuthClientsList [data-open-global-oauth-client]');
+    if (openGlobalClientBtn) return openOAuthDrawer(openGlobalClientBtn.dataset.openGlobalOauthClient, { scope: 'global' });
+    const moreGlobalClientsBtn = e.target.closest('#globalOAuthClientsList [data-open-global-oauth-drawer]');
+    if (moreGlobalClientsBtn) return openOAuthDrawer('', { scope: 'global' });
     const revokeDrawerBtn = e.target.closest('#oauthDrawerBody button[data-revoke-client]');
-    if (revokeDrawerBtn) return revokeOAuthClient(revokeDrawerBtn.dataset.revokeClient, revokeDrawerBtn);
+    if (revokeDrawerBtn) return revokeOAuthClient(revokeDrawerBtn.dataset.revokeClient, revokeDrawerBtn, revokeDrawerBtn.dataset.revokeClientWs);
     const chip = e.target.closest('#toolDrawerBody button[data-tool-cat]');
     if (chip) return toggleToolCategory(chip.dataset.toolCat, chip.dataset.catNext === '1');
     const openPresetsBtn = e.target.closest('[data-open-presets]');

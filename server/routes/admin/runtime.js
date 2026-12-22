@@ -13,7 +13,12 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
     redactLogSecrets,
     scheduleDashboardPush,
     syncActiveTunnels,
+    getEnabledTunnelProviders,
+    setGlobalTunnelProvider,
+    refreshGlobalTunnelProvider,
+    setCloudflareProtocolGlobal,
     softRestart,
+    softRestartAll,
     scheduleFullRestart,
     sendJson,
     readJsonBody
@@ -92,9 +97,15 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
 
   if (req.method === 'POST' && url.pathname === '/api/restart') {
     const body = await readJsonBody(req);
-    const { mode } = body;
+    const { mode, scope } = body;
     if (mode !== 'soft' && mode !== 'hard') { sendJson(res, 400, { success: false, error: 'mode must be soft or hard' }); return true; }
     if (mode === 'soft') {
+      const explicitWsId = (typeof body.workspaceId === 'string' && body.workspaceId.trim()) || url.searchParams.get('ws') || '';
+      if (scope === 'all' || (!explicitWsId && typeof softRestartAll === 'function')) {
+        softRestartAll();
+        sendJson(res, 200, { success: true, mode: 'soft', scope: 'all', reload: true });
+        return true;
+      }
       const ws = resolveAdminWorkspace(url, body);
       softRestart(ws);
       sendJson(res, 200, { success: true, mode: 'soft', workspaceId: ws.id, reload: true });
@@ -105,42 +116,91 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
     return true;
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/tunnels/set') {
+    const body = await readJsonBody(req);
+    const provider = String(body.provider || '').trim().toLowerCase();
+    const enabled = !!body.enabled;
+    try {
+      const outcome = await setGlobalTunnelProvider(provider, enabled);
+      const enabledSet = getEnabledTunnelProviders();
+      sendJson(res, 200, {
+        ...outcome,
+        tunnelMode: tunnel.getTunnelMode(),
+        activeTunnels: tunnel.getActiveProviders(),
+        enabledTunnels: {
+          cloudflare: enabledSet.has('cloudflare'),
+          funnel: enabledSet.has('funnel')
+        },
+        tailscaleInstalled: tunnel.isTailscaleAvailable().available
+      });
+    } catch (err) {
+      const code = err instanceof HttpError ? err.statusCode : 400;
+      sendJson(res, code, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/tunnels/refresh') {
+    const body = await readJsonBody(req);
+    const provider = String(body.provider || '').trim().toLowerCase();
+    const probeOnly = !!body.probeOnly;
+    try {
+      const outcome = await refreshGlobalTunnelProvider(provider, { probeOnly });
+      const enabledSet = getEnabledTunnelProviders();
+      sendJson(res, 200, {
+        ...outcome,
+        tunnelMode: tunnel.getTunnelMode(),
+        activeTunnels: tunnel.getActiveProviders(),
+        enabledTunnels: {
+          cloudflare: enabledSet.has('cloudflare'),
+          funnel: enabledSet.has('funnel')
+        },
+        tailscaleInstalled: tunnel.isTailscaleAvailable().available
+      });
+    } catch (err) {
+      const code = err instanceof HttpError ? err.statusCode : 400;
+      sendJson(res, code, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/tunnels/settings') {
+    const body = await readJsonBody(req);
+    const proto = String(body.cloudflareProtocol || '').trim().toLowerCase();
+    try {
+      const outcome = await setCloudflareProtocolGlobal(proto);
+      sendJson(res, 200, outcome);
+    } catch (err) {
+      const code = err instanceof HttpError ? err.statusCode : 400;
+      sendJson(res, code, { success: false, error: err.message });
+    }
+    return true;
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/set-tunnel') {
     const body = await readJsonBody(req);
-    const { mode, reconnect } = body;
+    const { mode } = body;
     const ws = resolveAdminWorkspace(url, body);
     try {
       if (!['cloudflare', 'funnel', 'none'].includes(mode)) {
         throw new Error('Unknown tunnel mode: ' + mode);
       }
-      if (mode === 'funnel' && !tunnel.isTailscaleAvailable().available) {
-        sendJson(res, 200, {
-          success: false,
-          code: 'TAILSCALE_NOT_INSTALLED',
-          workspaceId: ws.id,
-          workspaceTunnelMode: ws.tunnelMode,
-          tunnelMode: tunnel.getTunnelMode(),
-          activeTunnels: tunnel.getActiveProviders(),
-          publicUrl: ws.tunnelMode === 'none' ? null : (tunnel.getProviderState(ws.tunnelMode).url || null),
-          error: 'Tailscale is not installed on this machine. Install it from https://tailscale.com/download.'
-        });
-        return true;
-      }
       ws.updateSettings({ tunnelMode: mode });
-      if (reconnect && (mode === 'cloudflare' || mode === 'funnel')) {
-        await tunnel.reconnectProvider(mode);
-      } else {
-        await syncActiveTunnels();
-      }
-      const pState = (mode === 'cloudflare' || mode === 'funnel') ? tunnel.getProviderState(mode) : { url: '', error: '' };
+      const enabledSet = getEnabledTunnelProviders();
+      const pState = (mode === 'cloudflare' || mode === 'funnel') ? tunnel.getProviderState(mode) : { active: false, url: '', error: '' };
       scheduleDashboardPush('tunnel');
       sendJson(res, 200, {
-        success: mode === 'none' ? true : !pState.error,
+        success: true,
         workspaceId: ws.id,
         workspaceTunnelMode: ws.tunnelMode,
         tunnelMode: tunnel.getTunnelMode(),
         activeTunnels: tunnel.getActiveProviders(),
-        publicUrl: (mode === 'none' ? null : (pState.url || null)),
+        enabledTunnels: {
+          cloudflare: enabledSet.has('cloudflare'),
+          funnel: enabledSet.has('funnel')
+        },
+        providerEnabled: mode === 'none' ? true : enabledSet.has(mode),
+        publicUrl: (mode === 'none' || !pState.active) ? null : (pState.url || null),
         error: mode === 'none' ? null : (pState.error || null)
       });
     } catch (err) {

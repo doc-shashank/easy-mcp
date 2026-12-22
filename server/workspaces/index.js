@@ -11,6 +11,7 @@ const { RESULT_PREVIEW_TOOLS, createCallHistory } = require('../telemetry/call-h
 const {
   WORKSPACES_SCHEMA_VERSION,
   DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_ROUTE_ID,
   DEFAULT_WORKSPACE_NAME,
   VALID_WORKSPACE_ID_RE,
   MAX_WORKSPACES,
@@ -147,7 +148,7 @@ function createWorkspaceManager({
       tunnelMode: normalizeTunnelMode(cfg.tunnelMode, isDefault ? normalizeTunnelMode(initialTunnelMode, 'cloudflare') : 'none'),
       includeTokenInLink: !!cfg.includeTokenInLink,
       disabledTools: sanitizeDisabledTools(cfg.disabledTools),
-      instantToken: isDefault ? null : (cfg.instantToken || null),
+      instantToken: cfg.instantToken || null,
 
       sessions,
       telemetry,
@@ -574,7 +575,12 @@ function createWorkspaceManager({
       includeTokenInLink: (savedDefault && typeof savedDefault.includeTokenInLink === 'boolean')
         ? savedDefault.includeTokenInLink
         : !!initialIncludeTokenInLink,
-      instantToken: null,
+      instantToken: (() => {
+        const savedTok = typeof savedDefault?.instantToken === 'string' ? savedDefault.instantToken.trim() : '';
+        if (VALID_TOKEN_RE.test(savedTok)) return savedTok;
+        needsSave = true;
+        return generateInstantToken();
+      })(),
       createdAt: (typeof savedDefault?.createdAt === 'string' && savedDefault.createdAt)
         ? savedDefault.createdAt
         : new Date().toISOString()
@@ -684,8 +690,13 @@ function createWorkspaceManager({
     }
   }
 
+  function normalizeWorkspaceLookupId(id) {
+    const clean = String(id || '').trim();
+    return clean === DEFAULT_WORKSPACE_ROUTE_ID ? DEFAULT_WORKSPACE_ID : clean;
+  }
+
   function requireWorkspace(id) {
-    const ws = workspaces.get(String(id || ''));
+    const ws = workspaces.get(normalizeWorkspaceLookupId(id));
     if (!ws) throw new HttpError(404, `Unknown workspace: ${id || '(empty)'}`);
     return ws;
   }
@@ -723,7 +734,7 @@ function createWorkspaceManager({
   }
 
   function getWorkspace(id) {
-    return workspaces.get(String(id || '')) || null;
+    return workspaces.get(normalizeWorkspaceLookupId(id)) || null;
   }
 
   function getDefaultWorkspace() {
@@ -731,7 +742,7 @@ function createWorkspaceManager({
   }
 
   function hasWorkspace(id) {
-    return workspaces.has(String(id || ''));
+    return workspaces.has(normalizeWorkspaceLookupId(id));
   }
 
   function createWorkspace({
@@ -839,15 +850,12 @@ function createWorkspaceManager({
 
   function rotateWorkspaceToken(id) {
     const ws = requireWorkspace(id);
-    if (ws.id === DEFAULT_WORKSPACE_ID) {
-      throw new HttpError(400, 'Cannot rotate instant token for the default workspace', 'DEFAULT_WORKSPACE_PROTECTED');
-    }
     const fresh = generateInstantToken();
     ws.instantToken = fresh;
     registerRedactSecret(fresh);
     const closedSessions = ws.sessions.clear();
     save();
-    pushServerLog('info', 'server', `Rotated instant token for workspace "${ws.name}" (${ws.id})`, { workspaceId: ws.id });
+    pushServerLog('info', 'server', `Rotated workspace token for "${ws.name}" (${ws.id})`, { workspaceId: ws.id });
     scheduleDashboardPush('workspaces');
     return { workspaceId: ws.id, token: fresh, closedSessions };
   }
@@ -1095,6 +1103,7 @@ function createWorkspaceManager({
 module.exports = {
   WORKSPACES_SCHEMA_VERSION,
   DEFAULT_WORKSPACE_ID,
+  DEFAULT_WORKSPACE_ROUTE_ID,
   DEFAULT_WORKSPACE_NAME,
   VALID_WORKSPACE_ID_RE,
   MAX_WORKSPACES,

@@ -320,8 +320,11 @@ function createServer(options = {}) {
     return keyStore.rotateMasterToken({
       revokeOAuthAndSessions,
       onRevoke: () => {
-        const closedSessions = workspaceManager.getDefaultWorkspace().clearTrackedSessions();
-        const { revokedClients = 0, revokedTokens = 0 } = oauth ? oauth.revokeWorkspaceOAuthState('default') : {};
+        let closedSessions = 0;
+        for (const w of workspaceManager.listWorkspaces()) {
+          closedSessions += w.clearTrackedSessions();
+        }
+        const { revokedClients = 0, revokedTokens = 0 } = oauth ? oauth.revokeAllOAuthState() : {};
         return { closedSessions, revokedClients, revokedTokens };
       },
       onRotated: () => scheduleDashboardPush('security')
@@ -336,7 +339,7 @@ function createServer(options = {}) {
     saveConfig: configStore.saveConfig,
     getProjectRoot: () => workspaceManager.getDefaultWorkspace().projectRoot,
     realpathOrAncestor,
-    getToken: () => keyStore.getToken(),
+    getToken: () => workspaceManager.getDefaultWorkspace().instantToken || keyStore.getToken(),
     getIncludeTokenInLink: () => !!workspaceManager.getDefaultWorkspace().includeTokenInLink,
     pushServerLog,
     origConsoleWarn,
@@ -346,16 +349,152 @@ function createServer(options = {}) {
     env
   });
 
-  function getDesiredTunnelProviders() {
-    const want = new Set();
-    for (const w of workspaceManager.listWorkspaces()) {
-      if (w.tunnelMode === 'cloudflare' || w.tunnelMode === 'funnel') want.add(w.tunnelMode);
+  const enabledTunnelProviders = new Set();
+  (() => {
+    if (noTunnelBoot) return;
+    if (hasTunnelModeOverride) {
+      const rawOverride = cliTunnelMode || env.EASY_MCP_TUNNEL || '';
+      if (rawOverride === 'both') {
+        enabledTunnelProviders.add('cloudflare');
+        enabledTunnelProviders.add('funnel');
+      } else if (rawOverride === 'cloudflare' || rawOverride === 'funnel') {
+        enabledTunnelProviders.add(rawOverride);
+      }
+      return;
     }
-    return want;
+    if (Array.isArray(initialConfig.enabledTunnels)) {
+      for (const p of initialConfig.enabledTunnels) {
+        if (p === 'cloudflare' || p === 'funnel') enabledTunnelProviders.add(p);
+      }
+      return;
+    }
+    if (Array.isArray(initialConfig.activeTunnels)) {
+      for (const p of initialConfig.activeTunnels) {
+        if (p === 'cloudflare' || p === 'funnel') enabledTunnelProviders.add(p);
+      }
+      return;
+    }
+    // Upgrade fallback: derive initial global providers from configured workspaces or legacy tunnel setting
+    for (const w of workspaceManager.listWorkspaces()) {
+      if (w.tunnelMode === 'cloudflare' || w.tunnelMode === 'funnel') {
+        enabledTunnelProviders.add(w.tunnelMode);
+      }
+    }
+    if (enabledTunnelProviders.size === 0 && (initialTunnelModeSeed === 'cloudflare' || initialTunnelModeSeed === 'funnel')) {
+      enabledTunnelProviders.add(initialTunnelModeSeed);
+    }
+  })();
+
+  function persistEnabledTunnels() {
+    const list = [...enabledTunnelProviders];
+    const mode = list.length === 2 ? 'both' : (list.length === 1 ? list[0] : 'none');
+    try {
+      configStore.saveConfig({
+        enabledTunnels: list,
+        activeTunnels: list,
+        tunnel: mode === 'both' ? 'cloudflare' : mode
+      });
+    } catch (err) {
+      pushServerLog('warn', 'tunnel', `Could not persist enabledTunnels: ${err?.message || err}`);
+    }
+  }
+
+  function getEnabledTunnelProviders() {
+    return new Set(enabledTunnelProviders);
+  }
+
+  function getDesiredTunnelProviders() {
+    return new Set(enabledTunnelProviders);
   }
 
   async function syncActiveTunnels() {
     await tunnel.syncProviders(getDesiredTunnelProviders());
+  }
+
+  async function setGlobalTunnelProvider(provider, enabled) {
+    if (provider !== 'cloudflare' && provider !== 'funnel') {
+      throw new HttpError(400, 'Unknown tunnel provider: ' + provider);
+    }
+    if (enabled && provider === 'funnel' && !tunnel.isTailscaleAvailable().available) {
+      return {
+        success: false,
+        code: 'TAILSCALE_NOT_INSTALLED',
+        tailscaleInstalled: false,
+        error: 'Tailscale is not installed on this machine. Install it from https://tailscale.com/download.'
+      };
+    }
+    if (enabled) enabledTunnelProviders.add(provider);
+    else enabledTunnelProviders.delete(provider);
+    persistEnabledTunnels();
+    await syncActiveTunnels();
+    scheduleDashboardPush('tunnel');
+    const st = tunnel.getProviderState(provider);
+    return {
+      success: enabled ? !st.error : true,
+      provider,
+      enabled: enabledTunnelProviders.has(provider),
+      state: st,
+      error: enabled ? (st.error || null) : null
+    };
+  }
+
+  async function refreshGlobalTunnelProvider(provider, { probeOnly = false } = {}) {
+    if (provider !== 'cloudflare' && provider !== 'funnel') {
+      throw new HttpError(400, 'Unknown tunnel provider: ' + provider);
+    }
+    if (provider === 'funnel') {
+      const avail = tunnel.isTailscaleAvailable();
+      if (!avail.available) {
+        if (!probeOnly) {
+          enabledTunnelProviders.delete('funnel');
+          persistEnabledTunnels();
+        }
+        scheduleDashboardPush('tunnel');
+        return {
+          success: false,
+          code: 'TAILSCALE_NOT_INSTALLED',
+          tailscaleInstalled: false,
+          probed: true,
+          error: 'Tailscale not installed.'
+        };
+      }
+      enabledTunnelProviders.add('funnel');
+      persistEnabledTunnels();
+      await tunnel.reconnectProvider('funnel');
+      scheduleDashboardPush('tunnel');
+      const st = tunnel.getProviderState('funnel');
+      return {
+        success: !st.error,
+        provider: 'funnel',
+        tailscaleInstalled: true,
+        enabled: true,
+        state: st,
+        error: st.error || null
+      };
+    }
+    // cloudflare
+    enabledTunnelProviders.add('cloudflare');
+    persistEnabledTunnels();
+    await tunnel.reconnectProvider('cloudflare');
+    scheduleDashboardPush('tunnel');
+    const st = tunnel.getProviderState('cloudflare');
+    return {
+      success: !st.error,
+      provider: 'cloudflare',
+      enabled: true,
+      state: st,
+      error: st.error || null
+    };
+  }
+
+  async function setCloudflareProtocolGlobal(proto) {
+    await tunnel.setCloudflareProtocol(proto);
+    scheduleDashboardPush('tunnel');
+    return {
+      success: true,
+      cloudflareProtocol: tunnel.getCloudflareProtocol(),
+      state: tunnel.getProviderState('cloudflare')
+    };
   }
 
   function getPublicUrlForRequest(req, wsId = 'default') {
@@ -379,7 +518,18 @@ function createServer(options = {}) {
     getPort: () => boundPort,
     getMasterToken: (wsId = 'default') => {
       const w = workspaceManager.getWorkspace(wsId);
-      return (!w || w.isDefault) ? keyStore.getToken() : (w.instantToken || '');
+      return (w && w.instantToken) ? w.instantToken : ((!w || w.isDefault) ? keyStore.getToken() : '');
+    },
+    getFallbackTokens: (wsId = 'default') => {
+      const w = workspaceManager.getWorkspace(wsId);
+      if (!w) return [];
+      const out = [];
+      if (w.instantToken) out.push(w.instantToken);
+      if (w.isDefault) {
+        const mt = keyStore.getToken();
+        if (mt && !out.includes(mt)) out.push(mt);
+      }
+      return out;
     },
     hasWorkspace: (wsId) => workspaceManager.hasWorkspace(wsId),
     getWorkspaceInfo: (wsId) => {
@@ -438,9 +588,14 @@ function createServer(options = {}) {
     redactLogSecrets,
     pushServerLog,
     syncActiveTunnels,
+    getEnabledTunnelProviders,
+    setGlobalTunnelProvider,
+    refreshGlobalTunnelProvider,
+    setCloudflareProtocolGlobal,
     notifyWorkspacesOfProfileChange,
     rotateMasterToken,
     softRestart: lifecycle.softRestart,
+    softRestartAll: lifecycle.softRestartAll,
     scheduleFullRestart: lifecycle.scheduleFullRestart,
     sendJson,
     readJsonBody

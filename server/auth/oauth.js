@@ -33,12 +33,18 @@ const ROOT_OAUTH_PATHS = new Set([
   '/oauth/authorize/complete',
   '/oauth/token'
 ]);
-const WS_OAUTH_PREFIX_RE = /^\/w\/(ws_[a-f0-9]{6,12})(\/(?:\.well-known\/(?:oauth-authorization-server|openid-configuration)|oauth\/(?:register|authorize(?:\/status|\/complete)?|token)))$/;
-const WS_DISCOVERY_INSERTION_RE = /^\/\.well-known\/(?:oauth-authorization-server|openid-configuration)\/w\/(ws_[a-f0-9]{6,12})$/;
-const WS_PROTECTED_RESOURCE_SUFFIX_RE = /^\/w\/(ws_[a-f0-9]{6,12})(?:\/.*)?$/;
+const WS_OAUTH_PREFIX_RE = /^\/w\/(ws_default|ws_[a-f0-9]{6,12})(\/(?:\.well-known\/(?:oauth-authorization-server|openid-configuration)|oauth\/(?:register|authorize(?:\/status|\/complete)?|token)))$/;
+const WS_DISCOVERY_INSERTION_RE = /^\/\.well-known\/(?:oauth-authorization-server|openid-configuration)\/w\/(ws_default|ws_[a-f0-9]{6,12})$/;
+const WS_PROTECTED_RESOURCE_SUFFIX_RE = /^\/w\/(ws_default|ws_[a-f0-9]{6,12})(?:\/.*)?$/;
 
 function normWs(id) {
-  return typeof id === 'string' && id.trim() ? id.trim() : 'default';
+  const clean = typeof id === 'string' && id.trim() ? id.trim() : 'default';
+  return clean === 'ws_default' ? 'default' : clean;
+}
+
+function routeSegForWs(id) {
+  const n = normWs(id);
+  return n === 'default' ? 'ws_default' : n;
 }
 
 function isOAuthPublicPath(pathname) {
@@ -97,6 +103,7 @@ function createOAuthManager({
   port,
   getPort,
   getMasterToken,
+  getFallbackTokens = null,
   getPublicUrl,
   getPublicUrlForRequest = null,
   version = '',
@@ -233,11 +240,26 @@ function createOAuthManager({
     for (const [id] of toDelete) oauthClients.delete(id);
   }
 
+  function verifyFallbackToken(submittedToken, wsId = 'default') {
+    if (!submittedToken) return false;
+    if (typeof getFallbackTokens === 'function') {
+      const candidates = getFallbackTokens(wsId);
+      if (Array.isArray(candidates)) {
+        return candidates.some(tok => typeof tok === 'string' && tok.length > 0 && safeEqual(submittedToken, tok));
+      }
+    }
+    const expected = typeof getMasterToken === 'function' ? getMasterToken(wsId) : '';
+    return !!(expected && safeEqual(submittedToken, expected));
+  }
+
   function buildOAuthRedirectUrl(pending, req, { code, error }) {
     const wsId = normWs(pending && pending.workspaceId);
     const publicUrl = (pending && pending.originBase) || resolvePublicUrl(req, wsId);
     const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + resolvePort()}`;
-    const issBase = wsId === 'default' ? base : `${base}/w/${wsId}`;
+    const prefix = (pending && typeof pending.oauthPrefix === 'string')
+      ? pending.oauthPrefix
+      : (wsId === 'default' ? '' : `/w/${routeSegForWs(wsId)}`);
+    const issBase = prefix ? `${base}${prefix}` : base;
     const target = new URL(pending.redirectUri);
     if (pending.state) target.searchParams.set('state', pending.state);
     target.searchParams.set('iss', issBase);
@@ -520,18 +542,23 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     }
     const approvedClients = [...oauthClients.entries()]
       .filter(([, c]) => c && c.authorizedAt && (filterWs === null || normWs(c.workspaceId) === filterWs))
-      .map(([id, c]) => ({
-        id,
-        workspaceId: normWs(c.workspaceId),
-        name: c.name || (Array.isArray(c.redirectHosts) && c.redirectHosts[0]) || 'Unnamed MCP Client',
-        clientUri: c.clientUri || '',
-        redirectHosts: Array.isArray(c.redirectHosts) ? c.redirectHosts : [],
-        scope: c.grantedScope || c.scope || 'mcp',
-        authorizedAt: new Date(c.authorizedAt).toISOString(),
-        lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt).toISOString() : null,
-        accessTokenExpiresAt: clientAccessExp.has(id) ? new Date(clientAccessExp.get(id)).toISOString() : null,
-        hasRefreshToken: clientHasRefresh.has(id)
-      }))
+      .map(([id, c]) => {
+        const cWsId = normWs(c.workspaceId);
+        const wsInfo = typeof getWorkspaceInfo === 'function' ? getWorkspaceInfo(cWsId) : null;
+        return {
+          id,
+          workspaceId: cWsId,
+          workspaceName: (wsInfo && wsInfo.name) ? String(wsInfo.name) : (cWsId === 'default' ? 'Default Workspace' : cWsId),
+          name: c.name || (Array.isArray(c.redirectHosts) && c.redirectHosts[0]) || 'Unnamed MCP Client',
+          clientUri: c.clientUri || '',
+          redirectHosts: Array.isArray(c.redirectHosts) ? c.redirectHosts : [],
+          scope: c.grantedScope || c.scope || 'mcp',
+          authorizedAt: new Date(c.authorizedAt).toISOString(),
+          lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt).toISOString() : null,
+          accessTokenExpiresAt: clientAccessExp.has(id) ? new Date(clientAccessExp.get(id)).toISOString() : null,
+          hasRefreshToken: clientHasRefresh.has(id)
+        };
+      })
       .sort((a, b) => new Date(b.authorizedAt).getTime() - new Date(a.authorizedAt).getTime());
 
     const mapPending = ([reqId, p]) => {
@@ -609,7 +636,8 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
       const suffix = url.pathname.slice('/.well-known/oauth-protected-resource'.length) || '/mcp';
       const wsMatch = WS_PROTECTED_RESOURCE_SUFFIX_RE.exec(suffix);
       if (wsMatch) {
-        const prWsId = wsMatch[1];
+        const prRouteSeg = wsMatch[1];
+        const prWsId = normWs(prRouteSeg);
         if (!hasWorkspace(prWsId)) {
           sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
           return true;
@@ -620,7 +648,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
         sendJson(res, 200, {
           resource: `${base}${suffix}`,
           resource_name: resourceName,
-          authorization_servers: [`${base}/w/${prWsId}`],
+          authorization_servers: [`${base}/w/${prRouteSeg}`],
           bearer_methods_supported: ['header'],
           scopes_supported: SUPPORTED_SCOPES
         });
@@ -639,13 +667,14 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 
     const insertionMatch = WS_DISCOVERY_INSERTION_RE.exec(url.pathname);
     if (insertionMatch) {
-      const wsId = insertionMatch[1];
+      const routeSeg = insertionMatch[1];
+      const wsId = normWs(routeSeg);
       if (!hasWorkspace(wsId)) {
         sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
         return true;
       }
       const base = baseFor(wsId);
-      sendAuthServerMeta(base, `${base}/w/${wsId}`, `/w/${wsId}`);
+      sendAuthServerMeta(base, `${base}/w/${routeSeg}`, `/w/${routeSeg}`);
       return true;
     }
 
@@ -654,9 +683,10 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
     let oauthPrefix = '';
     const wsPrefixMatch = WS_OAUTH_PREFIX_RE.exec(url.pathname);
     if (wsPrefixMatch) {
-      wsId = wsPrefixMatch[1];
+      const routeSeg = wsPrefixMatch[1];
+      wsId = normWs(routeSeg);
       routePath = wsPrefixMatch[2];
-      oauthPrefix = `/w/${wsId}`;
+      oauthPrefix = `/w/${routeSeg}`;
       if (!hasWorkspace(wsId)) {
         sendJson(res, 404, { error: 'not_found', error_description: 'Workspace not found' });
         return true;
@@ -665,7 +695,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 
     if (routePath === '/.well-known/oauth-authorization-server' || routePath === '/.well-known/openid-configuration') {
       const base = baseFor(wsId);
-      const issuerBase = wsId === 'default' ? base : `${base}/w/${wsId}`;
+      const issuerBase = oauthPrefix ? `${base}${oauthPrefix}` : base;
       sendAuthServerMeta(base, issuerBase, oauthPrefix);
       return true;
     }
@@ -780,6 +810,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           workspaceId: wsId,
           workspaceName,
           workspaceRoot,
+          oauthPrefix,
           originBase: baseFor(wsId),
           clientId,
           clientName: client.name || '',
@@ -841,7 +872,7 @@ ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
           return true;
         }
 
-        if (!safeEqual(submittedToken, getMasterToken(wsId))) {
+        if (!verifyFallbackToken(submittedToken, wsId)) {
           const failRes = authorizeFailLimiter.record(rateKey);
           if (!failRes.allowed) {
             pendingOAuthRequests.delete(reqId);

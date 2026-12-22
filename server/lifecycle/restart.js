@@ -28,6 +28,15 @@ function createLifecycleController({
     scheduleDashboardPush('restart');
   }
 
+  function softRestartAll() {
+    const workspaceManager = getWorkspaceManager();
+    for (const w of workspaceManager.listWorkspaces()) {
+      w.softRestart();
+    }
+    resetObservability();
+    scheduleDashboardPush('restart');
+  }
+
   function scheduleFullRestart() {
     const workspaceManager = getWorkspaceManager();
     const tunnel = getTunnel();
@@ -101,6 +110,7 @@ function createLifecycleController({
 
   return {
     softRestart,
+    softRestartAll,
     scheduleFullRestart
   };
 }

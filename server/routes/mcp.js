@@ -17,29 +17,34 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-0
 const RPC_DEDUP_TTL_MS = 60000;
 const ALL_MASTER_SCOPES = new Set(['mcp', 'mcp:read', 'mcp:write', 'mcp:shell']);
 
-const WS_TRANSPORT_RE = /^\/w\/(ws_[a-f0-9]{6,12})(\/(mcp|sse|messages|call)(?:\/([^/]+))?)$/;
+const WS_TRANSPORT_RE = /^\/w\/(ws_default|ws_[a-f0-9]{6,12})(\/(mcp|sse|messages|call)(?:\/([^/]+))?)$/;
 const ROOT_MCP_TOKEN_RE = /^\/mcp\/([^/]+)$/;
 const WS_PATH_PREFIX_RE = /^\/w\/([^/]+)(?:\/|$)/;
-const WS_OAUTH_ANY_RE = /\/w\/(ws_[a-f0-9]{6,12})(?:\/|$)/;
+const WS_OAUTH_ANY_RE = /\/w\/(ws_default|ws_[a-f0-9]{6,12})(?:\/|$)/;
+
+function normalizeRouteWsId(seg) {
+  return seg === 'ws_default' ? 'default' : seg;
+}
 
 function extractOAuthWorkspaceId(pathname) {
   if (typeof pathname !== 'string') return 'default';
   const m = WS_OAUTH_ANY_RE.exec(pathname);
-  return m ? m[1] : 'default';
+  return m ? normalizeRouteWsId(m[1]) : 'default';
 }
 
 function parseTransportRoute(pathname) {
   if (typeof pathname !== 'string') return null;
   const wsMatch = WS_TRANSPORT_RE.exec(pathname);
   if (wsMatch) {
-    const wsId = wsMatch[1];
+    const wsId = normalizeRouteWsId(wsMatch[1]);
     const canonicalPath = '/' + wsMatch[3];
     const rawToken = wsMatch[4];
     if (rawToken !== undefined && canonicalPath !== '/mcp') return null;
     return {
       wsId,
       canonicalPath,
-      pathToken: rawToken ? decodeURIComponent(rawToken) : ''
+      pathToken: rawToken ? decodeURIComponent(rawToken) : '',
+      isLegacyRootRoute: false
     };
   }
   const rootTok = ROOT_MCP_TOKEN_RE.exec(pathname);
@@ -47,11 +52,12 @@ function parseTransportRoute(pathname) {
     return {
       wsId: 'default',
       canonicalPath: '/mcp',
-      pathToken: decodeURIComponent(rootTok[1])
+      pathToken: decodeURIComponent(rootTok[1]),
+      isLegacyRootRoute: true
     };
   }
   if (pathname === '/mcp' || pathname === '/sse' || pathname === '/messages' || pathname === '/call') {
-    return { wsId: 'default', canonicalPath: pathname, pathToken: '' };
+    return { wsId: 'default', canonicalPath: pathname, pathToken: '', isLegacyRootRoute: true };
   }
   return null;
 }
@@ -96,19 +102,32 @@ function createMcpRouter({
 
   function authorized(req, url, ws) {
     if (!ws) return null;
-    const expectedToken = ws.isDefault ? getMasterToken() : (ws.instantToken || '');
-    if (!expectedToken) return null;
     const given = bearerOf(req, url);
     if (!given) return null;
-    if (safeEqual(given, expectedToken)) {
+    const wsToken = ws.instantToken || '';
+    if (wsToken && safeEqual(given, wsToken)) {
       return {
         ok: true,
-        kind: ws.isDefault ? 'master' : 'workspace',
+        kind: 'workspace',
         clientId: null,
         scope: 'mcp',
         scopes: ALL_MASTER_SCOPES,
         workspaceId: ws.id
       };
+    }
+    // Backwards-compatible Master Token fallback for Default Workspace / legacy /mcp & CLI --token
+    if (ws.isDefault) {
+      const masterTok = getMasterToken() || '';
+      if (masterTok && safeEqual(given, masterTok)) {
+        return {
+          ok: true,
+          kind: 'master',
+          clientId: null,
+          scope: 'mcp',
+          scopes: ALL_MASTER_SCOPES,
+          workspaceId: ws.id
+        };
+      }
     }
     const sid = url.searchParams.get('sessionId');
     const sseAuth = sid ? ws.sessions.getSseToken(sid) : null;
@@ -179,7 +198,8 @@ function createMcpRouter({
       if (canonicalPath === '/mcp') {
         const reqPublicUrl = getPublicUrlForRequest(req, authTargetWs.id);
         const base = reqPublicUrl || `http://${req.headers.host || '127.0.0.1:' + listenPort}`;
-        const prSuffix = authTargetWs.isDefault ? '' : `/w/${authTargetWs.id}/mcp`;
+        const wsRouteSeg = authTargetWs.isDefault ? 'ws_default' : authTargetWs.id;
+        const prSuffix = (transportRoute && transportRoute.isLegacyRootRoute) ? '' : `/w/${wsRouteSeg}/mcp`;
         res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource${prSuffix}"`);
       }
       if (req.method === 'HEAD') {

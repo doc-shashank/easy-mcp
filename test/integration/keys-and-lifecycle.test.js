@@ -10,7 +10,7 @@ const { createTempDir } = require('../helpers/workspace');
 const { assertNoSecretLeak } = require('../helpers/assertions');
 
 describe('master key rotation API and control-plane lifecycle endpoints (in-process)', () => {
-  it('rotates active master token via /api/keys/rotate with redaction and default-only OAuth revocation while rejecting removed custom-key endpoints', async (t) => {
+  it('rotates active master token via /api/keys/rotate with redaction and global OAuth revocation while Default Workspace rotates its own isolated token', async (t) => {
     const dirSecondary = createTempDir(t, 'emcp-keys-ws2-');
     const app = await startTestServer(t, {
       tokenExplicit: false,
@@ -50,20 +50,55 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     const ws2 = (await app.admin('/api/workspaces/create', { method: 'POST', body: { name: 'WS2', path: dirSecondary } })).data.workspace;
     const oauthWs2 = await app.obtainOAuthToken({ workspaceId: ws2.id, scope: 'mcp' });
 
-    // Rotate master token -> invalidates old token, closes default sessions, revokes default OAuth only
+    // Default Workspace has its own rotatable workspaceToken independent from Master Token
+    assert.ok(dash0.workspaceToken && dash0.workspaceToken.length >= 24);
+    assert.notEqual(dash0.workspaceToken, initialToken);
+    assert.equal((await app.rawHttp({
+      method: 'POST',
+      path: `/w/ws_default/mcp/${dash0.workspaceToken}`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id: 1, method: 'ping', params: {} }
+    })).status, 200);
+
+    // Rotate Default Workspace token -> invalidates old workspace token without affecting Master Token or WS2
+    const rotDefWs = await app.admin('/api/workspaces/rotate-token', { method: 'POST', body: { workspaceId: 'default' } });
+    assert.equal(rotDefWs.status, 200);
+    assert.notEqual(rotDefWs.data.token, dash0.workspaceToken);
+    assert.equal((await app.rawHttp({
+      method: 'POST',
+      path: `/w/ws_default/mcp/${dash0.workspaceToken}`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id: 2, method: 'ping', params: {} }
+    })).status, 401);
+    assert.equal((await app.rawHttp({
+      method: 'POST',
+      path: `/w/ws_default/mcp/${rotDefWs.data.token}`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { jsonrpc: '2.0', id: 3, method: 'ping', params: {} }
+    })).status, 200);
+
+    // Rotate master token -> invalidates old master token, closes sessions & revokes OAuth across ALL workspaces
     const rot = await app.admin('/api/keys/rotate', { method: 'POST', body: { revokeOAuthAndSessions: true, saveToActiveKey: true } });
     assert.equal(rot.status, 200);
-    assert.ok(rot.data.closedSessions >= 1);
-    assert.equal(rot.data.revokedClients, 1);
-    assert.ok(rot.data.revokedTokens >= 1);
+    assert.ok(rot.data.closedSessions >= 0);
+    assert.equal(rot.data.revokedClients, 2);
+    assert.ok(rot.data.revokedTokens >= 2);
 
     const diskAfterRot = JSON.parse(fs.readFileSync(path.join(app.homeDir, 'keys.json'), 'utf8'));
     const rotatedToken = diskAfterRot.keys.find(k => k.id === initialKeyId).token;
     assert.notEqual(rotatedToken, initialToken);
     assert.equal((await app.mcp('ping', {}, { bearer: initialToken })).status, 401);
     assert.equal((await app.mcp('ping', {}, { bearer: oauthDef.token.access_token })).status, 401);
+    assert.equal((await app.mcp('ping', {}, { workspaceId: ws2.id, bearer: oauthWs2.token.access_token })).status, 401);
     assert.equal((await app.mcp('ping', {}, { bearer: rotatedToken })).status, 200);
-    assert.equal((await app.mcp('ping', {}, { workspaceId: ws2.id, bearer: oauthWs2.token.access_token })).status, 200);
+
+    // Global Quick Restart (scope: 'all') clears sessions across all workspaces
+    await app.mcp('initialize', { protocolVersion: '2025-03-26' }, { workspaceId: ws2.id, bearer: ws2.workspaceToken });
+    const qRes = await app.admin('/api/restart', { method: 'POST', body: { mode: 'soft', scope: 'all' } });
+    assert.equal(qRes.status, 200);
+    assert.equal(qRes.data.scope, 'all');
+    const ws2AfterRestart = (await app.admin(`/api/dashboard?ws=${ws2.id}`)).data;
+    assert.equal(ws2AfterRestart.activeSessions, 0);
   });
 
   it('supports /api/job-logs, /api/stop-job, /api/clear-*, /api/restart (soft), /api/set-tunnel, and rejects removed /api/remove-recent-project', async (t) => {

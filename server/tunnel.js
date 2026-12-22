@@ -578,7 +578,7 @@ function createTunnelManager({
       catch (err) { pushServerLog('warn', 'tunnel', `Could not persist lastFunnelHost: ${err?.message || err}`); }
       pushServerLog('ok', 'tunnel', `Tailscale Funnel ready: ${slot.url}`);
       const tok = getToken();
-      console.log(`MCP link (Tailscale):  ${slot.url}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
+      console.log(`MCP link (Tailscale):  ${slot.url}/w/ws_default/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
       return;
     }
 
@@ -662,7 +662,7 @@ function createTunnelManager({
           if (slot.severity === 'warn') setProviderStatus('cloudflare', '', '');
           pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${slot.url}`);
           const tok = getToken();
-          console.log(`MCP link (Cloudflare):  ${slot.url}/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
+          console.log(`MCP link (Cloudflare):  ${slot.url}/w/ws_default/mcp${getIncludeTokenInLink() && tok ? '/' + tok : ''}`);
         }
       }
     };

@@ -18,6 +18,7 @@ function buildDashboardData(wsId = 'default', ctx) {
     getProfileManager,
     getOAuth,
     getTunnel,
+    getEnabledTunnelProviders,
     presets,
     serverLogs,
     transportErrors,
@@ -37,6 +38,7 @@ function buildDashboardData(wsId = 'default', ctx) {
   const folders = ws.getFoldersList();
 
   const oauthState = oauth.getDashboardOAuthState(ws.id);
+  const globalOAuthState = oauth.getDashboardOAuthState(null);
   const {
     approvedClients,
     pendingApprovals,
@@ -51,21 +53,31 @@ function buildDashboardData(wsId = 'default', ctx) {
   const sessions = ws.sessions.listMergedSessions();
   const callStats = ws.telemetry.getStats();
 
+  const enabledSet = typeof getEnabledTunnelProviders === 'function' ? getEnabledTunnelProviders() : new Set();
+  const tailscaleInstalled = tunnel.isTailscaleAvailable().available;
   const cfState = tunnel.getProviderState('cloudflare');
   const funnelState = tunnel.getProviderState('funnel');
   const wsProviderState = (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel')
     ? tunnel.getProviderState(ws.tunnelMode)
-    : { active: false, url: '', error: '', severity: '' };
+    : { active: false, url: '', error: '', severity: '', errorCode: '' };
   const activeProviders = tunnel.getActiveProviders();
   const noTunnelBoot = !!isNoTunnelBoot();
+  const wsProviderGloballyEnabled = (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel')
+    ? enabledSet.has(ws.tunnelMode)
+    : false;
   const wsTunnelDisabledAtBoot = noTunnelBoot && (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel') && !wsProviderState.active && !wsProviderState.error;
-  const tunnelError = wsProviderState.error || (wsTunnelDisabledAtBoot ? 'Tunnel disabled at startup (--no-tunnel)' : '');
+  const wsTunnelDisabledGlobally = !noTunnelBoot && (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel') && !wsProviderGloballyEnabled && !wsProviderState.active && !wsProviderState.error;
+  const wsTailscaleMissing = ws.tunnelMode === 'funnel' && !tailscaleInstalled;
+  const tunnelError = wsProviderState.error
+    || (wsTailscaleMissing ? 'Tailscale is not installed on this machine.' : '')
+    || (wsTunnelDisabledAtBoot ? 'Tunnel disabled at startup (--no-tunnel)' : '')
+    || (wsTunnelDisabledGlobally ? `${ws.tunnelMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare'} is turned off in MCP Link Management` : '');
   const tunnelErrorSeverity = wsProviderState.error
     ? (wsProviderState.severity || '')
-    : (wsTunnelDisabledAtBoot ? 'warn' : '');
+    : (wsTailscaleMissing ? 'error' : ((wsTunnelDisabledAtBoot || wsTunnelDisabledGlobally) ? 'warn' : ''));
   const tunnelErrorCode = wsProviderState.error
     ? (wsProviderState.errorCode || '')
-    : (wsTunnelDisabledAtBoot ? 'NO_TUNNEL_BOOT' : '');
+    : (wsTailscaleMissing ? 'TAILSCALE_NOT_INSTALLED' : (wsTunnelDisabledAtBoot ? 'NO_TUNNEL_BOOT' : (wsTunnelDisabledGlobally ? 'PROVIDER_DISABLED' : '')));
 
   const presetsInfo = presets.loadPresetsDetailed(ws.projectRoot, ws.id);
   const replSessions = ws.toolRegistry.cliRunner ? ws.toolRegistry.cliRunner.listReplSessions() : [];
@@ -78,8 +90,8 @@ function buildDashboardData(wsId = 'default', ctx) {
     activeProfileId: ws.profileId
   };
 
-  const mcpPath = ws.isDefault ? '/mcp' : `/w/${ws.id}/mcp`;
-  const activeTok = ws.isDefault ? masterToken : ws.instantToken;
+  const mcpPath = ws.isDefault ? '/w/ws_default/mcp' : `/w/${ws.id}/mcp`;
+  const activeTok = ws.instantToken || (ws.isDefault ? masterToken : '');
   const activeServerTunnel = tunnel.getTunnelMode();
   const wsProviderActive = (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel') && !!wsProviderState.active;
   const wsPublicUrl = wsProviderActive ? (wsProviderState.url || tunnel.getPublicUrl(ws.tunnelMode) || '') : '';
@@ -97,7 +109,7 @@ function buildDashboardData(wsId = 'default', ctx) {
     rootMissing: !!ws.rootMissing,
     extraRoots: ws.getExtraRootsWithStatus(),
     folders,
-    workspaceToken: ws.isDefault ? null : ws.instantToken,
+    workspaceToken: ws.instantToken || null,
     localPort: boundPort,
     workspaces: workspaceManager.listSummaries({ refreshMissing: true }).map(s => {
       const sState = (s.tunnelMode === 'cloudflare' || s.tunnelMode === 'funnel')
@@ -177,14 +189,33 @@ function buildDashboardData(wsId = 'default', ctx) {
     })),
     tunnelMode: activeServerTunnel,
     activeTunnels: activeProviders,
+    enabledTunnels: {
+      cloudflare: enabledSet.has('cloudflare'),
+      funnel: enabledSet.has('funnel')
+    },
     tunnels: {
-      cloudflare: { active: cfState.active, url: cfState.url || null, error: cfState.error || null, severity: cfState.severity || null },
-      funnel: { active: funnelState.active, url: funnelState.url || null, error: funnelState.error || null, severity: funnelState.severity || null }
+      cloudflare: {
+        active: cfState.active,
+        enabled: enabledSet.has('cloudflare'),
+        url: cfState.url || null,
+        error: cfState.error || null,
+        severity: cfState.severity || null,
+        errorCode: cfState.errorCode || null
+      },
+      funnel: {
+        active: funnelState.active,
+        enabled: enabledSet.has('funnel'),
+        installed: tailscaleInstalled,
+        url: funnelState.url || null,
+        error: funnelState.error || null,
+        severity: funnelState.severity || null,
+        errorCode: funnelState.errorCode || null
+      }
     },
     workspaceTunnelMode: ws.tunnelMode,
     noTunnelBoot,
     tunnelExposed: wsTunnelExposed,
-    tailscaleInstalled: tunnel.isTailscaleAvailable().available,
+    tailscaleInstalled,
     cloudflareProtocol: tunnel.getCloudflareProtocol(),
     tunnelError: tunnelError || null,
     tunnelErrorSeverity: tunnelError ? (tunnelErrorSeverity || 'error') : null,
@@ -205,6 +236,13 @@ function buildDashboardData(wsId = 'default', ctx) {
     oauthActiveAccessTokens,
     oauthActiveRefreshTokens,
     oauthActiveTokens: oauthActiveAccessTokens + oauthActiveRefreshTokens,
+    globalOAuth: {
+      approvedClients: globalOAuthState.approvedClients.length,
+      clients: globalOAuthState.approvedClients,
+      activeAccessTokens: globalOAuthState.oauthActiveAccessTokens,
+      activeRefreshTokens: globalOAuthState.oauthActiveRefreshTokens,
+      activeTokens: globalOAuthState.oauthActiveAccessTokens + globalOAuthState.oauthActiveRefreshTokens
+    },
     masterToken,
     serverLogs: serverLogs.slice(-250),
     recentCalls: ws.telemetry.recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {

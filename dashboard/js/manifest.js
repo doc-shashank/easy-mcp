@@ -18,6 +18,7 @@ const DASHBOARD_SCRIPTS = [
   'core/dom-utils.js',
   'views/calls-formatters.js',
   'views/navigation.js',
+  'views/landing-global.js',
   'views/mcp-workspace.js',
   'views/calls-feed.js',
   'views/security.js',

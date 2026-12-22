@@ -58,6 +58,7 @@ if (typeof module !== 'undefined' && module.exports && typeof require === 'funct
     'parsePresetCommand',
     'isPresetShellBinary',
     'computeDisplayedEndpoint',
+    'computeGlobalTunnelRowState',
     'computeDashboardTitle',
     'sanitizeMountAlias',
     'renderReleaseNotesMarkdown',

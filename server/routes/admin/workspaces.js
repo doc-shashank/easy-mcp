@@ -140,14 +140,6 @@ async function handleWorkspaceAdminRoute(req, res, url, ctx) {
   if (url.pathname === '/api/workspaces/create') {
     const body = await readJsonBody(req);
     const requestedTunnelMode = body.tunnelMode !== undefined ? body.tunnelMode : 'none';
-    if (requestedTunnelMode === 'funnel' && !tunnel.isTailscaleAvailable().available) {
-      sendJson(res, 400, {
-        success: false,
-        code: 'TAILSCALE_NOT_INSTALLED',
-        error: 'Tailscale is not installed or not on PATH. Install Tailscale or choose Cloudflare / Local Only.'
-      });
-      return true;
-    }
     try {
       const created = workspaceManager.createWorkspace({
         name: body.name,
@@ -159,15 +151,9 @@ async function handleWorkspaceAdminRoute(req, res, url, ctx) {
         includeTokenInLink: !!body.includeTokenInLink,
         extraRoots: Array.isArray(body.extraRoots) ? body.extraRoots : []
       });
-      let tunnelWarning = null;
-      if (created.tunnelMode === 'cloudflare' || created.tunnelMode === 'funnel') {
-        try {
-          await syncActiveTunnels();
-          tunnelWarning = tunnel.getProviderState(created.tunnelMode).error || null;
-        } catch (tunErr) {
-          tunnelWarning = tunErr?.message || 'Tunnel setup failed';
-        }
-      }
+      const tunnelWarning = (created.tunnelMode === 'cloudflare' || created.tunnelMode === 'funnel')
+        ? (tunnel.getProviderState(created.tunnelMode).error || null)
+        : null;
       sendJson(res, 200, {
         success: true,
         tunnelWarning,
@@ -218,7 +204,6 @@ async function handleWorkspaceAdminRoute(req, res, url, ctx) {
       oauth.revokeWorkspaceOAuthState(ws.id);
       presets.deleteAllWorkspacePresets(ws.id);
       workspaceManager.deleteWorkspace(ws.id);
-      await syncActiveTunnels().catch(() => {});
       sendJson(res, 200, { success: true, deletedId: ws.id });
     } catch (err) {
       const code = err instanceof HttpError ? err.statusCode : 400;

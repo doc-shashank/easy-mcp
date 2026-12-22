@@ -169,11 +169,21 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
       body: { name: 'Local Vault', path: dirLocal, tunnelMode: 'none', includeTokenInLink: true }
     })).data.workspace;
 
-    // Dashboard exposure metadata
+    // Enable Tailscale Funnel globally via Landing Page global tunnel API (workspace creation no longer mutates global tunnels)
+    const enableFunnel = await app.admin('/api/tunnels/set', {
+      method: 'POST',
+      body: { provider: 'funnel', enabled: true }
+    });
+    assert.equal(enableFunnel.status, 200);
+    assert.equal(enableFunnel.data.success, true);
+
+    // Dashboard exposure metadata (Default Workspace now uses /w/ws_default/mcp)
     const dashCf = (await app.admin('/api/dashboard?ws=default')).data;
     assert.equal(dashCf.tunnelMode, 'both');
     assert.deepEqual(dashCf.activeTunnels.sort(), ['cloudflare', 'funnel']);
-    assert.equal(dashCf.mcpBaseUrl, `${cfOrigin}/mcp`);
+    assert.equal(dashCf.mcpBaseUrl, `${cfOrigin}/w/ws_default/mcp`);
+    assert.equal(dashCf.tunnels.cloudflare.url, cfOrigin);
+    assert.equal(dashCf.tunnels.funnel.url, tsOrigin);
 
     const dashTs = (await app.admin(`/api/dashboard?ws=${tsWs.id}`)).data;
     assert.equal(dashTs.mcpBaseUrl, `${tsOrigin}/w/${tsWs.id}/mcp`);
@@ -187,17 +197,27 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.equal((await app.mcp('ping', {}, { workspaceId: localWs.id, bearer: localWs.workspaceToken })).status, 200);
     assert.equal((await app.mcp('ping', {}, { workspaceId: localWs.id, bearer: localWs.workspaceToken, headers: { 'X-Forwarded-For': '203.0.113.10' } })).status, 403);
 
-    // Host-matched routing: Cloudflare host reaches default only; Tailscale host reaches tsWs only; unknown host 403
+    // Host-matched routing: Cloudflare host reaches default (/w/ws_default/mcp AND legacy /mcp) only; Tailscale host reaches tsWs only; unknown host 403
     const pingBody = { jsonrpc: '2.0', id: 1, method: 'ping', params: {} };
+    assert.equal((await app.rawHttp({ method: 'POST', path: '/w/ws_default/mcp', headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${dashCf.workspaceToken}` }, body: pingBody })).status, 200);
     assert.equal((await app.rawHttp({ method: 'POST', path: '/mcp', headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${app.masterToken}` }, body: pingBody })).status, 200);
     assert.equal((await app.rawHttp({ method: 'POST', path: `/w/${tsWs.id}/mcp`, headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${tsWs.workspaceToken}` }, body: pingBody })).status, 403);
     assert.equal((await app.rawHttp({ method: 'POST', path: `/w/${localWs.id}/mcp`, headers: { Host: 'cf-demo.trycloudflare.com', 'Content-Type': 'application/json', Authorization: `Bearer ${localWs.workspaceToken}` }, body: pingBody })).status, 403);
 
     assert.equal((await app.rawHttp({ method: 'POST', path: `/w/${tsWs.id}/mcp`, headers: { Host: 'box.tailnet.ts.net', 'Content-Type': 'application/json', Authorization: `Bearer ${tsWs.workspaceToken}` }, body: pingBody })).status, 200);
+    assert.equal((await app.rawHttp({ method: 'POST', path: '/w/ws_default/mcp', headers: { Host: 'box.tailnet.ts.net', 'Content-Type': 'application/json', Authorization: `Bearer ${dashCf.workspaceToken}` }, body: pingBody })).status, 403);
     assert.equal((await app.rawHttp({ method: 'POST', path: '/mcp', headers: { Host: 'box.tailnet.ts.net', 'Content-Type': 'application/json', Authorization: `Bearer ${app.masterToken}` }, body: pingBody })).status, 403);
     assert.equal((await app.rawHttp({ method: 'GET', path: '/.well-known/oauth-protected-resource', headers: { Host: 'evil.example.com' } })).status, 403);
 
-    // Host-matched OAuth discovery origins
+    // Host-matched OAuth discovery origins (both /w/ws_default/mcp and legacy /mcp alias)
+    const cfWsDefPr = await app.rawHttp({ method: 'GET', path: '/.well-known/oauth-protected-resource/w/ws_default/mcp', headers: { Host: 'cf-demo.trycloudflare.com' } });
+    assert.equal(cfWsDefPr.status, 200);
+    assert.equal(cfWsDefPr.json.resource, `${cfOrigin}/w/ws_default/mcp`);
+    assert.deepEqual(cfWsDefPr.json.authorization_servers, [`${cfOrigin}/w/ws_default`]);
+    const cfWsDefAs = await app.rawHttp({ method: 'GET', path: '/w/ws_default/.well-known/oauth-authorization-server', headers: { Host: 'cf-demo.trycloudflare.com' } });
+    assert.equal(cfWsDefAs.status, 200);
+    assert.equal(cfWsDefAs.json.issuer, `${cfOrigin}/w/ws_default`);
+
     const cfPr = await app.rawHttp({ method: 'GET', path: '/.well-known/oauth-protected-resource', headers: { Host: 'cf-demo.trycloudflare.com' } });
     assert.equal(cfPr.json.resource, `${cfOrigin}/mcp`);
     const tsPr = await app.rawHttp({ method: 'GET', path: `/.well-known/oauth-protected-resource/w/${tsWs.id}/mcp`, headers: { Host: 'box.tailnet.ts.net' } });

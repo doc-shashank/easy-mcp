@@ -52,20 +52,21 @@ function toggleMaskMasterToken(btn){
 
 function openRotateModal(forceMaster = false){
   rotateModalForceMaster = !!forceMaster;
-  const isNonDefault = !rotateModalForceMaster && !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
+  const isWorkspaceRotate = !rotateModalForceMaster;
   const titleEl = document.getElementById('rotateModalTitle');
   const warnEl = document.getElementById('rotateModalWarn');
   const severRow = document.getElementById('rotSeverRow');
   const confirmBtn = document.getElementById('rotateModalConfirmBtn');
-  if (isNonDefault) {
-    const wsName = lastDashboard.workspaceName || selectedWorkspaceId;
+  if (isWorkspaceRotate) {
+    const wsName = (lastDashboard && lastDashboard.workspaceName) || selectedWorkspaceId;
+    const routeSeg = (lastDashboard && lastDashboard.isDefaultWorkspace) ? 'ws_default' : selectedWorkspaceId;
     if (titleEl) titleEl.textContent = 'Rotate Workspace Token?';
-    if (warnEl) warnEl.innerHTML = '<strong>Warning:</strong> Rotating immediately replaces the instant token for workspace <strong>' + esc(wsName) + '</strong>. Direct links for this workspace (<code>/w/' + esc(selectedWorkspaceId) + '/mcp/&lt;token&gt;</code>) will stop working. Other workspaces are unaffected.';
+    if (warnEl) warnEl.innerHTML = '<strong>Warning:</strong> Rotating immediately replaces the instant token for workspace <strong>' + esc(wsName) + '</strong>. Direct links for this workspace (<code>/w/' + esc(routeSeg) + '/mcp/&lt;token&gt;</code>) will stop working. Other workspaces are unaffected.';
     if (severRow) severRow.style.display = 'none';
     if (confirmBtn) confirmBtn.textContent = 'Rotate Workspace Token Now';
   } else {
     if (titleEl) titleEl.textContent = 'Rotate Master Token?';
-    if (warnEl) warnEl.innerHTML = '<strong>Warning:</strong> Rotating immediately replaces your active Master Token. All existing <strong>Tailscale Funnel</strong> and <strong>Cloudflare</strong> direct token links (<code>/mcp/&lt;token&gt;</code>) will stop working and require updating.';
+    if (warnEl) warnEl.innerHTML = '<strong>Warning:</strong> Rotating immediately replaces your global Master Token (used by legacy <code>/mcp/&lt;token&gt;</code> links and CLI fallback).';
     if (severRow) severRow.style.display = 'inline-flex';
     if (confirmBtn) confirmBtn.textContent = 'Rotate Master Token Now';
   }
@@ -84,12 +85,12 @@ function closeRotateModal(){
 }
 
 async function confirmRotateToken(btn){
-  const isNonDefault = !rotateModalForceMaster && !!(lastDashboard && !lastDashboard.isDefaultWorkspace);
+  const isWorkspaceRotate = !rotateModalForceMaster;
   const sever = !!document.getElementById('rotSeverAll')?.checked;
   if (btn) { btn.disabled = true; btn.textContent = 'Rotating…'; }
   try {
-    const url = isNonDefault ? '/api/workspaces/rotate-token' : '/api/keys/rotate';
-    const body = isNonDefault
+    const url = isWorkspaceRotate ? '/api/workspaces/rotate-token' : '/api/keys/rotate';
+    const body = isWorkspaceRotate
       ? { workspaceId: selectedWorkspaceId }
       : { revokeOAuthAndSessions: sever, saveToActiveKey: true };
     const res = await apiFetch(url, {
@@ -104,10 +105,10 @@ async function confirmRotateToken(btn){
       return;
     }
     closeRotateModal();
-    if (isNonDefault) {
+    if (isWorkspaceRotate) {
       showToast('Rotated workspace token.', 'ok');
     } else {
-      showToast(sever ? 'Master token rotated; active sessions & OAuth clients severed.' : 'Master token rotated.', 'ok');
+      showToast(sever ? 'Master token rotated; all workspace sessions & OAuth clients severed.' : 'Master token rotated.', 'ok');
     }
     tick();
   } catch (e) {
@@ -117,49 +118,24 @@ async function confirmRotateToken(btn){
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = isNonDefault ? 'Rotate Workspace Token Now' : 'Rotate Master Token Now';
+      btn.textContent = isWorkspaceRotate ? 'Rotate Workspace Token Now' : 'Rotate Master Token Now';
     }
   }
 }
 
 function renderSecurity(d){
   if (!d) return;
-  const isNonDefault = d.isDefaultWorkspace === false;
-  const isDefaultTok = d.activeKeyId === 'key_default'
-    || String(d.activeKeyName || '').toLowerCase() === 'default key'
-    || (!d.activeKeyId && !d.activeKeyName);
-  const activeDispName = isDefaultTok ? 'Default Token' : (d.activeKeyName || 'Token');
-
   const headEl = document.getElementById('secActiveTokenHeading');
-  if (headEl) headEl.textContent = isNonDefault ? 'Active Workspace Token' : 'Active Master Token';
+  if (headEl) headEl.textContent = 'Active Workspace Token';
 
   const srcEl = document.getElementById('secTokenSource');
   if (srcEl) {
-    if (isNonDefault) {
-      srcEl.innerHTML = '<span class="pill ok">Workspace Token</span>';
-      srcEl.style.display = '';
-    } else if (d.tokenSource === 'cli') {
-      srcEl.innerHTML = '<span class="pill info">CLI --token override</span>';
-      srcEl.style.display = '';
-    } else if (isDefaultTok) {
-      srcEl.innerHTML = '';
-      srcEl.style.display = 'none';
-    } else {
-      srcEl.innerHTML = '<span class="pill ok">Saved Token: ' + esc(activeDispName) + '</span>';
-      srcEl.style.display = '';
-    }
+    srcEl.innerHTML = '<span class="pill ok">Workspace Token</span>';
+    srcEl.style.display = '';
   }
-  const activeTokenVal = isNonDefault ? (d.workspaceToken || '') : (d.masterToken || '');
-  currentDisplayedMasterToken = activeTokenVal || '';
+  const activeTokenVal = d.workspaceToken || '';
+  currentDisplayedMasterToken = activeTokenVal;
   syncMasterTokenInputDisplay();
-
-  const cfAuto = document.getElementById('cfProtoAuto');
-  const cfHttp2 = document.getElementById('cfProtoHttp2');
-  if (cfAuto && cfHttp2) {
-    const proto = d.cloudflareProtocol === 'http2' ? 'http2' : 'auto';
-    cfAuto.classList.toggle('active', proto === 'auto');
-    cfHttp2.classList.toggle('active', proto === 'http2');
-  }
 }
 
 function formatOAuthCountdown(expiresAtIso, extraQueued){
@@ -267,12 +243,14 @@ function renderOAuthDrawer(d, focusClientId){
   const body = document.getElementById('oauthDrawerBody');
   if (!body) return;
   const effFocusId = focusClientId !== undefined ? (focusClientId || '') : (activeOAuthFocusClientId || '');
-  const list = (d && d.oauthClients) || [];
-  const oc = (d && d.oauthApprovedClients) || list.length;
-  const at = (d && d.oauthActiveAccessTokens) ?? 0;
-  const rt = (d && d.oauthActiveRefreshTokens) ?? 0;
+  const isGlobal = oauthDrawerScope === 'global';
+  const g = (d && d.globalOAuth) || null;
+  const list = isGlobal ? ((g && g.clients) || []) : ((d && d.oauthClients) || []);
+  const oc = isGlobal ? ((g && g.approvedClients) || list.length) : ((d && d.oauthApprovedClients) || list.length);
+  const at = isGlobal ? ((g && g.activeAccessTokens) ?? 0) : ((d && d.oauthActiveAccessTokens) ?? 0);
+  const rt = isGlobal ? ((g && g.activeRefreshTokens) ?? 0) : ((d && d.oauthActiveRefreshTokens) ?? 0);
   const summaryHtml = '<div class="muted mono" style="margin-bottom:12px;">' +
-    oc + ' approved client' + (oc === 1 ? '' : 's') + ' · ' + at + ' access · ' + rt + ' refresh</div>';
+    oc + ' approved client' + (oc === 1 ? '' : 's') + (isGlobal ? ' (all workspaces)' : '') + ' · ' + at + ' access · ' + rt + ' refresh</div>';
   if (!list.length) {
     body.innerHTML = summaryHtml + '<div class="muted" style="font-size:12px;">No approved OAuth clients.</div>';
     return;
@@ -296,11 +274,15 @@ function renderOAuthDrawer(d, focusClientId){
       statsHtml.push('<span>Refresh active</span>');
     }
     const isFocused = effFocusId && c.id === effFocusId;
+    const wsBadge = (isGlobal && c.workspaceName)
+      ? '<span class="pill info" style="font-size:10px;padding:1px 6px;">' + esc(c.workspaceName) + '</span>'
+      : '';
     return '<div class="oauth-client-item' + (isFocused ? ' focused' : '') + '" data-oauth-drawer-id="' + esc(c.id) + '">' +
       '<div class="oauth-client-head">' +
       '<div class="oauth-client-title"><span class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</span>' +
+      wsBadge +
       '<span class="oauth-client-id" title="' + esc(c.id) + '">' + esc(c.id.slice(0, 12) + '…') + '</span></div>' +
-      '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;flex-shrink:0;" data-revoke-client="' + esc(c.id) + '">Revoke</button>' +
+      '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;flex-shrink:0;" data-revoke-client="' + esc(c.id) + '" data-revoke-client-ws="' + esc(c.workspaceId || '') + '">Revoke</button>' +
       '</div>' +
       hostsHtml +
       '<div class="oauth-client-stats">' + statsHtml.join('<span>·</span>') + '</div>' +
@@ -313,7 +295,8 @@ function renderOAuthDrawer(d, focusClientId){
   }
 }
 
-function openOAuthDrawer(focusClientId){
+function openOAuthDrawer(focusClientId, opts){
+  oauthDrawerScope = (opts && opts.scope === 'global') ? 'global' : 'workspace';
   activeOAuthFocusClientId = focusClientId || '';
   renderOAuthDrawer(lastDashboard, activeOAuthFocusClientId);
   const drawer = document.getElementById('oauthDrawer');
@@ -321,6 +304,13 @@ function openOAuthDrawer(focusClientId){
   drawer.setAttribute('aria-hidden', 'false');
   document.getElementById('oauthDrawerOverlay').style.display = 'block';
   syncBodyScrollLock();
+}
+
+function revokeOAuthFromDrawer(btn){
+  if (oauthDrawerScope === 'global' && typeof revokeAllGlobalOAuth === 'function') {
+    return revokeAllGlobalOAuth(btn);
+  }
+  return revokeOAuth(btn);
 }
 
 function closeOAuthDrawer(){
@@ -430,9 +420,9 @@ async function toggleJail(checked){
 }
 
 async function copyMasterToken(btn, forceMaster = false){
-  const tok = (!forceMaster && lastDashboard && !lastDashboard.isDefaultWorkspace && lastDashboard.workspaceToken)
-    ? lastDashboard.workspaceToken
-    : (lastDashboard && lastDashboard.masterToken);
+  const tok = forceMaster
+    ? (lastDashboard && lastDashboard.masterToken)
+    : (lastDashboard && (lastDashboard.workspaceToken || lastDashboard.masterToken));
   if (!tok) return;
   if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
     showToast('Copy failed — clipboard API unavailable.', 'err');
@@ -479,10 +469,11 @@ async function revokeOAuth(btn){
   }
 }
 
-async function revokeOAuthClient(clientId, btn){
+async function revokeOAuthClient(clientId, btn, targetWsId){
+  const wsId = (typeof targetWsId === 'string' && targetWsId.trim()) ? targetWsId.trim() : selectedWorkspaceId;
   const yes = await openConfirmModal({
     title: 'Revoke OAuth Client?',
-    body: 'Revoke this OAuth client and its access/refresh tokens for this workspace? The client will need to re-authorize.',
+    body: 'Revoke this OAuth client and its access/refresh tokens? The client will need to re-authorize.',
     confirmLabel: 'Revoke Client',
     variant: 'danger'
   });
@@ -491,7 +482,7 @@ async function revokeOAuthClient(clientId, btn){
   try {
     const res = await apiFetch('/api/revoke-oauth-client', {
       method: 'POST',
-      json: { clientId, workspaceId: selectedWorkspaceId }
+      json: { clientId, workspaceId: wsId }
     });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) {

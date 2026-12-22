@@ -1,15 +1,5 @@
-function syncCfProtoFade(isCloudflare){
-  if (typeof document === 'undefined') return;
-  const isCf = !!isCloudflare;
-  const cfProtoRow = document.getElementById('cfProtoRow');
-  if (cfProtoRow) {
-    cfProtoRow.classList.toggle('is-faded', !isCf);
-    cfProtoRow.setAttribute('aria-disabled', isCf ? 'false' : 'true');
-  }
-  const cfAuto = document.getElementById('cfProtoAuto');
-  const cfHttp2 = document.getElementById('cfProtoHttp2');
-  if (cfAuto) cfAuto.disabled = !isCf;
-  if (cfHttp2) cfHttp2.disabled = !isCf;
+function syncCfProtoFade(){
+  // CF Transport now lives in Landing Page -> MCP Link Management -> Cloudflare settings dropdown.
 }
 
 function sanitizeMountAlias(name){
@@ -30,11 +20,18 @@ function computeDisplayedEndpoint(d){
   }
   const url = (d && (d.includeTokenInLink ? d.mcpUrl : d.mcpBaseUrl)) || '';
   if (url) return { value: url, copyable: true };
+  if (d && d.tunnelErrorCode === 'TAILSCALE_NOT_INSTALLED') {
+    return { value: '(Tailscale not installed — see MCP Link Management)', copyable: false };
+  }
+  if (d && d.tunnelErrorCode === 'PROVIDER_DISABLED') {
+    const label = wsTunMode === 'funnel' ? 'Tailscale Funnel' : 'Cloudflare tunnel';
+    return { value: '(' + label + ' is off — enable in MCP Link Management)', copyable: false };
+  }
   if (d && d.noTunnelBoot) {
     return { value: '(tunnel disabled at startup — --no-tunnel)', copyable: false };
   }
   if (d && d.tunnelError && d.tunnelErrorSeverity !== 'warn') {
-    return { value: '(tunnel unavailable — see Tunnel & Server)', copyable: false };
+    return { value: '(tunnel unavailable — see MCP Link Management)', copyable: false };
   }
   return { value: '(tunnel starting...)', copyable: false };
 }
@@ -60,11 +57,7 @@ function closeTailscaleMissingModal(){
   syncBodyScrollLock();
 }
 
-async function setTunnel(mode, opts){
-  if (mode === 'funnel' && lastDashboard && lastDashboard.tailscaleInstalled === false) {
-    openTailscaleMissingModal();
-    return;
-  }
+async function setTunnel(mode){
   if (isNewWorkspaceDraft) {
     if (['cloudflare', 'funnel', 'none'].includes(mode)) {
       draftWsTunnelMode = mode;
@@ -73,40 +66,33 @@ async function setTunnel(mode, opts){
     return;
   }
   const urlEl = document.getElementById('mcpUrl');
-  const prevUrlVal = urlEl ? urlEl.value : '';
-  if (urlEl) urlEl.value = mode === 'none' ? '(switching to local-only...)' : '(switching tunnel...)';
-  const te = document.getElementById('tunError');
-  const rb = document.getElementById('tunReconnectBtn');
-  if (te) te.textContent = '';
-  if (rb) rb.style.display = 'none';
+  if (urlEl) urlEl.value = mode === 'none' ? '(switching to local-only...)' : '(updating exposure...)';
   try {
-    const res = await apiFetch('/api/set-tunnel', {
+    await apiFetch('/api/set-tunnel', {
       method: 'POST',
-      json: { mode, reconnect: !!(opts && opts.reconnect), workspaceId: selectedWorkspaceId }
+      json: { mode, workspaceId: selectedWorkspaceId }
     });
-    const d = await res.json().catch(() => null);
-    if (d && d.code === 'TAILSCALE_NOT_INSTALLED') {
-      if (urlEl) urlEl.value = prevUrlVal;
-      openTailscaleMissingModal();
-      tick();
-      return;
-    }
   } catch {}
   tick();
 }
 
-function restartNote(text){ document.getElementById('restartMsg').textContent = text; }
+function restartNote(text){
+  const el = document.getElementById('restartMsg');
+  if (el) el.textContent = text;
+}
 
 async function restartServer(mode){
   if (restartPending) return;
   restartPending = true;
-  document.getElementById('restartQuickBtn').disabled = true;
-  document.getElementById('restartFullBtn').disabled = true;
-  restartNote(mode === 'soft' ? 'Restarting (keeping this link)…' : 'Restarting process…');
+  const qBtn = document.getElementById('restartQuickBtn');
+  const fBtn = document.getElementById('restartFullBtn');
+  if (qBtn) qBtn.disabled = true;
+  if (fBtn) fBtn.disabled = true;
+  restartNote(mode === 'soft' ? 'Restarting all workspaces (keeping active tunnels)…' : 'Restarting server process…');
   try {
     const res = await apiFetch('/api/restart', {
       method: 'POST',
-      json: { mode, workspaceId: selectedWorkspaceId }
+      json: mode === 'soft' ? { mode: 'soft', scope: 'all' } : { mode: 'hard' }
     });
     const d = await res.json();
     if (!d.success) throw new Error(d.error || 'Restart failed');
@@ -121,8 +107,8 @@ async function restartServer(mode){
     if (mode === 'soft') {
       restartNote('Restart failed: ' + e.message);
       restartPending = false;
-      document.getElementById('restartQuickBtn').disabled = false;
-      document.getElementById('restartFullBtn').disabled = false;
+      if (qBtn) qBtn.disabled = false;
+      if (fBtn) fBtn.disabled = false;
     } else {
       await waitForRestart();
     }
