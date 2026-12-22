@@ -109,11 +109,18 @@
       </div>
 
       <div class="ws-topbar-right">
-        <div class="topbar-ws-pill" id="topbarWsBadge">
-          <span class="status-dot"></span>
-          <button type="button" id="statusLine" class="topbar-ws-name" onclick="startInlineWorkspaceRename()">INITIALIZING...</button>
-          <input type="text" id="wsNameInput" class="topbar-ws-input" maxlength="40" style="display:none;" aria-label="Workspace Name" onkeydown="handleInlineWorkspaceRenameKey(event)" onblur="commitInlineWorkspaceRename()">
-          <span id="wsStatusFlags" class="topbar-ws-flags" style="display:none;"></span>
+        <div class="topbar-ws-switcher" id="topbarWsSwitcher">
+          <div class="topbar-ws-pill" id="topbarWsBadge">
+            <span class="status-dot"></span>
+            <button type="button" id="statusLine" class="topbar-ws-name" aria-haspopup="menu" aria-expanded="false" onclick="handleTopbarWorkspaceClick(event)" ondblclick="startInlineWorkspaceRename()">INITIALIZING...</button>
+            <svg class="topbar-ws-chevron" id="wsSwitcherChevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="display:none;" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            <button type="button" id="wsInlineRenameBtn" class="topbar-ws-rename-btn" style="display:none;" aria-label="Rename workspace" title="Rename workspace" onclick="event.stopPropagation(); startInlineWorkspaceRename()">
+              <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            </button>
+            <input type="text" id="wsNameInput" class="topbar-ws-input" maxlength="40" style="display:none;" aria-label="Workspace Name" onkeydown="handleInlineWorkspaceRenameKey(event)" onblur="commitInlineWorkspaceRename()">
+            <span id="wsStatusFlags" class="topbar-ws-flags" style="display:none;"></span>
+          </div>
+          <div id="wsSwitcherMenu" class="ws-switcher-menu" role="menu" aria-label="Switch Workspace" aria-hidden="true" style="display:none;"></div>
         </div>
       </div>
     </div>
@@ -305,7 +312,7 @@
               <div class="telemetry-val" id="stCalls">0</div>
               <div class="telemetry-lbl">Total Calls</div>
             </div>
-            <div class="telemetry-col">
+            <div class="telemetry-col telemetry-clickable" id="errorsCell" tabindex="0" role="button" title="Filter Recent Tool Calls to Errors" onclick="jumpToErrorCalls()">
               <div class="telemetry-val" id="stErrors">0</div>
               <div class="telemetry-lbl">Errors Encountered</div>
             </div>
@@ -318,6 +325,10 @@
                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
               </div>
               <div class="telemetry-lbl">View Tools</div>
+            </div>
+            <div class="telemetry-col telemetry-clickable" id="profileCell" tabindex="0" role="button" title="Manage active profile" onclick="setWorkspaceTab('profiles')">
+              <div class="telemetry-val telemetry-profile-val" id="stActiveProfile">—</div>
+              <div class="telemetry-lbl">Active Profile</div>
             </div>
           </div>
         </div>
@@ -622,7 +633,11 @@
                 <button type="button" class="btn btn-activate" id="profActivateBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="activateSelectedProfile(this)">Activate</button>
                 <button type="button" class="btn btn-primary" id="profModifyBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="startForkBuiltInProfile()">Modify</button>
                 <button type="button" class="btn" id="profCancelForkBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="cancelForkBuiltInProfile()">Cancel</button>
+                <button type="button" class="btn" id="profDiscardBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="discardCurrentProfileDraft()" title="Discard unsaved changes and restore saved profile">Discard</button>
                 <button type="button" class="btn btn-primary" id="profSaveBtn" style="padding:6px 14px;font-size:12px;display:none;" onclick="saveProfileEditor(this)">Save</button>
+                <button type="button" class="btn btn-icon-sm" id="profDuplicateBtn" style="display:none;" aria-label="Duplicate profile" title="Duplicate this custom profile" onclick="duplicateSelectedCustomProfile()">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
                 <button type="button" class="btn btn-danger-ghost" id="profDeleteBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="deleteSelectedProfile(this)">Delete</button>
               </div>
             </div>
@@ -901,7 +916,7 @@
   <div class="modal-card release-notes-card" id="releaseNotesModal" role="dialog" aria-modal="true" aria-labelledby="releaseNotesTitle">
     <div class="release-notes-head">
       <div>
-        <h2 id="releaseNotesTitle">New in v__EASY_MCP_VERSION__</h2>
+        <h2 id="releaseNotesTitle">What's New · v__EASY_MCP_VERSION__</h2>
         <div class="mono muted" id="releaseNotesSubtitle" style="font-size:11px;">Release Notes</div>
       </div>
       <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeReleaseNotesModal()">Close</button>
@@ -963,6 +978,18 @@
     <div style="display:flex;gap:10px;margin-top:14px;">
       <button type="button" class="btn" style="flex:1;" onclick="closeDeleteWorkspaceModal()">Cancel</button>
       <button type="button" class="btn btn-danger-ghost" id="deleteWsConfirmBtn" style="flex:1;background:rgba(239,68,68,.16);" onclick="confirmDeleteOrResetWorkspace(this)">Delete Workspace</button>
+    </div>
+  </div>
+</div>
+
+<div id="confirmModalOverlay" onclick="if(event.target===this) resolveConfirmModal(false)">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <h2 id="confirmModalTitle">Confirm Action</h2>
+    <p id="confirmModalBody"></p>
+    <div id="confirmModalWarn" class="modal-warn" style="display:none;"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;">
+      <button type="button" class="btn" id="confirmModalCancelBtn" style="flex:1;" onclick="resolveConfirmModal(false)">Cancel</button>
+      <button type="button" class="btn btn-primary" id="confirmModalConfirmBtn" style="flex:1;" onclick="resolveConfirmModal(true)">Confirm</button>
     </div>
   </div>
 </div>

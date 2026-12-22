@@ -27,11 +27,16 @@ function setServerDisconnected(disconnected){
   const landingBanner = document.getElementById('landingDisconnectBanner');
   if (serverDisconnected) {
     if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
+    if (typeof closeWorkspaceSwitcher === 'function') closeWorkspaceSwitcher();
     if (pill) {
       pill.classList.add('is-disconnected');
-      pill.classList.remove('is-editable', 'is-editing');
+      pill.classList.remove('is-editable', 'is-editing', 'has-switcher');
       pill.title = 'Connection to Easy MCP server lost — retrying…';
     }
+    const swChev = document.getElementById('wsSwitcherChevron');
+    if (swChev) swChev.style.display = 'none';
+    const renBtn = document.getElementById('wsInlineRenameBtn');
+    if (renBtn) renBtn.style.display = 'none';
     if (statusEl) {
       statusEl.textContent = 'SERVER DISCONNECTED';
       statusEl.title = 'Connection to Easy MCP server lost — retrying…';
@@ -151,16 +156,22 @@ async function tick(){
     const effDisableShell = !!d.disableShell || !!d.profilesSummary?.activeProfileShellDisabled;
     const wsTitleLabel = d.workspaceName || 'Default';
     const isEditableWs = d.isDefaultWorkspace === false;
+    const hasMultiWs = Array.isArray(d.workspaces) && d.workspaces.length > 1;
     const pill = document.getElementById('topbarWsBadge');
     if (pill) {
       pill.classList.toggle('is-editable', isEditableWs);
-      pill.title = isEditableWs ? 'Click workspace name to rename' : wsTitleLabel;
+      pill.title = hasMultiWs
+        ? (isEditableWs ? 'Switch workspace (double-click to rename)' : 'Click to switch workspace')
+        : (isEditableWs ? 'Click workspace name to rename' : wsTitleLabel);
     }
     const statusLine = document.getElementById('statusLine');
     if (statusLine && !isRenamingWorkspace) {
       statusLine.textContent = wsTitleLabel;
-      statusLine.title = isEditableWs ? 'Click to rename workspace' : wsTitleLabel;
+      statusLine.title = hasMultiWs
+        ? (isEditableWs ? 'Click to switch workspace · double-click to rename' : 'Click to switch workspace')
+        : (isEditableWs ? 'Click to rename workspace' : wsTitleLabel);
     }
+    if (typeof syncWorkspaceSwitcherUi === 'function') syncWorkspaceSwitcherUi(d);
     const flagsEl = document.getElementById('wsStatusFlags');
     if (flagsEl) {
       const flagPills = [];
@@ -263,9 +274,29 @@ async function tick(){
     tickClock();
     const elCalls = document.getElementById('stCalls'); if (elCalls) elCalls.textContent = d.totalCalls;
     document.getElementById('stErrors').textContent = d.totalErrors;
+    const errCell = document.getElementById('errorsCell');
+    if (errCell) {
+      const errCnt = Number(d.totalErrors) || 0;
+      errCell.classList.toggle('has-errors', errCnt > 0);
+      errCell.title = errCnt > 0
+        ? ('Filter Recent Tool Calls to Errors (' + errCnt + ')')
+        : 'Filter Recent Tool Calls to Errors';
+    }
     document.getElementById('stSessions').textContent = d.activeSessions;
     const toolsCell = document.getElementById('toolsCell');
     if (toolsCell) toolsCell.title = 'View registered tools (' + (d.toolsCount ?? 0) + ' exposed)';
+    const stProfEl = document.getElementById('stActiveProfile');
+    const profCell = document.getElementById('profileCell');
+    if (stProfEl) {
+      const profSum = d.profilesSummary || {};
+      const activeProfName = profSum.activeProfileName || 'Default';
+      stProfEl.textContent = activeProfName;
+      const isRestricted = !!(profSum.activeProfileReadOnly || profSum.activeProfileShellDisabled);
+      const isCustom = !!(profSum.activeProfileId && profSum.activeProfileId !== 'default');
+      stProfEl.classList.toggle('is-restricted', isRestricted);
+      stProfEl.classList.toggle('is-custom', !isRestricted && isCustom);
+      if (profCell) profCell.title = 'Active profile: ' + activeProfName + ' — click to manage profiles';
+    }
 
     // Recent tool calls (live in-flight rows + filterable icon-prefixed clickable rows)
     renderCallsTable(d);
@@ -546,14 +577,17 @@ function closeIntro(){
 
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
-    if ((e.key === 'Enter' || e.key === ' ') && e.target && (e.target.id === 'callsCell' || e.target.id === 'sessionsCell' || e.target.id === 'toolsCell')) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target && (e.target.id === 'callsCell' || e.target.id === 'errorsCell' || e.target.id === 'sessionsCell' || e.target.id === 'toolsCell' || e.target.id === 'profileCell')) {
       e.preventDefault();
       if (e.target.id === 'callsCell') scrollToCard('callsCard');
+      else if (e.target.id === 'errorsCell') jumpToErrorCalls();
       else if (e.target.id === 'sessionsCell') scrollToCard('sessionsCard');
       else if (e.target.id === 'toolsCell') openToolList();
+      else if (e.target.id === 'profileCell') setWorkspaceTab('profiles');
       return;
     }
     if (e.key !== 'Escape') return;
+    if (isOverlayVisible('confirmModalOverlay')) { resolveConfirmModal(false); return; }
     if (isOverlayVisible('oauthApprovalOverlay')) return;
     if (isOverlayVisible('revertModalOverlay')) { closeRevertModal(); return; }
     if (isOverlayVisible('rotateTokenOverlay')) { closeRotateModal(); return; }
@@ -568,6 +602,7 @@ if (typeof document !== 'undefined') {
     if (isDrawerOpen('consoleDrawer')) { closeConsoleDrawer(); return; }
     if (isDrawerOpen('oauthDrawer')) { closeOAuthDrawer(); return; }
     if (isDrawerOpen('presetsDrawer')) { closePresetsDrawer(); return; }
+    if (wsSwitcherOpen && typeof closeWorkspaceSwitcher === 'function') { closeWorkspaceSwitcher(); return; }
   });
   document.addEventListener('mouseover', (e) => {
     const card = e.target.closest('#toolHoverCard');
@@ -682,8 +717,30 @@ if (typeof document !== 'undefined') {
   const wsFoldersEl = document.getElementById('workspaceFoldersList');
   if (wsFoldersEl) {
     wsFoldersEl.addEventListener('click', (e) => {
+      const copyBtn = e.target.closest('button[data-folder-copy-path]');
+      if (copyBtn) return copyWorkspaceFolderPath(copyBtn.dataset.folderCopyPath, copyBtn);
+      const roBtn = e.target.closest('button[data-folder-toggle-ro]');
+      if (roBtn) return toggleWorkspaceFolderReadOnly(roBtn.dataset.folderToggleRo, roBtn.dataset.folderRoNext === '1', roBtn);
+      const renameBtn = e.target.closest('button[data-folder-rename-alias]');
+      if (renameBtn) return startWorkspaceFolderAliasEdit(renameBtn.dataset.folderRenameAlias);
       const rem = e.target.closest('button[data-folder-idx]');
       if (rem) return removeWorkspaceFolder(Number(rem.dataset.folderIdx), rem);
+    });
+    wsFoldersEl.addEventListener('keydown', (e) => {
+      const inp = e.target.closest && e.target.closest('input[data-folder-alias-input]');
+      if (!inp) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelWorkspaceFolderAliasEdit();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        commitWorkspaceFolderAliasEdit(inp.dataset.folderAliasInput, inp.value);
+      }
+    });
+    wsFoldersEl.addEventListener('focusout', (e) => {
+      const inp = e.target.closest && e.target.closest('input[data-folder-alias-input]');
+      if (inp) commitWorkspaceFolderAliasEdit(inp.dataset.folderAliasInput, inp.value);
     });
   }
   document.getElementById('jobsBody').addEventListener('click', (e) => {
@@ -716,6 +773,24 @@ if (typeof document !== 'undefined') {
     }
   });
   document.addEventListener('click', (e) => {
+    const wsSwitchItem = e.target.closest('#wsSwitcherMenu button[data-ws-switch]');
+    if (wsSwitchItem) {
+      const targetWs = wsSwitchItem.dataset.wsSwitch;
+      closeWorkspaceSwitcher();
+      if (targetWs && targetWs !== selectedWorkspaceId) {
+        enterWorkspaceView(targetWs, currentWorkspaceTab);
+      }
+      return;
+    }
+    const wsSwitchNew = e.target.closest('#wsSwitcherMenu button[data-ws-switch-new]');
+    if (wsSwitchNew) {
+      closeWorkspaceSwitcher();
+      openNewWorkspaceDashboard();
+      return;
+    }
+    if (wsSwitcherOpen && !e.target.closest('#topbarWsSwitcher')) {
+      closeWorkspaceSwitcher();
+    }
     if (shownToolName && !e.target.closest('#toolHoverCard') && !e.target.closest('#toolDrawerBody [data-tool-hover]')) {
       hideToolHoverCard();
     }
@@ -758,14 +833,20 @@ if (typeof document !== 'undefined') {
     const profSelBtn = e.target.closest('#profilesList button[data-profile-select]');
     if (profSelBtn) {
       const targetId = profSelBtn.dataset.profileSelect;
-      if (targetId !== selectedProfileEditId && !confirmDiscardUnsavedProfile()) return;
-      const st = getProfilesState(lastDashboard);
-      const prof = st.profiles && st.profiles[targetId];
-      if (prof) {
-        loadProfileIntoEditor(prof);
-        prevProfilesDrawerKey = '';
-        renderProfilesDrawer(lastDashboard, { force: true });
+      const selectTarget = () => {
+        const st = getProfilesState(lastDashboard);
+        const prof = st.profiles && st.profiles[targetId];
+        if (prof) {
+          loadProfileIntoEditor(prof);
+          prevProfilesDrawerKey = '';
+          renderProfilesDrawer(lastDashboard, { force: true });
+        }
+      };
+      if (targetId !== selectedProfileEditId && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
+        confirmDiscardUnsavedProfile().then((ok) => { if (ok) selectTarget(); });
+        return;
       }
+      selectTarget();
       return;
     }
     const profMatClear = e.target.closest('#profileEditorBody button[data-prof-matrix-clear]');
@@ -822,6 +903,7 @@ if (typeof document !== 'undefined') {
         entry.enabled = entry.enabled === false ? true : false;
         const sub = document.getElementById('profCliSubpanel');
         if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+        if (typeof syncProfileDirtyUi === 'function') syncProfileDirtyUi();
         setProfileEditorMsg('Toggled "' + entry.identifier + '" — click "Save" to persist.', true);
       }
       return;
@@ -841,6 +923,7 @@ if (typeof document !== 'undefined') {
         }
         const sub = document.getElementById('profCliSubpanel');
         if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+        if (typeof syncProfileDirtyUi === 'function') syncProfileDirtyUi();
         setProfileEditorMsg('Removed "' + (removed?.identifier || 'CLI') + '" — click "Save" to persist.', true);
       }
       return;
@@ -946,6 +1029,8 @@ if (typeof document !== 'undefined') {
     if (e.target && (e.target.id === 'profEditShellDisabled' || e.target.id === 'profEditReadOnly') && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       refreshProfileToolMatrixOnly();
+    } else if (e.target && e.target.closest && e.target.closest('#profileEditorBody') && e.target.id !== 'profToolSearchInput' && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      if (typeof syncProfileDirtyUi === 'function') syncProfileDirtyUi();
     }
   });
   document.addEventListener('input', (e) => {
@@ -970,6 +1055,8 @@ if (typeof document !== 'undefined') {
     if (e.target && e.target.id === 'profToolSearchInput') {
       profileToolSearch = e.target.value || '';
       refreshProfileToolMatrixOnly();
+    } else if (e.target && e.target.closest && e.target.closest('#profileEditorBody') && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      if (typeof syncProfileDirtyUi === 'function') syncProfileDirtyUi();
     }
     if (e.target && e.target.id === 'cliFormDefaultArgs') {
       const prev = document.getElementById('cliFormArgsPreview');

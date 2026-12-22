@@ -146,12 +146,14 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { detached: true, jobId: 'job#1' } }), 'row-finish-detach');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'status', id: 'job#1', status: 'exited', exitCode: 0 } }), '');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'list', count: 2 } }), '');
-    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'stop', id: 'job#1' } }), 'row-finish-ok');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'stop', id: 'job#1' } }), 'row-finish-stop');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'start', id: 'job#2' } }), 'row-finish-ok');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: false, meta: { action: 'stop', id: 'job#9' } }), 'row-finish-err');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { stopped: true } }), 'row-finish-stop');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'read_file', ok: true, meta: { path: 'a.js' } }), '');
     assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'running' }), '');
     assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'exited', exitCode: 0 }), 'row-finish-ok');
-    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'stopped' }), 'row-finish-ok');
+    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'stopped' }), 'row-finish-stop');
     assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'exited', exitCode: 1 }), 'row-finish-err');
     assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'timed_out' }), 'row-finish-err');
 
@@ -271,9 +273,10 @@ describe('dashboard pure UI helper functions', () => {
     const requiredIds = [
       'landingView', 'landingWorkspaceList', 'landingNewWsBtn', 'landingVersionText', 'landingWhatsNewBtn',
       'workspaceView', 'wsTopbar', 'consoleFab', 'consoleErrDot', 'consoleBadge', 'topbarLogoBtn',
-      'topbarWsBadge', 'statusLine', 'wsNameInput', 'wsStatusFlags',
+      'topbarWsSwitcher', 'topbarWsBadge', 'statusLine', 'wsSwitcherChevron', 'wsInlineRenameBtn', 'wsNameInput', 'wsStatusFlags', 'wsSwitcherMenu',
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
+      'errorsCell', 'profileCell', 'stActiveProfile',
       'mcpUrl', 'cfProtoRow', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
       'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
@@ -281,9 +284,9 @@ describe('dashboard pure UI helper functions', () => {
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
       'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
       'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesListWrap', 'profilesSelectorFoot', 'newProfileBtn',
-      'profileDetailPane', 'profileDetailScrollWrap', 'profileDetailContent', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profSaveBtn', 'profDeleteBtn',
+      'profileDetailPane', 'profileDetailScrollWrap', 'profileDetailContent', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profDiscardBtn', 'profSaveBtn', 'profDuplicateBtn', 'profDeleteBtn',
       'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
-      'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'toastStack'
+      'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'confirmModalOverlay', 'toastStack'
     ];
     for (const id of requiredIds) {
       assert.ok(dom.getElementById(id), `Missing required element #${id} in dashboard/index.html`);
@@ -348,9 +351,10 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(dom.getElementById('navSecurityWarnDot'), null);
     assert.ok(dom.getElementById('navSecurityShellWarn'), 'Security tab should have animated shell warning icon');
     assert.equal(dom.getElementById('landingWhatsNewBtn').textContent.trim(), "What's New");
+    assert.match(dom.getElementById('releaseNotesTitle').textContent.trim(), /^What's New · v/);
     assert.equal(dom.querySelectorAll('.scroll-edge-blur').length, 0, 'Profiles page should use fade masks instead of blur overlays');
 
-    // CSS polish checks: landing hover glow without shift, back icon hidden until hover, no glow on security warn icon
+    // CSS polish checks: landing hover glow without shift, back icon hidden until hover, no glow on security warn icon, smooth shimmers & focus rings
     const css = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'style.css'), 'utf8');
     assert.match(css, /\.topbar-back-icon\s*\{[^}]*opacity:\s*0;/);
     assert.match(css, /\.topbar-logo-btn:hover \.topbar-back-icon[^{]*\{[^}]*opacity:\s*1;/);
@@ -359,6 +363,20 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(css, /\.ws-nav-warn-icon\s*\{[^}]*color:\s*#facc15;/);
     assert.doesNotMatch(css, /\.ws-nav-warn-icon\s*\{[^}]*(?:box-shadow|drop-shadow)/);
     assert.match(css, /\.profile-selector-list\.fade-both,\s*\.profile-detail-content\.fade-both\s*\{[^}]*mask-image:/);
+    assert.match(css, /@keyframes finishSweepStop\b/);
+    assert.match(css, /tr\.row-finish-stop\s*\{/);
+    assert.match(css, /@keyframes modalCardIn\b/);
+    assert.match(css, /\.btn:focus-visible/);
+
+    // No native browser confirm() calls remain in dashboard scripts
+    const jsDir = path.join(__dirname, '..', '..', 'dashboard', 'js');
+    for (const sub of ['core', 'views']) {
+      for (const fname of fs.readdirSync(path.join(jsDir, sub))) {
+        if (!fname.endsWith('.js')) continue;
+        const src = fs.readFileSync(path.join(jsDir, sub, fname), 'utf8');
+        assert.doesNotMatch(src, /\bconfirm\s*\(/, `dashboard/js/${sub}/${fname} must use openConfirmModal() instead of native confirm()`);
+      }
+    }
   });
 
   it('exports audit log Markdown in descending call-id order with detached job labels', () => {

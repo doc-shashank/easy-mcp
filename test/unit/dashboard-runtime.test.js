@@ -645,14 +645,17 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.eval('profileEditorDraft.cliTools.length'), 1);
     assert.equal(app.eval('profileEditorDraft.cliTools[0].identifier'), 'mycli');
 
-    // Switching tabs with unsaved fork and confirming discard actually discards the fork
+    // Switching tabs with unsaved fork opens themed confirm modal; confirming discard actually discards the fork
     app.eval("setWorkspaceTab('mcp')");
+    assert.equal(app.document.getElementById('confirmModalOverlay').style.display, 'flex');
+    app.eval('resolveConfirmModal(true)');
+    await app.flush();
     assert.equal(app.eval('profileDetailMode'), 'edit');
     assert.equal(app.eval('selectedProfileEditId'), 'cli-sandbox');
     assert.equal(app.eval('isProfileEditorDirty()'), false);
     app.eval("setWorkspaceTab('profiles')");
 
-    // Switching to Custom tab shows custom profile & + New Profile button; modifying and discarding reverts draft
+    // Switching to Custom tab shows custom profile & + New Profile button; Save starts disabled until dirty
     app.eval("setProfilesSelectorScope('custom')");
     assert.equal(app.document.getElementById('profilesSelectorFoot').style.display, 'block');
     assert.match(app.document.getElementById('profilesList').innerHTML, /data-profile-select="ctm21300012"/);
@@ -661,13 +664,41 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('profActivateBtn').disabled, false);
     assert.equal(app.document.getElementById('profActivateBtn').textContent, 'Activate');
     assert.equal(app.document.getElementById('profSaveBtn').style.display, 'inline-flex');
+    assert.equal(app.document.getElementById('profSaveBtn').disabled, true, 'Clean custom profile Save button should be disabled');
+    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'none', 'Clean custom profile Discard button should be hidden');
+    assert.equal(app.document.getElementById('profDuplicateBtn').style.display, 'inline-flex', 'Custom profile Duplicate icon button should be visible');
     assert.equal(app.document.getElementById('profDeleteBtn').style.display, 'inline-flex');
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'none');
 
-    // Dirty custom edit discarded on tab switch truly resets draft back to saved name
+    // Editing a custom profile enables Save, shows Unsaved badge + Discard button; clicking Discard resets draft cleanly
+    app.document.getElementById('profEditName').value = 'Unsaved Edit';
+    app.eval('syncProfileDirtyUi()');
+    assert.equal(app.eval('isProfileEditorDirty()'), true);
+    assert.equal(app.document.getElementById('profSaveBtn').disabled, false, 'Dirty custom profile Save button should enable');
+    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'inline-flex', 'Dirty custom profile Discard button should appear');
+    assert.ok(app.document.getElementById('profUnsavedBadge'), 'Dirty custom profile should show Unsaved pill');
+    app.eval('discardCurrentProfileDraft()');
+    assert.equal(app.eval('isProfileEditorDirty()'), false);
+    assert.equal(app.eval('profileEditorDraft.name'), 'My Review');
+    assert.equal(app.document.getElementById('profSaveBtn').disabled, true);
+    assert.equal(app.document.getElementById('profDiscardBtn').style.display, 'none');
+
+    // Duplicate custom profile opens a pre-filled "<Name> - Copy" fork with New Copy badge
+    app.eval('duplicateSelectedCustomProfile()');
+    assert.equal(app.eval('profileDetailMode'), 'fork');
+    assert.equal(app.document.getElementById('profileDetailHeading').textContent, 'My Review - Copy');
+    assert.match(app.document.getElementById('profileEditorBadges').innerHTML, /New Copy/);
+    app.eval('cancelForkBuiltInProfile()');
+    assert.equal(app.eval('profileDetailMode'), 'edit');
+    assert.equal(app.eval('selectedProfileEditId'), 'ctm21300012');
+
+    // Dirty custom edit discarded on tab switch via themed confirm modal truly resets draft back to saved name
     app.document.getElementById('profEditName').value = 'Unsaved Edit';
     assert.equal(app.eval('isProfileEditorDirty()'), true);
     app.eval("setWorkspaceTab('security')");
+    assert.equal(app.document.getElementById('confirmModalOverlay').style.display, 'flex');
+    app.eval('resolveConfirmModal(true)');
+    await app.flush();
     assert.equal(app.eval('isProfileEditorDirty()'), false);
     assert.equal(app.eval('profileEditorDraft.name'), 'My Review');
     app.eval("setWorkspaceTab('profiles')");
@@ -774,6 +805,38 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     await app.flush();
     const job2Row = [...app.document.getElementById('jobsBody').children].find(el => el.dataset.jobRowId === 'job#2');
     assert.ok(job2Row && job2Row.classList.contains('row-finish-err'), 'Finished non-zero exit job row should trigger red shimmer');
+
+    // Stopped job triggers light yellow shimmer (row-finish-stop)
+    currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default Workspace',
+      isDefaultWorkspace: true,
+      disableShell: true,
+      jobs: [
+        { id: 'job#1', command: 'npm test', status: 'exited', exitCode: 0, startedAt: new Date().toISOString() },
+        { id: 'job#2', command: 'npm run fail', status: 'exited', exitCode: 1, startedAt: new Date().toISOString() },
+        { id: 'job#3', command: 'npm run dev', status: 'running', startedAt: new Date().toISOString() }
+      ],
+      profilesState
+    });
+    await app.eval('tick()');
+    await app.flush();
+    currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default Workspace',
+      isDefaultWorkspace: true,
+      disableShell: true,
+      jobs: [
+        { id: 'job#1', command: 'npm test', status: 'exited', exitCode: 0, startedAt: new Date().toISOString() },
+        { id: 'job#2', command: 'npm run fail', status: 'exited', exitCode: 1, startedAt: new Date().toISOString() },
+        { id: 'job#3', command: 'npm run dev', status: 'stopped', startedAt: new Date().toISOString() }
+      ],
+      profilesState
+    });
+    await app.eval('tick()');
+    await app.flush();
+    const job3Row = [...app.document.getElementById('jobsBody').children].find(el => el.dataset.jobRowId === 'job#3');
+    assert.ok(job3Row && job3Row.classList.contains('row-finish-stop'), 'Stopped job row should trigger light yellow shimmer');
   });
 
   it('covers v3.0.0-alpha.4 GUI regression flows (workspace reset/overlays, draft mode, Read-Only lock, console persistence, 409 recovery, async drawer seq, profiles Custom tab, CLI regex, presets scope move, flashButtonLabel)', async (t) => {
@@ -952,7 +1015,10 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     app.eval("setWorkspaceTab('profiles'); openNewProfilePanel(); closeProfileDetailDrawer();");
     await app.eval('tick()');
     assert.equal(app.eval('profilesSelectorScope'), 'custom', 'Cancelling + New Profile must not yank back to Built In');
-    await app.eval("deleteProfileById('ctm1', null)");
+    const delProfPromise = app.eval("deleteProfileById('ctm1', null)");
+    assert.equal(app.document.getElementById('confirmModalOverlay').style.display, 'flex');
+    app.eval('resolveConfirmModal(true)');
+    await delProfPromise;
     await app.flush();
     assert.equal(app.eval('profilesSelectorScope'), 'custom', 'Deleting custom profile must remain on Custom tab');
     const delProfPost = apiPosts.find(p => p.url === '/api/profiles/delete');
@@ -979,5 +1045,90 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(fakeBtn.textContent, 'Copied!');
     await new Promise(r => setTimeout(r, 30));
     assert.equal(fakeBtn.textContent, 'Copy');
+  });
+
+  it('covers Quick Workspace Switcher, per-folder hover actions, clickable Errors telemetry + Active Profile cell, and themed confirm modal cancellation', async (t) => {
+    const apiPosts = [];
+    let currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default',
+      isDefaultWorkspace: true,
+      totalErrors: 3,
+      folders: [
+        { path: 'C:\\Work\\demo-app', alias: '', isPrimary: true, readOnly: false, missing: false },
+        { path: 'C:\\Work\\shared-lib', alias: 'shared', isPrimary: false, readOnly: false, missing: false }
+      ],
+      profilesSummary: {
+        activeProfileId: 'csharp',
+        activeProfileName: 'C# / .NET',
+        activeProfileShellDisabled: true,
+        activeProfileReadOnly: false
+      }
+    });
+
+    const app = loadDashboardApp({
+      fetchHandler: (url, opts) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: currentDash };
+        if (url === '/api/workspaces/roots/update') {
+          const body = JSON.parse(opts.body);
+          apiPosts.push({ url, body });
+          return { status: 200, json: { success: true } };
+        }
+        if (url === '/api/settings') {
+          const body = JSON.parse(opts.body);
+          apiPosts.push({ url, body });
+          return { status: 200, json: { success: true } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    app.eval("enterWorkspaceView('default', 'tool-calls')");
+    await app.flush();
+
+    // Active Profile cell and clickable Errors cell
+    assert.equal(app.document.getElementById('stActiveProfile').textContent, 'C# / .NET');
+    assert.equal(app.document.getElementById('stActiveProfile').classList.contains('is-restricted'), true);
+    assert.equal(app.document.getElementById('errorsCell').classList.contains('has-errors'), true);
+    app.eval('jumpToErrorCalls()');
+    assert.equal(app.eval('callsFilterMode'), 'errors');
+
+    // Quick Workspace Switcher opens when multiple workspaces exist and renders both workspaces
+    assert.equal(app.document.getElementById('topbarWsBadge').classList.contains('has-switcher'), true);
+    app.eval('openWorkspaceSwitcher()');
+    assert.equal(app.eval('wsSwitcherOpen'), true);
+    const swMenuHtml = app.document.getElementById('wsSwitcherMenu').innerHTML;
+    assert.match(swMenuHtml, /data-ws-switch="default"/);
+    assert.match(swMenuHtml, /data-ws-switch="ws_112233"/);
+    app.eval('closeWorkspaceSwitcher()');
+    assert.equal(app.eval('wsSwitcherOpen'), false);
+
+    // Per-folder hover quick actions: Primary pill, Copy path, Read-Only toggle, and inline @alias rename
+    app.eval("setWorkspaceTab('mcp')");
+    const foldersHtml = app.document.getElementById('workspaceFoldersList').innerHTML;
+    assert.match(foldersHtml, /ws-folder-primary[^>]*>Primary</);
+    assert.match(foldersHtml, /data-folder-copy-path=/);
+    assert.match(foldersHtml, /data-folder-toggle-ro="shared"/);
+    assert.match(foldersHtml, /data-folder-rename-alias="shared"/);
+
+    await app.eval("toggleWorkspaceFolderReadOnly('shared', true, null)");
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/roots/update' && p.body.alias === 'shared' && p.body.readOnly === true));
+
+    app.eval("startWorkspaceFolderAliasEdit('shared')");
+    assert.equal(app.eval('editingFolderAlias'), 'shared');
+    await app.eval("commitWorkspaceFolderAliasEdit('shared', 'common-lib')");
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/workspaces/roots/update' && p.body.alias === 'shared' && p.body.newAlias === 'common-lib'));
+
+    // Themed confirm modal cancellation rolls back Security toggle without posting /api/settings
+    const secPromise = app.eval('toggleProtectSecrets(false)');
+    assert.equal(app.document.getElementById('confirmModalOverlay').style.display, 'flex');
+    app.eval('resolveConfirmModal(false)');
+    await secPromise;
+    assert.equal(app.document.getElementById('togProtectSecrets').checked, true);
+    assert.equal(apiPosts.some(p => p.url === '/api/settings'), false);
   });
 });

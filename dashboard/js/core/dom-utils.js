@@ -159,11 +159,84 @@ function showToast(message, type, opts){
 
 function syncBodyScrollLock(){
   const anyDrawer = !!document.querySelector('#callDrawer.open, #toolDrawer.open, #consoleDrawer.open, #oauthDrawer.open, #presetsDrawer.open, #cliToolDrawer.open');
-  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay'].some(id => {
+  const anyModal = ['oauthApprovalOverlay', 'rotateTokenOverlay', 'revertModalOverlay', 'introOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'confirmModalOverlay'].some(id => {
     const el = document.getElementById(id);
     return el && el.style.display && el.style.display !== 'none';
   });
   document.body.classList.toggle('scroll-locked', anyDrawer || anyModal);
+}
+
+function openConfirmModal(opts){
+  const cfg = opts && typeof opts === 'object' ? opts : {};
+  if (typeof document === 'undefined') return Promise.resolve(true);
+  const ov = document.getElementById('confirmModalOverlay');
+  if (!ov) return Promise.resolve(true);
+  if (confirmModalResolver) {
+    const prev = confirmModalResolver;
+    confirmModalResolver = null;
+    prev(false);
+  }
+  const titleEl = document.getElementById('confirmModalTitle');
+  const bodyEl = document.getElementById('confirmModalBody');
+  const warnEl = document.getElementById('confirmModalWarn');
+  const cancelBtn = document.getElementById('confirmModalCancelBtn');
+  const confirmBtn = document.getElementById('confirmModalConfirmBtn');
+  const variant = cfg.variant === 'danger' ? 'danger' : (cfg.variant === 'warn' ? 'warn' : 'primary');
+
+  if (titleEl) {
+    titleEl.textContent = cfg.title || 'Confirm Action';
+    titleEl.style.color = variant === 'danger' ? 'var(--err)' : (variant === 'warn' ? 'var(--gold)' : 'var(--text)');
+  }
+  if (bodyEl) {
+    if (cfg.body) {
+      bodyEl.textContent = String(cfg.body);
+      bodyEl.style.display = 'block';
+    } else {
+      bodyEl.textContent = '';
+      bodyEl.style.display = 'none';
+    }
+  }
+  if (warnEl) {
+    if (cfg.warning) {
+      warnEl.textContent = String(cfg.warning);
+      warnEl.className = 'modal-warn' + (variant === 'warn' ? ' is-warn' : '');
+      warnEl.style.display = 'block';
+    } else {
+      warnEl.textContent = '';
+      warnEl.style.display = 'none';
+    }
+  }
+  if (cancelBtn) cancelBtn.textContent = cfg.cancelLabel || 'Cancel';
+  if (confirmBtn) {
+    confirmBtn.textContent = cfg.confirmLabel || 'Confirm';
+    if (variant === 'danger') {
+      confirmBtn.className = 'btn btn-danger-ghost confirm-btn-danger';
+    } else if (variant === 'warn') {
+      confirmBtn.className = 'btn confirm-btn-warn';
+    } else {
+      confirmBtn.className = 'btn btn-primary';
+    }
+  }
+  ov.style.display = 'flex';
+  syncBodyScrollLock();
+  if (confirmBtn && typeof confirmBtn.focus === 'function') {
+    const focusTarget = (variant === 'danger' && cancelBtn) ? cancelBtn : confirmBtn;
+    setTimeout(() => {
+      if (isOverlayVisible('confirmModalOverlay') && typeof focusTarget.focus === 'function') focusTarget.focus();
+    }, 0);
+  }
+  return new Promise((resolve) => {
+    confirmModalResolver = resolve;
+  });
+}
+
+function resolveConfirmModal(result){
+  const ov = typeof document !== 'undefined' ? document.getElementById('confirmModalOverlay') : null;
+  if (ov) ov.style.display = 'none';
+  if (typeof syncBodyScrollLock === 'function') syncBodyScrollLock();
+  const resolver = confirmModalResolver;
+  confirmModalResolver = null;
+  if (typeof resolver === 'function') resolver(!!result);
 }
 
 function scrollToCard(cardId){

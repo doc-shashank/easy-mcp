@@ -755,13 +755,15 @@ function getCommandFinishShimmer(c){
       try { const parsed = JSON.parse(c.args); if (parsed && parsed.action) act = parsed.action; } catch {}
     }
     if (act === 'status' || act === 'list') return '';
-    if (act === 'stop' || act === 'start') return c.ok === false ? 'row-finish-err' : 'row-finish-ok';
+    if (act === 'stop') return c.ok === false ? 'row-finish-err' : 'row-finish-stop';
+    if (act === 'start') return c.ok === false ? 'row-finish-err' : 'row-finish-ok';
     return '';
   }
   const isCmd = COMMAND_EXEC_TOOLS.has(c.tool)
     || (m && typeof m.exitCode === 'number');
   if (!isCmd) return '';
   if (m && m.detached) return 'row-finish-detach';
+  if (m && (m.stopped || m.status === 'stopped')) return 'row-finish-stop';
   if (m && m.exitCode !== undefined && m.exitCode !== null) {
     return Number(m.exitCode) === 0 ? 'row-finish-ok' : 'row-finish-err';
   }
@@ -770,7 +772,7 @@ function getCommandFinishShimmer(c){
 
 function getJobFinishShimmer(j){
   if (!j || typeof j !== 'object' || j.status === 'running') return '';
-  if (j.status === 'stopped') return 'row-finish-ok';
+  if (j.status === 'stopped') return 'row-finish-stop';
   if (j.status === 'exited') {
     return (j.exitCode === 0 || j.exitCode == null) ? 'row-finish-ok' : 'row-finish-err';
   }

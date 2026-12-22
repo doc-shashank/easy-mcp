@@ -125,6 +125,7 @@ function renderMcpDraftState(){
 
   if (isNewWorkspaceDraft) {
     if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
+    if (typeof closeWorkspaceSwitcher === 'function') closeWorkspaceSwitcher();
     const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn', 'navMcpWarnDot'];
     for (const wid of warnIds) {
       const el = document.getElementById(wid);
@@ -133,9 +134,13 @@ function renderMcpDraftState(){
     setShellWarnVisible(false);
     const pill = document.getElementById('topbarWsBadge');
     if (pill) {
-      pill.classList.remove('is-editable', 'is-editing');
+      pill.classList.remove('is-editable', 'is-editing', 'has-switcher');
       pill.title = '';
     }
+    const swChev = document.getElementById('wsSwitcherChevron');
+    if (swChev) swChev.style.display = 'none';
+    const renBtn = document.getElementById('wsInlineRenameBtn');
+    if (renBtn) renBtn.style.display = 'none';
     const statusLine = document.getElementById('statusLine');
     if (statusLine && !serverDisconnected) {
       statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
@@ -182,7 +187,10 @@ function syncDraftWsName(val){
 }
 
 function showLandingView(opts){
-  if (!(opts && opts.force) && typeof confirmDiscardUnsavedProfile === 'function' && !confirmDiscardUnsavedProfile()) {
+  if (!(opts && opts.force) && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
+    confirmDiscardUnsavedProfile().then((ok) => {
+      if (ok) showLandingView({ ...(opts || {}), force: true });
+    });
     return;
   }
   if (opts && opts.force && typeof discardUnsavedProfileChanges === 'function' && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
@@ -321,7 +329,10 @@ async function submitNewWorkspaceDraft(btn){
 }
 
 function enterWorkspaceView(wsId, tab, opts){
-  if (!(opts && opts.force) && typeof confirmDiscardUnsavedProfile === 'function' && !confirmDiscardUnsavedProfile()) {
+  if (!(opts && opts.force) && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
+    confirmDiscardUnsavedProfile().then((ok) => {
+      if (ok) enterWorkspaceView(wsId, tab, { ...(opts || {}), force: true });
+    });
     return;
   }
   if (opts && opts.force && typeof discardUnsavedProfileChanges === 'function' && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
@@ -360,8 +371,14 @@ function enterWorkspaceView(wsId, tab, opts){
 function setWorkspaceTab(tab, opts){
   if (!VALID_WORKSPACE_TABS.has(tab)) return;
   if (isNewWorkspaceDraft && tab !== 'mcp') return;
-  if (tab !== currentWorkspaceTab && !(opts && opts.force) && typeof confirmDiscardUnsavedProfile === 'function' && !confirmDiscardUnsavedProfile()) {
+  if (tab !== currentWorkspaceTab && !(opts && opts.force) && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
+    confirmDiscardUnsavedProfile().then((ok) => {
+      if (ok) setWorkspaceTab(tab, { ...(opts || {}), force: true });
+    });
     return;
+  }
+  if (opts && opts.force && typeof discardUnsavedProfileChanges === 'function' && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
+    discardUnsavedProfileChanges({ skipRender: true });
   }
   currentWorkspaceTab = tab;
   if (currentView === 'workspace' && !isNewWorkspaceDraft && !(opts && opts.skipHistory)) {
@@ -433,7 +450,7 @@ async function openReleaseNotesModal(){
   ov.style.display = 'flex';
   syncBodyScrollLock();
   if (releaseNotesCache) {
-    if (titleEl && releaseNotesCache.version) titleEl.textContent = 'New in v' + releaseNotesCache.version;
+    if (titleEl && releaseNotesCache.version) titleEl.textContent = "What's New · v" + releaseNotesCache.version;
     if (ghLink && releaseNotesCache.releaseUrl) ghLink.href = releaseNotesCache.releaseUrl;
     if (bodyEl) bodyEl.innerHTML = renderReleaseNotesMarkdown(releaseNotesCache.markdown);
     return;
@@ -444,7 +461,7 @@ async function openReleaseNotesModal(){
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const d = await res.json();
     releaseNotesCache = d;
-    if (titleEl && d.version) titleEl.textContent = 'New in v' + d.version;
+    if (titleEl && d.version) titleEl.textContent = "What's New · v" + d.version;
     if (ghLink && d.releaseUrl) ghLink.href = d.releaseUrl;
     if (bodyEl) bodyEl.innerHTML = renderReleaseNotesMarkdown(d.markdown || '');
   } catch (e) {
@@ -527,16 +544,129 @@ function renderLandingWorkspaces(d){
   }
 }
 
+function getAvailableWorkspacesList(d){
+  const src = d || lastDashboard;
+  return (src && Array.isArray(src.workspaces)) ? src.workspaces : [];
+}
+
+function renderWorkspaceSwitcherMenu(d){
+  const menu = document.getElementById('wsSwitcherMenu');
+  if (!menu) return;
+  const list = getAvailableWorkspacesList(d);
+  const checkSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+  const plusSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+  const itemsHtml = list.map(ws => {
+    const isCur = ws.id === selectedWorkspaceId;
+    const displayName = ws.name || ws.id;
+    const liveCnt = Number(ws.inFlightCalls) || 0;
+    const oauthCnt = Number(ws.pendingOAuthCount) || 0;
+    const tunMode = ws.tunnelMode || 'none';
+    let tunTag = '<span class="ws-switcher-tag">Local</span>';
+    if (tunMode === 'cloudflare' || tunMode === 'funnel') {
+      const lbl = tunMode === 'funnel' ? 'Tailscale' : 'Cloudflare';
+      const cls = ws.tunnelExposed ? 'ws-switcher-tag is-exposed' : 'ws-switcher-tag is-paused';
+      tunTag = '<span class="' + cls + '">' + lbl + '</span>';
+    }
+    return '<button type="button" role="menuitemradio" aria-checked="' + (isCur ? 'true' : 'false') + '" class="ws-switcher-item' + (isCur ? ' is-current' : '') + '" data-ws-switch="' + esc(ws.id) + '">' +
+      '<span class="ws-switcher-left">' +
+        '<span class="ws-switcher-check">' + (isCur ? checkSvg : '') + '</span>' +
+        (liveCnt > 0 ? '<span class="ws-tab-live-dot" title="' + liveCnt + ' call(s) running"></span>' : '') +
+        (ws.rootMissing ? '<span class="ws-tab-missing" title="Folder missing">⚠</span>' : '') +
+        '<span class="ws-switcher-name">' + esc(displayName) + '</span>' +
+      '</span>' +
+      '<span class="ws-switcher-meta">' +
+        (oauthCnt > 0 ? '<span class="ws-tab-oauth-badge" title="' + oauthCnt + ' pending OAuth approval(s)">' + oauthCnt + '</span>' : '') +
+        tunTag +
+      '</span>' +
+    '</button>';
+  }).join('');
+  menu.innerHTML =
+    '<div class="ws-switcher-list">' + itemsHtml + '</div>' +
+    '<div class="ws-switcher-divider"></div>' +
+    '<button type="button" role="menuitem" class="ws-switcher-item ws-switcher-new" data-ws-switch-new="1">' +
+      plusSvg +
+      '<span>New Workspace</span>' +
+    '</button>';
+}
+
+function syncWorkspaceSwitcherUi(d){
+  if (typeof document === 'undefined') return;
+  const list = getAvailableWorkspacesList(d);
+  const canSwitch = !isNewWorkspaceDraft && !serverDisconnected && !isRenamingWorkspace && list.length > 1;
+  const isEditableWs = !isNewWorkspaceDraft && !serverDisconnected && !isRenamingWorkspace && !!(d && d.isDefaultWorkspace === false);
+  const pill = document.getElementById('topbarWsBadge');
+  const chev = document.getElementById('wsSwitcherChevron');
+  const renBtn = document.getElementById('wsInlineRenameBtn');
+  if (pill) pill.classList.toggle('has-switcher', canSwitch);
+  if (chev) chev.style.display = canSwitch ? 'inline-block' : 'none';
+  if (renBtn) renBtn.style.display = isEditableWs ? 'inline-flex' : 'none';
+  if (wsSwitcherOpen) {
+    if (!canSwitch) closeWorkspaceSwitcher();
+    else renderWorkspaceSwitcherMenu(d);
+  }
+}
+
+function openWorkspaceSwitcher(){
+  if (typeof document === 'undefined') return;
+  if (serverDisconnected || isNewWorkspaceDraft || isRenamingWorkspace) return;
+  const list = getAvailableWorkspacesList(lastDashboard);
+  if (list.length <= 1) return;
+  renderWorkspaceSwitcherMenu(lastDashboard);
+  const menu = document.getElementById('wsSwitcherMenu');
+  const trigger = document.getElementById('statusLine');
+  const pill = document.getElementById('topbarWsBadge');
+  wsSwitcherOpen = true;
+  if (menu) {
+    menu.style.display = 'block';
+    menu.setAttribute('aria-hidden', 'false');
+  }
+  if (trigger) trigger.setAttribute('aria-expanded', 'true');
+  if (pill) pill.classList.add('is-switcher-open');
+}
+
+function closeWorkspaceSwitcher(){
+  wsSwitcherOpen = false;
+  if (typeof document === 'undefined') return;
+  const menu = document.getElementById('wsSwitcherMenu');
+  const trigger = document.getElementById('statusLine');
+  const pill = document.getElementById('topbarWsBadge');
+  if (menu) {
+    menu.style.display = 'none';
+    menu.setAttribute('aria-hidden', 'true');
+  }
+  if (trigger) trigger.setAttribute('aria-expanded', 'false');
+  if (pill) pill.classList.remove('is-switcher-open');
+}
+
+function handleTopbarWorkspaceClick(e){
+  if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+  if (serverDisconnected || isNewWorkspaceDraft || isRenamingWorkspace) return;
+  const list = getAvailableWorkspacesList(lastDashboard);
+  if (list.length > 1) {
+    if (wsSwitcherOpen) closeWorkspaceSwitcher();
+    else openWorkspaceSwitcher();
+    return;
+  }
+  if (lastDashboard && lastDashboard.isDefaultWorkspace === false) {
+    startInlineWorkspaceRename();
+  }
+}
+
 function startInlineWorkspaceRename(){
   if (serverDisconnected || isNewWorkspaceDraft || !lastDashboard || lastDashboard.isDefaultWorkspace) return;
   if (isRenamingWorkspace || wsRenameInFlight) return;
+  closeWorkspaceSwitcher();
   const pill = document.getElementById('topbarWsBadge');
   const labelEl = document.getElementById('statusLine');
   const inp = document.getElementById('wsNameInput');
+  const chev = document.getElementById('wsSwitcherChevron');
+  const renBtn = document.getElementById('wsInlineRenameBtn');
   if (!labelEl || !inp) return;
   isRenamingWorkspace = true;
   if (pill) pill.classList.add('is-editing');
   labelEl.style.display = 'none';
+  if (chev) chev.style.display = 'none';
+  if (renBtn) renBtn.style.display = 'none';
   inp.value = String(lastDashboard.workspaceName || '').slice(0, WORKSPACE_NAME_MAX_LEN);
   inp.style.display = 'inline-block';
   if (typeof inp.focus === 'function') inp.focus();
@@ -551,6 +681,7 @@ function cancelInlineWorkspaceRename(){
   if (pill) pill.classList.remove('is-editing');
   if (inp) inp.style.display = 'none';
   if (labelEl) labelEl.style.display = '';
+  syncWorkspaceSwitcherUi(lastDashboard);
 }
 
 function handleInlineWorkspaceRenameKey(e){

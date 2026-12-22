@@ -377,13 +377,16 @@ async function toggleDisableShell(checked){
     return;
   }
   if (!checked) {
-    const yes = confirm(
-      '⚠ WARNING: Enabling Shell Execution allows connected AI clients to run arbitrary OS commands on this machine.\n\n' +
-      'Shell commands bypass Folder Jail, Secret Guard, and Undo Snapshots. Only turn Shell on temporarily for local tests or builds.\n\n' +
-      'Enable Shell Execution?'
-    );
+    const yes = await openConfirmModal({
+      title: 'Enable Shell Execution?',
+      body: 'Only turn Shell on temporarily for local tests or builds. Turn it off again when you are done.',
+      warning: 'Connected AI clients will be able to run arbitrary OS commands on this machine, bypassing Workspace Jail, Secret Guard, and Undo Snapshots.',
+      confirmLabel: 'Enable Shell',
+      variant: 'warn'
+    });
     if (!yes) {
-      document.getElementById('togDisableShell').checked = true;
+      const el = document.getElementById('togDisableShell');
+      if (el) el.checked = true;
       return;
     }
   }
@@ -392,12 +395,16 @@ async function toggleDisableShell(checked){
 
 async function toggleProtectSecrets(checked){
   if (!checked) {
-    const yes = confirm(
-      '⚠ WARNING: Disabling Secret Guard allows connected AI clients to read, search, and modify sensitive files (.env, private keys, certificates, credentials).\n\n' +
-      'Are you sure you want to disable Secret Guard?'
-    );
+    const yes = await openConfirmModal({
+      title: 'Disable Secret Guard?',
+      body: 'Connected AI clients will be able to read, search, and modify sensitive files inside your workspace.',
+      warning: 'Disabling Secret Guard exposes .env files, private keys (.pem/.key), certificates, and credentials.',
+      confirmLabel: 'Disable Secret Guard',
+      variant: 'danger'
+    });
     if (!yes) {
-      document.getElementById('togProtectSecrets').checked = true;
+      const el = document.getElementById('togProtectSecrets');
+      if (el) el.checked = true;
       return;
     }
   }
@@ -406,13 +413,16 @@ async function toggleProtectSecrets(checked){
 
 async function toggleJail(checked){
   if (checked) {
-    const yes = confirm(
-      '⚠ DANGEROUS: This will disable the folder jail.\n\n' +
-      'Connected AI clients will be able to read, write, and execute commands ANYWHERE on this machine — not just inside the project folder.\n\n' +
-      'Are you absolutely sure?'
-    );
+    const yes = await openConfirmModal({
+      title: 'Disable Workspace Jail?',
+      body: 'Only disable Workspace Jail inside an isolated VM or disposable environment.',
+      warning: 'DANGEROUS: Connected AI clients will be able to read, write, and execute commands anywhere on this machine — not just inside your workspace folders.',
+      confirmLabel: 'Disable Workspace Jail',
+      variant: 'danger'
+    });
     if (!yes) {
-      document.getElementById('togSkipJail').checked = false;
+      const el = document.getElementById('togSkipJail');
+      if (el) el.checked = false;
       return;
     }
   }
@@ -442,7 +452,13 @@ async function revokeOAuth(btn){
   const msg = isDefault
     ? 'Revoke all OAuth clients and access/refresh tokens for this workspace only (Default)? Connected OAuth clients will need to re-authorize.'
     : 'Revoke all OAuth clients and access/refresh tokens for workspace "' + wsName + '" only? Connected OAuth clients will need to re-authorize.';
-  if (!confirm(msg)) return;
+  const yes = await openConfirmModal({
+    title: 'Revoke Workspace Access?',
+    body: msg,
+    confirmLabel: 'Revoke Access',
+    variant: 'danger'
+  });
+  if (!yes) return;
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/revoke-oauth', {
@@ -464,7 +480,13 @@ async function revokeOAuth(btn){
 }
 
 async function revokeOAuthClient(clientId, btn){
-  if (!confirm('Revoke this OAuth client and its tokens for this workspace?')) return;
+  const yes = await openConfirmModal({
+    title: 'Revoke OAuth Client?',
+    body: 'Revoke this OAuth client and its access/refresh tokens for this workspace? The client will need to re-authorize.',
+    confirmLabel: 'Revoke Client',
+    variant: 'danger'
+  });
+  if (!yes) return;
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/revoke-oauth-client', {

@@ -129,8 +129,15 @@ async function restartServer(mode){
   }
 }
 
-function confirmFullRestart(){
-  if (!confirm('Full restart re-reads the server code from disk. The Cloudflare tunnel URL changes, so this dashboard link and your AI connector link may stop working. Continue?')) return;
+async function confirmFullRestart(){
+  const yes = await openConfirmModal({
+    title: 'Full Server Restart?',
+    body: 'Full restart reloads the Easy MCP server process and code from disk.',
+    warning: 'Your Cloudflare tunnel URL will change, so existing AI connector links and this dashboard tab may need to be reopened.',
+    confirmLabel: 'Full Restart',
+    variant: 'danger'
+  });
+  if (!yes) return;
   restartServer('hard');
 }
 
@@ -238,7 +245,7 @@ function renderWorkspaceFolders(folders, opts){
   const listEl = document.getElementById('workspaceFoldersList');
   if (!listEl) return;
   const items = Array.isArray(folders) ? folders : [];
-  const key = (isNewWorkspaceDraft ? 'draft' : selectedWorkspaceId) + '|' + JSON.stringify(items.map(f => [f.path, f.name, f.alias || '', !!f.isPrimary, !!f.readOnly, !!f.missing]));
+  const key = (isNewWorkspaceDraft ? 'draft' : selectedWorkspaceId) + '|' + (editingFolderAlias || '') + '|' + JSON.stringify(items.map(f => [f.path, f.name, f.alias || '', !!f.isPrimary, !!f.readOnly, !!f.missing]));
   if (!(opts && opts.force) && key === prevFoldersKey) return;
   prevFoldersKey = key;
   if (!items.length) {
@@ -246,23 +253,143 @@ function renderWorkspaceFolders(folders, opts){
     return;
   }
   const delSvg = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
+  const copySvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const lockClosedSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+  const lockOpenSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>';
+
   listEl.innerHTML = items.map((f, idx) => {
     const displayName = f.name || folderNameOf(f.path);
     const fullTitle = f.missing ? (f.path + ' (missing on disk)') : f.path;
-    const aliasBadge = (!f.isPrimary && f.alias)
-      ? '<span class="pill info ws-folder-alias" style="flex-shrink:0;" title="Mounted extra root alias">@' + esc(f.alias) + '</span>'
+    const canManageExtra = !isNewWorkspaceDraft && !f.isPrimary && !!f.alias;
+    const primaryBadge = (f.isPrimary || (isNewWorkspaceDraft && idx === 0))
+      ? '<span class="pill muted-pill ws-folder-primary" style="flex-shrink:0;" title="Primary workspace folder (unprefixed paths)">Primary</span>'
       : '';
+    let aliasBadge = '';
+    if (!f.isPrimary && f.alias) {
+      if (canManageExtra && editingFolderAlias === f.alias) {
+        aliasBadge = '<input type="text" class="ws-folder-alias-input mono" data-folder-alias-input="' + esc(f.alias) + '" maxlength="32" value="' + esc(f.alias) + '" aria-label="Rename alias @' + esc(f.alias) + '">';
+      } else if (canManageExtra) {
+        aliasBadge = '<button type="button" class="pill info ws-folder-alias ws-folder-alias-btn" style="flex-shrink:0;" data-folder-rename-alias="' + esc(f.alias) + '" title="Click to rename @' + esc(f.alias) + ' alias">@' + esc(f.alias) + '</button>';
+      } else {
+        aliasBadge = '<span class="pill info ws-folder-alias" style="flex-shrink:0;" title="Mounted extra root alias">@' + esc(f.alias) + '</span>';
+      }
+    }
     const roBadge = f.readOnly
       ? '<span class="pill custom ws-folder-ro" style="flex-shrink:0;" title="Read-only folder mount">Read-Only</span>'
       : '';
+    const copyBtn = f.path
+      ? '<button type="button" class="ws-folder-action" data-folder-copy-path="' + esc(f.path) + '" title="Copy full path" aria-label="Copy path for ' + esc(displayName) + '">' + copySvg + '</button>'
+      : '';
+    const roToggleBtn = canManageExtra
+      ? '<button type="button" class="ws-folder-action' + (f.readOnly ? ' is-locked' : '') + '" data-folder-toggle-ro="' + esc(f.alias) + '" data-folder-ro-next="' + (f.readOnly ? '0' : '1') + '" title="' + (f.readOnly ? 'Make folder writable' : 'Lock folder read-only') + '" aria-label="' + (f.readOnly ? 'Unlock read-only on ' : 'Lock read-only on ') + esc(displayName) + '">' + (f.readOnly ? lockClosedSvg : lockOpenSvg) + '</button>'
+      : '';
     return '<div class="ws-folder-item' + (f.missing ? ' is-missing' : '') + '" role="listitem" title="' + esc(fullTitle) + '">' +
       '<span class="ws-folder-name">' + esc(displayName) + '</span>' +
+      primaryBadge +
       aliasBadge +
       roBadge +
       (f.missing ? '<span class="pill err" style="flex-shrink:0;">Missing</span>' : '') +
-      '<button type="button" class="ws-folder-del" data-folder-idx="' + idx + '" title="Remove ' + esc(displayName) + '" aria-label="Remove ' + esc(displayName) + '">' + delSvg + '</button>' +
+      '<span class="ws-folder-actions">' +
+        copyBtn +
+        roToggleBtn +
+        '<button type="button" class="ws-folder-del" data-folder-idx="' + idx + '" title="Remove ' + esc(displayName) + '" aria-label="Remove ' + esc(displayName) + '">' + delSvg + '</button>' +
+      '</span>' +
       '</div>';
   }).join('');
+
+  if (editingFolderAlias) {
+    const inp = listEl.querySelector('input[data-folder-alias-input]');
+    if (inp && typeof inp.focus === 'function') {
+      inp.focus();
+      if (typeof inp.select === 'function') inp.select();
+    }
+  }
+}
+
+async function copyWorkspaceFolderPath(folderPath, btn){
+  const val = String(folderPath || '').trim();
+  if (!val) return;
+  if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    showToast('Copy failed — clipboard API unavailable.', 'err');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(val);
+    if (btn) {
+      const checkSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+      flashButtonLabel(btn, checkSvg, 1200, true);
+    }
+    showToast('Copied folder path.', 'ok', { durationMs: 2000 });
+  } catch (e) {
+    showToast('Copy failed — clipboard permission denied.', 'err');
+  }
+}
+
+async function toggleWorkspaceFolderReadOnly(alias, nextReadOnly, btn){
+  if (!alias || isNewWorkspaceDraft) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/workspaces/roots/update', {
+      method: 'POST',
+      json: { workspaceId: selectedWorkspaceId, alias, readOnly: !!nextReadOnly }
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.success) {
+      showToast(d.error || ('Failed to update folder permissions (HTTP ' + res.status + ')'), 'err');
+      return;
+    }
+    prevFoldersKey = '';
+    showToast('@' + alias + (nextReadOnly ? ' locked to Read-Only.' : ' is now writable.'), 'ok');
+    tick();
+  } catch (e) {
+    showToast('Update failed: ' + (e && e.message ? e.message : 'network error'), 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function startWorkspaceFolderAliasEdit(alias){
+  if (!alias || isNewWorkspaceDraft) return;
+  editingFolderAlias = alias;
+  prevFoldersKey = '';
+  if (lastDashboard) renderWorkspaceFolders(buildFoldersArray(lastDashboard), { force: true });
+}
+
+function cancelWorkspaceFolderAliasEdit(){
+  if (!editingFolderAlias) return;
+  editingFolderAlias = '';
+  prevFoldersKey = '';
+  if (lastDashboard) renderWorkspaceFolders(buildFoldersArray(lastDashboard), { force: true });
+}
+
+async function commitWorkspaceFolderAliasEdit(origAlias, rawValue){
+  if (!origAlias || editingFolderAlias !== origAlias) return;
+  const cleaned = sanitizeMountAlias(rawValue);
+  if (!cleaned || cleaned.toLowerCase() === String(origAlias).toLowerCase()) {
+    cancelWorkspaceFolderAliasEdit();
+    return;
+  }
+  editingFolderAlias = '';
+  try {
+    const res = await apiFetch('/api/workspaces/roots/update', {
+      method: 'POST',
+      json: { workspaceId: selectedWorkspaceId, alias: origAlias, newAlias: cleaned }
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.success) {
+      showToast(d.error || ('Failed to rename alias (HTTP ' + res.status + ')'), 'err');
+      prevFoldersKey = '';
+      if (lastDashboard) renderWorkspaceFolders(buildFoldersArray(lastDashboard), { force: true });
+      return;
+    }
+    prevFoldersKey = '';
+    showToast('Renamed @' + origAlias + ' to @' + cleaned + '.', 'ok');
+    tick();
+  } catch (e) {
+    showToast('Rename failed: ' + (e && e.message ? e.message : 'network error'), 'err');
+    prevFoldersKey = '';
+    if (lastDashboard) renderWorkspaceFolders(buildFoldersArray(lastDashboard), { force: true });
+  }
 }
 
 function normalizeFolderKey(p){

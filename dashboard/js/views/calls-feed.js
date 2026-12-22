@@ -484,6 +484,11 @@ function setCallsFilter(mode){
   if (typeof syncScrollFades === 'function') syncScrollFades();
 }
 
+function jumpToErrorCalls(){
+  setCallsFilter('errors');
+  scrollToCard('callsCard');
+}
+
 function setCallsSearch(val){
   callsSearchQuery = String(val || '');
   prevCallsKey = '';
@@ -759,7 +764,7 @@ async function openReplLogs(key, wsId){
 
 function triggerCallFinishShimmer(tr, shimmerCls){
   if (!tr || !shimmerCls) return;
-  tr.classList.remove('call-row-enter', 'row-finish-ok', 'row-finish-err', 'row-finish-detach');
+  tr.classList.remove('call-row-enter', 'row-finish-ok', 'row-finish-err', 'row-finish-detach', 'row-finish-stop');
   if (tr._enterTimer) {
     clearTimeout(tr._enterTimer);
     tr._enterTimer = null;
@@ -771,14 +776,14 @@ function triggerCallFinishShimmer(tr, shimmerCls){
   void tr.offsetWidth;
   tr.classList.add(shimmerCls);
   const cleanup = () => {
-    tr.classList.remove('row-finish-ok', 'row-finish-err', 'row-finish-detach');
+    tr.classList.remove('row-finish-ok', 'row-finish-err', 'row-finish-detach', 'row-finish-stop');
     if (tr._finishShimmerTimer) {
       clearTimeout(tr._finishShimmerTimer);
       tr._finishShimmerTimer = null;
     }
   };
   tr.addEventListener('animationend', cleanup, { once: true });
-  tr._finishShimmerTimer = setTimeout(cleanup, 1200);
+  tr._finishShimmerTimer = setTimeout(cleanup, 1600);
 }
 
 function renderCallsTable(d){

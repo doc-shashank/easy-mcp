@@ -375,6 +375,7 @@ function applyCliToolFormToDraft(){
   closeCliToolDrawer();
   const sub = document.getElementById('profCliSubpanel');
   if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+  if (typeof syncProfileDirtyUi === 'function') syncProfileDirtyUi();
   setProfileEditorMsg('CLI list updated in draft — click "Save" to persist.', true);
 }
 

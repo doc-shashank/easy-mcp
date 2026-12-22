@@ -33,6 +33,7 @@ function getProfileEditorSnapshot(){
   const copy = JSON.parse(JSON.stringify(profileEditorDraft));
   delete copy.modified;
   delete copy.activatable;
+  delete copy._forkKind;
   if (copy.toolPolicy && typeof copy.toolPolicy === 'object') {
     const mode = copy.toolPolicy.mode || 'all_except_disabled';
     copy.toolPolicy = {
@@ -98,13 +99,71 @@ function discardUnsavedProfileChanges(opts){
   }
 }
 
-function confirmDiscardUnsavedProfile(){
+async function confirmDiscardUnsavedProfile(){
   if (!isProfileEditorDirty()) return true;
-  const ok = typeof confirm !== 'function'
-    ? true
-    : confirm('You have unsaved changes to this profile. Discard changes and continue?');
+  const ok = await openConfirmModal({
+    title: 'Discard Unsaved Changes?',
+    body: 'You have unsaved changes to this profile. Discard them and continue?',
+    confirmLabel: 'Discard Changes',
+    variant: 'warn'
+  });
   if (ok) discardUnsavedProfileChanges();
   return ok;
+}
+
+function discardCurrentProfileDraft(){
+  if (!isProfileEditorDirty()) return;
+  discardUnsavedProfileChanges();
+  if (typeof showToast === 'function') showToast('Discarded unsaved profile changes.', 'info');
+}
+
+function syncProfileDirtyUi(d){
+  if (typeof document === 'undefined') return;
+  const src = d || (typeof lastDashboard !== 'undefined' ? lastDashboard : null);
+  const st = getProfilesState(src);
+  const activeId = st.activeProfileId || src?.profilesSummary?.activeProfileId || 'default';
+  const saveBtn = document.getElementById('profSaveBtn');
+  const discardBtn = document.getElementById('profDiscardBtn');
+  const badgesEl = document.getElementById('profileEditorBadges');
+  const isEdit = profileDetailMode === 'edit' && !!profileEditorDraft;
+  const isFork = profileDetailMode === 'fork' && !!profileEditorDraft;
+
+  if (isFork) {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.classList.add('is-dirty');
+      saveBtn.title = 'Save this new custom profile';
+    }
+    if (discardBtn) discardBtn.style.display = 'none';
+    return;
+  }
+
+  if (!isEdit || profileEditorDraft.builtIn) {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.classList.remove('is-dirty');
+      saveBtn.title = '';
+    }
+    if (discardBtn) discardBtn.style.display = 'none';
+    return;
+  }
+
+  const dirty = isProfileEditorDirty();
+  const isActive = profileEditorDraft.id === activeId;
+  if (saveBtn) {
+    saveBtn.disabled = !dirty;
+    saveBtn.classList.toggle('is-dirty', dirty);
+    saveBtn.title = dirty ? 'Save changes to this profile' : 'No unsaved changes';
+  }
+  if (discardBtn) {
+    discardBtn.style.display = dirty ? 'inline-flex' : 'none';
+  }
+  if (badgesEl) {
+    badgesEl.innerHTML =
+      '<span class="pill custom">Custom</span>' +
+      (isActive ? '<span class="pill ok">Active</span>' : '') +
+      (dirty ? '<span class="pill warn-unsaved" id="profUnsavedBadge">Unsaved</span>' : '');
+  }
 }
 
 function syncProfilesScopeSwitchUi(){
@@ -299,7 +358,9 @@ function syncProfileHeaderButtons(d){
   const actBtn = document.getElementById('profActivateBtn');
   const modBtn = document.getElementById('profModifyBtn');
   const cancelForkBtn = document.getElementById('profCancelForkBtn');
+  const discardBtn = document.getElementById('profDiscardBtn');
   const saveBtn = document.getElementById('profSaveBtn');
+  const dupBtn = document.getElementById('profDuplicateBtn');
   const delBtn = document.getElementById('profDeleteBtn');
   const badgesEl = document.getElementById('profileEditorBadges');
 
@@ -307,7 +368,9 @@ function syncProfileHeaderButtons(d){
     if (actBtn) { actBtn.style.display = 'none'; actBtn.disabled = false; }
     if (modBtn) modBtn.style.display = 'none';
     if (cancelForkBtn) cancelForkBtn.style.display = 'none';
-    if (saveBtn) saveBtn.style.display = 'none';
+    if (discardBtn) discardBtn.style.display = 'none';
+    if (saveBtn) { saveBtn.style.display = 'none'; saveBtn.disabled = false; saveBtn.classList.remove('is-dirty'); }
+    if (dupBtn) dupBtn.style.display = 'none';
     if (delBtn) { delBtn.style.display = 'none'; delBtn.disabled = false; }
     if (badgesEl) badgesEl.innerHTML = '';
     return;
@@ -323,10 +386,13 @@ function syncProfileHeaderButtons(d){
     }
     if (modBtn) modBtn.style.display = 'none';
     if (cancelForkBtn) cancelForkBtn.style.display = 'inline-flex';
-    if (saveBtn) { saveBtn.style.display = 'inline-flex'; saveBtn.textContent = 'Save'; }
+    if (discardBtn) discardBtn.style.display = 'none';
+    if (saveBtn) { saveBtn.style.display = 'inline-flex'; saveBtn.textContent = 'Save'; saveBtn.disabled = false; saveBtn.classList.add('is-dirty'); }
+    if (dupBtn) dupBtn.style.display = 'none';
     if (delBtn) delBtn.style.display = 'none';
     if (badgesEl) {
-      badgesEl.innerHTML = '<span class="pill custom">Custom</span><span class="pill info">New Fork</span>';
+      const forkBadge = p._forkKind === 'duplicate' ? 'New Copy' : 'New Fork';
+      badgesEl.innerHTML = '<span class="pill custom">Custom</span><span class="pill info">' + forkBadge + '</span>';
     }
     return;
   }
@@ -355,6 +421,9 @@ function syncProfileHeaderButtons(d){
     saveBtn.style.display = isBuiltIn ? 'none' : 'inline-flex';
     saveBtn.textContent = 'Save';
   }
+  if (dupBtn) {
+    dupBtn.style.display = isBuiltIn ? 'none' : 'inline-flex';
+  }
   if (delBtn) {
     delBtn.style.display = isBuiltIn ? 'none' : 'inline-flex';
     delBtn.disabled = false;
@@ -366,6 +435,7 @@ function syncProfileHeaderButtons(d){
         : '<span class="pill custom">Custom</span>') +
       (isActive ? '<span class="pill ok">Active</span>' : '');
   }
+  syncProfileDirtyUi(src);
 }
 
 function openProfileDetailDrawer(mode){
@@ -406,8 +476,13 @@ function closeProfileDetailDrawer(opts){
   }
 }
 
-function openNewProfilePanel(){
-  if (!confirmDiscardUnsavedProfile()) return;
+function openNewProfilePanel(opts){
+  if (!(opts && opts.force) && isProfileEditorDirty()) {
+    confirmDiscardUnsavedProfile().then((ok) => {
+      if (ok) openNewProfilePanel({ force: true });
+    });
+    return;
+  }
   if (typeof closeCliToolDrawer === 'function') closeCliToolDrawer({ skipRender: true });
   profileSelectionClearedByUser = false;
   profilesSelectorScope = 'custom';
@@ -486,6 +561,56 @@ function startForkBuiltInProfile(){
   }
   const nameInp = document.getElementById('profEditName');
   if (nameInp && typeof nameInp.focus === 'function') nameInp.focus();
+}
+
+function duplicateSelectedCustomProfile(opts){
+  if (!profileEditorDraft || profileEditorDraft.builtIn || profileDetailMode !== 'edit') return;
+  if (!(opts && opts.force) && isProfileEditorDirty()) {
+    confirmDiscardUnsavedProfile().then((ok) => {
+      if (ok) duplicateSelectedCustomProfile({ force: true });
+    });
+    return;
+  }
+  if (typeof closeCliToolDrawer === 'function') closeCliToolDrawer({ skipRender: true });
+  profileSelectionClearedByUser = false;
+  const source = JSON.parse(JSON.stringify(profileEditorDraft));
+  const st = getProfilesState(lastDashboard);
+  const existing = st.profiles || {};
+  const newId = generateCustomProfileId(existing);
+  const baseName = String(source.name || source.id).trim();
+  const suffix = ' - Copy';
+  const copyName = (baseName.slice(0, Math.max(1, PROFILE_NAME_MAX_LEN - suffix.length)) + suffix).slice(0, PROFILE_NAME_MAX_LEN);
+
+  forkSourceProfileId = source.id;
+  selectedProfileEditId = '';
+  profileToolSearch = '';
+  cliToolFormOpen = false;
+  cliToolEditIndex = -1;
+  cliToolDraft = null;
+
+  profileEditorDraft = {
+    ...source,
+    id: newId,
+    name: copyName,
+    builtIn: false,
+    modified: false,
+    activatable: true,
+    _forkKind: 'duplicate'
+  };
+  profileEditorCleanSnapshot = '';
+  profilesSelectorScope = 'custom';
+  syncProfilesScopeSwitchUi();
+  profileDetailMode = 'fork';
+  renderProfileEditor();
+  if (lastDashboard) {
+    prevProfilesDrawerKey = '';
+    renderProfilesDrawer(lastDashboard, { force: true });
+  }
+  const nameInp = document.getElementById('profEditName');
+  if (nameInp && typeof nameInp.focus === 'function') {
+    nameInp.focus();
+    if (typeof nameInp.select === 'function') nameInp.select();
+  }
 }
 
 function cancelForkBuiltInProfile(){
@@ -748,6 +873,7 @@ function refreshProfileToolMatrixOnly(){
   if (inner) {
     inner.innerHTML = renderProfileToolMatrixGridHtml(profileEditorDraft, lastDashboard, isReadOnly);
   }
+  syncProfileDirtyUi();
   syncProfileScrollBlurs();
 }
 
@@ -774,7 +900,6 @@ function renderProfileEditor(){
   sec.classList.toggle('profile-editor-readonly', isReadOnly);
   if (heading) heading.textContent = p.name || 'Untitled Profile';
   if (idTag) idTag.textContent = p.id;
-  openProfileDetailDrawer(isFork ? 'fork' : 'edit');
 
   let kindSettingsHtml = '';
   if (p.kind === 'csharp') {
@@ -960,6 +1085,7 @@ function renderProfileEditor(){
       '<div class="sec-title"><span>Tool Access</span></div>' +
       '<div class="profile-editor-fields" id="profToolMatrixBody">' + renderProfileToolMatrixHtml(p, lastDashboard, isReadOnly) + '</div>' +
     '</div>';
+  openProfileDetailDrawer(isFork ? 'fork' : 'edit');
   syncProfileScrollBlurs();
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => syncProfileScrollBlurs());
 }
@@ -1050,6 +1176,7 @@ async function browseProfilePathInput(inputId, btn, label){
       const inp = document.getElementById(inputId);
       if (inp) inp.value = d.path;
       syncDraftFromEditorInputs();
+      syncProfileDirtyUi();
     }
   } catch (e) {
     setProfileEditorMsg('Enter the ' + (label || 'executable') + ' path manually (picker unavailable: ' + e.message + ').');
@@ -1117,11 +1244,13 @@ async function saveProfileEditor(btn, opts){
     }
     profileEditorDraft.builtIn = false;
   }
+  const payloadProfile = JSON.parse(JSON.stringify(profileEditorDraft));
+  delete payloadProfile._forkKind;
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/profiles/save', {
       method: 'POST',
-      json: { workspaceId: selectedWorkspaceId, profile: profileEditorDraft }
+      json: { workspaceId: selectedWorkspaceId, profile: payloadProfile }
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
@@ -1220,7 +1349,13 @@ async function deleteProfileById(id, btn){
   const targetProf = st.profiles && st.profiles[id];
   const targetName = (targetProf && targetProf.name) || id;
   const wasCustomScope = profilesSelectorScope === 'custom' || !!(targetProf && !targetProf.builtIn);
-  if (!confirm('Delete profile "' + targetName + '"?')) return;
+  const yes = await openConfirmModal({
+    title: 'Delete Custom Profile?',
+    body: 'Permanently delete profile "' + targetName + '"? If it is currently active, this workspace will revert to Default.',
+    confirmLabel: 'Delete Profile',
+    variant: 'danger'
+  });
+  if (!yes) return;
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/profiles/delete', {

@@ -93,6 +93,9 @@ let pendingWorkspaceDangerAction = null; // { workspaceId, mode: 'delete', name 
 let activeOAuthFocusClientId = '';
 let expiredOAuthTickReqId = '';
 let serverDisconnected = false;
+let confirmModalResolver = null;
+let wsSwitcherOpen = false;
+let editingFolderAlias = '';
 
 // Poll & SSE loop state
 let tickInFlight = false;
@@ -182,6 +185,8 @@ function closeAllWorkspaceOverlays(){
   if (typeof closeRotateModal === 'function' && isOverlayVisible('rotateTokenOverlay')) closeRotateModal();
   if (typeof closeTailscaleMissingModal === 'function' && isOverlayVisible('tailscaleMissingOverlay')) closeTailscaleMissingModal();
   if (typeof closeDeleteWorkspaceModal === 'function' && isOverlayVisible('deleteWorkspaceOverlay')) closeDeleteWorkspaceModal();
+  if (typeof resolveConfirmModal === 'function' && (isOverlayVisible('confirmModalOverlay') || confirmModalResolver)) resolveConfirmModal(false);
+  if (typeof closeWorkspaceSwitcher === 'function') closeWorkspaceSwitcher();
 }
 
 function resetTransientWorkspaceState(){
@@ -207,6 +212,9 @@ function resetTransientWorkspaceState(){
   jobsPendingScrollToBottom = false;
   prevJobStatuses.clear();
   liveCallStartMs.clear();
+  isRenamingWorkspace = false;
+  wsRenameInFlight = false;
+  editingFolderAlias = '';
   isMasterTokenRevealed = false;
   currentDisplayedMasterToken = '';
   selectedProfileEditId = '';
@@ -242,7 +250,12 @@ function resetTransientWorkspaceState(){
     hideEl('wsStatusFlags');
     setTxt('stCalls', '0');
     setTxt('stErrors', '0');
+    const errCell = document.getElementById('errorsCell');
+    if (errCell) errCell.classList.remove('has-errors');
     setTxt('stSessions', '0');
+    setTxt('stActiveProfile', '—');
+    const profVal = document.getElementById('stActiveProfile');
+    if (profVal) profVal.classList.remove('is-restricted', 'is-custom');
     setTxt('callsCount', '(0)');
     setTxt('sessionsCount', '(0)');
     setTxt('sessionEventsCount', '(0)');

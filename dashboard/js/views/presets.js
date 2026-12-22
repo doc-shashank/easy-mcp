@@ -395,7 +395,13 @@ function editPreset(scope, name){
 }
 
 async function deletePreset(scope, name, btn){
-  if (!confirm('Delete ' + scope + ' preset "' + name + '"?')) return;
+  const yes = await openConfirmModal({
+    title: 'Delete Preset?',
+    body: 'Delete ' + scope + ' preset "' + name + '"? Connected AI clients will no longer be able to invoke it via run_preset.',
+    confirmLabel: 'Delete Preset',
+    variant: 'danger'
+  });
+  if (!yes) return;
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/presets/delete', {
