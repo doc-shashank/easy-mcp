@@ -9,6 +9,7 @@ const { EventEmitter } = require('node:events');
 const {
   isCloudflareQuicUdpError,
   isBenignCloudflareStreamCancel,
+  extractCloudflareRetryAfter,
   friendlyCloudflareMessage,
   extractCloudflaredSha256,
   createTunnelManager
@@ -73,6 +74,26 @@ describe('tunnel error classification', () => {
     assert.equal(isBenignCloudflareStreamCancel('2026-12-22T06:31:22Z ERR error="stream 121 canceled by remote with error code 0" connIndex=0'), true);
     assert.equal(isBenignCloudflareStreamCancel('2026-12-22T06:31:22Z ERR Request failed error="stream 121 canceled by remote with error code 0"'), true);
     assert.equal(isBenignCloudflareStreamCancel('2026-12-22T06:31:22Z ERR error="stream 121 canceled by remote with error code 2"'), false);
+
+    // Retry-After extraction and rate-limit formatting
+    assert.equal(extractCloudflareRetryAfter('429 Too Many Requests; Retry-After: 45'), '45s');
+    assert.equal(extractCloudflareRetryAfter('429 Too Many Requests, retry after 2m30s'), '2m 30s');
+    assert.equal(extractCloudflareRetryAfter('Retrying in 1m0s'), '1m');
+    assert.equal(extractCloudflareRetryAfter('error code: 1015 - please try again in 90 seconds'), '1m 30s');
+    assert.match(friendlyCloudflareMessage('429 Too Many Requests; Retry-After: 45'), /retry after 45s/i);
+    assert.match(friendlyCloudflareMessage('error code: 1015'), /rate-limited/i);
+
+    // Protocol-aware messaging & download checksum matching & harmless UDP buffer warnings
+    assert.doesNotMatch(friendlyCloudflareMessage('Serve tunnel error', { protocol: 'http2' }), /try HTTP\/2/);
+    assert.match(friendlyCloudflareMessage('Could not verify SHA-256 checksum for cloudflared-windows-amd64.exe'), /Failed to download cloudflared/);
+    assert.equal(
+      isCloudflareQuicUdpError('WRN failed to sufficiently increase receive buffer size. See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes'),
+      false
+    );
+    assert.match(
+      friendlyCloudflareMessage('WRN failed to sufficiently increase receive buffer size (UDP-Buffer-Sizes)', { exitedAfterReady: true }),
+      /tunnel dropped/i
+    );
   });
 });
 
@@ -358,5 +379,50 @@ describe('createTunnelManager lifecycle', () => {
     assert.equal(mgrExit.getProviderState('cloudflare').active, false);
     assert.equal(mgrExit.getProviderState('cloudflare').url, '');
     assert.equal(mgrExit.getActiveProviders().includes('cloudflare'), false);
+  });
+
+  it('surfaces live Cloudflare 429 Retry-After, preserves it across trailing warnings, and avoids stale startup warning misclassification', async (t) => {
+    let proc1;
+    const { mgr } = makeTunnelHarness(t, {
+      spawnFn: () => { proc1 = makeMockProc(7101); return proc1; },
+      env: { EASY_MCP_TUNNEL: 'none' }
+    });
+    await mgr.startProvider('cloudflare');
+
+    // Harmless UDP buffer warning followed by 429 + Retry-After + trailing generic warning
+    proc1.stderr.emit('data', 'WRN failed to sufficiently increase receive buffer size (see quic-go/wiki/UDP-Buffer-Sizes)\n');
+    proc1.stderr.emit('data', 'ERR failed to request quick Tunnel: status 429 Too Many Requests (Retry-After: 90)\n');
+    assert.equal(mgr.getProviderState('cloudflare').severity, 'warn');
+    assert.match(mgr.getProviderState('cloudflare').error, /retry after 1m 30s/i);
+
+    // Trailing WRN should NOT overwrite the 429 + Retry-After diagnosis on exit
+    proc1.stderr.emit('data', 'WRN Thank you for trying Cloudflare Tunnel.\n');
+    proc1.emit('exit', 1, null);
+    const st1 = mgr.getProviderState('cloudflare');
+    assert.equal(st1.active, false);
+    assert.equal(st1.severity, 'error');
+    assert.match(st1.error, /retry after 1m 30s/i);
+
+    // Next start: harmless startup UDP warning + ready + transient origin refusal -> clears on Registered tunnel connection, and clean drop reports tunnel dropped
+    let proc2;
+    const { mgr: mgr2 } = makeTunnelHarness(t, {
+      spawnFn: () => { proc2 = makeMockProc(7102); return proc2; },
+      env: { EASY_MCP_TUNNEL: 'none' }
+    });
+    await mgr2.startProvider('cloudflare');
+    // Live DNS/network startup warning surfaces before URL acquisition, then clears once ready
+    proc2.stderr.emit('data', 'ERR dial tcp: lookup api.trycloudflare.com: no such host\n');
+    assert.equal(mgr2.getProviderState('cloudflare').severity, 'warn');
+    assert.match(mgr2.getProviderState('cloudflare').error, /internet or firewall/i);
+    proc2.stderr.emit('data', 'WRN failed to sufficiently increase receive buffer size (see quic-go/wiki/UDP-Buffer-Sizes)\n');
+    proc2.stderr.emit('data', 'INF | https://clean-drop-test.trycloudflare.com |\n');
+    assert.equal(mgr2.getProviderState('cloudflare').error, '');
+    proc2.stderr.emit('data', 'ERR Unable to reach the origin service: dial tcp 127.0.0.1:9494: connect: connection refused\n');
+    assert.equal(mgr2.getProviderState('cloudflare').severity, 'error');
+    proc2.stderr.emit('data', 'INF Registered tunnel connection connIndex=0\n');
+    assert.equal(mgr2.getProviderState('cloudflare').error, '');
+
+    proc2.emit('exit', 1, null);
+    assert.match(mgr2.getProviderState('cloudflare').error, /tunnel dropped/i);
   });
 });

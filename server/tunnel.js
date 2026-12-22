@@ -9,25 +9,85 @@ const { safeEqual } = require('./security');
 
 const CF_QUIC_UDP_ERR_RE = /Serve tunnel error|Failed to dial a quic connection|failed to dial to edge with quic|datagram manager error|unreachable network/i;
 const CF_BENIGN_STREAM_CANCEL_RE = /\bcanceled by remote with error code 0\b/i;
+const CF_HARMLESS_WARN_RE = /failed to sufficiently increase receive buffer size|UDP-Buffer-Sizes|Thank you for trying Cloudflare Tunnel|Your version .* is outdated|Cannot determine default origin certificate path/i;
+const CF_RATE_LIMIT_RE = /\b429\b|too many requests|rate.?limit|\berror code:\s*1015\b/i;
 
 function isCloudflareQuicUdpError(raw) {
-  return CF_QUIC_UDP_ERR_RE.test(String(raw || ''));
+  const s = String(raw || '');
+  if (CF_HARMLESS_WARN_RE.test(s)) return false;
+  return CF_QUIC_UDP_ERR_RE.test(s);
 }
 
 function isBenignCloudflareStreamCancel(raw) {
   return CF_BENIGN_STREAM_CANCEL_RE.test(String(raw || ''));
 }
 
-function friendlyCloudflareMessage(raw, { exitedAfterReady = false, launchError = false } = {}) {
+function formatRetryAfterSeconds(totalSeconds) {
+  const sec = Math.max(1, Math.round(totalSeconds));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  return `${s}s`;
+}
+
+function extractCloudflareRetryAfter(raw) {
   const s = String(raw || '');
+  if (!s) return '';
+  // Match Go-style compound durations (e.g. "1m30s", "2m0s", "45s", "1h2m3s") or prose durations ("30 seconds", "2 minutes") or bare Retry-After seconds ("Retry-After: 60")
+  const patterns = [
+    /retry[- ]?after\s*[:=]?\s*(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)\b/i,
+    /(?:retrying|try again)\s+(?:in|after)\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)\b/i,
+    /retry[- ]?after\s*[:=]?\s*(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)?\b/i,
+    /(?:retrying|try again)\s+(?:in|after)\s+(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/i
+  ];
+  for (let i = 0; i < patterns.length; i++) {
+    const m = s.match(patterns[i]);
+    if (!m) continue;
+    if (i <= 1) {
+      const h = Number(m[1] || 0);
+      const min = Number(m[2] || 0);
+      const sec = Number(m[3] || 0);
+      const total = h * 3600 + min * 60 + sec;
+      if (total > 0) return formatRetryAfterSeconds(total);
+    } else {
+      const val = Number(m[1] || 0);
+      if (!Number.isFinite(val) || val <= 0) continue;
+      const unit = String(m[2] || 's').toLowerCase();
+      if (unit.startsWith('h')) return formatRetryAfterSeconds(val * 3600);
+      if (unit.startsWith('m')) return formatRetryAfterSeconds(val * 60);
+      return formatRetryAfterSeconds(val);
+    }
+  }
+  return '';
+}
+
+function friendlyCloudflareMessage(raw, { exitedAfterReady = false, launchError = false, protocol = 'auto', fallbackAttempted = false } = {}) {
+  const s = String(raw || '');
+  const alreadyHttp2 = protocol === 'http2' || !!fallbackAttempted;
   if (launchError) return "Couldn't start cloudflared — check Console.";
-  if (/cloudflared (download|SHA-256|extract|binary)/i.test(s)) return 'Failed to download cloudflared — check Console.';
-  if (/\b429\b|too many requests|rate.?limit/i.test(s)) return 'Cloudflare rate-limited — wait a minute or switch to Tailscale.';
+  if (/cloudflared.*(download|SHA-256|extract|binary)|(download|SHA-256|checksum).*cloudflared|Release page|Metadata request timed out/i.test(s)) {
+    return 'Failed to download cloudflared — check Console.';
+  }
+  if (CF_RATE_LIMIT_RE.test(s)) {
+    const retryAfter = extractCloudflareRetryAfter(s);
+    if (retryAfter) return `Cloudflare rate-limited (retry after ${retryAfter}) — or switch to Tailscale.`;
+    return 'Cloudflare rate-limited — wait a minute or switch to Tailscale.';
+  }
   if (/connection refused/i.test(s) && /127\.0\.0\.1|localhost|origin/i.test(s)) return 'Local server not responding — try Quick Restart.';
-  if (/quic|failed to dial.*udp|\budp\b|datagram manager error|unreachable network/i.test(s)) return 'Cloudflare QUIC/UDP blocked by network/VPN — try HTTP/2 protocol or Tailscale.';
-  if (/serve tunnel error/i.test(s)) return 'Cloudflare tunnel error (QUIC/network) — try HTTP/2 protocol or Reconnect.';
+  if (!CF_HARMLESS_WARN_RE.test(s) && /quic|failed to dial.*udp|\budp\b|datagram manager error|unreachable network/i.test(s)) {
+    return alreadyHttp2
+      ? 'Cloudflare tunnel blocked by network/VPN (HTTP/2) — check firewall or switch to Tailscale.'
+      : 'Cloudflare QUIC/UDP blocked by network/VPN — try HTTP/2 protocol or Tailscale.';
+  }
+  if (/serve tunnel error/i.test(s)) {
+    return alreadyHttp2
+      ? 'Cloudflare tunnel error (HTTP/2) — try Refresh or switch to Tailscale.'
+      : 'Cloudflare tunnel error (QUIC/network) — try HTTP/2 protocol or Refresh.';
+  }
   if (/no such host|network is unreachable|i\/o timeout|dial tcp|no route to host/i.test(s)) return "Can't reach Cloudflare — check internet or firewall.";
-  if (exitedAfterReady) return 'Cloudflare tunnel dropped — reconnect for a new link.';
+  if (exitedAfterReady) return 'Cloudflare tunnel dropped — click Refresh for a new link.';
   return 'Cloudflare tunnel error — check Console.';
 }
 
@@ -618,6 +678,7 @@ function createTunnelManager({
     writePidFile();
     let outputBuf = '';
     let lastErrLine = '';
+    let lastHighSignalErr = '';
     let quicUdpErrors = 0;
     let fallbackRestarting = false;
     const onData = (d) => {
@@ -629,17 +690,33 @@ function createTunnelManager({
         if (!line) continue;
         if (/Registered tunnel connection/i.test(line)) {
           quicUdpErrors = 0;
-          if (slot.severity === 'warn') setProviderStatus('cloudflare', '', '');
+          lastErrLine = '';
+          lastHighSignalErr = '';
+          if (slot.error) setProviderStatus('cloudflare', '', '');
         }
         if (isBenignCloudflareStreamCancel(line)) {
           pushServerLog('info', 'tunnel', `[cloudflared] ${line.slice(0, 260)}`);
           continue;
         }
-        if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line) || isCloudflareQuicUdpError(line)) {
-          lastErrLine = line.slice(0, 260);
-          pushServerLog(/\b(ERR|error|failed)\b/i.test(line) ? 'error' : 'warn', 'tunnel', `[cloudflared] ${lastErrLine}`);
+        if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line) || isCloudflareQuicUdpError(line) || CF_RATE_LIMIT_RE.test(line)) {
+          const clipped = line.slice(0, 260);
+          const isHarmlessWarn = CF_HARMLESS_WARN_RE.test(line) && !/\bERR\b/.test(line);
+          if (!isHarmlessWarn) {
+            lastErrLine = clipped;
+            if (CF_RATE_LIMIT_RE.test(line) || /\bERR\b/.test(line) || isCloudflareQuicUdpError(line)) {
+              // Preserve Retry-After if it appeared on the previous high-signal line or this line
+              if (CF_RATE_LIMIT_RE.test(lastHighSignalErr) && !CF_RATE_LIMIT_RE.test(line) && extractCloudflareRetryAfter(line)) {
+                lastHighSignalErr = `${lastHighSignalErr} ${clipped}`;
+              } else if (!CF_RATE_LIMIT_RE.test(lastHighSignalErr) || CF_RATE_LIMIT_RE.test(line)) {
+                lastHighSignalErr = clipped;
+              }
+            }
+          }
+          pushServerLog(/\b(ERR|error|failed)\b/i.test(line) && !isHarmlessWarn ? 'error' : 'warn', 'tunnel', `[cloudflared] ${clipped}`);
           if (!slot.url) {
-            if (effectiveProtocol === 'auto' && !fallbackAttempted && isCloudflareQuicUdpError(line)) {
+            if (CF_RATE_LIMIT_RE.test(line) || (CF_RATE_LIMIT_RE.test(lastHighSignalErr) && extractCloudflareRetryAfter(line))) {
+              setProviderStatus('cloudflare', friendlyCloudflareMessage(lastHighSignalErr || clipped, { protocol: effectiveProtocol, fallbackAttempted }), 'warn');
+            } else if (effectiveProtocol === 'auto' && !fallbackAttempted && isCloudflareQuicUdpError(line)) {
               quicUdpErrors++;
               if (quicUdpErrors >= 2 && !fallbackRestarting) {
                 fallbackRestarting = true;
@@ -647,17 +724,25 @@ function createTunnelManager({
                 killCloudflareProc();
                 slot.url = '';
                 startProvider('cloudflare', { protocolOverride: 'http2', fallbackAttempted: true }).catch(err => {
-                  setProviderStatus('cloudflare', friendlyCloudflareMessage(err?.message || ''), 'error');
+                  setProviderStatus('cloudflare', friendlyCloudflareMessage(err?.message || '', { protocol: 'http2', fallbackAttempted: true }), 'error');
                   pushServerLog('error', 'tunnel', `Cloudflare HTTP/2 fallback failed: ${err?.message || err}`);
                 });
                 return;
               }
+            } else if (/no such host|network is unreachable|i\/o timeout|dial tcp|no route to host/i.test(line)) {
+              setProviderStatus('cloudflare', friendlyCloudflareMessage(clipped, { protocol: effectiveProtocol, fallbackAttempted }), 'warn');
             }
           } else {
             if (/connection refused/i.test(line) && /127\.0\.0\.1|localhost|origin/i.test(line)) {
               setProviderStatus('cloudflare', 'Local server not responding — try Quick Restart.', 'error');
             } else if (isCloudflareQuicUdpError(line)) {
-              setProviderStatus('cloudflare', 'Cloudflare QUIC/UDP unreachable — reconnecting (try HTTP/2 protocol or Reconnect if persistent).', 'warn');
+              setProviderStatus(
+                'cloudflare',
+                effectiveProtocol === 'http2' || fallbackAttempted
+                  ? 'Cloudflare tunnel unreachable — reconnecting (check firewall or switch to Tailscale if persistent).'
+                  : 'Cloudflare QUIC/UDP unreachable — reconnecting (try HTTP/2 protocol or Refresh if persistent).',
+                'warn'
+              );
             } else if (/unregistered|connection reset|context canceled|EOF|broken pipe|retrying|failed to serve quic/i.test(line)) {
               setProviderStatus('cloudflare', 'Cloudflare reconnecting — active sessions may briefly drop.', 'warn');
             }
@@ -668,6 +753,8 @@ function createTunnelManager({
         const m = outputBuf.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
         if (m) {
           slot.url = m[0];
+          lastErrLine = '';
+          lastHighSignalErr = '';
           try { onStateChanged('tunnel'); } catch {}
           if (slot.severity === 'warn') setProviderStatus('cloudflare', '', '');
           pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready: ${slot.url}`);
@@ -684,7 +771,7 @@ function createTunnelManager({
       slot.active = false;
       writePidFile();
       const rawMsg = `Cloudflare tunnel failed to launch: ${err.message}`;
-      setProviderStatus('cloudflare', friendlyCloudflareMessage(err.message, { launchError: true }), 'error');
+      setProviderStatus('cloudflare', friendlyCloudflareMessage(err.message, { launchError: true, protocol: effectiveProtocol, fallbackAttempted }), 'error');
       pushServerLog('error', 'tunnel', rawMsg);
       origConsoleError(rawMsg);
     });
@@ -693,16 +780,20 @@ function createTunnelManager({
       slot.proc = null;
       slot.active = false;
       writePidFile();
+      const diagnostic = lastHighSignalErr || lastErrLine;
       if (!slot.url) {
-        const rawMsg = lastErrLine
-          ? `Cloudflare tunnel exited (${code ?? signal}): ${lastErrLine}`
+        const rawMsg = diagnostic
+          ? `Cloudflare tunnel exited (${code ?? signal}): ${diagnostic}`
           : `Cloudflare tunnel failed to start (exit ${code ?? signal}, no internet route?)`;
-        setProviderStatus('cloudflare', friendlyCloudflareMessage(lastErrLine || rawMsg), 'error');
+        const msgSource = CF_RATE_LIMIT_RE.test(outputBuf) && !CF_RATE_LIMIT_RE.test(diagnostic)
+          ? outputBuf.slice(-2048)
+          : (diagnostic || rawMsg);
+        setProviderStatus('cloudflare', friendlyCloudflareMessage(msgSource, { protocol: effectiveProtocol, fallbackAttempted }), 'error');
         pushServerLog('error', 'tunnel', rawMsg);
         origConsoleError(rawMsg);
       } else {
         slot.url = '';
-        setProviderStatus('cloudflare', friendlyCloudflareMessage(lastErrLine, { exitedAfterReady: true }), 'error');
+        setProviderStatus('cloudflare', friendlyCloudflareMessage(diagnostic, { exitedAfterReady: true, protocol: effectiveProtocol, fallbackAttempted }), 'error');
         pushServerLog('warn', 'tunnel', `Cloudflare tunnel exited (code ${code ?? signal})`);
       }
     });
@@ -895,6 +986,7 @@ function createTunnelManager({
 module.exports = {
   isCloudflareQuicUdpError,
   isBenignCloudflareStreamCancel,
+  extractCloudflareRetryAfter,
   friendlyCloudflareMessage,
   extractCloudflaredSha256,
   createTunnelManager
