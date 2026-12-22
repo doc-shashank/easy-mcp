@@ -1,7 +1,28 @@
 'use strict';
 
+const fs = require('fs');
+const { codedError } = require('../../security');
 const { stripAnsi, sliceCommandOutput, formatWrappedCommandOutput } = require('../shared/output');
 const { MIN_DETACH_AFTER_MS, MAX_DETACH_AFTER_MS, DEFAULT_DETACH_AFTER_MS, clampDetachAfterMs, formatDurationMs } = require('../shared/runner');
+
+async function resolveShellCwdAsync(deps, rawCwd) {
+  if (rawCwd === undefined || rawCwd === null || !String(rawCwd).trim()) {
+    return { cwdAbs: deps.getProjectRoot(), cwdRel: '.' };
+  }
+  const trimmed = String(rawCwd).trim();
+  const cwdAbs = deps.pathGuard.resolveInProject(trimmed);
+  deps.pathGuard.assertNotSensitive(cwdAbs);
+  let st;
+  try {
+    st = await fs.promises.stat(cwdAbs);
+  } catch (err) {
+    throw deps.fs.wrapFsErr(err, trimmed);
+  }
+  if (!st.isDirectory()) {
+    throw codedError('VALIDATION_ERROR', `cwd is not a directory: ${trimmed}`);
+  }
+  return { cwdAbs, cwdRel: deps.pathGuard.relOf(cwdAbs) };
+}
 
 const tools = [
     {
@@ -23,7 +44,8 @@ const tools = [
       inputSchema: {
         type: 'object',
         properties: {
-          command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root.' },
+          command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root (or cwd if specified).' },
+          cwd: { type: 'string', description: 'Optional working directory relative to the project root or a mounted @alias root (jail-checked).' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
           detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes (uses Windows PowerShell 5.1 if pwsh is absent — chain statements with ";" instead of "&&", or use "cmd").' },
@@ -33,7 +55,7 @@ const tools = [
         required: ['command']
       },
       shell: true,
-      async run({ command, timeout_ms, detach_after_ms, shell, max_output_chars, force }, ctx, deps) {
+      async run({ command, cwd, timeout_ms, detach_after_ms, shell, max_output_chars, force }, ctx, deps) {
         if (!String(command).trim()) throw new Error('command must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
           throw new Error('timeout_ms must be a number between 1 and 600000');
@@ -44,6 +66,8 @@ const tools = [
         if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
           throw new Error('max_output_chars must be an integer between 2000 and 60000');
         }
+        const { cwdAbs, cwdRel } = await resolveShellCwdAsync(deps, cwd);
+        const cwdMeta = cwdRel && cwdRel !== '.' ? { cwd: cwdRel } : {};
         const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
         const effDetach = clampDetachAfterMs(detach_after_ms);
         const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
@@ -52,7 +76,9 @@ const tools = [
           shell: shell || 'auto',
           appendLiveOutput: ctx?.appendLiveOutput || null,
           onDetachedJob: ctx?.onDetachedJob || null,
-          force: !!force
+          force: !!force,
+          cwd: cwdAbs,
+          cwdRel
         });
         const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         if (r.coalesced && r.running) {
@@ -60,14 +86,14 @@ const tools = [
             ? `[Coalesced: exact same command is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
             : `[Coalesced: exact same command is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
           const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
-          return { text, meta: { command, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' } };
+          return { text, meta: { command, ...cwdMeta, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' } };
         }
         if (r.coalesced && r.cached) {
           const prefix = `[Deduplicated: exact same command finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
           const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output)', deps.redactSecrets);
           return {
             text,
-            meta: { command, coalesced: true, cached: true, exitCode: r.exitCode, shell: shell || 'auto' },
+            meta: { command, ...cwdMeta, coalesced: true, cached: true, exitCode: r.exitCode, shell: shell || 'auto' },
             isError: r.exitCode !== 0,
             error: r.exitCode !== 0 ? text : ''
           };
@@ -77,7 +103,7 @@ const tools = [
           const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
           return {
             text,
-            meta: { command, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' }
+            meta: { command, ...cwdMeta, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' }
           };
         }
         const ps51Hint = /not a valid statement separator in this version/i.test(r.output || '')
@@ -86,7 +112,7 @@ const tools = [
         const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, (r.output || '') + ps51Hint, effMaxOut, '(no output)', deps.redactSecrets);
         return {
           text,
-          meta: { command, exitCode: r.exitCode, shell: shell || 'auto' },
+          meta: { command, ...cwdMeta, exitCode: r.exitCode, shell: shell || 'auto' },
           isError: r.exitCode !== 0,
           error: r.exitCode !== 0 ? text : ''
         };
@@ -120,44 +146,92 @@ const tools = [
 
       },
       category: 'Shell',
-      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers; use action: "status" (with id) to poll detached commands instead of re-running them; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
+      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers (optional cwd); use action: "status" (with id, optional wait_ms up to 25s, incremental offset, and max_output_chars) to wait for or tail detached commands; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
       inputSchema: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['start', 'status', 'stop', 'list'], description: 'Operation to perform: start, status, stop, or list.' },
           command: { type: 'string', minLength: 1, description: 'Shell command to launch (required when action="start").' },
+          cwd: { type: 'string', description: 'Optional working directory relative to the project root or a mounted @alias root when action="start" (jail-checked).' },
           id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override when action="start".' },
+          wait_ms: { type: 'number', minimum: 0, maximum: 25000, description: 'When action="status", optional milliseconds to wait for the job to exit before returning (0–25000, default 0).' },
+          offset: { type: 'number', minimum: 0, description: 'When action="status", optional character offset from a previous log_offset to read only newly appended output.' },
+          max_output_chars: { type: 'number', minimum: 2000, maximum: 60000, description: 'When action="status", optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
           active_only: { type: 'boolean', description: 'When action="list", return only currently running jobs.' },
           force: { type: 'boolean', description: 'When action="start", bypass duplicate-command coalescing and force a fresh run.' }
         },
         required: ['action']
       },
-      async run({ action, command, id, shell, active_only, force }, _ctx, deps) {
+      async run({ action, command, cwd, id, shell, wait_ms, offset, max_output_chars, active_only, force }, ctx, deps) {
         if (action === 'start') {
           if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string for action="start"');
-          const job = await deps.runner.startJob(command, shell || 'auto', { force: !!force });
+          const { cwdAbs, cwdRel } = await resolveShellCwdAsync(deps, cwd);
+          const cwdMeta = cwdRel && cwdRel !== '.' ? { cwd: cwdRel } : {};
+          const job = await deps.runner.startJob(command, shell || 'auto', { force: !!force, cwd: cwdAbs, cwdRel });
           if (job.coalesced) {
             const msg = job.id
               ? `[Coalesced: exact same command is already running as ${job.id} (pid ${job.pid}, started ${formatDurationMs(job.elapsedMs)} ago). Use background_job(action: "status", id: "${job.id}") to inspect it, or pass force: true.]`
               : `[Coalesced: exact same command is already running (pid ${job.pid ?? 'unknown'}, started ${formatDurationMs(job.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]`;
             return {
               text: deps.redactSecrets(msg),
-              meta: { action: 'start', coalesced: true, id: job.id, pid: job.pid, command, shell: shell || 'auto' }
+              meta: { action: 'start', ...cwdMeta, coalesced: true, id: job.id, pid: job.pid, command, shell: shell || 'auto' }
             };
           }
           const warnPrefix = job.overlapWarning ? `${job.overlapWarning}\n\n` : '';
-          return { text: deps.redactSecrets(`${warnPrefix}Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', id: job.id, pid: job.pid, command, shell: shell || 'auto' } };
+          return { text: deps.redactSecrets(`${warnPrefix}Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', ...cwdMeta, id: job.id, pid: job.pid, command, shell: shell || 'auto' } };
         }
         if (action === 'status') {
           if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="status"');
+          if (wait_ms !== undefined && (!Number.isFinite(wait_ms) || wait_ms < 0 || wait_ms > 25000)) {
+            throw new Error('wait_ms must be a number between 0 and 25000');
+          }
+          if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
+            throw new Error('offset must be a non-negative integer');
+          }
+          if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
+            throw new Error('max_output_chars must be an integer between 2000 and 60000');
+          }
           const job = deps.runner.jobs.get(id);
           if (!job) throw new Error(`Unknown job: ${id}`);
-          const cleanLog = deps.redactSecrets(stripAnsi(job.log)).slice(-6000);
+          const waitStart = Date.now();
+          if (wait_ms && wait_ms > 0 && job.status === 'running' && typeof deps.runner.waitForJob === 'function') {
+            await deps.runner.waitForJob(id, wait_ms, ctx?.signal || null);
+          }
+          const waitedMs = wait_ms ? (Date.now() - waitStart) : 0;
+          const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
+          const logOffsetBase = Number(job.logOffsetBase) || 0;
+          const logEndOffset = logOffsetBase + job.log.length;
           const finLine = job.finishedAt ? `\nFinished: ${job.finishedAt}` : '';
+          const cwdLine = job.cwdRel && job.cwdRel !== '.' ? `\nCwd: ${job.cwdRel}` : '';
+          const offsetLine = `\nLog offset: ${logEndOffset}`;
+          const header = deps.redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}${cwdLine}\nStarted: ${job.startedAt}${finLine}${offsetLine}\n\n`);
+          let rawSlice = job.log;
+          let emptyFallback = job.status === 'running' ? '(no output yet)' : '(no output)';
+          let evictedNote = '';
+          if (offset !== undefined) {
+            if (offset < logOffsetBase) {
+              evictedNote = `[note: ${logOffsetBase - offset} earlier char(s) were evicted from the 200 KB log buffer]\n`;
+              rawSlice = job.log;
+            } else {
+              rawSlice = job.log.slice(Math.max(0, offset - logOffsetBase));
+            }
+            emptyFallback = '(no new output)';
+          }
+          const text = formatWrappedCommandOutput(header + evictedNote, rawSlice, effMaxOut, emptyFallback, deps.redactSecrets);
           return {
-            text: deps.redactSecrets(`${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}${finLine}\n\n${cleanLog || '(no output yet)'}`),
-            meta: { action: 'status', id: job.id, status: job.status, exitCode: job.exitCode, startedAt: job.startedAt, finishedAt: job.finishedAt ?? null }
+            text,
+            meta: {
+              action: 'status',
+              id: job.id,
+              status: job.status,
+              exitCode: job.exitCode,
+              startedAt: job.startedAt,
+              finishedAt: job.finishedAt ?? null,
+              log_offset: logEndOffset,
+              ...(offset !== undefined ? { offset } : {}),
+              ...(wait_ms ? { waitedMs } : {})
+            }
           };
         }
         if (action === 'stop') {

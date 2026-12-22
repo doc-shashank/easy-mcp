@@ -34,7 +34,68 @@ function createProcessRunner({
 }) {
   const nowFn = typeof now === 'function' ? now : Date.now;
   const jobs = new Map();
+  const jobWaiters = new Map();
   let jobSeq = 0;
+
+  function appendJobLog(job, chunk) {
+    const s = String(chunk || '');
+    if (!s) return;
+    job.log += s;
+    if (job.log.length > 200000) {
+      const trimmed = job.log.length - 200000;
+      job.log = job.log.slice(-200000);
+      job.logOffsetBase = (job.logOffsetBase || 0) + trimmed;
+    }
+  }
+
+  function notifyJobFinished(jobId) {
+    const set = jobWaiters.get(jobId);
+    if (!set) return;
+    jobWaiters.delete(jobId);
+    for (const fn of set) {
+      try { fn(); } catch {}
+    }
+  }
+
+  async function waitForJob(id, waitMs = 0, signal = null) {
+    const clamped = Math.max(0, Math.min(25000, Math.floor(Number(waitMs) || 0)));
+    const job = jobs.get(id);
+    if (!job || job.status !== 'running' || clamped <= 0) return job || null;
+    if (signal && signal.aborted) return job;
+    await new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let onAbort = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        const set = jobWaiters.get(id);
+        if (set) {
+          set.delete(done);
+          if (set.size === 0) jobWaiters.delete(id);
+        }
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+        resolve();
+      };
+      let set = jobWaiters.get(id);
+      if (!set) {
+        set = new Set();
+        jobWaiters.set(id, set);
+      }
+      set.add(done);
+      timer = setTimeout(done, clamped);
+      if (typeof timer.unref === 'function') timer.unref();
+      if (signal) {
+        onAbort = () => done();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (job.status !== 'running') done();
+    });
+    return jobs.get(id) || job;
+  }
 
   const SHELL_DEDUP_COOLDOWN_MS = 8000;
   const SHELL_DEDUP_MAX = 100;
@@ -193,7 +254,10 @@ function createProcessRunner({
   }
 
   function killJob(job) {
-    if (job && job.id) releaseShellRunByJobId(job.id);
+    if (job && job.id) {
+      releaseShellRunByJobId(job.id);
+      notifyJobFinished(job.id);
+    }
     if (!job || !job.pid) return;
     killProcessTree(job.pid);
   }
@@ -234,13 +298,14 @@ function createProcessRunner({
       : { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
   }
 
-  async function startJob(command, shellOpt = 'auto', { force = false } = {}) {
+  async function startJob(command, shellOpt = 'auto', { force = false, cwd = null, cwdRel = '.' } = {}) {
     let running = 0;
     for (const j of jobs.values()) { if (j.status === 'running') running++; }
     if (running >= MAX_RUNNING_JOBS) {
       throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
     }
-    const normCmd = `${canonKeyPath(getProjectRoot())}::shell:${shellOpt || 'auto'}::${normalizeShellCmd(command)}`;
+    const effCwd = cwd || getProjectRoot();
+    const normCmd = `${canonKeyPath(effCwd)}::shell:${shellOpt || 'auto'}::${normalizeShellCmd(command)}`;
     const reg = checkAndRegisterShellRun(normCmd, command, { force, allowCompletedCache: false });
     if (reg.coalesced && reg.running) {
       return {
@@ -262,7 +327,7 @@ function createProcessRunner({
     }
     const id = `job#${++jobSeq}`;
     const child = spawn(spec.file, spec.args, {
-      cwd: getProjectRoot(),
+      cwd: effCwd,
       env: buildSafeChildEnv(),
       windowsHide: true,
       windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
@@ -273,16 +338,18 @@ function createProcessRunner({
     const job = {
       id,
       command,
+      cwdRel: cwdRel || '.',
       pid: child.pid,
       startedAt: new Date(runEntry.startedAt).toISOString(),
       finishedAt: null,
       status: 'running',
       exitCode: null,
       log: '',
+      logOffsetBase: 0,
       overlapWarning
     };
     runEntry.getPartialOutput = () => job.log.trim();
-    const push = d => { job.log += d.toString(); if (job.log.length > 200000) job.log = job.log.slice(-200000); };
+    const push = d => { appendJobLog(job, d.toString()); };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
     const hadJobs = jobs.size > 0;
@@ -305,6 +372,7 @@ function createProcessRunner({
         if (job.status === 'running') job.status = 'exited';
         if (!job.finishedAt) job.finishedAt = new Date().toISOString();
         job.exitCode = code;
+        notifyJobFinished(id);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -323,7 +391,8 @@ function createProcessRunner({
         releaseShellRun(runId);
         if (job.status === 'running') job.status = 'error';
         if (!job.finishedAt) job.finishedAt = new Date().toISOString();
-        job.log += `\n${err.message}`;
+        appendJobLog(job, `\n${err.message}`);
+        notifyJobFinished(id);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -357,21 +426,24 @@ function createProcessRunner({
     if (hadJobs) notifyJobsChanged();
   }
 
-  function promoteChildToJob(child, label, initialOut, startedAtMs = nowFn()) {
+  function promoteChildToJob(child, label, initialOut, startedAtMs = nowFn(), cwdRel = '.') {
     let running = 0;
     for (const j of jobs.values()) { if (j.status === 'running') running++; }
     if (running >= MAX_RUNNING_JOBS) return null;
     const hadJobs = jobs.size > 0;
     const id = `job#${++jobSeq}`;
+    const trimmed = initialOut.length > 200000 ? initialOut.length - 200000 : 0;
     const job = {
       id,
       command: label,
+      cwdRel: cwdRel || '.',
       pid: child.pid,
       startedAt: new Date(startedAtMs).toISOString(),
       finishedAt: null,
       status: 'running',
       exitCode: null,
-      log: initialOut.length > 200000 ? initialOut.slice(-200000) : initialOut
+      log: trimmed > 0 ? initialOut.slice(-200000) : initialOut,
+      logOffsetBase: trimmed
     };
     jobs.set(id, job);
     if (!hadJobs) notifyJobsChanged();
@@ -379,11 +451,12 @@ function createProcessRunner({
     return job;
   }
 
-  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false } = {}) {
+  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false, cwd = null, cwdRel = '.' } = {}) {
     if (signal && signal.aborted) {
       throw new Error('Request aborted before command started');
     }
-    const normCmd = `${canonKeyPath(getProjectRoot())}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
+    const effCwd = cwd || getProjectRoot();
+    const normCmd = `${canonKeyPath(effCwd)}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
     const reg = checkAndRegisterShellRun(normCmd, command, { force });
     if (reg.coalesced) {
       return {
@@ -410,7 +483,7 @@ function createProcessRunner({
     }
     return await new Promise((resolve) => {
       const child = spawn(spec.file, spec.args, {
-        cwd: getProjectRoot(),
+        cwd: effCwd,
         env: buildSafeChildEnv(),
         windowsHide: true,
         windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
@@ -444,7 +517,7 @@ function createProcessRunner({
       runEntry.promoteNow = () => {
         if (detachedJob) return detachedJob;
         if (settled) return null;
-        const job = promoteChildToJob(child, command, out, runEntry.startedAt);
+        const job = promoteChildToJob(child, command, out, runEntry.startedAt, cwdRel);
         if (!job) return null;
         detachedJob = job;
         runEntry.jobId = job.id;
@@ -462,8 +535,7 @@ function createProcessRunner({
           try { appendLiveOutput(s); } catch {}
         }
         if (detachedJob) {
-          detachedJob.log += s;
-          if (detachedJob.log.length > 200000) detachedJob.log = detachedJob.log.slice(-200000);
+          appendJobLog(detachedJob, s);
           return;
         }
         out += s;
@@ -477,7 +549,7 @@ function createProcessRunner({
           if (detachedJob.status === 'running') {
             detachedJob.status = 'timed_out';
             if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-            detachedJob.log += '\n[timed out]';
+            appendJobLog(detachedJob, '\n[timed out]');
             killJob(detachedJob);
             pruneFinishedJobs();
           }
@@ -501,7 +573,7 @@ function createProcessRunner({
       if (effDetachMs > 0 && effDetachMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt);
+          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt, cwdRel);
           if (!job) return;
           if (!detachedJob) {
             detachedJob = job;
@@ -519,7 +591,7 @@ function createProcessRunner({
       if (signal) {
         onAbort = () => {
           if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt);
+          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt, cwdRel);
           if (job) {
             if (!detachedJob) {
               detachedJob = job;
@@ -550,6 +622,7 @@ function createProcessRunner({
           if (wasRunning) detachedJob.status = 'exited';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
+          notifyJobFinished(detachedJob.id);
           pruneFinishedJobs();
           const finalOut = detachedJob.log.trim();
           if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
@@ -572,7 +645,8 @@ function createProcessRunner({
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'error';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-          detachedJob.log += `\n${err.message}`;
+          appendJobLog(detachedJob, `\n${err.message}`);
+          notifyJobFinished(detachedJob.id);
           pruneFinishedJobs();
           if (settled) return;
           done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
@@ -786,8 +860,7 @@ function createProcessRunner({
           try { appendLiveOutput(s); } catch {}
         }
         if (detachedJob) {
-          detachedJob.log += s;
-          if (detachedJob.log.length > 200000) detachedJob.log = detachedJob.log.slice(-200000);
+          appendJobLog(detachedJob, s);
           return;
         }
         out += s;
@@ -801,7 +874,7 @@ function createProcessRunner({
           if (detachedJob.status === 'running') {
             detachedJob.status = 'timed_out';
             if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-            detachedJob.log += '\n[timed out]';
+            appendJobLog(detachedJob, '\n[timed out]');
             killJob(detachedJob);
             pruneFinishedJobs();
           }
@@ -874,6 +947,7 @@ function createProcessRunner({
           if (wasRunning) detachedJob.status = 'exited';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
+          notifyJobFinished(detachedJob.id);
           pruneFinishedJobs();
           const finalOut = detachedJob.log.trim();
           if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
@@ -896,7 +970,8 @@ function createProcessRunner({
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'error';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-          detachedJob.log += `\n${err.message}`;
+          appendJobLog(detachedJob, `\n${err.message}`);
+          notifyJobFinished(detachedJob.id);
           pruneFinishedJobs();
           if (settled) return;
           done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
@@ -1096,6 +1171,7 @@ function createProcessRunner({
   return {
     jobs,
     getJobLog,
+    waitForJob,
     pruneFinishedJobs,
     killJob,
     stopAllJobs,

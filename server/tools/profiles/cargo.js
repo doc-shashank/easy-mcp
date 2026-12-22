@@ -105,6 +105,7 @@ const tools = [
       category: 'Rust / Cargo',
       profileKinds: ['rust'],
       profileExec: true,
+      isReadOnlyCall: () => true,
       description: 'Type-check a Rust crate or workspace using cargo check (shell: false, structured flags). Auto-detaches to background_job if it exceeds detach_after_ms.',
       inputSchema: {
         type: 'object',
@@ -247,6 +248,10 @@ const tools = [
       category: 'Rust / Cargo',
       profileKinds: ['rust'],
       profileExec: true,
+      isReadOnlyCall: (args) => {
+        const act = (args && args.action) || 'clippy';
+        return act === 'clippy' || act === 'fmt_check';
+      },
       description: 'Run Rust linting or formatting via cargo clippy, cargo fmt --check, or cargo fmt (shell: false).',
       inputSchema: {
         type: 'object',

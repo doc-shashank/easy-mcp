@@ -6,7 +6,7 @@
 |---|---|
 | **File Read (8)** | `read_file`, `read_files`, `file_outline`, `list_directory`, `search_files`, `find_files`, `get_file_info`, `project_summary` |
 | **File Write (8)** | `write_file`, `write_files`, `edit_file`, `edit_files`, `delete_file`, `move_file`, `create_directory`, `set_project` *(only when jail is off)* |
-| **Git (1)** | `git` (`action`: `status`, `diff`, `log`, `show`, `branches`) |
+| **Git (1)** | `git` (`action`: `status`, `diff` with optional `base`/`ref`, `log` with optional `grep`/`search`, `show`, `blame`, `branches`) |
 | **Web (1)** | `fetch_url` |
 | **Shell (3)** | `execute_command`, `background_job` (`action`: `start`, `status`, `stop`, `list`), `run_preset` *(workspace/global allowlisted commands with optional `@alias`/subdir `cwd`, description, and human-opted `readOnly` support)* |
 | **C# / .NET (4)** | `dotnet_build`, `dotnet_test`, `dotnet_format`, `dotnet_project` *(active in `C# / .NET` profile)* |

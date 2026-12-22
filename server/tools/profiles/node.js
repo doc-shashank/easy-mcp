@@ -85,6 +85,7 @@ const tools = [
       category: 'Node.js / TS',
       profileKinds: ['node'],
       profileExec: true,
+      isReadOnlyCall: (args) => !!(args && args.list_only),
       description: 'Run an allowlisted script strictly defined in package.json (or list available scripts with list_only: true) using the configured package manager (npm/pnpm/yarn/bun, shell: false).',
       inputSchema: {
         type: 'object',
@@ -205,6 +206,7 @@ const tools = [
       category: 'Node.js / TS',
       profileKinds: ['node'],
       profileExec: true,
+      isReadOnlyCall: () => true,
       description: 'Run TypeScript type-checking via `tsc --noEmit` using the workspace local TypeScript binary or configured package manager (shell: false).',
       inputSchema: {
         type: 'object',

@@ -88,25 +88,193 @@ async function movePathCrossDevice(src, dst) {
   }
 }
 
+function findJsonPropEnd(lines, startIdx) {
+  const first = lines[startIdx] || '';
+  const colonIdx = first.indexOf(':');
+  if (colonIdx < 0) return startIdx + 1;
+  const afterColon = first.slice(colonIdx + 1).trim();
+  if (!afterColon.startsWith('{') && !afterColon.startsWith('[')) {
+    return startIdx + 1;
+  }
+  const openChar = afterColon[0];
+  const closeChar = openChar === '{' ? '}' : ']';
+  let depth = 0;
+  let opened = false;
+  let inStr = false;
+  let esc = false;
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    const startCol = i === startIdx ? colonIdx + 1 : 0;
+    for (let j = startCol; j < line.length; j++) {
+      const ch = line[j];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === '\\') { esc = true; continue; }
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === openChar) { depth++; opened = true; }
+      else if (ch === closeChar && opened) {
+        depth--;
+        if (depth <= 0) return i + 1;
+      }
+    }
+  }
+  return opened ? lines.length : startIdx + 1;
+}
+
+function findBraceBlockEnd(lines, startIdx) {
+  let depth = 0;
+  let opened = false;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inBlockComment = false;
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    let esc = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next = line[j + 1];
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') { inBlockComment = false; j++; }
+        continue;
+      }
+      if (inSingle || inDouble || inTemplate) {
+        if (esc) { esc = false; continue; }
+        if (ch === '\\') { esc = true; continue; }
+        if (inSingle && ch === "'") inSingle = false;
+        else if (inDouble && ch === '"') inDouble = false;
+        else if (inTemplate && ch === '`') inTemplate = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') { inBlockComment = true; j++; continue; }
+      if (ch === "'") { inSingle = true; continue; }
+      if (ch === '"') { inDouble = true; continue; }
+      if (ch === '`') { inTemplate = true; continue; }
+      if (ch === '{') {
+        depth++;
+        opened = true;
+      } else if (ch === '}') {
+        if (opened) {
+          depth--;
+          if (depth <= 0) return i + 1;
+        }
+      } else if (!opened && ch === ';') {
+        return i + 1;
+      }
+    }
+    if (!opened && i - startIdx >= 8) {
+      return startIdx + 1;
+    }
+  }
+  return opened ? lines.length : startIdx + 1;
+}
+
+function findIndentBlockEnd(lines, startIdx, commentPrefix = '#') {
+  const indentOf = (s) => {
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === ' ') n++;
+      else if (s[i] === '\t') n += 4;
+      else break;
+    }
+    return n;
+  };
+  const baseIndent = indentOf(lines[startIdx]);
+  let lastContentIdx = startIdx;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const ind = indentOf(raw);
+    if (trimmed.startsWith(commentPrefix)) {
+      if (ind > baseIndent) lastContentIdx = i;
+      continue;
+    }
+    if (ind <= baseIndent) break;
+    lastContentIdx = i;
+  }
+  return lastContentIdx + 1;
+}
+
+function findMarkdownSectionEnd(lines, startIdx) {
+  const m = lines[startIdx].match(/^(#{1,6})\s+/);
+  const level = m ? m[1].length : 1;
+  let inFence = false;
+  let lastContentIdx = startIdx;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\s*```/.test(l)) { inFence = !inFence; lastContentIdx = i; continue; }
+    if (!inFence) {
+      const hm = l.match(/^(#{1,6})\s+\S/);
+      if (hm && hm[1].length <= level) break;
+    }
+    if (l.trim()) lastContentIdx = i;
+  }
+  return lastContentIdx + 1;
+}
+
+function extractSymbolName(label, ext) {
+  const s = String(label || '').trim();
+  if (ext === '.md' || ext === '.mdx') {
+    return s.replace(/^#{1,6}\s+/, '').trim();
+  }
+  if (ext === '.json') {
+    const jm = s.match(/^"([^"]+)"/);
+    return jm ? jm[1] : s;
+  }
+  if (ext === '.yml' || ext === '.yaml') {
+    const ym = s.match(/^([A-Za-z0-9_.-]+)\s*:/);
+    return ym ? ym[1] : s;
+  }
+  const kwMatch = s.match(/\b(?:function\*?|class|interface|type|enum|def|struct|trait|mod|namespace|record(?:\s+(?:class|struct))?|union)\s+([A-Za-z_$~][\w$.~]*)/);
+  if (kwMatch) return kwMatch[1];
+  const fnMatch = s.match(/\bfn\s+([A-Za-z_]\w*)/);
+  if (fnMatch) return fnMatch[1];
+  const goFunc = s.match(/\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/);
+  if (goFunc) return goFunc[1];
+  const varMatch = s.match(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/);
+  if (varMatch) return varMatch[1];
+  const callMatch = s.match(/([A-Za-z_$~][\w$~]*)\s*(?:<[^>]+>)?\s*\(/);
+  if (callMatch) return callMatch[1];
+  return s.slice(0, 80);
+}
+
 function extractFileOutline(text, absPath, maxChars = 15000) {
   const ext = path.extname(absPath).toLowerCase();
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const symbols = [];
-  const MAX_SYMBOLS = 200;
-  const MAX_OUTLINE_CHARS = (maxChars !== undefined && maxChars !== null && maxChars !== '' && Number.isFinite(Number(maxChars)))
-    ? Math.max(0, Math.floor(Number(maxChars)))
-    : 15000;
+  const entries = [];
+  const MAX_SYMBOLS = maxChars === Infinity ? 10000 : 200;
+  const MAX_OUTLINE_CHARS = maxChars === Infinity
+    ? Infinity
+    : ((maxChars !== undefined && maxChars !== null && maxChars !== '' && Number.isFinite(Number(maxChars)))
+      ? Math.max(0, Math.floor(Number(maxChars)))
+      : 15000);
   let chars = 0;
   let truncated = false;
-  const push = (lineNum, label) => {
+  const computeEndLine = (idx, kind = 'brace') => {
+    if (kind === 'json') return findJsonPropEnd(lines, idx);
+    if (kind === 'indent') return findIndentBlockEnd(lines, idx);
+    if (kind === 'md') return findMarkdownSectionEnd(lines, idx);
+    if (kind === 'single') return idx + 1;
+    return findBraceBlockEnd(lines, idx);
+  };
+  const push = (lineNum, label, kind = 'brace') => {
     const clean = label.trim().replace(/\s+/g, ' ').slice(0, 140);
-    const entry = `${lineNum}: ${clean}`;
+    const endLine = Math.max(lineNum, computeEndLine(lineNum - 1, kind));
+    const span = endLine > lineNum ? `${lineNum}-${endLine}` : `${lineNum}`;
+    const entry = `${span}: ${clean}`;
     const nextChars = chars + (symbols.length ? 1 : 0) + entry.length;
     if (symbols.length >= MAX_SYMBOLS || nextChars > MAX_OUTLINE_CHARS) {
       truncated = true;
       return false;
     }
     symbols.push(entry);
+    entries.push({ startLine: lineNum, endLine, label: clean, name: extractSymbolName(clean, ext) });
     chars = nextChars;
     return true;
   };
@@ -119,7 +287,7 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const line = lines[i];
       if (depth === 1) {
         const m = line.match(/^\s*"([^"]+)"\s*:/);
-        if (m && !push(i + 1, `"${m[1]}"`)) break;
+        if (m && !push(i + 1, `"${m[1]}"`, 'json')) break;
       }
       for (let j = 0; j < line.length; j++) {
         const ch = line[j];
@@ -138,28 +306,28 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const l = lines[i];
       if (/^\s*```/.test(l)) { inFence = !inFence; continue; }
       if (!inFence && /^#{1,4}\s+\S/.test(l)) {
-        if (!push(i + 1, l)) break;
+        if (!push(i + 1, l, 'md')) break;
       }
     }
   } else if (ext === '.py') {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       if (/^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/.test(l)) {
-        if (!push(i + 1, l.replace(/:\s*$/, ''))) break;
+        if (!push(i + 1, l.replace(/:\s*$/, ''), 'indent')) break;
       }
     }
   } else if (ext === '.go') {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       if (/^\s*(?:func\s+|type\s+[A-Za-z_]\w*\s+(?:struct|interface)\b)/.test(l)) {
-        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''), 'brace')) break;
       }
     }
   } else if (ext === '.rs') {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       if (/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\b/.test(l)) {
-        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''), 'brace')) break;
       }
     }
   } else if (ext === '.cs') {
@@ -168,30 +336,30 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const trimmed = lines[i].trim();
       if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
       if (/^namespace\s+[A-Za-z_][\w.]*\s*[;{]?/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       } else if (/^(?:(?:public|internal|private|protected|file|static|abstract|sealed|partial|readonly|ref|unsafe|new)\s+)*(?:record\s+(?:class|struct)|class|struct|interface|enum|delegate)\s+[A-Za-z_][\w<>,\s]*/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       } else if (/^\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route|Fact|Theory|Test|TestMethod)\b/.test(trimmed)) {
-        if (!push(i + 1, trimmed)) break;
+        if (!push(i + 1, trimmed, 'single')) break;
       } else if (/^(?:(?:public|internal|private|protected|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial)\s+)+(?:[\w<>?[\],.]+\s+)+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:where\b[^{;]*)?(?:\{|=>|$)/.test(trimmed)) {
         const m = trimmed.match(/([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(/);
-        if (m && !csSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (m && !csSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       } else if (/^(?:(?:public|internal|private|protected|static|virtual|override|abstract|required|new)\s+)+[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\{\s*(?:get|set|init)\b/.test(trimmed)) {
-        if (!push(i + 1, trimmed)) break;
+        if (!push(i + 1, trimmed, 'brace')) break;
       }
     }
   } else if (ext === '.csproj' || ext === '.fsproj' || ext === '.vbproj') {
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (/^<(?:TargetFrameworks?|PackageReference|ProjectReference)\b/.test(trimmed)) {
-        if (!push(i + 1, trimmed)) break;
+        if (!push(i + 1, trimmed, 'single')) break;
       }
     }
   } else if (ext === '.sln') {
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (/^Project\s*\(/.test(trimmed)) {
-        if (!push(i + 1, trimmed)) break;
+        if (!push(i + 1, trimmed, 'single')) break;
       }
     }
   } else if (ext === '.java') {
@@ -199,7 +367,7 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const trimmed = lines[i].trim();
       if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
       if (/^(?:package\s+[A-Za-z_][\w.]*;|(?:(?:public|private|protected|abstract|final|sealed|non-sealed|static)\s+)*(?:class|interface|enum|record)\s+[A-Za-z_]\w*|(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)+(?:<[^>]+>\s+)?[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{?)/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       }
     }
   } else if (['.c', '.h', '.cpp', '.hpp', '.cc', '.cxx', '.hh'].includes(ext)) {
@@ -208,24 +376,24 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const trimmed = lines[i].trim();
       if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
       if (/^(?:namespace\s+[A-Za-z_]\w*|(?:template\s*<[^>]+>\s*)?(?:class|struct|enum(?:\s+class)?|union)\s+[A-Za-z_]\w*|#define\s+[A-Za-z_]\w*)/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), trimmed.startsWith('#define') ? 'single' : 'brace')) break;
       } else if (/^(?:(?:static|inline|virtual|extern|constexpr|const|unsigned|signed|struct)\s+)*[\w:*&<>]+\s+[A-Za-z_~][\w:~]*\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{/.test(trimmed)) {
         const m = trimmed.match(/([A-Za-z_~]\w*)\s*\(/);
-        if (m && !cSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (m && !cSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       }
     }
   } else if (ext === '.sql') {
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|TYPE)\b/i.test(trimmed)) {
-        if (!push(i + 1, trimmed)) break;
+        if (!push(i + 1, trimmed, 'single')) break;
       }
     }
   } else if (ext === '.yml' || ext === '.yaml') {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       if (/^[A-Za-z0-9_.-]+\s*:/.test(l)) {
-        if (!push(i + 1, l.trim())) break;
+        if (!push(i + 1, l.trim(), 'indent')) break;
       }
     }
   } else if (['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'].includes(ext)) {
@@ -246,18 +414,33 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
         if (m && !jsSkip.has(m[1])) matched = true;
       }
       if (matched) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       }
     }
   } else {
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
       if (/^(?:export\s+)?(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?(?:class|function|def|func|fn|struct|interface|enum|trait|module)\s+[A-Za-z_$][\w$]*/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''))) break;
+        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
       }
     }
   }
-  return { symbols, truncated, totalLines: lines.length };
+  return { symbols, entries, truncated, totalLines: lines.length };
+}
+
+function findOutlineSymbol(text, absPath, symbolQuery) {
+  const q = String(symbolQuery || '').trim();
+  if (!q) return { match: null, candidates: [] };
+  const { entries } = extractFileOutline(text, absPath, Infinity);
+  const qLow = q.toLowerCase();
+  const match =
+    entries.find(e => e.name === q) ||
+    entries.find(e => e.name.toLowerCase() === qLow) ||
+    entries.find(e => e.label.includes(q)) ||
+    entries.find(e => e.label.toLowerCase().includes(qLow)) ||
+    null;
+  const candidates = entries.slice(0, 12).map(e => e.name);
+  return { match, candidates };
 }
 
 function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], isProtectSecrets, snapshots }) {
@@ -700,6 +883,7 @@ module.exports = {
   pathExists,
   movePathCrossDevice,
   extractFileOutline,
+  findOutlineSymbol,
   resolveSafeRelPathArg,
   resolveToolPathArg,
   createFsHelpers

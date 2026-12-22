@@ -8,6 +8,21 @@ function validationError(message, field) {
 
 function validateSchemaValue(value, schema, fieldPath = 'arguments') {
   if (!schema || typeof schema !== 'object') return;
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    let lastErr = null;
+    let matched = false;
+    for (const sub of schema.oneOf) {
+      try {
+        validateSchemaValue(value, sub, fieldPath);
+        matched = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!matched) throw lastErr || validationError(`Invalid ${fieldPath}`, fieldPath);
+    return;
+  }
   const t = schema.type;
   if (t === 'string') {
     if (typeof value !== 'string') throw validationError(`Invalid ${fieldPath}: expected string`, fieldPath);

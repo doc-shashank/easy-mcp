@@ -88,7 +88,7 @@ const tools = [
 
       friendlyName: "Git",
 
-      summary: "Run read-only git operations (status, diff, log, show, branches).",
+      summary: "Run read-only git operations (status, diff, log, show, blame, branches).",
 
       annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
@@ -98,13 +98,24 @@ const tools = [
       if (act === 'branches') return 'Listed Git branches';
       if (act === 'diff') {
         const p = m.path || a.path || '';
-        const flags = [((m.staged ?? a.staged) ? 'staged' : ''), ((m.stat_only ?? a.stat_only) ? 'stat' : '')].filter(Boolean);
+        const base = m.base || a.base || '';
+        const ref = m.ref || a.ref || '';
+        const range = base && ref ? `${base}..${ref}` : (base || ref);
+        const flags = [range, ((m.staged ?? a.staged) ? 'staged' : ''), ((m.stat_only ?? a.stat_only) ? 'stat' : '')].filter(Boolean);
         return `Checked Git diff${!isDot(p) && p ? ': ' + fileNameOf(p) : ''}${flags.length ? ` (${flags.join(', ')})` : ''}`;
       }
       if (act === 'log') {
         const p = m.path || a.path || '';
         const lim = m.limit ?? a.limit ?? 20;
-        return `Checked Git log for last ${lim} entries${!isDot(p) && p ? ' (' + fileNameOf(p) + ')' : ''}`;
+        const filt = [((m.grep || a.grep) ? `grep: "${String(m.grep || a.grep).slice(0, 30)}"` : ''), ((m.search || a.search) ? `-S "${String(m.search || a.search).slice(0, 30)}"` : '')].filter(Boolean).join(', ');
+        return `Checked Git log for last ${lim} entries${!isDot(p) && p ? ' (' + fileNameOf(p) + ')' : ''}${filt ? ` [${filt}]` : ''}`;
+      }
+      if (act === 'blame') {
+        const p = m.path || a.path || '';
+        const s = m.startLine ?? a.start_line;
+        const e = m.endLine ?? a.end_line;
+        const span = s != null ? ` #${s}${e != null ? '-' + e : ''}` : '';
+        return `Checked Git blame${!isDot(p) && p ? ': ' + fileNameOf(p) : ''}${span}`;
       }
       if (act === 'show') {
         const cnt = m.commitCount != null ? Number(m.commitCount) : 1;
@@ -114,22 +125,27 @@ const tools = [
 
       },
       category: 'Git',
-      description: 'Run read-only git inspection in the project folder or a nested submodule (via repo_path). action: "status", "diff" (optional path, staged, stat_only; capped at 25 KB), "log" (optional limit 1-100, path), "show" (optional ref, patch; capped at 25 KB), or "branches".',
+      description: 'Run read-only git inspection in the project folder or a nested submodule (via repo_path). action: "status", "diff" (optional base, ref, path, staged, stat_only; capped at 25 KB), "log" (optional limit 1-100, path, grep, search), "show" (optional ref, patch; capped at 25 KB), "blame" (path, optional start_line, end_line, ref; capped at 25 KB), or "branches".',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['status', 'diff', 'log', 'show', 'branches'], description: 'Git subcommand: status, diff, log, show, or branches.' },
+          action: { type: 'string', enum: ['status', 'diff', 'log', 'show', 'blame', 'branches'], description: 'Git subcommand: status, diff, log, show, blame, or branches.' },
           repo_path: { type: 'string', description: 'Optional relative path to a git submodule or nested repository inside the project folder (defaults to project root).' },
-          path: { type: 'string', description: 'Optional relative file or folder path filter (for diff and log; relative to repo_path when repo_path is set).' },
-          staged: { type: 'boolean', description: 'Show staged (--cached) changes (for action="diff").' },
+          path: { type: 'string', description: 'Optional relative file or folder path filter (for diff and log; required for blame; relative to repo_path when repo_path is set).' },
+          staged: { type: 'boolean', description: 'Show staged (--cached) changes (for action="diff"; cannot be combined with base/ref).' },
           stat_only: { type: 'boolean', description: 'Show compact --stat summary instead of full patch (for action="diff").' },
+          base: { type: 'string', description: 'Optional base commit, branch, or range (e.g. "main" or "main...HEAD") for action="diff". When combined with ref, diffs base against ref.' },
           limit: { type: 'number', description: 'Number of commits to return, 1–100, default 20 (for action="log").' },
-          ref: { type: 'string', description: 'Commit hash, branch, tag, or rev spec; defaults to HEAD (for action="show").' },
-          patch: { type: 'boolean', description: 'Include full commit patch in addition to diffstat (for action="show").' }
+          grep: { type: 'string', description: 'Optional commit-message filter (--grep, case-insensitive) for action="log".' },
+          search: { type: 'string', description: 'Optional pickaxe string filter (-S) matching commits that added/removed this text (for action="log").' },
+          ref: { type: 'string', description: 'Commit hash, branch, tag, or rev spec (defaults to HEAD for action="show"; optional target ref or range for action="diff"; optional commit ref for action="blame").' },
+          patch: { type: 'boolean', description: 'Include full commit patch in addition to diffstat (for action="show").' },
+          start_line: { type: 'number', description: 'Optional 1-based starting line number for action="blame" (-L).' },
+          end_line: { type: 'number', description: 'Optional 1-based ending line number for action="blame" (-L; must be >= start_line).' }
         },
         required: ['action']
       },
-      async run({ action, repo_path, path: p, staged, stat_only, limit, ref, patch }, _ctx, deps) {
+      async run({ action, repo_path, path: p, staged, stat_only, base, limit, grep, search, ref, patch, start_line, end_line }, _ctx, deps) {
         let repoAbs = deps.getProjectRoot();
         let repoRel = '.';
         if (repo_path !== undefined && String(repo_path).trim()) {
@@ -156,6 +172,14 @@ const tools = [
           return { abs: cand, relRepo: (relRepo === '' || relRepo === '.') ? '.' : relRepo, relProj: deps.pathGuard.relOf(cand) };
         };
 
+        const validateGitRef = (raw, fieldName = 'ref') => {
+          const s = String(raw ?? '').trim();
+          if (!s || s.startsWith('-') || s.includes('\0') || /[\r\n]/.test(s)) {
+            throw codedError('VALIDATION_ERROR', `Invalid git ${fieldName}`);
+          }
+          return s;
+        };
+
         if (action === 'status') {
           const res = await deps.runner.runGit(['status', '--short', '--branch'], 30000, repoAbs);
           if (res.exitCode !== 0) throw new Error(res.output || 'git status failed');
@@ -167,6 +191,16 @@ const tools = [
           return { text: res.output || '(no branches)', meta: { action: 'branches', repoPath: repoRel } };
         }
         if (action === 'diff') {
+          const cleanBase = (base !== undefined && String(base).trim()) ? validateGitRef(base, 'base') : '';
+          const cleanRef = (ref !== undefined && String(ref).trim()) ? validateGitRef(ref, 'ref') : '';
+          if (staged && (cleanBase || cleanRef)) {
+            throw codedError('VALIDATION_ERROR', 'staged cannot be combined with base or ref');
+          }
+          const diffRefArgs = [];
+          if (cleanBase && cleanRef) diffRefArgs.push(cleanBase, cleanRef);
+          else if (cleanBase) diffRefArgs.push(cleanBase);
+          else if (cleanRef) diffRefArgs.push(cleanRef);
+
           const resolvedP = p ? resolveRepoFilterPath(p) : null;
           const rel = resolvedP ? resolvedP.relRepo : '';
           if (resolvedP) {
@@ -178,12 +212,13 @@ const tools = [
           const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
           if (staged) gargs.push('--cached');
           if (stat_only) gargs.push('--stat');
+          gargs.push(...diffRefArgs);
 
           let sensitivePaths = [];
           if (deps.isProtectSecrets()) {
             const scanArgs = ['diff', '--name-status', '-z'];
             if (staged) scanArgs.push('--cached');
-            scanArgs.push('--', '.');
+            scanArgs.push(...diffRefArgs, '--', '.');
             const scanRes = await deps.runner.runGit(scanArgs, 30000, repoAbs);
             if (scanRes.exitCode === 0) {
               sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
@@ -215,23 +250,110 @@ const tools = [
           }
           return {
             text: out,
-            meta: { action: 'diff', repoPath: repoRel, path: rel || '', staged: !!staged, stat_only: !!stat_only }
+            meta: {
+              action: 'diff',
+              repoPath: repoRel,
+              path: rel || '',
+              staged: !!staged,
+              stat_only: !!stat_only,
+              ...(cleanBase ? { base: cleanBase } : {}),
+              ...(cleanRef ? { ref: cleanRef } : {})
+            }
           };
         }
         if (action === 'log') {
           if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
             throw new Error('limit must be an integer between 1 and 100');
           }
+          let cleanGrep = '';
+          if (grep !== undefined && String(grep).trim()) {
+            const g = String(grep);
+            if (/[\r\n\0]/.test(g) || g.length > 200) throw codedError('VALIDATION_ERROR', 'grep must be a single-line string <= 200 chars');
+            cleanGrep = g.trim();
+          }
+          let cleanSearch = '';
+          if (search !== undefined && String(search).length > 0) {
+            const s = String(search);
+            if (/[\r\n\0]/.test(s) || s.length > 200) throw codedError('VALIDATION_ERROR', 'search must be a single-line string <= 200 chars');
+            cleanSearch = s;
+          }
           const n = limit !== undefined ? limit : 20;
           const gargs = ['log', '--oneline', '--decorate', '-n', String(n)];
+          if (cleanGrep) gargs.push('--regexp-ignore-case', `--grep=${cleanGrep}`);
+          if (cleanSearch) gargs.push('-S', cleanSearch);
           const resolvedP = p ? resolveRepoFilterPath(p) : null;
           const rel = resolvedP ? resolvedP.relRepo : '';
+          if (resolvedP && cleanSearch) {
+            deps.pathGuard.assertNotSensitive(resolvedP.abs);
+            if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
+              throw codedError('SECRET_GUARD', `Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+            }
+          }
           if (rel) gargs.push('--', rel);
           const logRes = await deps.runner.runGit(gargs, 30000, repoAbs);
           if (logRes.exitCode !== 0) throw new Error(logRes.output || 'git log failed');
           return {
             text: logRes.output || '(no commits yet)',
-            meta: { action: 'log', repoPath: repoRel, limit: n, path: rel || '' }
+            meta: {
+              action: 'log',
+              repoPath: repoRel,
+              limit: n,
+              path: rel || '',
+              ...(cleanGrep ? { grep: cleanGrep } : {}),
+              ...(cleanSearch ? { search: cleanSearch } : {})
+            }
+          };
+        }
+        if (action === 'blame') {
+          if (!p || !String(p).trim()) {
+            throw codedError('VALIDATION_ERROR', 'path is required for action="blame"');
+          }
+          const resolvedP = resolveRepoFilterPath(p);
+          deps.pathGuard.assertNotSensitive(resolvedP.abs);
+          if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
+            throw codedError('SECRET_GUARD', `Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+          }
+          const cleanRef = (ref !== undefined && String(ref).trim()) ? validateGitRef(ref, 'ref') : '';
+          let sLine = null;
+          let eLine = null;
+          if (start_line !== undefined) {
+            if (!Number.isInteger(start_line) || start_line < 1) {
+              throw codedError('VALIDATION_ERROR', 'start_line must be a positive integer');
+            }
+            sLine = start_line;
+          }
+          if (end_line !== undefined) {
+            if (!Number.isInteger(end_line) || end_line < 1) {
+              throw codedError('VALIDATION_ERROR', 'end_line must be a positive integer');
+            }
+            eLine = end_line;
+          }
+          if (sLine !== null && eLine !== null && eLine < sLine) {
+            throw codedError('VALIDATION_ERROR', 'end_line must be >= start_line');
+          }
+          const gargs = ['blame', '--date=short'];
+          if (sLine !== null || eLine !== null) {
+            gargs.push('-L', `${sLine ?? 1},${eLine ?? ''}`);
+          }
+          if (cleanRef) gargs.push(cleanRef);
+          gargs.push('--', resolvedP.relRepo);
+          const blameRes = await deps.runner.runGit(gargs, 30000, repoAbs);
+          if (blameRes.exitCode !== 0) throw new Error(blameRes.output || `git blame failed for "${resolvedP.relRepo}"`);
+          let out = blameRes.output || '(empty)';
+          const truncNote = '\n\n[output truncated at 25,000 chars — pass start_line/end_line to narrow down]';
+          if (out.length > 25000) {
+            out = safePrefix(out, Math.max(0, 25000 - truncNote.length)) + truncNote;
+          }
+          return {
+            text: out,
+            meta: {
+              action: 'blame',
+              repoPath: repoRel,
+              path: resolvedP.relRepo,
+              ...(cleanRef ? { ref: cleanRef } : {}),
+              ...(sLine !== null ? { startLine: sLine } : {}),
+              ...(eLine !== null ? { endLine: eLine } : {})
+            }
           };
         }
         if (action === 'show') {

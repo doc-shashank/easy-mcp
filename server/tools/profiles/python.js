@@ -109,6 +109,10 @@ const tools = [
       category: 'Python',
       profileKinds: ['python'],
       profileExec: true,
+      isReadOnlyCall: (args) => {
+        const act = (args && args.action) || 'check';
+        return act === 'format_check' || (act === 'check' && !(args && args.fix));
+      },
       description: 'Run Ruff linter or formatter via `<python> -m ruff` (check, format_check, or format; shell: false).',
       inputSchema: {
         type: 'object',
@@ -162,6 +166,7 @@ const tools = [
       category: 'Python',
       profileKinds: ['python'],
       profileExec: true,
+      isReadOnlyCall: () => true,
       description: 'Run Python static type-checking via `<python> -m pyright` or `<python> -m mypy` (shell: false).',
       inputSchema: {
         type: 'object',
