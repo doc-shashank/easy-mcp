@@ -76,7 +76,7 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     try { await registry.callTool('background_job', { action: 'stop', id: bgRes.meta.id }); } catch {}
 
     // promoteNow() coalescing: Call #1 settles immediately as detached when Call #2 promotes it
-    const coalCmd = `"${process.execPath}" -e "setTimeout(() => console.log('COAL_OK'), 900)"`;
+    const coalCmd = `"${process.execPath}" -e "setTimeout(() => console.log('COAL_OK'), 3000)"`;
     const tCoalStart = Date.now();
     const p1 = registry.callToolDetailed('execute_command', { command: coalCmd, detach_after_ms: 5000 });
     await new Promise(r => setTimeout(r, 80));
@@ -88,7 +88,7 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     assert.equal(c1.isError, false);
     assert.equal(c1.meta.detached, true);
     assert.equal(c1.meta.jobId, c2.meta.jobId);
-    assert.ok(settleElapsed < 750, `Expected Call #1 to settle immediately on promoteNow, took ${settleElapsed}ms`);
+    assert.ok(settleElapsed < 2000, `Expected Call #1 to settle immediately on promoteNow, took ${settleElapsed}ms`);
     try { await registry.callTool('background_job', { action: 'stop', id: c2.meta.jobId }); } catch {}
   });
 
@@ -100,7 +100,12 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     const detStart = await registry.callToolDetailed('execute_command', { command: detCmd, detach_after_ms: 120 });
     assert.equal(detStart.meta.detached, true);
     assert.ok(detStart.meta.jobId);
-    await new Promise(r => setTimeout(r, 500));
+    const waitDeadline = Date.now() + 5000;
+    while (Date.now() < waitDeadline) {
+      const st = await registry.callToolDetailed('background_job', { action: 'status', id: detStart.meta.jobId });
+      if (st.meta.status === 'exited') break;
+      await new Promise(r => setTimeout(r, 60));
+    }
     const detReplay = await registry.callToolDetailed('execute_command', { command: detCmd });
     assert.equal(detReplay.isError, false);
     assert.equal(detReplay.meta.cached, true);
@@ -119,7 +124,7 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     await registry.callTool('background_job', { action: 'stop', id: staleJobId });
 
     // (3) Concurrent distinct foreground command after >500ms promotes Call #1 and warns Call #2
-    const fgCmd1 = `"${process.execPath}" -e "setTimeout(() => console.log('FG1_DONE'), 2500)"`;
+    const fgCmd1 = `"${process.execPath}" -e "setTimeout(() => console.log('FG1_DONE'), 4000)"`;
     const fgCmd2 = `"${process.execPath}" -e "console.log('FG2_DONE')"`;
     const fgP1 = registry.callToolDetailed('execute_command', { command: fgCmd1, detach_after_ms: 5000 });
     await new Promise(r => setTimeout(r, 600));

@@ -320,5 +320,14 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(wsB.mcpSessions.size, 0);
     assert.equal(wsB.sseSessions.size, 0);
     assert.equal(sseEnded, true);
+
+    // Out-of-order completion still maintains strict descending call-id order and preserves startedAt
+    ws.recordCall('read_file', true, 12, { id: 120, startedAt: now - 5000, args: { path: 'a.js' } });
+    ws.recordCall('read_file', true, 15, { id: 122, startedAt: now - 3000, args: { path: 'c.js' } });
+    ws.recordCall('execute_command', true, 8000, { id: 119, startedAt: now - 9000, args: { command: 'npm test' }, meta: { command: 'npm test', detached: true, jobId: 'job#1' } });
+    ws.recordCall('read_file', true, 10, { id: 121, startedAt: now - 4000, args: { path: 'b.js' } });
+    assert.deepEqual(ws.recentCalls.map(c => c.id), [122, 121, 120, 119]);
+    assert.equal(ws.recentCalls[3].startedAt, now - 9000);
+    assert.match(ws.recentCalls[3].summary, /Dispatched to Job#1/);
   });
 });
