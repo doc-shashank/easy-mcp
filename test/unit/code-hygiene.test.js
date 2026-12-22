@@ -23,7 +23,7 @@ describe('code hygiene invariants', () => {
     const jsFiles = [
       'easy-mcp.js',
       'server.js',
-      path.join('dashboard', 'app.js'),
+      ...collectJsRel('dashboard'),
       ...collectJsRel('server')
     ];
     for (const rel of jsFiles) {
@@ -48,5 +48,17 @@ describe('code hygiene invariants', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     assert.equal(Object.keys(pkg.dependencies || {}).length, 0, 'dependencies must remain empty');
     assert.equal(Object.keys(pkg.devDependencies || {}).length, 0, 'devDependencies must remain empty');
+  });
+
+  it('dashboard/js/manifest.js matches all dashboard/js/**/*.js modules with no orphans or duplicates', () => {
+    const { DASHBOARD_SCRIPTS } = require('../../dashboard/js/manifest');
+    assert.ok(Array.isArray(DASHBOARD_SCRIPTS) && DASHBOARD_SCRIPTS.length > 0);
+    assert.equal(new Set(DASHBOARD_SCRIPTS).size, DASHBOARD_SCRIPTS.length, 'DASHBOARD_SCRIPTS must not contain duplicates');
+
+    const diskModules = collectJsRel(path.join('dashboard', 'js'))
+      .map(rel => rel.slice(path.join('dashboard', 'js').length + 1).replace(/\\/g, '/'))
+      .filter(rel => rel !== 'manifest.js')
+      .sort();
+    assert.deepEqual([...DASHBOARD_SCRIPTS].sort(), diskModules, 'DASHBOARD_SCRIPTS must match all dashboard/js/**/*.js modules');
   });
 });

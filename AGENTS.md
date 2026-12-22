@@ -6,7 +6,7 @@ Guidance for coding agents working in `easy-mcp`.
 
 Easy MCP is a **zero-dependency, CommonJS Node.js (>=18)** MCP server (Streamable HTTP `/mcp` + legacy SSE `/sse`) with multi-workspace routing (`/w/ws_<id>/mcp`), `@alias` multi-root folder mounting, workspace-scoped OAuth 2.1, hot-switchable Tool Call Profiles, and a local-only vanilla HTML/CSS/JS web dashboard.
 
-There is **no build or transpile step**. `dashboard/index.html`, `dashboard/style.css`, and `dashboard/app.js` are read directly from disk at server startup.
+There is **no build or transpile step**. `dashboard/index.html`, `dashboard/style.css`, and the manifest-ordered classic scripts in `dashboard/js/` (`dashboard/js/manifest.js`) are read directly from disk at server startup.
 
 ## Commands
 
@@ -45,18 +45,20 @@ npm run test:coverage     # Full suite with --experimental-test-coverage
   - `shared/` — `output.js`, `validation.js`, `edit-engine.js`, `fs-helpers.js`, `runner.js`, `metadata.js`.
   - `prompts-resources.js` — MCP prompts and `easymcp://` resources.
 - **Dashboard (`dashboard/`)**:
-  - `index.html`, `style.css`, `app.js` — Plain browser JS with SSE `/api/events` dirty-push updates. Pure helpers are conditionally exported (`if (typeof module !== 'undefined' && module.exports)`) for Node unit tests.
+  - `index.html`, `style.css` — Local-only vanilla HTML/CSS dashboard shell.
+  - `js/manifest.js` — Single source of truth for ordered classic scripts in `dashboard/js/core/` (`state.js`, `tool-metadata.js`, `dom-utils.js`, `events-boot.js`) and `dashboard/js/views/` (`calls-formatters.js`, `navigation.js`, `mcp-workspace.js`, `calls-feed.js`, `security.js`, `presets.js`, `drawers.js`, `profiles-cli-drawer.js`, `profiles-editor.js`). Served concatenated at `/dashboard/app.js` and individually via an allowlist at `/dashboard/js/*` with SSE `/api/events` dirty-push updates.
+  - `app.js` — Thin Node CommonJS facade evaluating `DASHBOARD_SCRIPTS` in a same-realm IIFE to export pure UI helpers for Node unit tests.
 
 ## Hard Invariants (Enforced by Tests)
 
 1. **Zero dependencies**: Never add entries to `dependencies` or `devDependencies` in `package.json`. Use Node.js built-ins only (`test/unit/code-hygiene.test.js`).
 2. **No synchronous `fs.*Sync` in async runtime modules**: `server/tools/**`, `server/snapshots.js`, and `server/cli-runner.js` must use `fs.promises` exclusively (`test/unit/code-hygiene.test.js`).
-3. **Syntax check**: All runtime JS files (`easy-mcp.js`, `server.js`, `dashboard/app.js`, `server/**/*.js`) must pass `node --check`.
+3. **Syntax check**: All runtime JS files (`easy-mcp.js`, `server.js`, `dashboard/**/*.js`, `server/**/*.js`) must pass `node --check`.
 4. **Coded errors**: Throw structured errors via `codedError(code, msg, extra)`, `HttpError`, or `ScopeError` from `server/security.js` (e.g., `VALIDATION_ERROR`, `READ_ONLY`, `SHELL_DISABLED`, `PROFILE_BLOCKED`, `NO_ACTIVE_FOLDER`, `SSRF_BLOCKED`, `INVALID_ALIAS`). Do not replace coded errors with plain uncoded `Error`s.
 5. **Adding or changing a tool requires full parity** (`test/unit/tools-metadata.test.js`):
    - Spec must define `name`, `friendlyName`, `summary`, valid `category` (from `TOOL_CATEGORIES`), `description`, `inputSchema` (every property must have a non-empty `description`; never leak `deps.*` strings), `annotations`, `formatSummary(args, meta, helpers)`, and `async run(args, ctx, deps)`.
    - Register the tool name in `ORDERED_TOOL_NAMES` in `server/tools/index.js`.
-   - Add matching entries to `TOOL_ICONS` and `TOOL_ICON_CAT` in `dashboard/app.js`.
+   - Add matching entries to `TOOL_ICONS` and `TOOL_ICON_CAT` in `dashboard/js/core/tool-metadata.js`.
    - If the tool returns command/structured preview output for the dashboard, add it to `RESULT_PREVIEW_TOOLS` in `server/workspaces.js`.
    - Update `docs/TOOLS.md` and `README.md` if the tool catalog or count changes.
 
@@ -72,7 +74,7 @@ npm run test:coverage     # Full suite with --experimental-test-coverage
 
 ## Dashboard Conventions
 
-- Keep browser globals guarded (`if (typeof document !== 'undefined')`) in `dashboard/app.js` so Node can `require()` it directly.
+- Keep browser globals guarded (`if (typeof document !== 'undefined')` / `if (typeof window !== 'undefined')`) in `dashboard/js/**/*.js` so `dashboard/app.js` can evaluate them in Node for unit tests.
 - Escape all dynamic strings with `esc()` when constructing HTML.
 - Keep all element `id`s in `dashboard/index.html` unique, and keep interactive search/filter inputs (e.g. `#toolSearchInput`, `#toolHideLockedCb`) outside dynamically re-rendered containers (`#toolDrawerBody`) so SSE/poll ticks never steal focus.
 - Do not emit native `title=""` tooltips in batch call cells (`test/unit/dashboard-helpers.test.js`).

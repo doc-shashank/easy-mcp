@@ -5,6 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const DASHBOARD_DIR = path.resolve(__dirname, '..', '..', 'dashboard');
+const { DASHBOARD_SCRIPTS } = require('../../dashboard/js/manifest');
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 
 function decodeBasicEntities(s) {
@@ -402,7 +403,10 @@ function loadDashboardApp({
   const rawHtml = fs.readFileSync(path.join(DASHBOARD_DIR, 'index.html'), 'utf8')
     .replace('__EASY_MCP_ADMIN__', adminSecret)
     .replace('__EASY_MCP_VERSION__', '3.0.0-alpha.2');
-  const appSource = fs.readFileSync(path.join(DASHBOARD_DIR, 'app.js'), 'utf8');
+  const scriptEntries = DASHBOARD_SCRIPTS.map(rel => {
+    const filePath = path.join(DASHBOARD_DIR, 'js', rel);
+    return { filename: filePath, source: fs.readFileSync(filePath, 'utf8') };
+  });
 
   const docListeners = new Map();
   const winListeners = new Map();
@@ -613,7 +617,9 @@ function loadDashboardApp({
   };
 
   const context = vm.createContext(sandbox);
-  vm.runInContext(appSource, context, { filename: path.join(DASHBOARD_DIR, 'app.js') });
+  for (const entry of scriptEntries) {
+    vm.runInContext(entry.source, context, { filename: entry.filename });
+  }
 
   async function flush(turns = 6) {
     for (let i = 0; i < turns; i++) {

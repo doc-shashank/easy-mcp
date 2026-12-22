@@ -1,0 +1,953 @@
+function fmtUptime(s){
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
+  return Math.floor(s/3600) + 'h ' + Math.floor((s%3600)/60) + 'm';
+}
+
+function formatLiveElapsed(ms){
+  const clamped = Math.max(0, Math.round(Number(ms) || 0));
+  if (clamped < 1000) return clamped + ' ms…';
+  return fmtUptime(Math.floor(clamped / 1000)) + '…';
+}
+
+function tickUptime(){
+  if (!serverStartedAt) return;
+  const started = new Date(serverStartedAt).getTime();
+  if (!isFinite(started)) return;
+  const el = document.getElementById('stUptime');
+  if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(Math.floor((Date.now() - started) / 1000));
+}
+
+function tickLiveTimes(){
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('[data-time-ago]').forEach(el => {
+    const iso = el.getAttribute('data-time-ago');
+    if (!iso) return;
+    const next = timeAgo(iso);
+    if (el.textContent !== next) el.textContent = next;
+  });
+  document.querySelectorAll('[data-live-elapsed]').forEach(el => {
+    const id = Number(el.getAttribute('data-live-elapsed'));
+    let startMs = liveCallStartMs.get(id);
+    if (startMs == null) {
+      const attr = Number(el.getAttribute('data-live-start-ms'));
+      if (isFinite(attr) && attr > 0) startMs = attr;
+    }
+    if (startMs != null && isFinite(startMs)) {
+      const next = formatLiveElapsed(Date.now() - startMs);
+      if (el.textContent !== next) el.textContent = next;
+    }
+  });
+  const timerEl = document.getElementById('oauthPopTimer');
+  if (timerEl && timerEl.dataset && timerEl.dataset.expiresAt) {
+    const next = formatOAuthCountdown(timerEl.dataset.expiresAt, timerEl.dataset.extraQueued);
+    if (next && timerEl.textContent !== next) timerEl.textContent = next;
+  }
+}
+
+function tickClock(){
+  if (typeof document !== 'undefined' && document.hidden) return;
+  tickUptime();
+  tickLiveTimes();
+}
+
+async function tick(){
+  if (document.hidden) return;
+  if (tickInFlight) { tickQueued = true; return; }
+  tickInFlight = true;
+  try {
+    const res = await apiFetch(withWsQuery('/api/dashboard'));
+    if (res.status === 401) {
+      if (await handleAuthSecretRotated()) return;
+      throw new Error('Unauthorized');
+    }
+    if (res.status === 404 && selectedWorkspaceId !== 'default') {
+      persistSelectedWorkspace('default');
+      resetTransientWorkspaceState();
+      prevWorkspacesKey = '';
+      tickQueued = true;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error('HTTP ' + res.status);
+    }
+    const d = await res.json();
+
+    // If selected workspace was deleted (e.g. from another browser tab), fall back gracefully
+    if (Array.isArray(d.workspaces) && d.workspaces.length && selectedWorkspaceId !== 'default') {
+      const stillExists = d.workspaces.some(w => w.id === selectedWorkspaceId);
+      if (!stillExists) {
+        persistSelectedWorkspace('default');
+        resetTransientWorkspaceState();
+        prevWorkspacesKey = '';
+        tickQueued = true;
+        return;
+      }
+    }
+
+    lastDashboard = d;
+
+    // Sync version labels across landing meta bar
+    if (d.version) {
+      const verLabel = 'v' + d.version;
+      const lv = document.getElementById('landingVersionText');
+      if (lv) lv.textContent = verLabel;
+      const lw = document.getElementById('landingWhatsNewVersion');
+      if (lw) lw.textContent = verLabel;
+    }
+
+    // Landing workspace list
+    renderLandingWorkspaces(d);
+
+    // If user is currently in New Workspace Draft Mode, preserve draft form inputs & hide live banners
+    if (isNewWorkspaceDraft) {
+      renderMcpDraftState();
+      return;
+    }
+
+    const missingWarnEl = document.getElementById('missingRootWarn');
+    if (missingWarnEl) missingWarnEl.style.display = d.rootMissing ? 'flex' : 'none';
+
+    const wsTunMode = d.workspaceTunnelMode || 'none';
+
+    // Topbar workspace label (inline rename for custom workspaces) + separate status flags & nav dots
+    const effReadOnly = !!d.readOnly || !!d.profilesSummary?.activeProfileReadOnly;
+    const effDisableShell = !!d.disableShell || !!d.profilesSummary?.activeProfileShellDisabled;
+    const wsTitleLabel = d.workspaceName || 'Default';
+    const isEditableWs = d.isDefaultWorkspace === false;
+    const pill = document.getElementById('topbarWsBadge');
+    if (pill) {
+      pill.classList.toggle('is-editable', isEditableWs);
+      pill.title = isEditableWs ? 'Click workspace name to rename' : wsTitleLabel;
+    }
+    const statusLine = document.getElementById('statusLine');
+    if (statusLine && !isRenamingWorkspace) {
+      statusLine.textContent = wsTitleLabel;
+      statusLine.title = isEditableWs ? 'Click to rename workspace' : wsTitleLabel;
+    }
+    const flagsEl = document.getElementById('wsStatusFlags');
+    if (flagsEl) {
+      const flagPills = [];
+      if (effReadOnly) flagPills.push('<span class="ws-flag-pill">READ-ONLY</span>');
+      if (d.protectSecrets === false) flagPills.push('<span class="ws-flag-pill">SECRETS OFF</span>');
+      if (d.skipJail) flagPills.push('<span class="ws-flag-pill is-danger">NO JAIL</span>');
+      flagsEl.innerHTML = flagPills.join('');
+      flagsEl.style.display = flagPills.length ? 'inline-flex' : 'none';
+    }
+    const mcpDot = document.getElementById('navMcpWarnDot');
+    if (mcpDot) mcpDot.style.display = (d.rootMissing || !!(wsTunMode !== 'none' && d.tunnelError)) ? 'inline-block' : 'none';
+    const callsDot = document.getElementById('navCallsLiveDot');
+    if (callsDot) callsDot.style.display = (Array.isArray(d.inFlightCalls) && d.inFlightCalls.length > 0) ? 'inline-block' : 'none';
+    const secDot = document.getElementById('navSecurityWarnDot');
+    if (secDot) secDot.style.display = (d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
+
+    document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
+    setShellWarnVisible(!effDisableShell);
+    const secretsWarnEl = document.getElementById('secretsWarn');
+    if (secretsWarnEl) secretsWarnEl.style.display = d.protectSecrets === false ? 'flex' : 'none';
+    document.getElementById('togReadOnly').checked = d.readOnly;
+    document.getElementById('togDisableShell').checked = effDisableShell;
+    const tps = document.getElementById('togProtectSecrets');
+    if (tps) tps.checked = d.protectSecrets !== false;
+    document.getElementById('togSkipJail').checked = d.skipJail;
+    renderWorkspaceFolders(buildFoldersArray(d));
+    const psEl = document.getElementById('presetsSummary');
+    if (psEl) {
+      const gCnt = Object.keys(d.globalPresets || {}).length;
+      const wCnt = Object.keys(d.workspacePresets || {}).length + Object.keys(d.projectPresets || {}).length;
+      const effCnt = d.presetsCount ?? Object.keys(d.effectivePresets || {}).length;
+      psEl.textContent = effCnt
+        ? effCnt + ' active (' + wCnt + ' workspace · ' + gCnt + ' global) · runs with shell: false'
+        : '0 configured · runs allowlisted commands without a shell';
+    }
+    const pDrawer = document.getElementById('presetsDrawer');
+    if (pDrawer && pDrawer.classList.contains('open')) renderPresetsDrawer(d);
+    renderProfilesBadge(d);
+    if (currentView === 'workspace' && currentWorkspaceTab === 'profiles') {
+      renderProfilesDrawer(d);
+      ensureActiveProfileLoadedInEditor(d);
+    }
+    const toolDrawer = document.getElementById('toolDrawer');
+    if (toolDrawer && toolDrawer.classList.contains('open')) {
+      const nextToolKey = JSON.stringify([d.profilesSummary?.activeProfileName || 'Default', d.toolsCount, toolDrawerSearch, toolDrawerHideLocked, (d.allTools || []).map(t => [t.name, !!t.disabled, !!t.profileBlocked, !!t.policyHidden, !!t.hidden])]);
+      if (nextToolKey !== prevToolListKey) renderToolList(d);
+    }
+    const osEl = document.getElementById('oauthSummary');
+    if (osEl) {
+      const oc = Number(d.oauthApprovedClients) || 0;
+      const at = Number(d.oauthActiveAccessTokens) || 0;
+      const rt = Number(d.oauthActiveRefreshTokens) || 0;
+      osEl.innerHTML = '<div>' + oc + ' approved client' + (oc === 1 ? '' : 's') + '</div><div>' + at + ' access · ' + rt + ' refresh</div>';
+    }
+    const clientsList = d.oauthClients || [];
+    const oauthKey = JSON.stringify([d.oauthApprovedClients || 0, d.oauthActiveAccessTokens ?? 0, d.oauthActiveRefreshTokens ?? 0, clientsList]);
+    if (oauthKey !== prevOAuthKey) {
+      prevOAuthKey = oauthKey;
+      const ocl = document.getElementById('oauthClientsList');
+      if (ocl) {
+        if (!clientsList.length) {
+          ocl.innerHTML = '<div class="oauth-clients-empty">No approved OAuth clients</div>';
+        } else {
+          const visibleClients = clientsList.slice(0, 3);
+          const overflowCount = Math.max(0, clientsList.length - 3);
+          ocl.innerHTML = visibleClients.map(c =>
+            '<button type="button" class="oauth-client-compact" data-open-oauth-client="' + esc(c.id) + '" title="View details for ' + esc(c.name) + '">' +
+            '<span class="oauth-client-name">' + esc(c.name) + '</span></button>'
+          ).join('') + (overflowCount > 0
+            ? '<button type="button" class="oauth-client-more" data-open-oauth-drawer="1" title="View all ' + clientsList.length + ' approved clients">...more</button>'
+            : '');
+        }
+      }
+      const oauthDrawerEl = document.getElementById('oauthDrawer');
+      if (oauthDrawerEl && oauthDrawerEl.classList.contains('open')) renderOAuthDrawer(d);
+    }
+
+    const ep = computeDisplayedEndpoint(d);
+    document.getElementById('mcpUrl').value = ep.value;
+    const copyBtn = document.getElementById('copyLinkBtn');
+    if (copyBtn) copyBtn.disabled = !ep.copyable;
+    const lmUrl = document.getElementById('linkModeUrlOnly'), lmTok = document.getElementById('linkModeWithToken');
+    if (lmUrl && lmTok) {
+      lmUrl.classList.toggle('active', !d.includeTokenInLink);
+      lmTok.classList.toggle('active', !!d.includeTokenInLink);
+    }
+    const tc = document.getElementById('tunCloudflare'), tf = document.getElementById('tunFunnel'), tn = document.getElementById('tunNone');
+    if (tc && tf) {
+      tc.classList.toggle('active', wsTunMode === 'cloudflare');
+      tf.classList.toggle('active', wsTunMode === 'funnel');
+      if (tn) tn.classList.toggle('active', wsTunMode === 'none');
+    }
+    syncCfProtoFade(wsTunMode === 'cloudflare');
+    const te = document.getElementById('tunError');
+    if (te) {
+      te.textContent = (wsTunMode !== 'none' && d.tunnelError) ? d.tunnelError : '';
+      te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
+    }
+    const rb = document.getElementById('tunReconnectBtn');
+    if (rb) rb.style.display = (wsTunMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
+
+    // Telemetry
+    serverStartedAt = d.startedAt || serverStartedAt;
+    tickClock();
+    const elCalls = document.getElementById('stCalls'); if (elCalls) elCalls.textContent = d.totalCalls;
+    document.getElementById('stErrors').textContent = d.totalErrors;
+    document.getElementById('stSessions').textContent = d.activeSessions;
+    const toolsCell = document.getElementById('toolsCell');
+    if (toolsCell) toolsCell.title = 'View registered tools (' + (d.toolsCount ?? 0) + ' exposed)';
+
+    // Recent tool calls (live in-flight rows + filterable icon-prefixed clickable rows)
+    renderCallsTable(d);
+
+    // Transport & HTTP errors
+    const tErrors = d.transportErrors || [];
+    const tCard = document.getElementById('transportCard');
+    if (tCard) {
+      tCard.style.display = tErrors.length ? 'block' : 'none';
+      const tcEl = document.getElementById('transportCount');
+      if (tcEl) tcEl.textContent = '(' + tErrors.length + ')';
+      const tKey = JSON.stringify(tErrors);
+      if (tKey !== prevTransportKey) {
+        prevTransportKey = tKey;
+        const tb = document.getElementById('transportBody');
+        const tTbl = tb.closest('table');
+        if (tTbl) tTbl.classList.toggle('is-empty', tErrors.length === 0);
+        tb.innerHTML = tErrors.map(e =>
+          '<tr><td class="mono" title="' + esc(e.ts) + '">' + clock(e.ts) + '</td>' +
+          '<td><span class="pill err">HTTP ' + esc(e.status) + '</span></td>' +
+          '<td class="mono">' + esc(e.method + ' ' + e.path) + '</td>' +
+          '<td class="mono muted">' + fmtBytesShort(e.bytes) + '</td>' +
+          '<td class="detail mono" title="' + esc(e.message + (e.ua ? ' · UA: ' + e.ua : '')) + '">' + esc(e.message) + '</td></tr>'
+        ).join('');
+      }
+    }
+
+    // Active sessions + session events
+    renderSessions(d);
+    const evList = d.sessionEvents || [];
+    const evCntEl = document.getElementById('sessionEventsCount');
+    if (evCntEl) evCntEl.textContent = '(' + evList.length + ')';
+    const eventsKey = JSON.stringify(evList);
+    if (eventsKey !== prevEventsKey) {
+      prevEventsKey = eventsKey;
+      document.getElementById('sessionEvents').innerHTML = evList.map(e =>
+        '<div>' + clock(e.ts) + ' · ' + esc(e.kind) + ' <span class="pill info">' + esc(e.action) + '</span> <span class="muted">' + esc(e.id) + '</span></div>'
+      ).join('') || '<div class="muted">No session events yet.</div>';
+    }
+
+    // Live shell console drawer & badge
+    renderConsole(d);
+    renderSecurity(d);
+    renderPendingOAuth(d);
+
+    // Background jobs
+    const jobsCard = document.getElementById('jobsCard');
+    const jobsList = d.jobs || [];
+    jobsCard.style.display = jobsList.length ? 'block' : 'none';
+    const jcEl = document.getElementById('jobsCount');
+    if (jcEl) {
+      const runningCount = jobsList.filter(j => j.status === 'running').length;
+      jcEl.textContent = '(' + jobsList.length + (runningCount ? ' · ' + runningCount + ' running' : '') + ')';
+    }
+    const jobsKey = JSON.stringify(jobsList);
+    if (jobsKey !== prevJobsKey) {
+      prevJobsKey = jobsKey;
+      const newlyFinishedJobShimmers = [];
+      if (!jobsTableHydrated) {
+        jobsTableHydrated = true;
+        prevJobStatuses.clear();
+        for (const j of jobsList) {
+          if (j && j.id != null) prevJobStatuses.set(String(j.id), j.status);
+        }
+      } else {
+        const currentIds = new Set();
+        for (const j of jobsList) {
+          if (!j || j.id == null) continue;
+          const jid = String(j.id);
+          currentIds.add(jid);
+          const prevStatus = prevJobStatuses.get(jid);
+          if (j.status !== 'running' && (!prevStatus || prevStatus === 'running')) {
+            const cls = getJobFinishShimmer(j);
+            if (cls) newlyFinishedJobShimmers.push({ id: jid, cls });
+          }
+          prevJobStatuses.set(jid, j.status);
+        }
+        for (const oldId of [...prevJobStatuses.keys()]) {
+          if (!currentIds.has(oldId)) prevJobStatuses.delete(oldId);
+        }
+      }
+      const jb = document.getElementById('jobsBody');
+      const jTbl = jb.closest('table');
+      if (jTbl) jTbl.classList.toggle('is-empty', jobsList.length === 0);
+      const jobItems = jobsList.map(j => {
+        const isRun = j.status === 'running';
+        const isOkExit = j.status === 'exited' && (j.exitCode === 0 || j.exitCode == null);
+        const pillCls = isRun ? 'run' : (isOkExit ? 'ok' : (j.status === 'stopped' ? 'info' : 'err'));
+        const statusText = isRun
+          ? spinnerIconSvg() + '<span>running</span>'
+          : (j.status === 'exited' && j.exitCode != null ? 'exit ' + j.exitCode : esc(j.status));
+        const actionHtml = '<div style="display:flex;gap:5px;justify-content:flex-end;">' +
+          '<button type="button" class="btn" style="padding:4px 8px;font-size:11px;" data-job-logs="' + esc(j.id) + '">Logs</button>' +
+          (isRun ? '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:11px;" data-job-id="' + esc(j.id) + '">Stop</button>' : '') +
+          '</div>';
+        const rowCls = isRun ? 'job-row job-live row-live' : 'job-row';
+        return {
+          key: 'job:' + j.id,
+          stateKey: [j.status, j.exitCode ?? '', j.pid ?? '', j.command || '', j.startedAt || ''].join('|'),
+          html: '<tr class="' + rowCls + '" data-job-row-id="' + esc(j.id) + '">' +
+            '<td class="mono muted">' + esc(j.id) + '</td>' +
+            '<td><span class="job-cmd-text mono">' + esc(j.command) + '</span></td>' +
+            '<td><span class="pill ' + pillCls + '">' + statusText + '</span></td>' +
+            '<td class="mono muted"' + (j.startedAt ? ' data-time-ago="' + esc(j.startedAt) + '">' + esc(timeAgo(j.startedAt)) : '>—') + '</td>' +
+            '<td>' + actionHtml + '</td></tr>'
+        };
+      });
+      reconcileTableRows(
+        jb,
+        jobItems,
+        tr => tr.dataset.jobRowId ? 'job:' + tr.dataset.jobRowId : '',
+        ''
+      );
+      const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reducedMotion && newlyFinishedJobShimmers.length) {
+        const rowsByJobId = new Map();
+        for (const child of [...jb.children]) {
+          if (child && child.dataset && child.dataset.jobRowId) {
+            rowsByJobId.set(child.dataset.jobRowId, child);
+          }
+        }
+        for (const item of newlyFinishedJobShimmers) {
+          const tr = rowsByJobId.get(item.id);
+          if (tr) triggerCallFinishShimmer(tr, item.cls);
+        }
+      }
+    }
+
+    // Active CLI REPL Sessions card
+    const replCard = document.getElementById('replCard');
+    const replList = Array.isArray(d.replSessions) ? d.replSessions : [];
+    if (replCard) {
+      replCard.style.display = replList.length ? 'block' : 'none';
+      const rcEl = document.getElementById('replCount');
+      if (rcEl) rcEl.textContent = '(' + replList.length + ')';
+      const replKey = JSON.stringify(replList.map(r => [r.key, r.pid, r.inTurn, r.unresponsive, r.lastActivityAt]));
+      if (replKey !== prevReplKey) {
+        prevReplKey = replKey;
+        const rb = document.getElementById('replBody');
+        if (rb) {
+          const rTbl = rb.closest('table');
+          if (rTbl) rTbl.classList.toggle('is-empty', replList.length === 0);
+          rb.innerHTML = replList.map(r => {
+            const stCls = r.unresponsive ? 'err' : (r.inTurn ? 'run' : 'ok');
+            const stHtml = r.unresponsive
+              ? '<span>unresponsive</span>'
+              : (r.inTurn ? (spinnerIconSvg() + '<span>in turn</span>') : '<span>idle · live</span>');
+            return '<tr class="job-row' + (r.inTurn ? ' job-live row-live' : '') + '">' +
+              '<td class="mono"><strong>' + esc(r.identifier) + '</strong></td>' +
+              '<td class="mono muted">' + esc(r.pid ?? '—') + '</td>' +
+              '<td><span class="pill ' + stCls + '">' + stHtml + '</span></td>' +
+              '<td class="mono muted" title="' + esc(r.lastActivityAt || '') + '"' + (r.lastActivityAt ? ' data-time-ago="' + esc(r.lastActivityAt) + '">' + esc(timeAgo(r.lastActivityAt)) : '>—') + '</td>' +
+              '<td><div style="display:flex;gap:5px;justify-content:flex-end;">' +
+                '<button type="button" class="btn" style="padding:4px 8px;font-size:11px;" data-cli-repl-logs="' + esc(r.key) + '">Logs</button>' +
+                '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:11px;" data-cli-repl-stop="' + esc(r.key) + '">Stop</button>' +
+              '</div></td></tr>';
+          }).join('');
+        }
+      }
+    }
+    syncScrollFades();
+    syncProfileScrollBlurs();
+
+  } catch (e) {
+    document.getElementById('statusLine').textContent = 'SERVER DISCONNECTED';
+  } finally {
+    tickInFlight = false;
+    if (tickQueued) {
+      tickQueued = false;
+      tick();
+    }
+  }
+}
+
+function stopDashboardEvents(){
+  dashboardSseActive = false;
+  if (dashboardSseRetryTimer) {
+    clearTimeout(dashboardSseRetryTimer);
+    dashboardSseRetryTimer = null;
+  }
+  if (dashboardSseAbort) {
+    try { dashboardSseAbort.abort(); } catch {}
+    dashboardSseAbort = null;
+  }
+}
+
+function scheduleDashboardEventsReconnect(){
+  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden)) return;
+  if (dashboardSseRetryTimer) return;
+  const wait = dashboardSseBackoffMs;
+  dashboardSseBackoffMs = Math.min(5000, Math.round(dashboardSseBackoffMs * 1.8));
+  dashboardSseRetryTimer = setTimeout(() => {
+    dashboardSseRetryTimer = null;
+    if (dashboardSseActive && !document.hidden) connectDashboardEvents();
+  }, wait);
+}
+
+async function connectDashboardEvents(){
+  if (!dashboardSseActive || (typeof document !== 'undefined' && document.hidden)) return;
+  if (typeof fetch !== 'function' || typeof ReadableStream === 'undefined') return;
+  if (dashboardSseAbort) {
+    try { dashboardSseAbort.abort(); } catch {}
+  }
+  const ac = new AbortController();
+  dashboardSseAbort = ac;
+  try {
+    const res = await apiFetch('/api/events', {
+      method: 'GET',
+      headers: { 'Accept': 'text/event-stream' },
+      cache: 'no-store',
+      signal: ac.signal
+    });
+    if (res.status === 401) {
+      if (await handleAuthSecretRotated()) return;
+      throw new Error('Unauthorized');
+    }
+    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+    dashboardSseBackoffMs = 500;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (dashboardSseActive && !ac.signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let sep;
+      while ((sep = buf.indexOf('\n\n')) !== -1) {
+        const rawBlock = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        if (!rawBlock.trim()) continue;
+        let evName = 'message';
+        for (const line of rawBlock.split('\n')) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim();
+        }
+        if (evName === 'dirty') {
+          tick();
+          if (activeDrawerPoll && typeof activeDrawerPoll.poll === 'function') activeDrawerPoll.poll();
+        } else if (evName === 'ready') {
+          tick();
+        }
+      }
+    }
+  } catch (e) {
+    if (ac.signal.aborted || !dashboardSseActive) return;
+    const statusEl = document.getElementById('statusLine');
+    if (statusEl) statusEl.textContent = 'SERVER DISCONNECTED';
+  } finally {
+    if (dashboardSseAbort === ac) dashboardSseAbort = null;
+    if (dashboardSseActive && !document.hidden) scheduleDashboardEventsReconnect();
+  }
+}
+
+function startDashboardEvents(){
+  if (dashboardSseActive) return;
+  dashboardSseActive = true;
+  dashboardSseBackoffMs = 500;
+  connectDashboardEvents();
+}
+
+function closeIntro(){
+  try { localStorage.setItem('emcp-intro-seen', '1'); } catch (e) {}
+  document.getElementById('introOverlay').style.display = 'none';
+  syncBodyScrollLock();
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (isOverlayVisible('oauthApprovalOverlay')) return;
+    if (isOverlayVisible('revertModalOverlay')) { closeRevertModal(); return; }
+    if (isOverlayVisible('rotateTokenOverlay')) { closeRotateModal(); return; }
+    if (isOverlayVisible('tailscaleMissingOverlay')) { closeTailscaleMissingModal(); return; }
+    if (isOverlayVisible('deleteWorkspaceOverlay')) { closeDeleteWorkspaceModal(); return; }
+    if (isOverlayVisible('releaseNotesOverlay')) { closeReleaseNotesModal(); return; }
+    if (isOverlayVisible('introOverlay')) { closeIntro(); return; }
+    if (shownToolName) { hideToolHoverCard(); return; }
+    if (isDrawerOpen('cliToolDrawer')) { closeCliToolDrawer(); return; }
+    if (isDrawerOpen('callDrawer')) { closeCallDetail(); return; }
+    if (isDrawerOpen('toolDrawer')) { closeToolList(); return; }
+    if (isDrawerOpen('consoleDrawer')) { closeConsoleDrawer(); return; }
+    if (isDrawerOpen('oauthDrawer')) { closeOAuthDrawer(); return; }
+    if (isDrawerOpen('presetsDrawer')) { closePresetsDrawer(); return; }
+  });
+  document.addEventListener('mouseover', (e) => {
+    const card = e.target.closest('#toolHoverCard');
+    if (card) {
+      if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+      return;
+    }
+    const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
+    if (!area) return;
+    if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+    const name = area.dataset.toolHover;
+    if (!name) return;
+    if (shownToolName === name) {
+      hoveredToolName = name;
+      return;
+    }
+    if (shownToolName) {
+      if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+      hoveredToolName = name;
+      showToolHoverCard(name, area);
+      return;
+    }
+    if (hoveredToolName === name && toolHoverTimer) return;
+    if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+    hoveredToolName = name;
+    toolHoverTimer = setTimeout(() => {
+      toolHoverTimer = null;
+      if (hoveredToolName === name) showToolHoverCard(name, area);
+    }, 250);
+  });
+  document.addEventListener('focusin', (e) => {
+    const info = e.target.closest && e.target.closest('#toolDrawerBody .tool-info-area');
+    if (!info) return;
+    const row = info.closest('[data-tool-hover]');
+    if (!row || !row.dataset.toolHover) return;
+    if (toolHideTimer) { clearTimeout(toolHideTimer); toolHideTimer = null; }
+    showToolHoverCard(row.dataset.toolHover, row);
+  });
+  document.addEventListener('focusout', (e) => {
+    const info = e.target.closest && e.target.closest('#toolDrawerBody .tool-info-area');
+    if (!info) return;
+    const next = e.relatedTarget;
+    if (next && (next.closest('#toolHoverCard') || next.closest('#toolDrawerBody .tool-info-area'))) return;
+    if (toolHideTimer) clearTimeout(toolHideTimer);
+    toolHideTimer = setTimeout(() => {
+      toolHideTimer = null;
+      if (!hoveredToolName) hideToolHoverCard();
+    }, 180);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const area = e.target.closest('#toolDrawerBody [data-tool-hover]');
+    if (area && (!e.relatedTarget || !area.contains(e.relatedTarget))) {
+      if (toolHoverTimer) { clearTimeout(toolHoverTimer); toolHoverTimer = null; }
+      hoveredToolName = '';
+      if (shownToolName) {
+        if (toolHideTimer) clearTimeout(toolHideTimer);
+        toolHideTimer = setTimeout(() => {
+          toolHideTimer = null;
+          hideToolHoverCard();
+        }, 260);
+      }
+      return;
+    }
+    const card = e.target.closest('#toolHoverCard');
+    if (card && (!e.relatedTarget || !card.contains(e.relatedTarget))) {
+      if (toolHideTimer) clearTimeout(toolHideTimer);
+      toolHideTimer = setTimeout(() => {
+        toolHideTimer = null;
+        hideToolHoverCard();
+      }, 180);
+    }
+  });
+  document.addEventListener('scroll', (e) => {
+    if (e.target && e.target.id === 'toolDrawer') hideToolHoverCard();
+    if (e.target && e.target.classList && e.target.classList.contains('scroll-box')) syncScrollFades(e.target);
+    if (e.target && (e.target.id === 'profilesList' || e.target.id === 'profileDetailContent')) syncProfileScrollBlurs(e.target);
+  }, true);
+  window.addEventListener('resize', () => {
+    syncScrollFades();
+    syncProfileScrollBlurs();
+  });
+  window.addEventListener('popstate', () => {
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      const fromUrl = (params.get('ws') || '').trim();
+      const rawTab = (params.get('tab') || '').trim();
+      if (fromUrl) {
+        enterWorkspaceView(fromUrl, VALID_WORKSPACE_TABS.has(rawTab) ? rawTab : 'mcp', { skipHistory: true, force: true });
+      } else {
+        showLandingView({ skipHistory: true, force: true });
+      }
+    } catch (e) {}
+  });
+
+  const landingWsEl = document.getElementById('landingWorkspaceList');
+  if (landingWsEl) {
+    landingWsEl.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('button[data-ws-delete]');
+      if (delBtn) {
+        e.stopPropagation();
+        openDeleteOrResetWorkspaceModal(delBtn.dataset.wsDelete, 'delete');
+        return;
+      }
+      const btn = e.target.closest('button[data-ws-id]');
+      if (btn) enterWorkspaceView(btn.dataset.wsId, 'mcp');
+    });
+  }
+  const wsFoldersEl = document.getElementById('workspaceFoldersList');
+  if (wsFoldersEl) {
+    wsFoldersEl.addEventListener('click', (e) => {
+      const rem = e.target.closest('button[data-folder-idx]');
+      if (rem) return removeWorkspaceFolder(Number(rem.dataset.folderIdx), rem);
+    });
+  }
+  document.getElementById('jobsBody').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-job-id]');
+    if (btn) return stopJob(btn.dataset.jobId);
+    const logBtn = e.target.closest('button[data-job-logs]');
+    if (logBtn) return openJobLogs(logBtn.dataset.jobLogs);
+    const row = e.target.closest('tr.job-row[data-job-row-id]');
+    if (row) return openJobLogs(row.dataset.jobRowId);
+  });
+  const replBodyEl = document.getElementById('replBody');
+  if (replBodyEl) {
+    replBodyEl.addEventListener('click', (e) => {
+      const logBtn = e.target.closest('button[data-cli-repl-logs]');
+      if (logBtn) return openReplLogs(logBtn.dataset.cliReplLogs);
+      const stopBtn = e.target.closest('button[data-cli-repl-stop]');
+      if (stopBtn) return stopCliReplSession(stopBtn.dataset.cliReplStop, stopBtn);
+    });
+  }
+  document.getElementById('callsBody').addEventListener('click', (e) => {
+    const liveRow = e.target.closest('tr.call-row[data-live-call-id]');
+    if (liveRow) return openLiveCall(Number(liveRow.dataset.liveCallId));
+    const row = e.target.closest('tr.call-row[data-call-id]');
+    if (row) {
+      const subStep = e.target.closest('.call-batch-subline[data-step-index]');
+      const focusIdx = subStep && subStep.dataset.stepIndex ? Number(subStep.dataset.stepIndex) : null;
+      openCallDetail(Number(row.dataset.callId), Number.isInteger(focusIdx) && focusIdx > 0 ? { focusStepIndex: focusIdx } : undefined);
+    }
+  });
+  document.addEventListener('click', (e) => {
+    const openClientBtn = e.target.closest('#oauthClientsList [data-open-oauth-client]');
+    if (openClientBtn) return openOAuthDrawer(openClientBtn.dataset.openOauthClient);
+    const moreClientsBtn = e.target.closest('#oauthClientsList [data-open-oauth-drawer]');
+    if (moreClientsBtn) return openOAuthDrawer();
+    const revokeDrawerBtn = e.target.closest('#oauthDrawerBody button[data-revoke-client]');
+    if (revokeDrawerBtn) return revokeOAuthClient(revokeDrawerBtn.dataset.revokeClient, revokeDrawerBtn);
+    const chip = e.target.closest('#toolDrawerBody button[data-tool-cat]');
+    if (chip) return toggleToolCategory(chip.dataset.toolCat, chip.dataset.catNext === '1');
+    const openPresetsBtn = e.target.closest('[data-open-presets]');
+    if (openPresetsBtn) { closeToolList(); return openPresetsDrawer(); }
+    const toolInfoArea = e.target.closest('#toolDrawerBody .tool-info-area');
+    if (toolInfoArea && !e.target.closest('button')) {
+      const row = toolInfoArea.closest('[data-tool-hover]');
+      if (row && row.dataset.toolHover) {
+        if (shownToolName === row.dataset.toolHover) hideToolHoverCard();
+        else showToolHoverCard(row.dataset.toolHover, row);
+      }
+      return;
+    }
+    const pTestBtn = e.target.closest('#presetsList button[data-preset-test]');
+    if (pTestBtn) {
+      const idx = pTestBtn.dataset.presetTest.indexOf(':');
+      return testPreset(pTestBtn.dataset.presetTest.slice(0, idx), pTestBtn.dataset.presetTest.slice(idx + 1), pTestBtn);
+    }
+    const pEditBtn = e.target.closest('#presetsList button[data-preset-edit]');
+    if (pEditBtn) {
+      const idx = pEditBtn.dataset.presetEdit.indexOf(':');
+      return editPreset(pEditBtn.dataset.presetEdit.slice(0, idx), pEditBtn.dataset.presetEdit.slice(idx + 1));
+    }
+    const pDelBtn = e.target.closest('#presetsList button[data-preset-delete]');
+    if (pDelBtn) {
+      const idx = pDelBtn.dataset.presetDelete.indexOf(':');
+      return deletePreset(pDelBtn.dataset.presetDelete.slice(0, idx), pDelBtn.dataset.presetDelete.slice(idx + 1), pDelBtn);
+    }
+    const pSuggBtn = e.target.closest('#presetSuggestions button[data-preset-suggest]');
+    if (pSuggBtn) return addSuggestedPreset(Number(pSuggBtn.dataset.presetSuggest), pSuggBtn);
+    const profSelBtn = e.target.closest('#profilesList button[data-profile-select]');
+    if (profSelBtn) {
+      const targetId = profSelBtn.dataset.profileSelect;
+      if (targetId !== selectedProfileEditId && !confirmDiscardUnsavedProfile()) return;
+      const st = getProfilesState(lastDashboard);
+      const prof = st.profiles && st.profiles[targetId];
+      if (prof) {
+        loadProfileIntoEditor(prof);
+        prevProfilesDrawerKey = '';
+        renderProfilesDrawer(lastDashboard, { force: true });
+      }
+      return;
+    }
+    const profMatClear = e.target.closest('#profileEditorBody button[data-prof-matrix-clear]');
+    if (profMatClear && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [] };
+      refreshProfileToolMatrixOnly();
+      return;
+    }
+    const profMatCat = e.target.closest('#profileEditorBody button[data-prof-matrix-cat]');
+    if (profMatCat && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      const cat = profMatCat.dataset.profMatrixCat;
+      const enable = profMatCat.dataset.profMatrixNext === '1';
+      const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
+      const inCat = eligible.filter(t => (t.category || 'Other') === cat);
+      const set = getEffectiveAllowSet(profileEditorDraft, eligible);
+      for (const t of inCat) {
+        if (enable) set.add(t.name);
+        else set.delete(t.name);
+      }
+      if (eligible.length > 0 && set.size === eligible.length && eligible.every(t => set.has(t.name))) {
+        profileEditorDraft.toolPolicy = { mode: 'all_except_disabled', tools: [] };
+      } else {
+        profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [...set] };
+      }
+      refreshProfileToolMatrixOnly();
+      return;
+    }
+    const cliReplLogsBtn = e.target.closest('#profileEditorBody button[data-cli-repl-logs]');
+    if (cliReplLogsBtn) return openReplLogs(cliReplLogsBtn.dataset.cliReplLogs);
+    const cliReplStopBtn = e.target.closest('#profileEditorBody button[data-cli-repl-stop]');
+    if (cliReplStopBtn) return stopCliReplSession(cliReplStopBtn.dataset.cliReplStop, cliReplStopBtn);
+    const cliAddBtn = e.target.closest('#profileEditorBody button[data-cli-add]');
+    if (cliAddBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      openCliToolDrawer(-1);
+      return;
+    }
+    const cliEditBtn = e.target.closest('#profileEditorBody button[data-cli-edit]');
+    if (cliEditBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      const idx = Number(cliEditBtn.dataset.cliEdit);
+      openCliToolDrawer(idx);
+      return;
+    }
+    const cliToggleBtn = e.target.closest('#profileEditorBody button[data-cli-toggle]');
+    if (cliToggleBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      if (cliToolFormOpen) syncCliToolDraftFromInputs();
+      const idx = Number(cliToggleBtn.dataset.cliToggle);
+      const entry = (profileEditorDraft.cliTools || [])[idx];
+      if (entry) {
+        entry.enabled = entry.enabled === false ? true : false;
+        const sub = document.getElementById('profCliSubpanel');
+        if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+        setProfileEditorMsg('Toggled "' + entry.identifier + '" — click "Save" to persist.', true);
+      }
+      return;
+    }
+    const cliDelBtn = e.target.closest('#profileEditorBody button[data-cli-delete]');
+    if (cliDelBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      if (cliToolFormOpen) syncCliToolDraftFromInputs();
+      const idx = Number(cliDelBtn.dataset.cliDelete);
+      const list = profileEditorDraft.cliTools || [];
+      if (idx >= 0 && idx < list.length) {
+        const removed = list.splice(idx, 1)[0];
+        if (cliToolEditIndex === idx) {
+          closeCliToolDrawer();
+        } else if (cliToolEditIndex > idx) {
+          cliToolEditIndex--;
+        }
+        const sub = document.getElementById('profCliSubpanel');
+        if (sub) sub.innerHTML = renderCliToolsSubpanelInnerHtml(profileEditorDraft, lastDashboard);
+        setProfileEditorMsg('Removed "' + (removed?.identifier || 'CLI') + '" — click "Save" to persist.', true);
+      }
+      return;
+    }
+    const cliBrowseBtn = e.target.closest('#cliToolDrawerBody button[data-cli-browse]');
+    if (cliBrowseBtn) return browseCliExecutablePath(cliBrowseBtn);
+    const cliModeBtn = e.target.closest('#cliToolDrawerBody button[data-cli-mode]');
+    if (cliModeBtn && cliToolDraft) {
+      syncCliToolDraftFromInputs();
+      cliToolDraft.mode = cliModeBtn.dataset.cliMode || 'oneshot';
+      const drawerBody = document.getElementById('cliToolDrawerBody');
+      if (drawerBody) {
+        drawerBody.querySelectorAll('button[data-cli-mode]').forEach(b => b.classList.toggle('active', b.dataset.cliMode === cliToolDraft.mode));
+        const hintEl = document.getElementById('cliModeHint');
+        if (hintEl) hintEl.textContent = cliModeHelpText(cliToolDraft.mode);
+      }
+      return;
+    }
+    const row = e.target.closest('#consoleViewport [data-console-call]');
+    if (row) return openCallDetail(Number(row.dataset.consoleCall));
+    const expandBtn = e.target.closest('#callDrawerBody button[data-diff-expand]');
+    if (expandBtn) {
+      const block = expandBtn.closest('.diff-block');
+      if (block) block.querySelectorAll('.diff-lines-rest').forEach(el => { el.style.display = 'block'; });
+      expandBtn.remove();
+      return;
+    }
+    const modeBtn = e.target.closest('#callDrawerBody button[data-diff-mode]');
+    if (modeBtn) {
+      const block = modeBtn.closest('.diff-block');
+      const uni = block && block.querySelector('.diff-unified');
+      const spl = block && block.querySelector('.diff-split');
+      if (uni && spl) {
+        const showSplit = spl.style.display === 'none';
+        uni.style.display = showSplit ? 'none' : 'block';
+        spl.style.display = showSplit ? 'grid' : 'none';
+        modeBtn.textContent = showSplit ? 'Unified' : 'Split';
+      }
+      return;
+    }
+    const copyTextBtn = e.target.closest('#callDrawerBody button[data-copy-text]');
+    if (copyTextBtn && navigator.clipboard) {
+      navigator.clipboard.writeText(copyTextBtn.dataset.copyText || '').then(() => {
+        const orig = copyTextBtn.textContent;
+        copyTextBtn.textContent = 'Copied!';
+        setTimeout(() => { copyTextBtn.textContent = orig; }, 1200);
+      }).catch(() => {});
+      return;
+    }
+    const copyTaBtn = e.target.closest('#callDrawerBody button[data-copy-textarea]');
+    if (copyTaBtn) {
+      const detail = copyTaBtn.closest('.detail-row');
+      const ta = detail && detail.querySelector('textarea');
+      if (ta && navigator.clipboard) {
+        navigator.clipboard.writeText(ta.value).then(() => {
+          const orig = copyTaBtn.textContent;
+          copyTaBtn.textContent = 'Copied!';
+          setTimeout(() => { copyTaBtn.textContent = orig; }, 1200);
+        }).catch(() => {});
+      }
+      return;
+    }
+  });
+  document.addEventListener('change', (e) => {
+    const cb = e.target.closest('#toolDrawerBody input[data-toggle-tool]');
+    if (cb && !cb.disabled) toggleSingleTool(cb.dataset.toggleTool, cb.checked);
+    if (e.target && e.target.id === 'profToolAllEligibleCb' && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
+      if (e.target.checked) {
+        profileEditorDraft.toolPolicy = { mode: 'all_except_disabled', tools: [] };
+      } else {
+        const curSet = getEffectiveAllowSet(profileEditorDraft, eligible);
+        profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [...curSet] };
+      }
+      refreshProfileToolMatrixOnly();
+    }
+    const pmCb = e.target.closest('#profileEditorBody input[data-prof-matrix-tool]');
+    if (pmCb && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
+      const set = getEffectiveAllowSet(profileEditorDraft, eligible);
+      if (pmCb.checked) set.add(pmCb.dataset.profMatrixTool);
+      else set.delete(pmCb.dataset.profMatrixTool);
+      if (eligible.length > 0 && set.size === eligible.length && eligible.every(t => set.has(t.name))) {
+        profileEditorDraft.toolPolicy = { mode: 'all_except_disabled', tools: [] };
+      } else {
+        profileEditorDraft.toolPolicy = { mode: 'allowlist', tools: [...set] };
+      }
+      refreshProfileToolMatrixOnly();
+    }
+    if (e.target && e.target.id === 'profEditShellDisabled' && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+      syncDraftFromEditorInputs();
+      refreshProfileToolMatrixOnly();
+    }
+  });
+  document.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'newProfileNameInput') {
+      const cnt = document.getElementById('newProfileNameCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
+    }
+    if (e.target && e.target.id === 'newProfileDescInput') {
+      const cnt = document.getElementById('newProfileDescCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_DESC_MAX_LEN;
+    }
+    if (e.target && e.target.id === 'profEditName') {
+      const cnt = document.getElementById('profEditNameCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_NAME_MAX_LEN;
+      const heading = document.getElementById('profileDetailHeading');
+      if (heading) heading.textContent = e.target.value.trim() || 'Untitled Profile';
+    }
+    if (e.target && e.target.id === 'profEditDesc') {
+      const cnt = document.getElementById('profEditDescCount');
+      if (cnt) cnt.textContent = e.target.value.length + '/' + PROFILE_DESC_MAX_LEN;
+    }
+    if (e.target && e.target.id === 'profToolSearchInput') {
+      profileToolSearch = e.target.value || '';
+      refreshProfileToolMatrixOnly();
+    }
+    if (e.target && e.target.id === 'cliFormDefaultArgs') {
+      const prev = document.getElementById('cliFormArgsPreview');
+      if (prev) prev.innerHTML = renderCliArgsPreviewHtml(e.target.value);
+    }
+    if (e.target && e.target.id === 'cliFormPath' && cliToolDraft) {
+      cliToolDraft.executablePath = e.target.value.trim();
+      const warnSlot = document.getElementById('cliShellWarnSlot');
+      if (warnSlot) {
+        const isShell = isShellBinaryClientPath(cliToolDraft.executablePath);
+        const bn = cliToolDraft.executablePath.replace(/\\/g, '/').split('/').pop() || '';
+        warnSlot.innerHTML = isShell
+          ? '<div class="cli-shell-warn">' +
+              '<div><strong>Warning:</strong> <code>' + esc(bn) + '</code> is a general shell interpreter. Allowlisting it bypasses CLI Sandbox restrictions and grants arbitrary command execution.</div>' +
+              '<label class="check-pill" style="color:var(--err-text);font-size:11px;">' +
+                '<input type="checkbox" id="cliFormAllowShell"' + (cliToolDraft.allowShellBinary ? ' checked' : '') + '>' +
+                '<span>I understand the risk and explicitly allow this shell interpreter</span>' +
+              '</label>' +
+            '</div>'
+          : '';
+      }
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopDashboardEvents();
+    } else {
+      tickClock();
+      tick();
+      startDashboardEvents();
+      if (activeDrawerPoll && typeof activeDrawerPoll.poll === 'function') activeDrawerPoll.poll();
+    }
+  });
+  window.addEventListener('pagehide', () => stopDashboardEvents());
+  window.addEventListener('beforeunload', () => stopDashboardEvents());
+
+  applyViewStateToDom();
+  try {
+    if (!localStorage.getItem('emcp-intro-seen')) {
+      document.getElementById('introOverlay').style.display = 'flex';
+      syncBodyScrollLock();
+    }
+  } catch (e) {}
+
+  tick();
+  tickClock();
+  startDashboardEvents();
+  // Low-frequency safety poll (25s) catches passive time-based transitions (e.g. idle session expiry)
+  setInterval(tick, 25000);
+  setInterval(tickClock, 1000);
+}

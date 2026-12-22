@@ -86,9 +86,17 @@ try {
 const GITHUB_REPO_URL = 'https://github.com/doc-shashank/easy-mcp';
 const RELEASE_NOTES_PATH = path.join(__dirname, '..', 'RELEASE_NOTES.md');
 const dashboardDir = path.join(__dirname, '..', 'dashboard');
+const { DASHBOARD_SCRIPTS } = require('../dashboard/js/manifest');
 const DASHBOARD_HTML = fs.readFileSync(path.join(dashboardDir, 'index.html'), 'utf8');
 const DASHBOARD_CSS = fs.readFileSync(path.join(dashboardDir, 'style.css'), 'utf8');
-const DASHBOARD_JS = fs.readFileSync(path.join(dashboardDir, 'app.js'), 'utf8');
+const DASHBOARD_JS_FILES = new Map();
+const dashboardJsParts = [];
+for (const rel of DASHBOARD_SCRIPTS) {
+  const src = fs.readFileSync(path.join(dashboardDir, 'js', rel), 'utf8');
+  DASHBOARD_JS_FILES.set('/dashboard/js/' + rel, src);
+  dashboardJsParts.push(`/* === dashboard/js/${rel} === */\n${src}`);
+}
+const DASHBOARD_JS = dashboardJsParts.join('\n\n');
 
 const MAX_SERVER_LOGS = 300;
 const MAX_DASHBOARD_SSE = 8;
@@ -1870,6 +1878,7 @@ const server = http.createServer(async (req, res) => {
       || url.pathname === '/dashboard'
       || url.pathname === '/dashboard/style.css'
       || url.pathname === '/dashboard/app.js'
+      || DASHBOARD_JS_FILES.has(url.pathname)
       || url.pathname.startsWith('/api/');
 
     if (isAdminRoute) {
@@ -1978,6 +1987,14 @@ const server = http.createServer(async (req, res) => {
         'X-Content-Type-Options': 'nosniff'
       });
       return res.end(DASHBOARD_JS);
+    }
+    if (req.method === 'GET' && DASHBOARD_JS_FILES.has(url.pathname)) {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(DASHBOARD_JS_FILES.get(url.pathname));
     }
 
     // Admin API routes

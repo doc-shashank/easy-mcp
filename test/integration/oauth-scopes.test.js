@@ -12,13 +12,24 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
   it('gates dashboard routes over tunnel headers and publishes consistent 4-tier discovery metadata', async (t) => {
     const app = await startTestServer(t, { enableShell: true });
 
-    for (const [assetPath, mimeRe] of [['/', /text\/html/], ['/dashboard/style.css', /text\/css/], ['/dashboard/app.js', /javascript/]]) {
+    for (const [assetPath, mimeRe] of [
+      ['/', /text\/html/],
+      ['/dashboard/style.css', /text\/css/],
+      ['/dashboard/app.js', /javascript/],
+      ['/dashboard/js/core/state.js', /javascript/]
+    ]) {
       const okRes = await fetch(`${app.baseUrl}${assetPath}`);
       assert.equal(okRes.status, 200);
       assert.match(okRes.headers.get('content-type') || '', mimeRe);
 
       const blocked = await fetch(`${app.baseUrl}${assetPath}`, { headers: { 'cf-connecting-ip': '203.0.113.5' } });
       assert.equal(blocked.status, 404, `${assetPath} must return 404 over tunnel headers`);
+    }
+
+    // Unlisted /dashboard/js/* paths are not in the startup allowlist
+    for (const unlisted of ['/dashboard/js/manifest.js', '/dashboard/js/nonexistent.js']) {
+      const res = await fetch(`${app.baseUrl}${unlisted}`);
+      assert.notEqual(res.status, 200, `${unlisted} must not be served`);
     }
 
     const expectedScopes = ['mcp', 'mcp:read', 'mcp:write', 'mcp:shell'];
