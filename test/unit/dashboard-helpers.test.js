@@ -358,4 +358,69 @@ describe('dashboard pure UI helper functions', () => {
     assert.ok(idx123 > 0 && idx121 > idx123 && idx119 > idx121, 'Audit rows must be ordered by id descending');
     assert.match(md, /\| #119 \|[^\n]*Ran Command: npm test · Dispatched to Job#1 \|/);
   });
+
+  it('covers v3.0.0-alpha.4 pure UI fixes (write_file overwrite verb, timeAgo guard, aligned split diff, valid batch markup, CSS, Read-Only lock, CLI regex)', () => {
+    // Bug #22: write_file distinguishes overwrite (Wrote) from create (Created)
+    const sCreate = ui.formatCallTableSummaryHtml({ tool: 'write_file', ok: true, meta: { path: 'src/new.js', lines: 10, created: true } });
+    const sOverwrite = ui.formatCallTableSummaryHtml({ tool: 'write_file', ok: true, meta: { path: 'src/existing.js', lines: 10, created: false } });
+    assert.match(sCreate, />Created<\/span>.*new\.js.*\+10/);
+    assert.match(sOverwrite, />Wrote<\/span>.*existing\.js.*\+10/);
+
+    // Bug #30: timeAgo never returns NaNd ago on invalid/missing dates
+    assert.equal(ui.timeAgo('not-a-date'), '—');
+    assert.equal(ui.timeAgo(''), '—');
+    assert.equal(ui.timeAgo(null), '—');
+
+    // Bug #27: Split diff aligns del+add hunk crossing the 250-line preview cap
+    const linesBefore = Array.from({ length: 245 }, (_, i) => `same ${i}`)
+      .concat(Array.from({ length: 10 }, (_, i) => `old hunk ${i}`));
+    const linesAfter = Array.from({ length: 245 }, (_, i) => `same ${i}`)
+      .concat(Array.from({ length: 10 }, (_, i) => `new hunk ${i}`));
+    const splitHtml = ui.renderDiffBlock('Boundary Hunk', linesBefore.join('\n'), linesAfter.join('\n'));
+    const cols = splitHtml.split('<div class="diff-split-col">');
+    assert.equal(cols.length, 3);
+    assert.match(cols[1], /- old hunk 0/);
+    assert.match(cols[2], /\+ new hunk 0/);
+    assert.equal(cols[2].includes('diff-empty-slot'), false);
+
+    // Bug #28: Failed line-range edit_file renders attempted range without misleading "(no changes)"
+    const failedRangeHtml = ui.renderStructuredArgs('edit_file', { path: 'a.js', start_line: 10, end_line: 15, new_text: 'const x = 1;' }, null);
+    assert.match(failedRangeHtml, /lines 10–15/);
+    assert.match(failedRangeHtml, /Replace lines 10–15/);
+    assert.equal(failedRangeHtml.includes('(no changes)'), false);
+
+    // Bug #31: Batch call cell must not nest block <div> inside <button>
+    const batchCell = ui.renderBatchCallCellHtml({
+      id: 99,
+      tool: 'batch',
+      ok: false,
+      meta: { totalCount: 2, okCount: 1, stepSummaries: [{ index: 1, tool: 'read_file', ok: true, meta: { path: 'a.js' } }, { index: 2, tool: 'edit_file', ok: false, error: 'boom' }] }
+    }, false);
+    assert.equal(/<div\b/i.test(batchCell), false, 'Batch call <button> must contain phrasing <span> elements only');
+    assert.match(batchCell, /class="sum-verb ico-err"/);
+
+    // Bug #21 & Light-Mode CSS: verify .sum-verb.ico-err and #introOverlay z-index >= 2500
+    const css = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'style.css'), 'utf8');
+    assert.match(css, /\.sum-verb\.ico-err\s*\{[^}]*color:\s*var\(--err-text\)/);
+    assert.match(css, /#introOverlay\s*\{[^}]*z-index:\s*2600/);
+
+    // Bug #39: getReadOnlyControlState locks Read-Only ON when enforced by profile
+    const roLocked = ui.getReadOnlyControlState({
+      readOnly: false,
+      profilesSummary: { activeProfileName: 'Review Only', activeProfileReadOnly: true }
+    });
+    assert.equal(roLocked.forcedOn, true);
+    assert.equal(roLocked.checked, true);
+    assert.equal(roLocked.disabled, true);
+    assert.match(roLocked.badgeText, /Review Only/);
+
+    // Bug #37: CLI promptPattern validation rejects invalid and ReDoS regexes
+    assert.equal(ui.validateCliPromptPatternClient('^>>>\\s*$'), '^>>>\\s*$');
+    assert.throws(() => ui.validateCliPromptPatternClient('[unclosed'), /Invalid prompt regex/);
+    assert.throws(() => ui.validateCliPromptPatternClient('(a+)+$'), /Unsafe prompt regex/);
+
+    // Bug #41: Expired OAuth countdown shows refreshing notice
+    const pastIso = new Date(Date.now() - 5000).toISOString();
+    assert.equal(ui.formatOAuthCountdown(pastIso, 0), 'Expired — refreshing…');
+  });
 });

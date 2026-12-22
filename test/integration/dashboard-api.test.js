@@ -382,4 +382,76 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const rst = await app.admin('/api/workspaces/reset', { method: 'POST', body: { workspaceId: 'default' } });
     assert.equal(rst.status, 404);
   });
+
+  it('exposes friendlyName on allTools, serverStartedAt, deduplicates linked streamable-http+sse sessions, preserves failed batch edit args, and guards funnel on workspace creation', async (t) => {
+    const http = require('node:http');
+    const app = await startTestServer(t, {
+      files: { 'edit-me.txt': 'alpha\nbeta\n' },
+      tailscaleBinFn: () => ''
+    });
+
+    // Bug #32 & #44: allTools includes friendlyName, and dashboard exposes serverStartedAt
+    const dash0 = (await app.admin('/api/dashboard')).data;
+    assert.ok(typeof dash0.serverStartedAt === 'string' && dash0.serverStartedAt.length > 0);
+    const readFileTool = dash0.allTools.find(x => x.name === 'read_file');
+    assert.ok(readFileTool && readFileTool.friendlyName === dash0.toolLabels.read_file);
+
+    // Bug #16: POST /api/workspaces/create rejects funnel when Tailscale CLI is unavailable
+    const badFunnel = await app.admin('/api/workspaces/create', {
+      method: 'POST',
+      body: { name: 'Funnel Guard WS', path: '', tunnelMode: 'funnel' }
+    });
+    assert.equal(badFunnel.status, 400);
+    assert.equal(badFunnel.data.code, 'TAILSCALE_NOT_INSTALLED');
+
+    // Bug #28: failed edit_file step inside batch retains old_text / new_text in /api/call-details
+    await app.callTool('batch', {
+      calls: [
+        { id: 'fail_edit', tool: 'edit_file', arguments: { path: 'edit-me.txt', old_text: 'MISSING_SENTINEL', new_text: 'REPLACEMENT' } }
+      ]
+    });
+    const dashAfterBatch = (await app.admin('/api/dashboard')).data;
+    const batchCall = dashAfterBatch.recentCalls.find(c => c.tool === 'batch');
+    assert.ok(batchCall);
+    const batchDetails = (await app.admin(`/api/call-details?id=${batchCall.id}`)).data;
+    const failStep = batchDetails.meta?.steps?.[0];
+    assert.ok(failStep && failStep.ok === false);
+    assert.equal(failStep.args?.old_text, 'MISSING_SENTINEL');
+    assert.equal(failStep.args?.new_text, 'REPLACEMENT');
+
+    // Bug #18: same Mcp-Session-Id on POST /mcp + GET /mcp deduplicates to 1 streamable-http+sse session
+    const initRes = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dedup-test', version: '1.0' } });
+    const sessionId = initRes.headers.get('mcp-session-id');
+    assert.ok(sessionId);
+    await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'edit-me.txt' } }, { sessionId });
+
+    const sseOpened = new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: app.port,
+        path: '/mcp',
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${app.masterToken}`,
+          Accept: 'text/event-stream',
+          'Mcp-Session-Id': sessionId
+        }
+      }, (res) => resolve({ req, res }));
+      req.on('error', reject);
+      req.end();
+    });
+    const { req: sseReq, res: sseRes } = await sseOpened;
+    t.after(() => { try { sseReq.destroy(); sseRes.destroy(); } catch {} });
+
+    const dashSess = (await app.admin('/api/dashboard')).data;
+    assert.equal(dashSess.activeSessions, 1);
+    assert.equal(dashSess.sessions.length, 1);
+    assert.equal(dashSess.sessions[0].kind, 'streamable-http+sse');
+    assert.ok(dashSess.sessions[0].calls >= 1);
+    const defSummary = dashSess.workspaces.find(w => w.id === 'default');
+    assert.equal(defSummary.activeSessions, 1);
+
+    sseReq.destroy();
+    sseRes.destroy();
+  });
 });

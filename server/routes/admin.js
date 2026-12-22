@@ -70,6 +70,7 @@ function createAdminRouter({
   readJsonBody
 }) {
   const dashboardSseClients = new Set(); // Set<{ res, keepAlive }>
+  const serverStartedAt = new Date().toISOString();
   let dashboardPushSeq = 0;
   let dashboardPushTimer = null;
   const pendingDashboardPushReasons = new Set();
@@ -174,22 +175,48 @@ function createAdminRouter({
     } = oauthState;
     const exposedTools = ws.toolRegistry.toolList();
     const exposedNames = new Set(exposedTools.map(t => t.name));
-    const sessions = [
-      ...[...ws.mcpSessions.entries()].map(([id, m]) => ({
-        kind: 'streamable-http', id: id.slice(0, 8),
-        createdAt: new Date(m.createdAt).toISOString(),
-        lastActivity: new Date(m.lastActivity || m.createdAt).toISOString(),
+    const sessionMap = new Map();
+    for (const [id, m] of ws.mcpSessions.entries()) {
+      const created = m.createdAt || Date.now();
+      const last = m.lastActivity || created;
+      sessionMap.set(id, {
+        kind: 'streamable-http',
+        id: id.slice(0, 8),
+        createdAt: new Date(created).toISOString(),
+        lastActivity: new Date(last).toISOString(),
         calls: m.calls || 0,
-        _ts: m.lastActivity || m.createdAt
-      })),
-      ...[...ws.sseSessionMeta.entries()].map(([id, m]) => ({
-        kind: m.kind, id: id.slice(0, 8),
-        createdAt: new Date(m.createdAt).toISOString(),
-        lastActivity: new Date(m.lastActivity || m.createdAt).toISOString(),
-        calls: m.calls || 0,
-        _ts: m.lastActivity || m.createdAt
-      }))
-    ].sort((a, b) => b._ts - a._ts).map(({ _ts, ...s }) => s);
+        _ts: last,
+        _created: created
+      });
+    }
+    for (const [id, m] of ws.sseSessionMeta.entries()) {
+      const created = m.createdAt || Date.now();
+      const last = m.lastActivity || created;
+      const existing = sessionMap.get(id);
+      if (existing) {
+        const mergedCreated = Math.min(existing._created, created);
+        const mergedLast = Math.max(existing._ts, last);
+        existing.kind = 'streamable-http+sse';
+        existing.createdAt = new Date(mergedCreated).toISOString();
+        existing.lastActivity = new Date(mergedLast).toISOString();
+        existing.calls = (existing.calls || 0) + (m.calls || 0);
+        existing._created = mergedCreated;
+        existing._ts = mergedLast;
+      } else {
+        sessionMap.set(id, {
+          kind: m.kind,
+          id: id.slice(0, 8),
+          createdAt: new Date(created).toISOString(),
+          lastActivity: new Date(last).toISOString(),
+          calls: m.calls || 0,
+          _ts: last,
+          _created: created
+        });
+      }
+    }
+    const sessions = [...sessionMap.values()]
+      .sort((a, b) => b._ts - a._ts)
+      .map(({ _ts, _created, ...s }) => s);
 
     const cfState = tunnel.getProviderState('cloudflare');
     const funnelState = tunnel.getProviderState('funnel');
@@ -213,8 +240,9 @@ function createAdminRouter({
     const mcpPath = ws.isDefault ? '/mcp' : `/w/${ws.id}/mcp`;
     const activeTok = ws.isDefault ? masterToken : ws.instantToken;
     const activeServerTunnel = tunnel.getTunnelMode();
-    const wsTunnelExposed = (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel') && wsProviderState.active;
-    const wsPublicUrl = wsTunnelExposed ? (wsProviderState.url || tunnel.getPublicUrl(ws.tunnelMode) || '') : '';
+    const wsProviderActive = (ws.tunnelMode === 'cloudflare' || ws.tunnelMode === 'funnel') && !!wsProviderState.active;
+    const wsPublicUrl = wsProviderActive ? (wsProviderState.url || tunnel.getPublicUrl(ws.tunnelMode) || '') : '';
+    const wsTunnelExposed = wsProviderActive && !!wsPublicUrl;
     const localOrigin = `http://127.0.0.1:${boundPort}`;
     const exposedPublicBase = (wsTunnelExposed && wsPublicUrl) ? `${wsPublicUrl}${mcpPath}` : null;
     const exposedPublicUrl = (wsTunnelExposed && wsPublicUrl) ? `${wsPublicUrl}${mcpPath}${activeTok ? '/' + activeTok : ''}` : null;
@@ -232,13 +260,15 @@ function createAdminRouter({
       folders,
       workspaceToken: ws.isDefault ? null : ws.instantToken,
       localPort: boundPort,
-      workspaces: workspaceManager.listSummaries().map(s => {
+      workspaces: workspaceManager.listSummaries({ refreshMissing: true }).map(s => {
         const sState = (s.tunnelMode === 'cloudflare' || s.tunnelMode === 'funnel')
           ? tunnel.getProviderState(s.tunnelMode)
-          : { active: false };
+          : { active: false, url: '' };
+        const sActive = (s.tunnelMode === 'cloudflare' || s.tunnelMode === 'funnel') && !!sState.active;
+        const sUrl = sActive ? (sState.url || tunnel.getPublicUrl(s.tunnelMode) || '') : '';
         return {
           ...s,
-          tunnelExposed: (s.tunnelMode === 'cloudflare' || s.tunnelMode === 'funnel') && !!sState.active,
+          tunnelExposed: sActive && !!sUrl,
           pendingOAuthCount: (pendingCountsByWorkspace && pendingCountsByWorkspace[s.id]) || 0
         };
       }),
@@ -261,6 +291,7 @@ function createAdminRouter({
         const vis = ws.toolRegistry.getToolVisibility(t);
         return {
           name: t.name,
+          friendlyName: FRIENDLY_TOOL_NAMES[t.name] || t.name,
           category: t.category || 'Other',
           summary: ws.toolRegistry.toolSummaryOf(t),
           description: t.description,
@@ -280,6 +311,7 @@ function createAdminRouter({
       sessions,
       sessionEvents: ws.sessionEvents.slice(0, 30),
       startedAt: new Date(ws.startedAt).toISOString(),
+      serverStartedAt,
       totalCalls: ws.totalCalls,
       totalErrors: ws.totalErrors,
       inFlightCalls: [...ws.inFlightCalls.values()].sort((a, b) => b.id - a.id).map(c => ({
@@ -1082,6 +1114,15 @@ function createAdminRouter({
     }
     if (req.method === 'POST' && url.pathname === '/api/workspaces/create') {
       const body = await readJsonBody(req);
+      const requestedTunnelMode = body.tunnelMode !== undefined ? body.tunnelMode : 'none';
+      if (requestedTunnelMode === 'funnel' && !tunnel.isTailscaleAvailable().available) {
+        sendJson(res, 400, {
+          success: false,
+          code: 'TAILSCALE_NOT_INSTALLED',
+          error: 'Tailscale is not installed or not on PATH. Install Tailscale or choose Cloudflare / Local Only.'
+        });
+        return true;
+      }
       try {
         const created = workspaceManager.createWorkspace({
           name: body.name,
@@ -1089,7 +1130,7 @@ function createAdminRouter({
           profileId: body.profileId,
           readOnly: body.readOnly,
           protectSecrets: body.protectSecrets,
-          tunnelMode: body.tunnelMode !== undefined ? body.tunnelMode : 'none',
+          tunnelMode: requestedTunnelMode,
           includeTokenInLink: !!body.includeTokenInLink,
           extraRoots: Array.isArray(body.extraRoots) ? body.extraRoots : []
         });

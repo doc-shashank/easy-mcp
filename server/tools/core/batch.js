@@ -260,7 +260,7 @@ const tools = [
           let lightMeta = null;
           if (m) {
             lightMeta = {};
-            for (const k of ['path', 'startLine', 'endLine', 'totalLines', 'ranged', 'query', 'pattern', 'matchCount', 'action', 'staged', 'stat_only', 'limit', 'commitCount', 'id', 'command', 'count', 'url', 'lines', 'addedLines', 'removedLines', 'from', 'to', 'renamed', 'name', 'project', 'target', 'configuration', 'filter', 'verifyNoChanges', 'identifier', 'mode', 'detached', 'jobId']) {
+            for (const k of ['path', 'startLine', 'endLine', 'totalLines', 'ranged', 'query', 'pattern', 'matchCount', 'action', 'staged', 'stat_only', 'limit', 'commitCount', 'id', 'command', 'count', 'url', 'lines', 'addedLines', 'removedLines', 'created', 'from', 'to', 'renamed', 'name', 'project', 'target', 'configuration', 'filter', 'verifyNoChanges', 'identifier', 'mode', 'detached', 'jobId']) {
               if (m[k] !== undefined) lightMeta[k] = m[k];
             }
             if (Array.isArray(m.files)) {
@@ -362,8 +362,29 @@ const tools = [
               })
             };
           }
-          if (toolName === 'edit_file') return { path: src.path };
-          if (toolName === 'edit_files') return {};
+          const compactEditEntry = (e, includePath) => {
+            if (!e || typeof e !== 'object') return {};
+            const out = {};
+            if (includePath && e.path !== undefined) out.path = e.path;
+            if (typeof e.old_text === 'string') out.old_text = e.old_text.length > 4000 ? e.old_text.slice(0, 4000) + '…' : e.old_text;
+            if (typeof e.new_text === 'string') out.new_text = e.new_text.length > 4000 ? e.new_text.slice(0, 4000) + '…' : e.new_text;
+            for (const k of ['start_line', 'end_line', 'insert_after_line', 'expected_start', 'expected_end', 'replace_all']) {
+              if (e[k] !== undefined) out[k] = typeof e[k] === 'string' && e[k].length > 500 ? e[k].slice(0, 500) + '…' : e[k];
+            }
+            return out;
+          };
+          if (toolName === 'edit_file') {
+            const out = compactEditEntry(src, true);
+            if (src.line_coords !== undefined) out.line_coords = src.line_coords;
+            if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 20).map(e => compactEditEntry(e, false));
+            return out;
+          }
+          if (toolName === 'edit_files') {
+            const out = {};
+            if (src.line_coords !== undefined) out.line_coords = src.line_coords;
+            if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 25).map(e => compactEditEntry(e, true));
+            return out;
+          }
           const out = {};
           for (const [k, v] of Object.entries(src)) {
             if (typeof v === 'string' && v.length > 4000) out[k] = v.slice(0, 4000) + '…';

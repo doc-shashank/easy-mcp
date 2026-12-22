@@ -213,7 +213,7 @@ function renderDiffBlock(label, oldText, newText, opts){
   const expandBtn = restOps.length
     ? '<button type="button" class="diff-expand-btn" data-diff-expand="1">Show all ' + ops.length + ' lines (+' + restOps.length + ' more)</button>'
     : '';
-  // Build side-by-side split view (with expandable remainder matching Unified view)
+  // Build side-by-side split view across full ops first so del+add hunks crossing PREVIEW_CAP stay aligned
   const buildSplitCols = (opsSlice) => {
     const left = [];
     const right = [];
@@ -242,15 +242,18 @@ function renderDiffBlock(label, oldText, newText, opts){
         right.push('<div class="diff-line diff-split-row diff-add">+ ' + esc(op.line) + '</div>');
       }
     }
-    return { leftHtml: left.join(''), rightHtml: right.join('') };
+    return { left, right };
   };
-  const headSplit = buildSplitCols(headOps);
-  const restSplit = restOps.length ? buildSplitCols(restOps) : null;
-  const splitLeftRest = restSplit ? '<div class="diff-lines-rest" style="display:none">' + restSplit.leftHtml + '</div>' : '';
-  const splitRightRest = restSplit ? '<div class="diff-lines-rest" style="display:none">' + restSplit.rightHtml + '</div>' : '';
+  const fullSplit = buildSplitCols(ops);
+  const splitLeftHead = fullSplit.left.slice(0, PREVIEW_CAP).join('');
+  const splitRightHead = fullSplit.right.slice(0, PREVIEW_CAP).join('');
+  const splitLeftRestRows = fullSplit.left.slice(PREVIEW_CAP);
+  const splitRightRestRows = fullSplit.right.slice(PREVIEW_CAP);
+  const splitLeftRest = splitLeftRestRows.length ? '<div class="diff-lines-rest" style="display:none">' + splitLeftRestRows.join('') + '</div>' : '';
+  const splitRightRest = splitRightRestRows.length ? '<div class="diff-lines-rest" style="display:none">' + splitRightRestRows.join('') + '</div>' : '';
   const splitHtml = '<div class="diff-body diff-split" style="display:none">' +
-    '<div class="diff-split-col">' + (headSplit.leftHtml || '<div class="diff-line diff-ctx">(none)</div>') + splitLeftRest + '</div>' +
-    '<div class="diff-split-col">' + (headSplit.rightHtml || '<div class="diff-line diff-ctx">(none)</div>') + splitRightRest + '</div>' +
+    '<div class="diff-split-col">' + (splitLeftHead || '<div class="diff-line diff-ctx">(none)</div>') + splitLeftRest + '</div>' +
+    '<div class="diff-split-col">' + (splitRightHead || '<div class="diff-line diff-ctx">(none)</div>') + splitRightRest + '</div>' +
     '</div>';
   const truncNote = (opts && (opts.removedTruncated || opts.insertedTruncated))
     ? '<div class="diff-note">Preview truncated at 16,000 chars per side for large edit.</div>'
@@ -288,7 +291,21 @@ function renderStructuredArgs(tool, parsedArgs, meta){
       let lineTag = '';
       if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
       else if (mInfo && mInfo.startLine) lineTag = ' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')';
+      else if (it.insert_after_line != null) lineTag = ' (insert after line ' + it.insert_after_line + ')';
+      else if (it.start_line != null) lineTag = ' (lines ' + it.start_line + '–' + (it.end_line ?? it.start_line) + ')';
       const title = (editCount > 1 ? 'Edit #' + (idx + 1) : 'Changes') + lineTag;
+      if (!mInfo && it.old_text === undefined && (it.start_line != null || it.insert_after_line != null)) {
+        const actionKind = it.insert_after_line != null
+          ? ('Insert after line ' + it.insert_after_line)
+          : ((it.new_text === '' || it.new_text == null)
+            ? ('Delete lines ' + it.start_line + '–' + (it.end_line ?? it.start_line))
+            : ('Replace lines ' + it.start_line + '–' + (it.end_line ?? it.start_line)));
+        const preview = (it.new_text != null && it.new_text !== '')
+          ? textareaRowMarkup(it.new_text, { rows: Math.min(10, Math.max(2, String(it.new_text).split('\n').length)), wrap: false })
+          : '<div class="muted mono" style="font-size:11px;padding:6px 8px;">(empty replacement — deletes target line range)</div>';
+        blocks.push('<div class="diff-block"><div class="diff-hdr"><span>' + esc(title) + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div style="padding:6px;">' + preview + '</div></div>');
+        continue;
+      }
       const beforeText = (mInfo && mInfo.removedText !== undefined) ? mInfo.removedText : (it.old_text ?? '');
       const afterText = (mInfo && mInfo.insertedText !== undefined) ? mInfo.insertedText : (it.new_text ?? '');
       blocks.push(renderDiffBlock(title, beforeText, afterText, {
@@ -307,7 +324,16 @@ function renderStructuredArgs(tool, parsedArgs, meta){
           for (const it of argEdits) {
             const fp = it?.path || '(unknown)';
             if (!byPath.has(fp)) byPath.set(fp, { path: fp, edits: [] });
-            byPath.get(fp).edits.push({ removedText: it?.old_text ?? '', insertedText: it?.new_text ?? '' });
+            byPath.get(fp).edits.push({
+              _fromArgs: true,
+              old_text: it?.old_text,
+              new_text: it?.new_text,
+              start_line: it?.start_line,
+              end_line: it?.end_line,
+              insert_after_line: it?.insert_after_line,
+              removedText: it?.old_text ?? '',
+              insertedText: it?.new_text ?? ''
+            });
           }
           return [...byPath.values()];
         })();
@@ -320,7 +346,21 @@ function renderStructuredArgs(tool, parsedArgs, meta){
           let lineTag = '';
           if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
           else if (mInfo && mInfo.startLine) lineTag = ' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')';
+          else if (mInfo && mInfo.insert_after_line != null) lineTag = ' (insert after line ' + mInfo.insert_after_line + ')';
+          else if (mInfo && mInfo.start_line != null) lineTag = ' (lines ' + mInfo.start_line + '–' + (mInfo.end_line ?? mInfo.start_line) + ')';
           const title = (f.path || '(file)') + (editsArr.length > 1 ? ' #' + (idx + 1) : '') + lineTag;
+          if (mInfo && mInfo._fromArgs && mInfo.old_text === undefined && (mInfo.start_line != null || mInfo.insert_after_line != null)) {
+            const actionKind = mInfo.insert_after_line != null
+              ? ('Insert after line ' + mInfo.insert_after_line)
+              : ((mInfo.new_text === '' || mInfo.new_text == null)
+                ? ('Delete lines ' + mInfo.start_line + '–' + (mInfo.end_line ?? mInfo.start_line))
+                : ('Replace lines ' + mInfo.start_line + '–' + (mInfo.end_line ?? mInfo.start_line)));
+            const preview = (mInfo.new_text != null && mInfo.new_text !== '')
+              ? textareaRowMarkup(mInfo.new_text, { rows: Math.min(10, Math.max(2, String(mInfo.new_text).split('\n').length)), wrap: false })
+              : '<div class="muted mono" style="font-size:11px;padding:6px 8px;">(empty replacement — deletes target line range)</div>';
+            allBlocks.push('<div class="diff-block"><div class="diff-hdr"><span>' + esc(title) + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div style="padding:6px;">' + preview + '</div></div>');
+            return;
+          }
           allBlocks.push(renderDiffBlock(title, mInfo?.removedText ?? '', mInfo?.insertedText ?? '', {
             removedTruncated: !!(mInfo && mInfo.removedTruncated),
             insertedTruncated: !!(mInfo && mInfo.insertedTruncated)
@@ -631,10 +671,10 @@ function formatBatchStepSublineHtml(step, animate){
   const stepIdx = step.index != null ? String(step.index) : '';
   const stepKey = (stepIdx || String(step.tool ?? '')) + ':' + batchStepStateCode(step);
   const extraCls = (isRunning ? ' is-running' : '') + (isSkipped ? ' is-skipped' : '') + (animate ? ' call-batch-subline-enter' : '');
-  return '<div class="call-batch-subline' + extraCls + '" data-step-index="' + esc(stepIdx) + '" data-step-key="' + esc(stepKey) + '">' +
+  return '<span class="call-batch-subline' + extraCls + '" data-step-index="' + esc(stepIdx) + '" data-step-key="' + esc(stepKey) + '">' +
     ico +
     '<span class="' + textCls + '">' + summaryHtml + '</span>' +
-    '</div>';
+    '</span>';
 }
 
 function formatBatchRowHeadHtml(c, isLive){
@@ -681,18 +721,18 @@ function renderBatchCallCellHtml(c, isLive){
     : (!isLive && c.partialReverted ? '<span class="pill info" style="flex-shrink:0;">reverted ' + esc(c.revertedCount) + '/' + esc(c.totalEntryCount) + '</span>' : '');
   const metaChip = formatCallMetaChipHtml(c, isLive);
   const sublinesHtml = steps.length
-    ? '<div class="call-batch-sublines">' + steps.map(st => formatBatchStepSublineHtml(st, false)).join('') + '</div>'
-    : (isLive ? '<div class="call-batch-sublines" style="display:none;"></div>' : '');
+    ? '<span class="call-batch-sublines">' + steps.map(st => formatBatchStepSublineHtml(st, false)).join('') + '</span>'
+    : (isLive ? '<span class="call-batch-sublines" style="display:none;"></span>' : '');
   return '<button type="button" class="call-detail-trigger call-batch-trigger">' +
-    '<div class="call-batch-lines">' +
-    '<div class="call-batch-head' + (isLive ? ' is-live-shimmer' : '') + '">' +
+    '<span class="call-batch-lines">' +
+    '<span class="call-batch-head' + (isLive ? ' is-live-shimmer' : '') + '">' +
     headIcon +
     '<span class="' + headTextCls + '">' + formatBatchRowHeadHtml(c, isLive) + '</span>' +
     revPill +
     metaChip +
-    '</div>' +
+    '</span>' +
     sublinesHtml +
-    '</div>' +
+    '</span>' +
     '</button>';
 }
 

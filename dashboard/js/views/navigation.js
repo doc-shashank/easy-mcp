@@ -9,21 +9,38 @@ function computeDashboardTitle(d, loc){
   return 'Easy MCP' + (port ? ' [' + port + ']' : '');
 }
 
+function computeViewDocumentTitle(d, loc){
+  const port = (d && d.localPort) ? String(d.localPort) : (loc && loc.port ? String(loc.port) : '');
+  const portSuffix = port ? ' [' + port + ']' : '';
+  if (currentView === 'landing') return 'Easy MCP' + portSuffix;
+  if (isNewWorkspaceDraft) {
+    const name = String(draftWsName || '').trim();
+    return 'Easy MCP · ' + (name ? ('New: ' + name) : 'New Workspace') + portSuffix;
+  }
+  return computeDashboardTitle(d, loc);
+}
+
 function syncUrlParams(wsId, tab, opts){
   if (typeof window === 'undefined' || !window.history || typeof window.history.replaceState !== 'function') return;
   try {
     const u = new URL(window.location.href);
-    if (wsId && !isNewWorkspaceDraft) {
+    if (isNewWorkspaceDraft) {
+      u.searchParams.delete('ws');
+      u.searchParams.delete('tab');
+      u.searchParams.set('draft', 'new');
+    } else if (wsId) {
+      u.searchParams.delete('draft');
       u.searchParams.set('ws', wsId);
       if (tab && VALID_WORKSPACE_TABS.has(tab)) u.searchParams.set('tab', tab);
       else u.searchParams.delete('tab');
     } else {
+      u.searchParams.delete('draft');
       u.searchParams.delete('ws');
       u.searchParams.delete('tab');
     }
     const nextUrl = u.pathname + u.search + u.hash;
     const curUrl = window.location.pathname + window.location.search + window.location.hash;
-    const stateObj = { view: currentView, wsId: wsId || '', tab: tab || '' };
+    const stateObj = { view: isNewWorkspaceDraft ? 'draft' : currentView, wsId: wsId || '', tab: tab || '' };
     if (opts && opts.push && typeof window.history.pushState === 'function' && nextUrl !== curUrl) {
       window.history.pushState(stateObj, '', nextUrl);
     } else {
@@ -75,25 +92,31 @@ function applyViewStateToDom(){
     }
   }
   renderMcpDraftState();
+  if (!isOverlayVisible('oauthApprovalOverlay')) {
+    const nextTitle = computeViewDocumentTitle(lastDashboard, typeof window !== 'undefined' ? window.location : null);
+    if (document.title !== nextTitle) document.title = nextTitle;
+  }
 }
 
 function renderMcpDraftState(){
   if (typeof document === 'undefined') return;
   const draftBanner = document.getElementById('newWsDraftBanner');
   const epCard = document.getElementById('mcpEndpointCard');
+  const cfProtoRow = document.getElementById('cfProtoRow');
   const serverDiv = document.getElementById('mcpServerDivider');
   const serverRow = document.getElementById('mcpServerControlsRow');
   const draftFoot = document.getElementById('newWsDraftFoot');
 
   if (draftBanner) draftBanner.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
   if (epCard) epCard.style.display = isNewWorkspaceDraft ? 'none' : '';
+  if (cfProtoRow) cfProtoRow.style.display = isNewWorkspaceDraft ? 'none' : '';
   if (serverDiv) serverDiv.style.display = isNewWorkspaceDraft ? 'none' : '';
   if (serverRow) serverRow.style.display = isNewWorkspaceDraft ? 'none' : 'flex';
   if (draftFoot) draftFoot.style.display = isNewWorkspaceDraft ? 'flex' : 'none';
 
   if (isNewWorkspaceDraft) {
     if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
-    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn'];
+    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn', 'navMcpWarnDot', 'navCallsLiveDot', 'navSecurityWarnDot'];
     for (const wid of warnIds) {
       const el = document.getElementById(wid);
       if (el) el.style.display = 'none';
@@ -105,7 +128,7 @@ function renderMcpDraftState(){
       pill.title = '';
     }
     const statusLine = document.getElementById('statusLine');
-    if (statusLine) {
+    if (statusLine && !serverDisconnected) {
       statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
       statusLine.title = '';
     }
@@ -128,7 +151,6 @@ function renderMcpDraftState(){
     if (tc) tc.classList.toggle('active', draftWsTunnelMode === 'cloudflare');
     if (tf) tf.classList.toggle('active', draftWsTunnelMode === 'funnel');
     if (tn) tn.classList.toggle('active', draftWsTunnelMode === 'none');
-    syncCfProtoFade(draftWsTunnelMode === 'cloudflare');
     const te = document.getElementById('tunError');
     if (te) te.textContent = '';
     const rb = document.getElementById('tunReconnectBtn');
@@ -143,7 +165,11 @@ function syncDraftWsName(val){
   if (!isNewWorkspaceDraft) return;
   draftWsName = String(val || '');
   const statusLine = document.getElementById('statusLine');
-  if (statusLine) statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
+  if (statusLine && !serverDisconnected) statusLine.textContent = draftWsName.trim() ? ('NEW · ' + draftWsName.trim()) : 'NEW WORKSPACE';
+  if (!isOverlayVisible('oauthApprovalOverlay')) {
+    const nextTitle = computeViewDocumentTitle(lastDashboard, typeof window !== 'undefined' ? window.location : null);
+    if (document.title !== nextTitle) document.title = nextTitle;
+  }
 }
 
 function showLandingView(opts){
@@ -154,6 +180,7 @@ function showLandingView(opts){
     discardUnsavedProfileChanges({ skipRender: true });
   }
   if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
+  if (typeof closeAllWorkspaceOverlays === 'function') closeAllWorkspaceOverlays();
   isNewWorkspaceDraft = false;
   currentView = 'landing';
   if (!(opts && opts.skipHistory)) {
@@ -166,12 +193,20 @@ function showLandingView(opts){
   }
 }
 
-function openNewWorkspaceDashboard(){
+function openNewWorkspaceDashboard(opts){
+  if (typeof closeAllWorkspaceOverlays === 'function') closeAllWorkspaceOverlays();
   isNewWorkspaceDraft = true;
   draftWsName = '';
   draftWsFolders = [];
   const activeTuns = (typeof lastDashboard !== 'undefined' && lastDashboard && Array.isArray(lastDashboard.activeTunnels)) ? lastDashboard.activeTunnels : [];
-  draftWsTunnelMode = activeTuns.includes('funnel') && !activeTuns.includes('cloudflare') ? 'funnel' : 'cloudflare';
+  const serverTunMode = (typeof lastDashboard !== 'undefined' && lastDashboard && lastDashboard.tunnelMode) ? lastDashboard.tunnelMode : '';
+  if (activeTuns.length === 0 && serverTunMode === 'none') {
+    draftWsTunnelMode = 'none';
+  } else if (activeTuns.includes('funnel') && !activeTuns.includes('cloudflare')) {
+    draftWsTunnelMode = 'funnel';
+  } else {
+    draftWsTunnelMode = 'cloudflare';
+  }
   draftWsIncludeToken = false;
   currentView = 'workspace';
   currentWorkspaceTab = 'mcp';
@@ -179,7 +214,9 @@ function openNewWorkspaceDashboard(){
   if (msgEl) msgEl.textContent = '';
   const folderMsg = document.getElementById('msg');
   if (folderMsg) folderMsg.textContent = '';
-  syncUrlParams('', '');
+  if (!(opts && opts.skipHistory)) {
+    syncUrlParams('', '', { push: true });
+  }
   applyViewStateToDom();
   if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -217,6 +254,8 @@ function deriveClientUniqueAlias(folderName, usedAliases){
 }
 
 async function submitNewWorkspaceDraft(btn){
+  const submitBtn = btn || document.getElementById('createWsSubmitBtn');
+  if (draftSubmitInFlight || (submitBtn && submitBtn.disabled)) return;
   const nameInp = document.getElementById('newWsName');
   const msgEl = document.getElementById('newWsFormMsg');
   const name = (nameInp ? nameInp.value : draftWsName).trim();
@@ -232,8 +271,9 @@ async function submitNewWorkspaceDraft(btn){
     path: f.path,
     readOnly: false
   }));
-  const orig = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+  draftSubmitInFlight = true;
+  const orig = submitBtn ? submitBtn.innerHTML : '';
+  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating…'; }
   if (msgEl) msgEl.textContent = '';
   try {
     const res = await apiFetch('/api/workspaces/create', {
@@ -266,7 +306,8 @@ async function submitNewWorkspaceDraft(btn){
   } catch (e) {
     if (msgEl) msgEl.textContent = 'Error: ' + e.message;
   } finally {
-    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+    draftSubmitInFlight = false;
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = orig; }
   }
 }
 
@@ -277,6 +318,7 @@ function enterWorkspaceView(wsId, tab, opts){
   if (opts && opts.force && typeof discardUnsavedProfileChanges === 'function' && typeof isProfileEditorDirty === 'function' && isProfileEditorDirty()) {
     discardUnsavedProfileChanges({ skipRender: true });
   }
+  if (typeof closeAllWorkspaceOverlays === 'function') closeAllWorkspaceOverlays();
   isNewWorkspaceDraft = false;
   const nextId = String(wsId || 'default').trim() || 'default';
   const nextTab = VALID_WORKSPACE_TABS.has(tab) ? tab : 'mcp';
@@ -298,7 +340,7 @@ function enterWorkspaceView(wsId, tab, opts){
   if (typeof tick === 'function') tick();
   if (nextTab === 'profiles') {
     if (typeof prevProfilesDrawerKey !== 'undefined') prevProfilesDrawerKey = '';
-    if (typeof lastDashboard !== 'undefined' && lastDashboard) {
+    if (!wsChanged && typeof lastDashboard !== 'undefined' && lastDashboard) {
       if (typeof renderProfilesDrawer === 'function') renderProfilesDrawer(lastDashboard, { force: true });
       if (typeof ensureActiveProfileLoadedInEditor === 'function') ensureActiveProfileLoadedInEditor(lastDashboard);
     }
@@ -323,12 +365,14 @@ function setWorkspaceTab(tab, opts){
       if (typeof renderProfilesDrawer === 'function') renderProfilesDrawer(lastDashboard, { force: true });
       if (typeof ensureActiveProfileLoadedInEditor === 'function') ensureActiveProfileLoadedInEditor(lastDashboard);
     }
+    if (typeof syncProfileSelectorMarquees === 'function') syncProfileSelectorMarquees();
     if (typeof refreshProfilesMetaFromApi === 'function') refreshProfilesMetaFromApi();
   }
   if (typeof syncScrollFades === 'function') {
     setTimeout(() => {
       syncScrollFades();
       if (typeof syncProfileScrollBlurs === 'function') syncProfileScrollBlurs();
+      if (tab === 'profiles' && typeof syncProfileSelectorMarquees === 'function') syncProfileSelectorMarquees();
     }, 40);
   }
 }
@@ -475,7 +519,7 @@ function renderLandingWorkspaces(d){
 }
 
 function startInlineWorkspaceRename(){
-  if (isNewWorkspaceDraft || !lastDashboard || lastDashboard.isDefaultWorkspace) return;
+  if (serverDisconnected || isNewWorkspaceDraft || !lastDashboard || lastDashboard.isDefaultWorkspace) return;
   if (isRenamingWorkspace || wsRenameInFlight) return;
   const pill = document.getElementById('topbarWsBadge');
   const labelEl = document.getElementById('statusLine');

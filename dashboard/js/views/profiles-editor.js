@@ -1,6 +1,7 @@
 const PROFILE_NAME_MAX_LEN = 30;
 const PROFILE_DESC_MAX_LEN = 150;
 const DEFAULT_DISABLE_SHELL_TIP = 'Shell is off by default. The model reasons and searches on its own cloud VM; Easy MCP only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.';
+const DEFAULT_READ_ONLY_TIP = 'The AI can read and search files but cannot write, edit, delete, or run shell/preset commands. Good for code review and Q&A sessions.';
 
 function formatCustomProfileIdClient(date){
   const d = date instanceof Date ? date : new Date(date);
@@ -162,7 +163,7 @@ function syncProfileSelectorMarquees(){
 
 function ensureActiveProfileLoadedInEditor(d){
   if (!d) return;
-  if (selectedProfileEditId || profileDetailMode) return;
+  if (selectedProfileEditId || profileDetailMode || profileSelectionClearedByUser) return;
   const st = getProfilesState(d);
   const activeId = st.activeProfileId || d.profilesSummary?.activeProfileId || 'default';
   const activeProf = (st.profiles && st.profiles[activeId])
@@ -223,11 +224,30 @@ function getDisableShellControlState(d){
   };
 }
 
+function getReadOnlyControlState(d){
+  const sum = (d && d.profilesSummary) || {};
+  const activeName = sum.activeProfileName || 'Default';
+  const forcedOn = !!sum.activeProfileReadOnly;
+  if (forcedOn) {
+    return {
+      forcedOn: true,
+      checked: true,
+      disabled: true,
+      badgeText: 'Forced ON by profile: ' + activeName,
+      tip: 'Force Read-Only Mode is enforced by active profile "' + activeName + '". Read-Only Mode is locked ON and cannot be turned off while this profile enforces it.'
+    };
+  }
+  return {
+    forcedOn: false,
+    checked: !!(d && d.readOnly),
+    disabled: false,
+    badgeText: '',
+    tip: DEFAULT_READ_ONLY_TIP
+  };
+}
+
 function renderProfilesBadge(d){
   if (!d) return;
-  const sum = d.profilesSummary || {};
-  const activeName = sum.activeProfileName || 'Default';
-
   const shellState = getDisableShellControlState(d);
   const shellBadge = document.getElementById('shellProfileOverrideBadge');
   if (shellBadge) {
@@ -248,14 +268,25 @@ function renderProfilesBadge(d){
     const row = document.getElementById('disableShellRow') || togShell.closest('.toggle-item');
     if (row) row.setAttribute('data-tip', shellState.tip);
   }
+  const roState = getReadOnlyControlState(d);
   const roBadge = document.getElementById('readOnlyProfileOverrideBadge');
   if (roBadge) {
-    if (sum.activeProfileReadOnly) {
-      roBadge.textContent = 'Forced ON by profile: ' + activeName;
+    if (roState.forcedOn) {
+      roBadge.textContent = roState.badgeText;
       roBadge.style.display = 'inline-block';
     } else {
+      roBadge.textContent = '';
       roBadge.style.display = 'none';
     }
+  }
+  const togRo = document.getElementById('togReadOnly');
+  if (togRo) {
+    togRo.checked = roState.checked;
+    togRo.disabled = roState.disabled;
+    const sw = document.getElementById('readOnlySwitch') || togRo.closest('.switch');
+    if (sw) sw.classList.toggle('is-locked', roState.disabled);
+    const row = document.getElementById('readOnlyRow') || togRo.closest('.toggle-item');
+    if (row) row.setAttribute('data-tip', roState.tip);
   }
 }
 
@@ -331,7 +362,7 @@ function syncProfileHeaderButtons(d){
   if (badgesEl) {
     badgesEl.innerHTML =
       (isBuiltIn
-        ? '<span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);">Built-in</span>'
+        ? '<span class="pill muted-pill">Built-in</span>'
         : '<span class="pill custom">Custom</span>') +
       (isActive ? '<span class="pill ok">Active</span>' : '');
   }
@@ -348,6 +379,7 @@ function closeProfileDetailDrawer(opts){
   if (typeof closeCliToolDrawer === 'function') closeCliToolDrawer({ skipRender: true });
   profileDetailMode = '';
   selectedProfileEditId = '';
+  profileSelectionClearedByUser = !(opts && opts.allowAutoLoad);
   forkSourceProfileId = '';
   profileToolSearch = '';
   profileEditorDraft = null;
@@ -377,6 +409,7 @@ function closeProfileDetailDrawer(opts){
 function openNewProfilePanel(){
   if (!confirmDiscardUnsavedProfile()) return;
   if (typeof closeCliToolDrawer === 'function') closeCliToolDrawer({ skipRender: true });
+  profileSelectionClearedByUser = false;
   profilesSelectorScope = 'custom';
   syncProfilesScopeSwitchUi();
   selectedProfileEditId = '';
@@ -405,6 +438,8 @@ function openNewProfilePanel(){
   if (descInp) descInp.value = '';
   const descCnt = document.getElementById('newProfileDescCount');
   if (descCnt) descCnt.textContent = '0/' + PROFILE_DESC_MAX_LEN;
+  const kindSel = document.getElementById('newProfileKindSelect');
+  if (kindSel) kindSel.value = 'standard';
   openProfileDetailDrawer('create');
   if (lastDashboard) {
     prevProfilesDrawerKey = '';
@@ -416,6 +451,7 @@ function openNewProfilePanel(){
 function startForkBuiltInProfile(){
   if (!profileEditorDraft || !profileEditorDraft.builtIn) return;
   if (typeof closeCliToolDrawer === 'function') closeCliToolDrawer({ skipRender: true });
+  profileSelectionClearedByUser = false;
   const source = JSON.parse(JSON.stringify(profileEditorDraft));
   const st = getProfilesState(lastDashboard);
   const existing = st.profiles || {};
@@ -491,7 +527,8 @@ function renderProfilesDrawer(d, opts){
   syncProfilesScopeSwitchUi();
 
   const replList = Array.isArray(d.replSessions) ? d.replSessions : [];
-  const key = JSON.stringify([profilesSelectorScope, activeId, d.toolsCount, d.disableShell, d.readOnly, filteredList, selectedProfileEditId, profileDetailMode, replList]);
+  const disabledToolNames = (Array.isArray(d.allTools) ? d.allTools : []).filter(t => t && t.disabled).map(t => t.name);
+  const key = JSON.stringify([profilesSelectorScope, activeId, d.toolsCount, d.disableShell, d.readOnly, filteredList, selectedProfileEditId, profileDetailMode, replList, disabledToolNames]);
   if (!(opts && opts.force) && key === prevProfilesDrawerKey) return;
   prevProfilesDrawerKey = key;
 
@@ -525,6 +562,7 @@ function renderProfilesDrawer(d, opts){
 
   if (profileDetailMode === 'fork') {
     syncProfileHeaderButtons(d);
+    refreshProfileToolMatrixOnly();
     return;
   }
 
@@ -538,6 +576,7 @@ function renderProfilesDrawer(d, opts){
       profileEditorDraft.modified = false;
       profileEditorDraft.activatable = liveMatch.activatable;
       syncProfileHeaderButtons(d);
+      refreshProfileToolMatrixOnly();
       if (profileEditorDraft.kind === 'cli_restricted') {
         const sub = document.getElementById('profCliSubpanel');
         if (sub && !cliToolFormOpen) {
@@ -553,6 +592,7 @@ function renderProfilesDrawer(d, opts){
 function loadProfileIntoEditor(profile){
   if (!profile) return;
   if (typeof closeCliToolDrawer === 'function') closeCliToolDrawer({ skipRender: true });
+  profileSelectionClearedByUser = false;
   selectedProfileEditId = profile.id;
   forkSourceProfileId = '';
   profileToolSearch = '';
@@ -631,28 +671,37 @@ function renderProfileToolMatrixGridHtml(draft, d, isReadOnly){
       esc(cat) + ' (' + checkedCnt + '/' + inCat.length + ')</button>';
   }).join('') + '</div>';
 
+  const labels = (d && d.toolLabels) || {};
+  const friendlyOf = (t) => (t && (t.friendlyName || labels[t.name])) || '';
   const q = String(profileToolSearch || '').trim().toLowerCase();
   const isMatch = (t) => !q ||
     String(t.name || '').toLowerCase().includes(q) ||
-    String(t.friendlyName || '').toLowerCase().includes(q) ||
+    String(friendlyOf(t)).toLowerCase().includes(q) ||
     String(t.category || '').toLowerCase().includes(q);
   const ordered = q
     ? [...eligible.filter(isMatch), ...eligible.filter(t => !isMatch(t))]
     : eligible;
 
+  const forceReadOnly = draft.readOnlyOverride === 'force_read_only';
+  const hasDetachableTool = eligible.some(x => (x.profileExec || x.name === 'run_preset' || x.name === 'execute') && allowSet.has(x.name));
+
   const gridHtml = '<div class="profile-tool-grid">' + ordered.map(t => {
     const isChecked = allowSet.has(t.name);
     const matched = isMatch(t);
-    const shellBlocked = draft.shellPolicy === 'disabled' && (t.name === 'execute_command' || t.name === 'background_job');
+    const roBlocked = forceReadOnly && !!(t.write || t.shell || t.profileExec);
+    const shellBlocked = draft.shellPolicy === 'disabled' && (t.name === 'execute_command' || (t.name === 'background_job' && !hasDetachableTool));
     const statusBadge = t.disabled
       ? ' <span class="pill err" title="Currently disabled globally in Registered Tools">global off</span>'
-      : (shellBlocked ? ' <span class="pill" style="background:rgba(255,255,255,.06);color:var(--muted);" title="Blocked by Force General Shell OFF">shell off</span>' : '');
+      : (roBlocked
+        ? ' <span class="pill muted-pill" title="Blocked by Force Read-Only Mode">read-only</span>'
+        : (shellBlocked ? ' <span class="pill muted-pill" title="Blocked by Force General Shell OFF">shell off</span>' : ''));
     const itemCls = 'profile-tool-item' +
       (isChecked ? ' is-checked' : '') +
       (t.disabled ? ' is-disabled' : '') +
       (readOnly ? ' is-readonly' : '') +
       (!matched ? ' is-filter-muted' : '');
-    const tip = t.friendlyName ? (t.friendlyName + (t.summary ? ' — ' + t.summary : '')) : t.name;
+    const fn = friendlyOf(t);
+    const tip = fn ? (fn + (t.summary ? ' — ' + t.summary : '')) : t.name;
     return '<label class="' + itemCls + '" title="' + esc(tip) + '">' +
       '<span class="profile-tool-item-left">' +
         '<input type="checkbox" data-prof-matrix-tool="' + esc(t.name) + '"' + (isChecked ? ' checked' : '') + disAttr + '>' +
@@ -1072,7 +1121,7 @@ async function saveProfileEditor(btn, opts){
   try {
     const res = await apiFetch('/api/profiles/save', {
       method: 'POST',
-      json: { profile: profileEditorDraft }
+      json: { workspaceId: selectedWorkspaceId, profile: profileEditorDraft }
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
@@ -1148,7 +1197,7 @@ async function createNewProfileFromTemplate(btn){
   try {
     const res = await apiFetch('/api/profiles/save', {
       method: 'POST',
-      json: { profile }
+      json: { workspaceId: selectedWorkspaceId, profile }
     });
     const d = await res.json();
     if (!res.ok || !d.success) return showToast(d.error || 'Failed to create profile', 'err');
@@ -1168,13 +1217,15 @@ async function createNewProfileFromTemplate(btn){
 
 async function deleteProfileById(id, btn){
   const st = getProfilesState(lastDashboard);
-  const targetName = (st.profiles && st.profiles[id] && st.profiles[id].name) || id;
+  const targetProf = st.profiles && st.profiles[id];
+  const targetName = (targetProf && targetProf.name) || id;
+  const wasCustomScope = profilesSelectorScope === 'custom' || !!(targetProf && !targetProf.builtIn);
   if (!confirm('Delete profile "' + targetName + '"?')) return;
   if (btn) btn.disabled = true;
   try {
     const res = await apiFetch('/api/profiles/delete', {
       method: 'POST',
-      json: { id }
+      json: { workspaceId: selectedWorkspaceId, id }
     });
     const d = await res.json();
     if (!res.ok || !d.success) throw new Error(d.error || 'Delete failed');
@@ -1185,7 +1236,23 @@ async function deleteProfileById(id, btn){
     prevProfilesDrawerKey = '';
     await tick();
     if (lastDashboard) {
-      ensureActiveProfileLoadedInEditor(lastDashboard);
+      if (wasCustomScope) {
+        profilesSelectorScope = 'custom';
+        syncProfilesScopeSwitchUi();
+        const nextSt = getProfilesState(lastDashboard);
+        const allNext = Array.isArray(nextSt.profilesList) && nextSt.profilesList.length
+          ? nextSt.profilesList
+          : Object.values(nextSt.profiles || {});
+        const remainingCustom = allNext.filter(p => p && !p.builtIn);
+        if (remainingCustom.length) {
+          loadProfileIntoEditor(remainingCustom[0]);
+        } else {
+          profileSelectionClearedByUser = true;
+        }
+      } else {
+        profileSelectionClearedByUser = false;
+        ensureActiveProfileLoadedInEditor(lastDashboard);
+      }
       renderProfilesDrawer(lastDashboard, { force: true });
     }
   } catch (e) {

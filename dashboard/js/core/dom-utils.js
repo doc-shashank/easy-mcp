@@ -50,7 +50,10 @@ function clock(iso){
 }
 
 function timeAgo(iso){
-  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (!iso) return '—';
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return '—';
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (s < 60) return s + 's ago';
   if (s < 3600) return Math.floor(s / 60) + 'm ago';
   if (s < 86400) return Math.floor(s / 3600) + 'h ago';
@@ -84,6 +87,24 @@ function stableStringify(val){
   return JSON.stringify(val);
 }
 
+function flashButtonLabel(btn, tempContent, durationMs = 1400, isHtml = false){
+  if (!btn) return;
+  if (btn._flashTimer) {
+    clearTimeout(btn._flashTimer);
+    btn._flashTimer = null;
+  } else {
+    btn._origLabel = isHtml ? btn.innerHTML : btn.textContent;
+    btn._origIsHtml = !!isHtml;
+  }
+  if (isHtml) btn.innerHTML = tempContent;
+  else btn.textContent = tempContent;
+  btn._flashTimer = setTimeout(() => {
+    btn._flashTimer = null;
+    if (btn._origIsHtml) btn.innerHTML = btn._origLabel;
+    else btn.textContent = btn._origLabel;
+  }, durationMs);
+}
+
 function copyEl(id, btn){
   const el = document.getElementById(id);
   if (!el) return;
@@ -93,10 +114,19 @@ function copyEl(id, btn){
     return;
   }
   el.select();
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    showToast('Copy failed — clipboard API unavailable.', 'err');
+    return;
+  }
   navigator.clipboard.writeText(val).then(() => {
-    const orig = btn.innerHTML;
-    btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg> Copied!';
-    setTimeout(() => { btn.innerHTML = orig; }, 1400);
+    flashButtonLabel(
+      btn,
+      '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg> Copied!',
+      1400,
+      true
+    );
+  }).catch(() => {
+    showToast('Copy failed — clipboard permission denied.', 'err');
   });
 }
 

@@ -291,6 +291,24 @@ function syncCliToolDraftFromInputs(){
   if (g('cliFormAllowShell')) cliToolDraft.allowShellBinary = !!g('cliFormAllowShell').checked;
 }
 
+const CLI_UNSAFE_REGEX_RE = /\((?:[^()\\]|\\.)*[*+?]\s*\)[*+{]|\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)[*+{]/;
+
+function validateCliPromptPatternClient(pattern){
+  const raw = String(pattern ?? '').trim();
+  if (!raw) return '';
+  if (raw.length > 200) throw new Error('Prompt regex is too long (limit 200 chars).');
+  if (/[\r\n\0]/.test(raw)) throw new Error('Prompt regex must be a single line.');
+  if (CLI_UNSAFE_REGEX_RE.test(raw)) {
+    throw new Error('Unsafe prompt regex rejected (nested quantifiers can cause catastrophic backtracking).');
+  }
+  try {
+    new RegExp(raw);
+  } catch (err) {
+    throw new Error('Invalid prompt regex: ' + err.message);
+  }
+  return raw;
+}
+
 function applyCliToolFormToDraft(){
   if (!profileEditorDraft || !cliToolDraft || (profileEditorDraft.builtIn && profileDetailMode !== 'fork')) return;
   syncCliToolDraftFromInputs();
@@ -316,6 +334,14 @@ function applyCliToolFormToDraft(){
       return setErr('Default arguments error: ' + e.message);
     }
   }
+  let validPromptPattern = '';
+  if (cliToolDraft.promptPattern && cliToolDraft.promptPattern.trim()) {
+    try {
+      validPromptPattern = validateCliPromptPatternClient(cliToolDraft.promptPattern);
+    } catch (e) {
+      return setErr(e.message);
+    }
+  }
   const list = Array.isArray(profileEditorDraft.cliTools) ? profileEditorDraft.cliTools : [];
   const dupIdx = list.findIndex((it, idx) => idx !== cliToolEditIndex && String(it.identifier || '').toLowerCase() === id.toLowerCase());
   if (dupIdx >= 0) {
@@ -328,7 +354,7 @@ function applyCliToolFormToDraft(){
     executablePath: execPath,
     mode: cliToolDraft.mode || 'oneshot',
     defaultArgs,
-    promptPattern: cliToolDraft.promptPattern || '',
+    promptPattern: validPromptPattern,
     idleTimeoutMs: Math.min(10000, Math.max(100, Math.round(Number(cliToolDraft.idleTimeoutMs) || 500))),
     noOutputSettleMs: Math.min(15000, Math.max(300, Math.round(Number(cliToolDraft.noOutputSettleMs) || 1200))),
     probeMs: Math.min(10000, Math.max(300, Math.round(Number(cliToolDraft.probeMs) || 1500))),
@@ -360,8 +386,17 @@ async function browseCliExecutablePath(btn){
       method: 'POST',
       json: curPath ? { workspaceId: selectedWorkspaceId, initialDir: curPath } : { workspaceId: selectedWorkspaceId }
     });
-    const d = await res.json();
+    const d = await res.json().catch(() => ({}));
+    const msgEl = document.getElementById('cliToolFormMsg');
+    const setMsg = (m) => { if (msgEl) { msgEl.textContent = m; msgEl.style.color = 'var(--err)'; } };
+    if (d && d.status === 'cancelled') return;
+    if (d && d.status === 'busy') return setMsg('A file picker dialog is already open — check your taskbar.');
+    if (d && d.status === 'timeout') return setMsg('File picker timed out.');
+    if (!res.ok || (d && d.status && d.status !== 'ok')) {
+      return setMsg((d && d.error) || 'Native file picker is unavailable — paste the executable path manually.');
+    }
     if (d && d.status === 'ok' && d.path) {
+      if (msgEl) msgEl.textContent = '';
       const inp = document.getElementById('cliFormPath');
       if (inp) inp.value = d.path;
       const idInp = document.getElementById('cliFormId');

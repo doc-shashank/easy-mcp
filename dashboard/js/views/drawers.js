@@ -12,29 +12,52 @@ const CATEGORY_ICON_CLASS = {
   'Workflow': 'workflow'
 };
 
+function refreshOpenToolHoverCardIfNeeded(){
+  if (!shownToolName || typeof document === 'undefined') return;
+  const rows = document.querySelectorAll('#toolDrawerBody [data-tool-hover]');
+  const anchor = [...rows].find(el => el.dataset && el.dataset.toolHover === shownToolName);
+  if (anchor) {
+    showToolHoverCard(shownToolName, anchor);
+  }
+}
+
 async function toggleSingleTool(name, enabled){
   try {
-    await apiFetch('/api/tools', {
+    const res = await apiFetch('/api/tools', {
       method: 'POST',
       json: { workspaceId: selectedWorkspaceId, name, enabled }
     });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || ('Failed to update tool "' + name + '" (HTTP ' + res.status + ')'), 'err');
+    }
     await tick();
     renderToolList(lastDashboard);
+    refreshOpenToolHoverCardIfNeeded();
   } catch (e) {
     console.error('Tool toggle failed', e);
+    showToast('Tool toggle failed: ' + (e && e.message ? e.message : 'network error'), 'err');
+    if (lastDashboard) renderToolList(lastDashboard);
   }
 }
 
 async function toggleToolCategory(category, enabled){
   try {
-    await apiFetch('/api/tools', {
+    const res = await apiFetch('/api/tools', {
       method: 'POST',
       json: { workspaceId: selectedWorkspaceId, category, enabled }
     });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || ('Failed to update category "' + category + '" (HTTP ' + res.status + ')'), 'err');
+    }
     await tick();
     renderToolList(lastDashboard);
+    refreshOpenToolHoverCardIfNeeded();
   } catch (e) {
     console.error('Category toggle failed', e);
+    showToast('Category toggle failed: ' + (e && e.message ? e.message : 'network error'), 'err');
+    if (lastDashboard) renderToolList(lastDashboard);
   }
 }
 
@@ -159,7 +182,8 @@ function showToolHoverCard(name, anchorEl){
   const params = Array.isArray(t.params) ? t.params : [];
   const lockedOff = isToolLockedOff(t);
   const pills = '<span class="pill info">' + esc(t.name) + '</span>' +
-    (t.profileBlocked ? '<span class="pill err">Profile Blocked</span>' : (lockedOff ? '<span class="pill err">Hidden</span>' : (t.disabled ? '<span class="pill err">Disabled</span>' : '')));
+    (t.profileBlocked ? '<span class="pill err">Profile Blocked</span>' : (lockedOff ? '<span class="pill err">Hidden</span>' : (t.disabled ? '<span class="pill err">Disabled</span>' : ''))) +
+    '<button type="button" class="thc-close-btn" aria-label="Close tool details" title="Close" onclick="hideToolHoverCard()">&times;</button>';
   const paramsHtml = params.length
     ? '<div class="thc-sec">Parameters</div><div class="thc-params">' + params.map(p =>
         '<div class="thc-param"><div class="thc-param-top">' +
@@ -283,12 +307,20 @@ function filterConsoleEntries(logs){
 
 function renderConsole(d){
   if (!d) return;
-  if (d.startedAt && consoleLastStartedAt && d.startedAt !== consoleLastStartedAt) {
+  const serverEpoch = d.serverStartedAt || d.startedAt || '';
+  const logs = d.serverLogs || [];
+  let maxLogId = 0;
+  for (const l of logs) {
+    if (l && l.id != null && Number.isFinite(Number(l.id))) {
+      const n = Number(l.id);
+      if (n > maxLogId) maxLogId = n;
+    }
+  }
+  if ((serverEpoch && consoleLastStartedAt && serverEpoch !== consoleLastStartedAt) || (maxLogId > 0 && maxLogId < consoleSeenMaxErrId)) {
     consoleSeenMaxErrId = 0;
     consoleSeenAnonErrCount = 0;
   }
-  if (d.startedAt) consoleLastStartedAt = d.startedAt;
-  const logs = d.serverLogs || [];
+  if (serverEpoch) consoleLastStartedAt = serverEpoch;
   const inFlight = d.inFlightCalls || [];
   const drawer = document.getElementById('consoleDrawer');
   const isOpen = !!(drawer && drawer.classList.contains('open'));
@@ -329,10 +361,31 @@ function renderConsole(d){
   const filtered = filterConsoleEntries(logs);
   const showRunning = consoleFilter === 'all' || consoleFilter === 'tool';
   const liveEntries = showRunning ? [...inFlight].reverse() : [];
-  const lastId = filtered.length ? filtered[filtered.length - 1].id : 0;
-  const key = consoleFilter + '|' + filtered.length + '|' + lastId + '|' + liveEntries.map(c => c.id + ':' + c.elapsedMs).join(',');
-  if (key === prevConsoleKey) return;
-  prevConsoleKey = key;
+  const firstId = filtered.length ? (filtered[0].id ?? 0) : 0;
+  const lastId = filtered.length ? (filtered[filtered.length - 1].id ?? 0) : 0;
+  const histKey = consoleFilter + '|' + filtered.length + '|' + firstId + '|' + lastId;
+
+  const liveSlot = document.getElementById('consoleLiveSlot');
+  if (liveSlot) {
+    if (liveEntries.length) {
+      liveSlot.innerHTML = liveEntries.map(c =>
+        '<div class="term-line lvl-run">' +
+        '<span class="term-ts">' + esc(clock(c.ts)) + '</span>' +
+        '<span class="term-src tool">tool</span>' +
+        '<span class="term-msg">$ ' + esc(c.tool) + ' — ' + esc(c.summary || c.tool) + ' [running ' + esc(formatDurationShort(c.elapsedMs || 0)) + ']</span></div>'
+      ).join('');
+      liveSlot.style.display = 'block';
+    } else {
+      liveSlot.innerHTML = '';
+      liveSlot.style.display = 'none';
+    }
+  }
+
+  const metaEl = document.getElementById('consoleMeta');
+  if (metaEl) metaEl.textContent = filtered.length + ' line' + (filtered.length === 1 ? '' : 's') + (errCount ? ' · ' + errCount + ' error' + (errCount === 1 ? '' : 's') : '');
+
+  if (histKey === prevConsoleKey) return;
+  prevConsoleKey = histKey;
 
   const vp = document.getElementById('consoleViewport');
   const rows = filtered.map(l => {
@@ -344,17 +397,17 @@ function renderConsole(d){
       '<span class="term-src ' + src + '">' + esc(src) + '</span>' +
       '<span class="term-msg">' + esc(l.text) + '</span></div>';
   });
-  for (const c of liveEntries) {
-    rows.push(
-      '<div class="term-line lvl-run">' +
-      '<span class="term-ts">' + esc(clock(c.ts)) + '</span>' +
-      '<span class="term-src tool">tool</span>' +
-      '<span class="term-msg">$ ' + esc(c.tool) + ' — ' + esc(c.summary || c.tool) + ' [running ' + c.elapsedMs + ' ms…]</span></div>'
-    );
+  if (!liveSlot) {
+    for (const c of liveEntries) {
+      rows.push(
+        '<div class="term-line lvl-run">' +
+        '<span class="term-ts">' + esc(clock(c.ts)) + '</span>' +
+        '<span class="term-src tool">tool</span>' +
+        '<span class="term-msg">$ ' + esc(c.tool) + ' — ' + esc(c.summary || c.tool) + ' [running ' + esc(formatDurationShort(c.elapsedMs || 0)) + ']</span></div>'
+      );
+    }
   }
   vp.innerHTML = rows.length ? rows.join('') : '<div class="muted">No console entries match this filter.</div>';
-  const metaEl = document.getElementById('consoleMeta');
-  if (metaEl) metaEl.textContent = filtered.length + ' line' + (filtered.length === 1 ? '' : 's') + (errCount ? ' · ' + errCount + ' error' + (errCount === 1 ? '' : 's') : '');
   const auto = document.getElementById('consoleAutoScroll');
   if (auto && auto.checked) vp.scrollTop = vp.scrollHeight;
 }
@@ -362,24 +415,34 @@ function renderConsole(d){
 async function copyConsoleLog(btn){
   const logs = filterConsoleEntries((lastDashboard && lastDashboard.serverLogs) || []);
   const text = logs.map(l => '[' + l.ts + '] [' + l.source + '/' + l.level + '] ' + l.text).join('\n');
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    showToast('Copy failed — clipboard API unavailable.', 'err');
+    return;
+  }
   try {
     await navigator.clipboard.writeText(text || '(empty)');
-    const orig = btn.textContent;
-    btn.textContent = 'Copied!';
-    setTimeout(() => { btn.textContent = orig; }, 1200);
-  } catch (e) {}
+    flashButtonLabel(btn, 'Copied!', 1200, false);
+  } catch (e) {
+    showToast('Copy failed — clipboard permission denied.', 'err');
+  }
 }
 
 async function clearConsoleLog(btn){
   if (btn) btn.disabled = true;
   try {
-    await apiFetch('/api/clear-console', {
+    const res = await apiFetch('/api/clear-console', {
       method: 'POST',
       json: {}
     });
+    if (!res.ok) {
+      showToast('Failed to clear console (HTTP ' + res.status + ')', 'err');
+      return;
+    }
     consoleSeenAnonErrCount = 0;
     prevConsoleKey = '';
     tick();
+  } catch (e) {
+    showToast('Failed to clear console: ' + (e && e.message ? e.message : 'network error'), 'err');
   } finally {
     if (btn) btn.disabled = false;
   }

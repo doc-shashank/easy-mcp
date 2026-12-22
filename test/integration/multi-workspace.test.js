@@ -245,4 +245,32 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.equal((await app.admin('/api/workspaces/folders/remove', { method: 'POST', body: { workspaceId: created.id, index: 0 } })).data.project, '');
     assertMcpToolError(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'two.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken }), /No active folder is set/i);
   });
+
+  it('refreshes rootMissing across all workspace summaries and requires a live URL for tunnelExposed', async (t) => {
+    const dirDefault = createTempDir(t, 'emcp-rm-def-');
+    const dirEphemeral = createTempDir(t, 'emcp-rm-eph-');
+    const app = await startTestServer(t, { projectRoot: dirDefault });
+
+    const created = (await app.admin('/api/workspaces/create', {
+      method: 'POST',
+      body: { name: 'Ephemeral WS', path: dirEphemeral, tunnelMode: 'none' }
+    })).data.workspace;
+
+    // Delete the non-selected workspace directory on disk while viewing default workspace
+    fs.rmSync(dirEphemeral, { recursive: true, force: true });
+
+    // Bug #12: /api/dashboard for default workspace must still report rootMissing: true for Ephemeral WS
+    const dashDef = (await app.admin('/api/dashboard?ws=default')).data;
+    const ephSummary = dashDef.workspaces.find(w => w.id === created.id);
+    assert.ok(ephSummary);
+    assert.equal(ephSummary.rootMissing, true);
+
+    // Bug #44: serverStartedAt stays identical across workspaces while startedAt may differ
+    const dashEph = (await app.admin(`/api/dashboard?ws=${created.id}`)).data;
+    assert.equal(dashEph.serverStartedAt, dashDef.serverStartedAt);
+
+    // Bug #11: tunnelExposed must be false when no active URL exists
+    assert.equal(dashDef.tunnelExposed, false);
+    assert.equal(ephSummary.tunnelExposed, false);
+  });
 });

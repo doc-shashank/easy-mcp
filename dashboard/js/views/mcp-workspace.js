@@ -160,8 +160,15 @@ async function pickFolder(btn){
   if (btn) { btn.disabled = true; btn.innerHTML = 'Browsing...'; }
   const msgEl = document.getElementById('msg');
   if (msgEl) msgEl.textContent = '';
+  const notifyOutsideMcp = (msg, kind) => {
+    if (typeof showToast === 'function' && (currentWorkspaceTab !== 'mcp' || kind === 'err' || kind === 'warn')) {
+      showToast(msg, kind);
+    }
+  };
   const hintTimer = setTimeout(() => {
-    if (msgEl) msgEl.textContent = 'Dialog open — check your taskbar if you don\'t see it.';
+    const hint = 'Dialog open — check your taskbar if you don\'t see it.';
+    if (msgEl) msgEl.textContent = hint;
+    if (currentWorkspaceTab !== 'mcp' && typeof showToast === 'function') showToast(hint, 'info');
   }, 5000);
   try {
     const res = await apiFetch('/api/pick-folder', {
@@ -172,15 +179,24 @@ async function pickFolder(btn){
     if (d.success) {
       if (msgEl) msgEl.textContent = '';
       prevFoldersKey = '';
+      if (currentWorkspaceTab !== 'mcp' && typeof showToast === 'function') {
+        showToast('Workspace folder updated.', 'ok');
+      }
     } else if (d.status === 'cancelled') {
       if (msgEl) msgEl.textContent = '';
     } else if (d.status === 'busy') {
-      if (msgEl) msgEl.textContent = 'Folder picker is already open — check your taskbar.';
+      const m = 'Folder picker is already open — check your taskbar.';
+      if (msgEl) msgEl.textContent = m;
+      notifyOutsideMcp(m, 'warn');
     } else {
-      if (msgEl) msgEl.textContent = d.error || 'Couldn\'t open folder picker.';
+      const m = d.error || 'Couldn\'t open folder picker.';
+      if (msgEl) msgEl.textContent = m;
+      notifyOutsideMcp(m, 'err');
     }
   } catch (e) {
-    if (msgEl) msgEl.textContent = 'Folder picker failed';
+    const m = 'Folder picker failed: ' + (e && e.message ? e.message : 'network error');
+    if (msgEl) msgEl.textContent = m;
+    notifyOutsideMcp(m, 'err');
   }
   clearTimeout(hintTimer);
   if (btn) { btn.disabled = false; btn.innerHTML = orig; }
@@ -196,6 +212,7 @@ function buildFoldersArray(d){
       isPrimary: true,
       name: folderNameOf(d.project),
       path: d.project,
+      readOnly: !!d.primaryReadOnly,
       missing: !!d.rootMissing
     });
   }
@@ -207,6 +224,7 @@ function buildFoldersArray(d){
       alias: r.alias || '',
       name: folderNameOf(r.path) || r.alias || ('Folder ' + (i + 1)),
       path: r.path,
+      readOnly: !!r.readOnly,
       missing: !!r.missing
     });
   });
@@ -217,19 +235,27 @@ function renderWorkspaceFolders(folders, opts){
   const listEl = document.getElementById('workspaceFoldersList');
   if (!listEl) return;
   const items = Array.isArray(folders) ? folders : [];
-  const key = (isNewWorkspaceDraft ? 'draft' : selectedWorkspaceId) + '|' + JSON.stringify(items.map(f => [f.path, f.name, !!f.missing]));
+  const key = (isNewWorkspaceDraft ? 'draft' : selectedWorkspaceId) + '|' + JSON.stringify(items.map(f => [f.path, f.name, f.alias || '', !!f.isPrimary, !!f.readOnly, !!f.missing]));
   if (!(opts && opts.force) && key === prevFoldersKey) return;
   prevFoldersKey = key;
   if (!items.length) {
-    listEl.innerHTML = '';
+    listEl.innerHTML = '<div class="ws-folders-empty muted">No folders added yet. Click <strong>+ Add Folder</strong> below.</div>';
     return;
   }
   const delSvg = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
   listEl.innerHTML = items.map((f, idx) => {
     const displayName = f.name || folderNameOf(f.path);
     const fullTitle = f.missing ? (f.path + ' (missing on disk)') : f.path;
+    const aliasBadge = (!f.isPrimary && f.alias)
+      ? '<span class="pill info ws-folder-alias" style="flex-shrink:0;" title="Mounted extra root alias">@' + esc(f.alias) + '</span>'
+      : '';
+    const roBadge = f.readOnly
+      ? '<span class="pill custom ws-folder-ro" style="flex-shrink:0;" title="Read-only folder mount">Read-Only</span>'
+      : '';
     return '<div class="ws-folder-item' + (f.missing ? ' is-missing' : '') + '" role="listitem" title="' + esc(fullTitle) + '">' +
       '<span class="ws-folder-name">' + esc(displayName) + '</span>' +
+      aliasBadge +
+      roBadge +
       (f.missing ? '<span class="pill err" style="flex-shrink:0;">Missing</span>' : '') +
       '<button type="button" class="ws-folder-del" data-folder-idx="' + idx + '" title="Remove ' + esc(displayName) + '" aria-label="Remove ' + esc(displayName) + '">' + delSvg + '</button>' +
       '</div>';

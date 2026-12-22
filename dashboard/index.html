@@ -41,6 +41,10 @@
       <div class="landing-sep" aria-hidden="true"></div>
 
       <div class="landing-panel">
+        <div id="landingDisconnectBanner" class="landing-disconnect-banner" role="alert" style="display:none;">
+          <span class="status-dot"></span>
+          <span>Server disconnected — retrying connection…</span>
+        </div>
         <div class="landing-panel-head">
           <span class="landing-panel-eyebrow">Workspaces</span>
           <span class="mono muted landing-panel-count" id="landingWsCount"></span>
@@ -250,7 +254,7 @@
                 <button type="button" id="tunCloudflare" class="pill-option" onclick="setTunnel('cloudflare')">Cloudflare</button>
                 <button type="button" id="tunFunnel" class="pill-option" onclick="setTunnel('funnel')">Tailscale</button>
                 <button type="button" id="tunNone" class="pill-option" onclick="setTunnel('none')">Local Only</button>
-                <button type="button" class="btn" id="tunReconnectBtn" style="display:none; padding:5px 10px; font-size:11.5px;" onclick="setTunnel('cloudflare', { reconnect: true })">Reconnect</button>
+                <button type="button" class="btn" id="tunReconnectBtn" style="display:none; padding:5px 10px; font-size:11.5px;" onclick="setTunnel((lastDashboard && lastDashboard.workspaceTunnelMode) || 'cloudflare', { reconnect: true })">Reconnect</button>
               </div>
             </div>
             <div id="tunError" class="tun-error-line"></div>
@@ -296,7 +300,7 @@
         <!-- Compact Telemetry Summary -->
         <div class="card span-full telemetry-card" id="telemetryCard">
           <div class="telemetry-row">
-            <div class="telemetry-col telemetry-clickable" id="callsCell" title="Jump to Recent Tool Calls" onclick="scrollToCard('callsCard')">
+            <div class="telemetry-col telemetry-clickable" id="callsCell" tabindex="0" role="button" title="Jump to Recent Tool Calls" onclick="scrollToCard('callsCard')">
               <div class="telemetry-val" id="stCalls">0</div>
               <div class="telemetry-lbl">Total Calls</div>
             </div>
@@ -304,11 +308,11 @@
               <div class="telemetry-val" id="stErrors">0</div>
               <div class="telemetry-lbl">Errors Encountered</div>
             </div>
-            <div class="telemetry-col telemetry-clickable" id="sessionsCell" title="Jump to Active Sessions" onclick="scrollToCard('sessionsCard')">
+            <div class="telemetry-col telemetry-clickable" id="sessionsCell" tabindex="0" role="button" title="Jump to Active Sessions" onclick="scrollToCard('sessionsCard')">
               <div class="telemetry-val" id="stSessions">0</div>
               <div class="telemetry-lbl">Active Sessions</div>
             </div>
-            <div class="telemetry-col telemetry-clickable" id="toolsCell" title="View registered tools" onclick="openToolList()">
+            <div class="telemetry-col telemetry-clickable" id="toolsCell" tabindex="0" role="button" title="View registered tools" onclick="openToolList()">
               <div class="telemetry-val telemetry-icon-val" id="stTools" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
               </div>
@@ -383,7 +387,7 @@
                 <col>
                 <col style="width:128px">
                 <col style="width:94px">
-                <col style="width:80px">
+                <col style="width:124px">
               </colgroup>
               <thead><tr><th>Job</th><th>Command</th><th>Status</th><th>Started</th><th>Action</th></tr></thead>
               <tbody id="jobsBody"></tbody>
@@ -445,13 +449,13 @@
           </div>
 
           <div class="toggle-group">
-            <div class="toggle-item" data-tip="The AI can read and search files but cannot write, edit, delete, or run shell/preset commands. Good for code review and Q&amp;A sessions.">
+            <div class="toggle-item" id="readOnlyRow" data-tip="The AI can read and search files but cannot write, edit, delete, or run shell/preset commands. Good for code review and Q&amp;A sessions.">
               <div class="toggle-meta">
                 <div class="t-title">Read-Only Mode <span class="pill info profile-override-pill" id="readOnlyProfileOverrideBadge" style="display:none;"></span></div>
                 <div class="t-desc">Prohibits all file writes, deletions, and command execution</div>
               </div>
-              <label class="switch">
-                <input type="checkbox" id="togReadOnly" onchange="saveSetting('readOnly', this.checked)">
+              <label class="switch" id="readOnlySwitch">
+                <input type="checkbox" id="togReadOnly" onchange="toggleReadOnly(this.checked)">
                 <span class="slider"></span>
               </label>
             </div>
@@ -681,7 +685,7 @@
 </div>
 
 <!-- First-visit intro -->
-<div id="introOverlay" onclick="if(event.target===this) closeIntro()">
+<div id="introOverlay" role="dialog" aria-modal="true" onclick="if(event.target===this) closeIntro()">
   <div id="introCard">
     <h2>Welcome to Easy MCP</h2>
     <p>Easy MCP connects your local project folders to web AI clients through the <strong>built-in MCP connector</strong> of Gemini, Claude or ChatGPT — the standard, official way those clients talk to tools. <strong>No wrapper, no proxy, no browser automation, no cookies, no login scraping.</strong> You chat in the web AI yourself; the model calls these tools through its own connector.</p>
@@ -751,6 +755,7 @@
   <div class="term-viewport" id="consoleViewport">
     <div class="muted">Waiting for server &amp; tool activity…</div>
   </div>
+  <div class="term-live-slot" id="consoleLiveSlot" style="display:none;"></div>
   <div class="term-foot">
     <span id="consoleMeta">0 lines</span>
     <span>Click any tool line for full arguments &amp; diff</span>
@@ -801,7 +806,7 @@
           <button type="button" id="presetScopeGlobal" class="tun-btn" onclick="setPresetFormScope('global')">Global</button>
         </div>
       </div>
-      <input type="text" class="input-text" id="presetCmdInput" placeholder="Command (e.g. npm test or node --test)" oninput="updatePresetPreview()" onkeydown="if(event.key==='Enter'){event.preventDefault();savePresetForm();}">
+      <input type="text" class="input-text" id="presetCmdInput" placeholder="Command (e.g. npm test or node --test)" oninput="updatePresetPreview()" onkeydown="if(event.key==='Enter'){event.preventDefault();savePresetForm(document.getElementById('presetSaveBtn'));}">
       <div id="presetPreview" class="preset-preview"></div>
       <div class="preset-form-row">
         <input type="text" class="input-text" id="presetDescInput" maxlength="200" placeholder="Description for AI (optional, e.g. Run unit test suite)">
@@ -852,7 +857,7 @@
 </aside>
 
 <!-- Global Modals -->
-<div id="oauthApprovalOverlay">
+<div id="oauthApprovalOverlay" role="dialog" aria-modal="true">
   <div class="modal-card">
     <h2>Approve MCP Client Access?</h2>
     <p>An AI client is requesting access to Easy MCP server. Please confirm the details and that the verification code matches the one on your browser tab.</p>
@@ -877,7 +882,7 @@
   </div>
 </div>
 
-<div id="rotateTokenOverlay" onclick="if(event.target===this) closeRotateModal()">
+<div id="rotateTokenOverlay" role="dialog" aria-modal="true" onclick="if(event.target===this) closeRotateModal()">
   <div class="modal-card">
     <h2 id="rotateModalTitle" style="color:var(--err);">Rotate Master Token?</h2>
     <div class="modal-warn" id="rotateModalWarn">
@@ -915,7 +920,7 @@
   </div>
 </div>
 
-<div id="revertModalOverlay" onclick="if(event.target===this) closeRevertModal()">
+<div id="revertModalOverlay" role="dialog" aria-modal="true" onclick="if(event.target===this) closeRevertModal()">
   <div class="modal-card revert-modal-card">
     <h2 id="revertModalTitle">Revert File Changes</h2>
     <p id="revertModalDesc">Select which file changes from this tool call to roll back.</p>

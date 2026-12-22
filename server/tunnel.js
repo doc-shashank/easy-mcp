@@ -664,6 +664,7 @@ function createTunnelManager({
     proc.on('error', (err) => {
       if (gen !== slot.gen || slot.proc !== proc) return;
       slot.proc = null;
+      if (!fallbackRestarting) slot.active = false;
       writePidFile();
       const rawMsg = `Cloudflare tunnel failed to launch: ${err.message}`;
       setProviderStatus('cloudflare', friendlyCloudflareMessage(err.message, { launchError: true }), 'error');
@@ -673,6 +674,7 @@ function createTunnelManager({
     proc.on('exit', (code, signal) => {
       if (gen !== slot.gen || slot.proc !== proc) return;
       slot.proc = null;
+      if (!fallbackRestarting) slot.active = false;
       writePidFile();
       if (!slot.url) {
         const rawMsg = lastErrLine

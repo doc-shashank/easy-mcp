@@ -91,10 +91,11 @@ async function confirmRotateToken(btn){
       method: 'POST',
       json: body
     });
-    const d = await res.json();
+    const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.success) {
       const msg = document.getElementById('rotateModalMsg');
-      if (msg) msg.textContent = d.error || 'Rotation failed';
+      if (msg) msg.textContent = d.error || ('Rotation failed (HTTP ' + res.status + ')');
+      showToast(d.error || 'Token rotation failed.', 'err');
       return;
     }
     closeRotateModal();
@@ -104,6 +105,10 @@ async function confirmRotateToken(btn){
       showToast(sever ? 'Master token rotated; active sessions & OAuth clients severed.' : 'Master token rotated.', 'ok');
     }
     tick();
+  } catch (e) {
+    const msg = document.getElementById('rotateModalMsg');
+    if (msg) msg.textContent = 'Rotation failed: ' + (e && e.message ? e.message : 'network error');
+    showToast('Token rotation failed: ' + (e && e.message ? e.message : 'network error'), 'err');
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -155,6 +160,7 @@ function renderSecurity(d){
 function formatOAuthCountdown(expiresAtIso, extraQueued){
   const expMs = new Date(expiresAtIso).getTime();
   if (!isFinite(expMs)) return '';
+  if (expMs <= Date.now()) return 'Expired — refreshing…';
   const remSec = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
   const extra = Number(extraQueued) || 0;
   return 'Expires in ' + Math.floor(remSec / 60) + 'm ' + (remSec % 60) + 's' + (extra > 0 ? ' · +' + extra + ' more queued' : '');
@@ -166,16 +172,20 @@ function renderPendingOAuth(d){
     : ((d && d.pendingOAuthRequests) || []);
   const ov = document.getElementById('oauthApprovalOverlay');
   if (!ov) return;
-  const baseTitle = computeDashboardTitle(d, typeof window !== 'undefined' ? window.location : null);
+  const baseTitle = typeof computeViewDocumentTitle === 'function'
+    ? computeViewDocumentTitle(d, typeof window !== 'undefined' ? window.location : null)
+    : computeDashboardTitle(d, typeof window !== 'undefined' ? window.location : null);
   const timerEl = document.getElementById('oauthPopTimer');
   if (!list.length) {
     if (ov.style.display !== 'none') ov.style.display = 'none';
     if (timerEl) {
       timerEl.removeAttribute('data-expires-at');
       timerEl.removeAttribute('data-extra-queued');
+      timerEl.removeAttribute('data-req-id');
       timerEl.textContent = '';
     }
     prevPendingOAuthKey = '';
+    expiredOAuthTickReqId = '';
     if (document.title !== baseTitle) document.title = baseTitle;
     syncBodyScrollLock();
     return;
@@ -186,6 +196,7 @@ function renderPendingOAuth(d){
   if (timerEl) {
     timerEl.dataset.expiresAt = req.expiresAt || '';
     timerEl.dataset.extraQueued = String(extraQueued);
+    timerEl.dataset.reqId = req.reqId || '';
     timerEl.textContent = formatOAuthCountdown(req.expiresAt, extraQueued);
   }
   const reqWsId = req.workspaceId || '';
@@ -218,21 +229,39 @@ async function decideOAuth(decision, btn){
   if (yesBtn) yesBtn.disabled = true;
   if (noBtn) noBtn.disabled = true;
   try {
-    await apiFetch('/api/oauth/decide', {
+    const res = await apiFetch('/api/oauth/decide', {
       method: 'POST',
       json: { reqId, decision, workspaceId }
     });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || ('OAuth decision failed (HTTP ' + res.status + ')'), 'err');
+      if (yesBtn) yesBtn.disabled = false;
+      if (noBtn) noBtn.disabled = false;
+      await tick();
+      return;
+    }
     prevPendingOAuthKey = '';
     await tick();
   } catch (e) {
+    showToast('OAuth decision failed: ' + (e && e.message ? e.message : 'network error'), 'err');
     if (yesBtn) yesBtn.disabled = false;
     if (noBtn) noBtn.disabled = false;
   }
 }
 
+function formatAccessExpiryRemaining(remMs){
+  const mins = Math.max(1, Math.round(remMs / 60000));
+  if (mins < 60) return mins + 'm';
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 && hrs < 6 ? (hrs + 'h ' + remMins + 'm') : (Math.round(remMs / 3600000) + 'h');
+}
+
 function renderOAuthDrawer(d, focusClientId){
   const body = document.getElementById('oauthDrawerBody');
   if (!body) return;
+  const effFocusId = focusClientId !== undefined ? (focusClientId || '') : (activeOAuthFocusClientId || '');
   const list = (d && d.oauthClients) || [];
   const oc = (d && d.oauthApprovedClients) || list.length;
   const at = (d && d.oauthActiveAccessTokens) ?? 0;
@@ -256,11 +285,12 @@ function renderOAuthDrawer(d, focusClientId){
     }
     if (c.accessTokenExpiresAt) {
       const remMs = new Date(c.accessTokenExpiresAt).getTime() - Date.now();
-      if (remMs > 0) statsHtml.push('<span>' + esc('Access expires in ' + Math.max(1, Math.round(remMs / 3600000)) + 'h') + '</span>');
-    } else if (c.hasRefreshToken) {
+      if (remMs > 0) statsHtml.push('<span>' + esc('Access expires in ' + formatAccessExpiryRemaining(remMs)) + '</span>');
+    }
+    if (c.hasRefreshToken) {
       statsHtml.push('<span>Refresh active</span>');
     }
-    const isFocused = focusClientId && c.id === focusClientId;
+    const isFocused = effFocusId && c.id === effFocusId;
     return '<div class="oauth-client-item' + (isFocused ? ' focused' : '') + '" data-oauth-drawer-id="' + esc(c.id) + '">' +
       '<div class="oauth-client-head">' +
       '<div class="oauth-client-title"><span class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</span>' +
@@ -279,7 +309,8 @@ function renderOAuthDrawer(d, focusClientId){
 }
 
 function openOAuthDrawer(focusClientId){
-  renderOAuthDrawer(lastDashboard, focusClientId);
+  activeOAuthFocusClientId = focusClientId || '';
+  renderOAuthDrawer(lastDashboard, activeOAuthFocusClientId);
   const drawer = document.getElementById('oauthDrawer');
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
@@ -288,6 +319,7 @@ function openOAuthDrawer(focusClientId){
 }
 
 function closeOAuthDrawer(){
+  activeOAuthFocusClientId = '';
   const drawer = document.getElementById('oauthDrawer');
   if (!drawer) return;
   drawer.classList.remove('open');
@@ -301,10 +333,16 @@ async function saveSetting(key, value){
   try {
     const body = { workspaceId: selectedWorkspaceId };
     body[key] = value;
-    await apiFetch('/api/settings', {
+    const res = await apiFetch('/api/settings', {
       method: 'POST',
       json: body
     });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || ('Failed to update setting (HTTP ' + res.status + ')'), 'err');
+      tick();
+      return;
+    }
     if (key === 'cloudflareProtocol') {
       const label = value === 'http2' ? 'HTTP/2 (TCP)' : 'Auto (QUIC)';
       const wsMode = lastDashboard && (lastDashboard.workspaceTunnelMode || lastDashboard.tunnelMode);
@@ -313,7 +351,18 @@ async function saveSetting(key, value){
     tick();
   } catch (e) {
     console.error('Settings update failed', e);
+    showToast('Settings update failed: ' + (e && e.message ? e.message : 'network error'), 'err');
+    tick();
   }
+}
+
+async function toggleReadOnly(checked){
+  if (lastDashboard && lastDashboard.profilesSummary && lastDashboard.profilesSummary.activeProfileReadOnly) {
+    const el = document.getElementById('togReadOnly');
+    if (el) { el.checked = true; el.disabled = true; }
+    return;
+  }
+  await saveSetting('readOnly', !!checked);
 }
 
 async function toggleDisableShell(checked){
@@ -370,12 +419,16 @@ async function copyMasterToken(btn, forceMaster = false){
     ? lastDashboard.workspaceToken
     : (lastDashboard && lastDashboard.masterToken);
   if (!tok) return;
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    showToast('Copy failed — clipboard API unavailable.', 'err');
+    return;
+  }
   try {
     await navigator.clipboard.writeText(tok);
-    const orig = btn.textContent;
-    btn.textContent = 'Copied!';
-    setTimeout(() => { btn.textContent = orig; }, 1400);
-  } catch (e) {}
+    flashButtonLabel(btn, 'Copied!', 1400, false);
+  } catch (e) {
+    showToast('Copy failed — clipboard permission denied.', 'err');
+  }
 }
 
 async function revokeOAuth(btn){
@@ -385,15 +438,23 @@ async function revokeOAuth(btn){
     ? 'Revoke all OAuth clients and access/refresh tokens for this workspace only (Default)? Connected OAuth clients will need to re-authorize.'
     : 'Revoke all OAuth clients and access/refresh tokens for workspace "' + wsName + '" only? Connected OAuth clients will need to re-authorize.';
   if (!confirm(msg)) return;
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
-    await apiFetch('/api/revoke-oauth', {
+    const res = await apiFetch('/api/revoke-oauth', {
       method: 'POST',
       json: { workspaceId: selectedWorkspaceId }
     });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || ('Failed to revoke OAuth access (HTTP ' + res.status + ')'), 'err');
+    } else {
+      showToast('Revoked OAuth access for this workspace.', 'ok');
+    }
     tick();
+  } catch (e) {
+    showToast('Failed to revoke OAuth access: ' + (e && e.message ? e.message : 'network error'), 'err');
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -401,11 +462,19 @@ async function revokeOAuthClient(clientId, btn){
   if (!confirm('Revoke this OAuth client and its tokens for this workspace?')) return;
   if (btn) btn.disabled = true;
   try {
-    await apiFetch('/api/revoke-oauth-client', {
+    const res = await apiFetch('/api/revoke-oauth-client', {
       method: 'POST',
       json: { clientId, workspaceId: selectedWorkspaceId }
     });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || ('Failed to revoke OAuth client (HTTP ' + res.status + ')'), 'err');
+    } else {
+      showToast('Revoked OAuth client.', 'ok');
+    }
     tick();
+  } catch (e) {
+    showToast('Failed to revoke OAuth client: ' + (e && e.message ? e.message : 'network error'), 'err');
   } finally {
     if (btn) btn.disabled = false;
   }

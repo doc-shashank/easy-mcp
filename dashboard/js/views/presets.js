@@ -161,7 +161,7 @@ function resetPresetForm(){
   updatePresetPreview();
 }
 
-function renderPresetsDrawer(d){
+function renderPresetsDrawer(d, opts){
   if (!d) return;
   const wsMap = d.workspacePresets || {};
   const glob = d.globalPresets || {};
@@ -170,20 +170,21 @@ function renderPresetsDrawer(d){
   if (lastPresetsProject && curWsKey !== lastPresetsProject) {
     lastPresetsProject = curWsKey;
     resetPresetForm();
-    loadPresetSuggestions();
+    if (!(opts && opts.skipSuggestions)) loadPresetSuggestions();
   } else {
     lastPresetsProject = curWsKey;
   }
 
-  const cwdListEl = document.getElementById('presetCwdRootsList');
-  if (cwdListEl) {
-    const extras = Array.isArray(d.extraRoots) ? d.extraRoots.filter(r => r && r.alias && !r.missing) : [];
-    cwdListEl.innerHTML = '<option value="."></option>' + extras.map(r => '<option value="@' + esc(r.alias) + '"></option>').join('');
-  }
-
-  const key = JSON.stringify([curWsKey, wsMap, glob]);
+  const extras = Array.isArray(d.extraRoots) ? d.extraRoots.filter(r => r && r.alias && !r.missing) : [];
+  const extraAliases = extras.map(r => r.alias);
+  const key = JSON.stringify([curWsKey, wsMap, glob, extraAliases]);
   if (key === prevPresetsKey) return;
   prevPresetsKey = key;
+
+  const cwdListEl = document.getElementById('presetCwdRootsList');
+  if (cwdListEl) {
+    cwdListEl.innerHTML = '<option value="."></option>' + extras.map(r => '<option value="@' + esc(r.alias) + '"></option>').join('');
+  }
 
   const wsCount = Object.keys(wsMap).length;
   const metaEl = document.getElementById('presetsDrawerMeta');
@@ -261,7 +262,7 @@ async function loadPresetSuggestions(){
 
 function openPresetsDrawer(){
   prevPresetsKey = '';
-  renderPresetsDrawer(lastDashboard);
+  renderPresetsDrawer(lastDashboard, { skipSuggestions: true });
   const testBox = document.getElementById('presetTestResult');
   if (testBox) testBox.style.display = 'none';
   const drawer = document.getElementById('presetsDrawer');
@@ -283,6 +284,8 @@ function closePresetsDrawer(){
 }
 
 async function savePresetForm(btn){
+  const saveBtn = btn || document.getElementById('presetSaveBtn');
+  if (saveBtn && saveBtn.disabled) return;
   const nameEl = document.getElementById('presetNameInput');
   const cmdEl = document.getElementById('presetCmdInput');
   const descEl = document.getElementById('presetDescInput');
@@ -309,10 +312,11 @@ async function savePresetForm(btn){
     if (warnBin) warnBin.textContent = argv[0];
     return setPresetFormMsg('Confirm the shell interpreter warning checkbox before saving this preset.');
   }
-  if (btn) btn.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
   setPresetFormMsg('');
   try {
     const scope = presetFormScope === 'global' ? 'global' : 'workspace';
+    const prevOrig = presetEditingOrig ? { ...presetEditingOrig } : null;
     const payload = {
       workspaceId: selectedWorkspaceId,
       scope,
@@ -322,19 +326,27 @@ async function savePresetForm(btn){
       ...(cwd ? { cwd } : {}),
       ...(readOnly ? { readOnly: true } : {}),
       ...(allowShellBinary ? { allowShellBinary: true } : {}),
-      ...(presetEditingOrig && presetEditingOrig.scope === scope ? { originalName: presetEditingOrig.name } : {})
+      ...(prevOrig && prevOrig.scope === scope ? { originalName: prevOrig.name } : {})
     };
     const res = await apiFetch('/api/presets/save', {
       method: 'POST',
       json: payload
     });
-    const d = await res.json();
+    const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.success) {
       if (d && d.code === 'SHELL_BINARY_UNCONFIRMED') {
         const warnBox = document.getElementById('presetShellWarnBox');
         if (warnBox) warnBox.style.display = 'block';
       }
       return setPresetFormMsg(d.error || 'Failed to save preset');
+    }
+    if (prevOrig && prevOrig.scope !== scope) {
+      try {
+        await apiFetch('/api/presets/delete', {
+          method: 'POST',
+          json: { workspaceId: selectedWorkspaceId, scope: prevOrig.scope, name: prevOrig.name }
+        });
+      } catch {}
     }
     const savedName = (d.saved && d.saved.name) || name;
     resetPresetForm();
@@ -345,7 +357,7 @@ async function savePresetForm(btn){
   } catch (e) {
     setPresetFormMsg('Error: ' + e.message);
   } finally {
-    if (btn) btn.disabled = false;
+    if (saveBtn) saveBtn.disabled = false;
   }
 }
 
@@ -440,6 +452,11 @@ async function addSuggestedPreset(idx, btn){
   if (!s) return;
   if (btn) btn.disabled = true;
   try {
+    const existingRaw = (lastDashboard && lastDashboard.workspacePresets && lastDashboard.workspacePresets[s.name])
+      || (lastDashboard && lastDashboard.globalPresets && lastDashboard.globalPresets[s.name])
+      || null;
+    const existingSpec = existingRaw ? normalizePresetItem(existingRaw) : null;
+    const preservedDesc = (existingSpec && existingSpec.description) || s.description || '';
     const res = await apiFetch('/api/presets/save', {
       method: 'POST',
       json: {
@@ -447,16 +464,19 @@ async function addSuggestedPreset(idx, btn){
         scope: 'workspace',
         name: s.name,
         argv: s.argv,
+        ...(preservedDesc ? { description: preservedDesc } : {}),
         ...(s.cwd ? { cwd: s.cwd } : {}),
         ...(s.readOnly ? { readOnly: true } : {})
       }
     });
-    const d = await res.json();
+    const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.success) return setPresetFormMsg(d.error || 'Failed to add suggestion');
     setPresetFormMsg('Added "' + s.name + '" to This Workspace.', true);
     prevPresetsKey = '';
     await tick();
     loadPresetSuggestions();
+  } catch (e) {
+    setPresetFormMsg('Error: ' + e.message);
   } finally {
     if (btn) btn.disabled = false;
   }

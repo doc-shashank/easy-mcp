@@ -1,15 +1,28 @@
-function updateRevertModalSelectionState(){
+function updateRevertModalSelectionState(opts){
   const listEl = document.getElementById('revertModalList');
   const selCountEl = document.getElementById('revertModalSelCount');
   const confirmBtn = document.getElementById('revertModalConfirmBtn');
+  const forceBtn = document.getElementById('revertModalForceBtn');
+  const conflictEl = document.getElementById('revertModalConflict');
   if (!listEl) return;
   const cbs = [...listEl.querySelectorAll('input[data-revert-idx]')];
   if (!cbs.length) return;
   const checked = cbs.filter(cb => cb.checked).length;
   if (selCountEl) selCountEl.textContent = checked + ' of ' + cbs.length + ' file' + (cbs.length === 1 ? '' : 's') + ' selected';
+  if (!(opts && opts.preserveConflict)) {
+    if (conflictEl && conflictEl.style.display !== 'none') {
+      conflictEl.style.display = 'none';
+      conflictEl.textContent = '';
+    }
+    if (confirmBtn) confirmBtn.style.display = '';
+    if (forceBtn) forceBtn.style.display = 'none';
+  }
   if (confirmBtn) {
     confirmBtn.disabled = checked === 0;
     confirmBtn.textContent = checked === cbs.length ? ('Revert All (' + checked + ')') : ('Revert Selected (' + checked + ')');
+  }
+  if (forceBtn) {
+    forceBtn.disabled = checked === 0;
   }
 }
 
@@ -127,7 +140,8 @@ async function submitRevertModal(force, btn){
   const origLabel = btn ? btn.textContent : '';
   if (btn) btn.textContent = force ? 'Force Reverting…' : 'Reverting…';
   try {
-    const payload = { id: d.id, force: !!force, workspaceId: selectedWorkspaceId };
+    const targetWsId = d.workspaceId || selectedWorkspaceId;
+    const payload = { id: d.id, force: !!force, workspaceId: targetWsId };
     if (entryIndices) payload.entryIndices = entryIndices;
     const res = await apiFetch('/api/revert-call', {
       method: 'POST',
@@ -140,7 +154,7 @@ async function submitRevertModal(force, btn){
         conflictEl.style.display = 'block';
       }
       if (confirmBtn) confirmBtn.style.display = 'none';
-      if (forceBtn) { forceBtn.style.display = ''; forceBtn.disabled = false; }
+      if (forceBtn) { forceBtn.style.display = ''; forceBtn.disabled = cbs.length ? (cbs.filter(cb => cb.checked).length === 0) : false; }
       return;
     }
     if (!res.ok || !out.success) {
@@ -156,7 +170,7 @@ async function submitRevertModal(force, btn){
       : ('Reverted call #' + callId + (Array.isArray(out.details) && out.details.length ? (' (' + out.details.length + ' file' + (out.details.length === 1 ? '' : 's') + ')') : ''));
     showToast(summaryNote, 'ok');
     await tick();
-    await openCallDetail(callId);
+    await openCallDetail(callId, { workspaceId: targetWsId });
   } catch (e) {
     if (errEl) errEl.textContent = 'Revert failed: ' + e.message;
     showToast('Revert failed: ' + e.message, 'err');
@@ -176,8 +190,16 @@ function stopDrawerPoll(){
   }
 }
 
-async function openLiveCall(id){
+function withCallWsQuery(url, wsId){
+  const target = wsId || selectedWorkspaceId || 'default';
+  const sep = String(url).includes('?') ? '&' : '?';
+  return url + sep + 'ws=' + encodeURIComponent(target);
+}
+
+async function openLiveCall(id, opts){
   stopDrawerPoll();
+  const seq = ++callDrawerOpenSeq;
+  const reqWsId = (opts && opts.workspaceId) || '';
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
@@ -189,11 +211,14 @@ async function openLiveCall(id){
   overlay.style.display = 'block';
   syncBodyScrollLock();
   try {
-    const r = await apiFetch(withWsQuery('/api/call-details?id=' + encodeURIComponent(id)));
+    const r = await apiFetch(withCallWsQuery('/api/call-details?id=' + encodeURIComponent(id), reqWsId));
+    if (seq !== callDrawerOpenSeq) return;
     const d = await r.json();
+    if (seq !== callDrawerOpenSeq) return;
     if (!r.ok) throw new Error(d.error || 'Not found');
-    if (d.detachedJobId) return openJobLogs(d.detachedJobId);
-    if (!d.running) return openCallDetail(id);
+    const resolvedWsId = d.workspaceId || reqWsId || selectedWorkspaceId;
+    if (d.detachedJobId) return openJobLogs(d.detachedJobId, resolvedWsId);
+    if (!d.running) return openCallDetail(id, { workspaceId: resolvedWsId });
 
     const labels = (lastDashboard && lastDashboard.toolLabels) || {};
     const canonicalName = labels[d.tool] || d.tool;
@@ -234,15 +259,17 @@ async function openLiveCall(id){
 
     let inFlight = false;
     const poll = async () => {
-      if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
+      if (seq !== callDrawerOpenSeq || document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
       inFlight = true;
       try {
-        const pr = await apiFetch(withWsQuery('/api/call-details?id=' + encodeURIComponent(id)));
-        if (!activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
+        const pr = await apiFetch(withCallWsQuery('/api/call-details?id=' + encodeURIComponent(id), resolvedWsId));
+        if (seq !== callDrawerOpenSeq || !activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
         const pd = await pr.json();
+        if (seq !== callDrawerOpenSeq || !activeDrawerPoll || activeDrawerPoll.kind !== 'live-call' || activeDrawerPoll.targetId !== id) return;
         if (!pr.ok) { stopDrawerPoll(); return; }
-        if (pd.detachedJobId) { stopDrawerPoll(); return openJobLogs(pd.detachedJobId); }
-        if (!pd.running) { stopDrawerPoll(); return openCallDetail(id); }
+        const nextWsId = pd.workspaceId || resolvedWsId;
+        if (pd.detachedJobId) { stopDrawerPoll(); return openJobLogs(pd.detachedJobId, nextWsId); }
+        if (!pd.running) { stopDrawerPoll(); return openCallDetail(id, { workspaceId: nextWsId }); }
         const elEl = document.getElementById('liveDrawerElapsed');
         if (elEl) elEl.textContent = (pd.elapsedMs ?? 0) + ' ms';
         const nextOut = pd.output || '';
@@ -266,6 +293,7 @@ async function openLiveCall(id){
       timer: setInterval(poll, 600)
     };
   } catch (e) {
+    if (seq !== callDrawerOpenSeq) return;
     if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
@@ -273,6 +301,8 @@ async function openLiveCall(id){
 
 async function openCallDetail(id, opts){
   stopDrawerPoll();
+  const seq = ++callDrawerOpenSeq;
+  const reqWsId = (opts && opts.workspaceId) || '';
   currentCallDetailData = null;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
@@ -285,11 +315,14 @@ async function openCallDetail(id, opts){
   overlay.style.display = 'block';
   syncBodyScrollLock();
   try {
-    const r = await apiFetch(withWsQuery('/api/call-details?id=' + encodeURIComponent(id)));
+    const r = await apiFetch(withCallWsQuery('/api/call-details?id=' + encodeURIComponent(id), reqWsId));
+    if (seq !== callDrawerOpenSeq) return;
     const d = await r.json();
+    if (seq !== callDrawerOpenSeq) return;
     if (!r.ok) throw new Error(d.error || 'Not found');
-    if (d.running) return openLiveCall(id);
-    currentCallDetailData = d;
+    const resolvedWsId = d.workspaceId || reqWsId || selectedWorkspaceId;
+    if (d.running) return openLiveCall(id, { workspaceId: resolvedWsId });
+    currentCallDetailData = { ...d, workspaceId: resolvedWsId };
 
     const labels = (lastDashboard && lastDashboard.toolLabels) || {};
     const canonicalName = labels[d.tool] || d.tool;
@@ -366,12 +399,14 @@ async function openCallDetail(id, opts){
       }
     }
   } catch (e) {
+    if (seq !== callDrawerOpenSeq) return;
     if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }
 
 function closeCallDetail(){
+  callDrawerOpenSeq++;
   stopDrawerPoll();
   const drawer = document.getElementById('callDrawer');
   drawer.classList.remove('open');
@@ -434,6 +469,7 @@ function renderSessions(d){
     '<td class="mono muted" data-time-ago="' + esc(s.lastActivity) + '" title="' + esc(s.lastActivity) + '">' + esc(timeAgo(s.lastActivity)) + '</td>' +
     '<td class="mono">' + s.calls + '</td></tr>'
   ).join('') : '<tr><td colspan="5" class="empty">' + (hiddenCount ? 'No sessions with tool calls (' + hiddenCount + ' 0-call probe' + (hiddenCount === 1 ? '' : 's') + ' hidden).' : 'No active sessions.') + '</td></tr>';
+  if (typeof syncScrollFades === 'function') syncScrollFades();
 }
 
 function setCallsFilter(mode){
@@ -445,12 +481,14 @@ function setCallsFilter(mode){
   }
   prevCallsKey = '';
   if (lastDashboard) renderCallsTable(lastDashboard);
+  if (typeof syncScrollFades === 'function') syncScrollFades();
 }
 
 function setCallsSearch(val){
   callsSearchQuery = String(val || '');
   prevCallsKey = '';
   if (lastDashboard) renderCallsTable(lastDashboard);
+  if (typeof syncScrollFades === 'function') syncScrollFades();
 }
 
 function formatAuditLogMarkdown(calls, { project = '', filterMode = 'all', exportedAt = new Date().toISOString() } = {}) {
@@ -487,14 +525,14 @@ function exportCallHistory(btn){
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
   if (btn) {
-    const orig = btn.textContent;
-    btn.textContent = 'Exported!';
-    setTimeout(() => { btn.textContent = orig; }, 1200);
+    flashButtonLabel(btn, 'Exported!', 1200, false);
   }
 }
 
-async function openJobLogs(jobId){
+async function openJobLogs(jobId, wsId){
   stopDrawerPoll();
+  const seq = ++callDrawerOpenSeq;
+  const targetWsId = wsId || selectedWorkspaceId;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
@@ -516,8 +554,10 @@ async function openJobLogs(jobId){
     (d.status === 'running' ? spinnerIconSvg() : '') +
     '<span>' + esc(d.status) + (d.exitCode != null ? ' (exit ' + d.exitCode + ')' : '') + '</span>';
   try {
-    const r = await apiFetch(withWsQuery('/api/job-logs?id=' + encodeURIComponent(jobId)));
+    const r = await apiFetch(withCallWsQuery('/api/job-logs?id=' + encodeURIComponent(jobId), targetWsId));
+    if (seq !== callDrawerOpenSeq) return;
     const d = await r.json();
+    if (seq !== callDrawerOpenSeq) return;
     if (!r.ok || !d.success) throw new Error(d.error || 'Job not found');
     const pillCls = jobPillClass(d);
     if (headMeta) {
@@ -548,12 +588,13 @@ async function openJobLogs(jobId){
     if (d.status === 'running') {
       let inFlight = false;
       const poll = async () => {
-        if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
+        if (seq !== callDrawerOpenSeq || document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
         inFlight = true;
         try {
-          const pr = await apiFetch(withWsQuery('/api/job-logs?id=' + encodeURIComponent(jobId)));
-          if (!activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
+          const pr = await apiFetch(withCallWsQuery('/api/job-logs?id=' + encodeURIComponent(jobId), targetWsId));
+          if (seq !== callDrawerOpenSeq || !activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
           const pd = await pr.json();
+          if (seq !== callDrawerOpenSeq || !activeDrawerPoll || activeDrawerPoll.kind !== 'job' || activeDrawerPoll.targetId !== jobId) return;
           if (!pr.ok || !pd.success) { stopDrawerPoll(); return; }
           const stEl = document.getElementById('jobDrawerStatus');
           if (stEl) {
@@ -585,13 +626,16 @@ async function openJobLogs(jobId){
       };
     }
   } catch (e) {
+    if (seq !== callDrawerOpenSeq) return;
     if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
 }
 
-async function openReplLogs(key){
+async function openReplLogs(key, wsId){
   stopDrawerPoll();
+  const seq = ++callDrawerOpenSeq;
+  const targetWsId = wsId || selectedWorkspaceId;
   const drawer = document.getElementById('callDrawer');
   const overlay = document.getElementById('callDrawerOverlay');
   const headMeta = document.getElementById('callDrawerHeaderMeta');
@@ -613,8 +657,10 @@ async function openReplLogs(key){
     (d.startedAt ? '<span>·</span><span>Started <span data-time-ago="' + esc(d.startedAt) + '">' + esc(timeAgo(d.startedAt)) + '</span></span>' : '') +
     (d.lastActivityAt ? '<span>·</span><span>Active <span data-time-ago="' + esc(d.lastActivityAt) + '">' + esc(timeAgo(d.lastActivityAt)) + '</span></span>' : '');
   try {
-    const r = await apiFetch(withWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key)));
+    const r = await apiFetch(withCallWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key), targetWsId));
+    if (seq !== callDrawerOpenSeq) return;
     const d = await r.json();
+    if (seq !== callDrawerOpenSeq) return;
     if (!r.ok || !d.success) throw new Error(d.error || 'REPL session not found');
     const st = replStateBadge(d);
     if (headMeta) {
@@ -657,11 +703,11 @@ async function openReplLogs(key){
     if (!d.exited) {
       let inFlight = false;
       const poll = async () => {
-        if (document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
+        if (seq !== callDrawerOpenSeq || document.hidden || inFlight || !activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
         inFlight = true;
         try {
-          const pr = await apiFetch(withWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key)));
-          if (!activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
+          const pr = await apiFetch(withCallWsQuery('/api/cli/repl-logs?key=' + encodeURIComponent(key), targetWsId));
+          if (seq !== callDrawerOpenSeq || !activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
           if (pr.status === 404) {
             const stEl = document.getElementById('replDrawerStatus');
             if (stEl) { stEl.className = 'pill info'; stEl.innerHTML = '<span>closed</span>'; }
@@ -671,6 +717,7 @@ async function openReplLogs(key){
             return;
           }
           const pd = await pr.json();
+          if (seq !== callDrawerOpenSeq || !activeDrawerPoll || activeDrawerPoll.kind !== 'repl' || activeDrawerPoll.targetId !== key) return;
           if (!pr.ok || !pd.success) { stopDrawerPoll(); return; }
           const nextSt = replStateBadge(pd);
           const stEl = document.getElementById('replDrawerStatus');
@@ -704,6 +751,7 @@ async function openReplLogs(key){
       };
     }
   } catch (e) {
+    if (seq !== callDrawerOpenSeq) return;
     if (headMeta) headMeta.innerHTML = '<div class="call-head-title"><span class="pill err">Error</span></div>';
     body.innerHTML = detailTextareaRow('Details', e.message, { variant: 'err', wrap: true });
   }
@@ -754,7 +802,7 @@ function renderCallsTable(d){
     : '(' + totalCount + (activeCalls.length ? ' · ' + activeCalls.length + ' running' : '') + ')';
   document.getElementById('callsCount').textContent = countLabel;
   const liveIdsKey = filteredActive.map(c => c.id + ':' + (Array.isArray(c.liveSteps) ? c.liveSteps.map(s => (s.index ?? '') + batchStepStateCode(s)).join('.') : '0') + ':' + (c.totalSteps ?? '')).join(',');
-  const doneKey = filteredCalls.length ? (filteredCalls[0].id + ':' + filteredCalls.length) : '0';
+  const doneKey = filteredCalls.length ? filteredCalls.map(c => c.id + (c.ok ? '' : '!')).join(',') : '0';
   const revIds = filteredCalls.filter(c => c.reverted || c.partialReverted).map(c => c.id + ':' + (c.reverted ? 'all' : String(c.revertedCount || 0))).join(',');
   const filterState = callsFilterMode + '|' + callsSearchQuery;
   const callsKey = filterState + '|live:' + liveIdsKey + '|done:' + doneKey + '|rev:' + revIds;

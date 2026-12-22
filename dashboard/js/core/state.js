@@ -11,6 +11,7 @@ let draftWsName = '';
 let draftWsFolders = [];
 let draftWsTunnelMode = 'cloudflare';
 let draftWsIncludeToken = false;
+let draftSubmitInFlight = false;
 let releaseNotesCache = null;
 
 // Latest dashboard snapshot & render-key caches
@@ -34,6 +35,7 @@ let prevConsoleKey = '';
 let currentCallDetailData = null;
 let activeRevertModalCall = null;
 let activeDrawerPoll = null;
+let callDrawerOpenSeq = 0;
 let callsFilterMode = 'all';
 let callsSearchQuery = '';
 let jobsTableHydrated = false;
@@ -69,6 +71,7 @@ let lastPresetSuggestions = [];
 let selectedProfileEditId = '';
 let profileDetailMode = '';
 let profilesSelectorScope = 'builtin';
+let profileSelectionClearedByUser = false;
 let forkSourceProfileId = '';
 let profileToolSearch = '';
 let profileEditorDraft = null;
@@ -86,6 +89,9 @@ let restartPending = false;
 let isRenamingWorkspace = false;
 let wsRenameInFlight = false;
 let pendingWorkspaceDangerAction = null; // { workspaceId, mode: 'delete', name }
+let activeOAuthFocusClientId = '';
+let expiredOAuthTickReqId = '';
+let serverDisconnected = false;
 
 // Poll & SSE loop state
 let tickInFlight = false;
@@ -145,8 +151,41 @@ async function handleAuthSecretRotated(){
   return false;
 }
 
+function closeAllWorkspaceOverlays(){
+  if (typeof document === 'undefined') return;
+  if (typeof closeCallDetail === 'function') {
+    const cd = document.getElementById('callDrawer');
+    if (cd && cd.classList.contains('open')) closeCallDetail();
+  }
+  if (typeof closeToolList === 'function') {
+    const td = document.getElementById('toolDrawer');
+    if (td && td.classList.contains('open')) closeToolList();
+  }
+  if (typeof closeConsoleDrawer === 'function') {
+    const cnd = document.getElementById('consoleDrawer');
+    if (cnd && cnd.classList.contains('open')) closeConsoleDrawer();
+  }
+  if (typeof closeOAuthDrawer === 'function') {
+    const od = document.getElementById('oauthDrawer');
+    if (od && od.classList.contains('open')) closeOAuthDrawer();
+  }
+  if (typeof closePresetsDrawer === 'function') {
+    const pd = document.getElementById('presetsDrawer');
+    if (pd && pd.classList.contains('open')) closePresetsDrawer();
+  }
+  if (typeof closeCliToolDrawer === 'function') {
+    const cld = document.getElementById('cliToolDrawer');
+    if (cld && cld.classList.contains('open')) closeCliToolDrawer();
+  }
+  if (typeof closeRevertModal === 'function' && isOverlayVisible('revertModalOverlay')) closeRevertModal();
+  if (typeof closeRotateModal === 'function' && isOverlayVisible('rotateTokenOverlay')) closeRotateModal();
+  if (typeof closeTailscaleMissingModal === 'function' && isOverlayVisible('tailscaleMissingOverlay')) closeTailscaleMissingModal();
+  if (typeof closeDeleteWorkspaceModal === 'function' && isOverlayVisible('deleteWorkspaceOverlay')) closeDeleteWorkspaceModal();
+}
+
 function resetTransientWorkspaceState(){
   if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
+  closeAllWorkspaceOverlays();
   prevCallsKey = '';
   prevEventsKey = '';
   prevJobsKey = '';
@@ -157,6 +196,7 @@ function resetTransientWorkspaceState(){
   prevPresetsKey = '';
   prevToolListKey = '';
   prevFoldersKey = '';
+  prevProfilesDrawerKey = '';
   prevCallsFilterState = '';
   prevPendingOAuthKey = '';
   callsTableHydrated = false;
@@ -166,12 +206,59 @@ function resetTransientWorkspaceState(){
   prevJobStatuses.clear();
   liveCallStartMs.clear();
   isMasterTokenRevealed = false;
+  currentDisplayedMasterToken = '';
+  selectedProfileEditId = '';
+  profileDetailMode = '';
+  profileSelectionClearedByUser = false;
+  forkSourceProfileId = '';
+  profileEditorDraft = null;
+  profileEditorCleanSnapshot = '';
+  profileToolSearch = '';
+  cliPathStatusesCache = {};
+  presetEditingOrig = null;
+  lastPresetsProject = '';
   if (typeof syncMasterTokenInputDisplay === 'function') syncMasterTokenInputDisplay();
-  const msgEl = document.getElementById('msg');
-  if (msgEl) msgEl.textContent = '';
-  if (typeof closeCallDetail === 'function') {
-    const cd = document.getElementById('callDrawer');
-    if (cd && cd.classList.contains('open')) closeCallDetail();
+  if (typeof document !== 'undefined') {
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const setHtml = (id, v) => { const el = document.getElementById(id); if (el) el.innerHTML = v; };
+    const hideEl = (id) => { const el = document.getElementById(id); if (el) el.style.display = 'none'; };
+    setTxt('msg', '');
+    setTxt('tunError', '');
+    hideEl('tunReconnectBtn');
+    const urlEl = document.getElementById('mcpUrl');
+    if (urlEl) urlEl.value = '(loading...)';
+    const copyBtn = document.getElementById('copyLinkBtn');
+    if (copyBtn) copyBtn.disabled = true;
+    setHtml('workspaceFoldersList', '');
+    setHtml('callsBody', '');
+    setHtml('sessionsBody', '');
+    setHtml('jobsBody', '');
+    setHtml('replBody', '');
+    setHtml('transportBody', '');
+    setHtml('sessionEvents', '');
+    setHtml('wsStatusFlags', '');
+    hideEl('wsStatusFlags');
+    setTxt('stCalls', '0');
+    setTxt('stErrors', '0');
+    setTxt('stSessions', '0');
+    setTxt('callsCount', '(0)');
+    setTxt('sessionsCount', '(0)');
+    setTxt('sessionEventsCount', '(0)');
+    setTxt('jobsCount', '(0)');
+    setTxt('replCount', '(0)');
+    setTxt('transportCount', '(0)');
+    hideEl('jobsCard');
+    hideEl('replCard');
+    hideEl('transportCard');
+    hideEl('missingRootWarn');
+    hideEl('jailWarn');
+    hideEl('secretsWarn');
+    if (typeof setShellWarnVisible === 'function') setShellWarnVisible(false);
+    hideEl('navMcpWarnDot');
+    hideEl('navCallsLiveDot');
+    hideEl('navSecurityWarnDot');
+    const statusLine = document.getElementById('statusLine');
+    if (statusLine && !isNewWorkspaceDraft && !serverDisconnected) statusLine.textContent = 'Loading…';
   }
 }
 
@@ -197,6 +284,7 @@ if (typeof window !== 'undefined') {
   emcp.withWsQuery = withWsQuery;
   emcp.apiFetch = apiFetch;
   emcp.handleAuthSecretRotated = handleAuthSecretRotated;
+  emcp.closeAllWorkspaceOverlays = closeAllWorkspaceOverlays;
   emcp.resetTransientWorkspaceState = resetTransientWorkspaceState;
   window.EMCP = emcp;
 }

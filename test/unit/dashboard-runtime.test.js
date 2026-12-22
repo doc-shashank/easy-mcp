@@ -7,7 +7,7 @@ const { loadDashboardApp } = require('../helpers/dom-stub');
 
 function sampleDashboardPayload(overrides = {}) {
   return {
-    version: '3.0.0-alpha.2',
+    version: '3.0.0-alpha.4',
     workspaceId: 'default',
     workspaceName: 'Default',
     isDefaultWorkspace: true,
@@ -29,6 +29,7 @@ function sampleDashboardPayload(overrides = {}) {
     mcpBaseUrl: null,
     mcpUrl: null,
     startedAt: new Date(Date.now() - 10_000).toISOString(),
+    serverStartedAt: '2026-12-22T10:00:00.000Z',
     totalCalls: 2,
     totalErrors: 0,
     activeSessions: 1,
@@ -198,7 +199,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       fetchHandler: (url) => {
         if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
         if (url === '/api/release-notes') {
-          return { status: 200, json: { version: '3.0.0-alpha.2', githubUrl: 'https://github.com/doc-shashank/easy-mcp', markdown: '# Notes\n- **Fast** <script>evil()</script>' } };
+          return { status: 200, json: { version: '3.0.0-alpha.4', githubUrl: 'https://github.com/doc-shashank/easy-mcp', markdown: '# Notes\n- **Fast** <script>evil()</script>' } };
         }
         return { status: 200, json: {} };
       }
@@ -751,5 +752,210 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     await app.flush();
     const job2Row = [...app.document.getElementById('jobsBody').children].find(el => el.dataset.jobRowId === 'job#2');
     assert.ok(job2Row && job2Row.classList.contains('row-finish-err'), 'Finished non-zero exit job row should trigger red shimmer');
+  });
+
+  it('covers v3.0.0-alpha.4 GUI regression flows (workspace reset/overlays, draft mode, Read-Only lock, console persistence, 409 recovery, async drawer seq, profiles Custom tab, CLI regex, presets scope move, flashButtonLabel)', async (t) => {
+    const apiPosts = [];
+    let releaseLiveCallFetch = null;
+    let currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default Workspace',
+      isDefaultWorkspace: true,
+      tunnelMode: 'none',
+      workspaceTunnelMode: 'none',
+      activeTunnels: [],
+      startedAt: '2026-12-22T10:00:00.000Z',
+      serverStartedAt: '2026-12-22T10:00:00.000Z',
+      readOnly: false,
+      profilesSummary: { activeProfileId: 'ctm1', activeProfileName: 'Review RO', activeProfileReadOnly: true, activeProfileShellDisabled: false },
+      profilesState: {
+        activeProfileId: 'ctm1',
+        profilesList: [
+          { id: 'default', name: 'Default', kind: 'standard', builtIn: true, activatable: true, description: '', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
+          { id: 'ctm1', name: 'Review RO', kind: 'custom', builtIn: false, activatable: true, description: '', shellPolicy: 'inherit', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
+        ],
+        profiles: {
+          default: { id: 'default', name: 'Default', kind: 'standard', builtIn: true, activatable: true, description: '', shellPolicy: 'inherit', readOnlyOverride: 'inherit', toolPolicy: { mode: 'all_except_disabled', tools: [] } },
+          ctm1: { id: 'ctm1', name: 'Review RO', kind: 'custom', builtIn: false, activatable: true, description: '', shellPolicy: 'inherit', readOnlyOverride: 'force_read_only', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } }
+        }
+      },
+      serverLogs: [
+        { id: 10, ts: new Date().toISOString(), source: 'server', level: 'error', text: 'Initial error' }
+      ],
+      workspacePresets: {
+        lint: { argv: ['npm', 'run', 'lint'], description: 'Custom lint description', cwd: '', readOnly: true }
+      },
+      globalPresets: {},
+      effectivePresets: {
+        lint: { argv: ['npm', 'run', 'lint'], description: 'Custom lint description', cwd: '', readOnly: true }
+      },
+      folders: [
+        { path: 'C:\\Work\\demo-app', alias: '', isPrimary: true, readOnly: false, missing: false },
+        { path: 'C:\\Work\\docs', alias: 'docs', isPrimary: false, readOnly: true, missing: false }
+      ]
+    });
+
+    const app = loadDashboardApp({
+      fetchHandler: (url, opts) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: currentDash };
+        if (url.startsWith('/api/call-details?id=777')) {
+          return new Promise((resolve) => {
+            releaseLiveCallFetch = () => resolve({
+              status: 200,
+              json: { id: 777, tool: 'execute_command', running: true, elapsedMs: 500, ts: new Date().toISOString(), args: '{"command":"sleep 5"}', output: 'hi' }
+            });
+          });
+        }
+        if (url.startsWith('/api/presets/suggestions')) {
+          return { status: 200, json: { success: true, suggestions: [{ name: 'lint', source: 'package.json', argv: ['npm', 'run', 'lint'], readOnly: true }] } };
+        }
+        if (opts && opts.method === 'POST') {
+          const body = JSON.parse(opts.body || '{}');
+          apiPosts.push({ url, body });
+          if (url === '/api/workspaces/create') {
+            return { status: 200, json: { success: true, workspace: { id: 'ws_new1' } } };
+          }
+          if (url === '/api/presets/save') {
+            return { status: 200, json: { success: true, saved: { name: body.name } } };
+          }
+          if (url === '/api/profiles/delete') {
+            currentDash.profilesState.profilesList = currentDash.profilesState.profilesList.filter(p => p.id !== body.id);
+            delete currentDash.profilesState.profiles[body.id];
+            return { status: 200, json: { success: true } };
+          }
+          return { status: 200, json: { success: true } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    // Bug #8: Landing page title omits workspace name
+    assert.equal(app.document.title, 'Easy MCP [9494]');
+
+    // Enter workspace, check Read-Only profile lock (#39), folder @alias & Read-Only pills (#14)
+    app.eval("enterWorkspaceView('default', 'mcp')");
+    await app.flush();
+    assert.equal(app.document.getElementById('togReadOnly').checked, true);
+    assert.equal(app.document.getElementById('togReadOnly').disabled, true);
+    assert.equal(app.document.getElementById('readOnlySwitch').classList.contains('is-locked'), true);
+    const foldersHtml = app.document.getElementById('workspaceFoldersList').innerHTML;
+    assert.match(foldersHtml, /@docs/);
+    assert.match(foldersHtml, /Read-Only/);
+
+    // Bug #44: Mark console errors seen, then switch to another workspace with different startedAt but SAME serverStartedAt
+    app.eval('openConsoleDrawer(); closeConsoleDrawer();');
+    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+
+    // Open tool drawer, then switch workspace -> overlays must close (#2) & stale DOM clears (#1)
+    app.eval('openToolList()');
+    assert.equal(app.document.getElementById('toolDrawer').classList.contains('open'), true);
+    currentDash = { ...currentDash, workspaceId: 'ws_112233', workspaceName: 'Beta App', isDefaultWorkspace: false, startedAt: '2026-12-22T10:05:00.000Z', serverStartedAt: '2026-12-22T10:00:00.000Z' };
+    app.eval("enterWorkspaceView('ws_112233', 'mcp')");
+    assert.equal(app.document.getElementById('toolDrawer').classList.contains('open'), false);
+    assert.equal(app.document.getElementById('mcpUrl').value, '(loading...)');
+    await app.flush();
+    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+
+    // Bug #44 (viewport stability): live running call renders into #consoleLiveSlot without mutating #consoleViewport
+    app.eval('openConsoleDrawer()');
+    const vpBefore = app.document.getElementById('consoleViewport').innerHTML;
+    currentDash = { ...currentDash, inFlightCalls: [{ id: 55, ts: new Date().toISOString(), tool: 'execute_command', summary: 'npm test', elapsedMs: 1200 }] };
+    await app.eval('tick()');
+    assert.equal(app.document.getElementById('consoleViewport').innerHTML, vpBefore);
+    assert.equal(app.document.getElementById('consoleLiveSlot').style.display, 'block');
+    assert.match(app.document.getElementById('consoleLiveSlot').innerHTML, /npm test/);
+    app.eval('closeConsoleDrawer()');
+
+    // Bugs #3-#9: New Workspace Draft mode
+    app.eval('openNewWorkspaceDashboard()');
+    assert.equal(app.eval('draftWsTunnelMode'), 'none', 'Draft mode must default to none on --no-tunnel server');
+    assert.equal(app.document.getElementById('cfProtoRow').style.display, 'none', 'CF Transport row hidden in Draft mode');
+    assert.equal(app.document.getElementById('navMcpWarnDot').style.display, 'none');
+    assert.match(app.location.search, /draft=new/);
+    assert.equal(app.document.title, 'Easy MCP · New Workspace [9494]');
+    // Incoming OAuth popup still renders while in Draft mode
+    currentDash = {
+      ...currentDash,
+      allPendingOAuthRequests: [{ reqId: 'req_draft', verifyCode: '123456', clientName: 'Claude', scope: 'mcp', redirectHost: 'claude.ai', redirectUri: 'https://claude.ai/cb', expiresAt: new Date(Date.now() + 60_000).toISOString() }]
+    };
+    await app.eval('tick()');
+    assert.equal(app.document.getElementById('oauthApprovalOverlay').style.display, 'flex');
+    currentDash = { ...currentDash, allPendingOAuthRequests: [] };
+    await app.eval('tick()');
+    assert.equal(app.document.getElementById('oauthApprovalOverlay').style.display, 'none');
+
+    // Duplicate Enter submit guard (#6)
+    app.document.getElementById('newWsName').value = 'NoDup WS';
+    const p1 = app.eval('submitNewWorkspaceDraft(document.getElementById("createWsSubmitBtn"))');
+    const p2 = app.eval('submitNewWorkspaceDraft(document.getElementById("createWsSubmitBtn"))');
+    await Promise.all([p1, p2]);
+    await app.flush();
+    assert.equal(apiPosts.filter(p => p.url === '/api/workspaces/create').length, 1);
+
+    // Bug #24: Revert modal 409 checkbox recovery restores Confirm button and hides Force button
+    app.eval(`
+      currentCallDetailData = {
+        id: 88, tool: 'edit_files', workspaceId: 'ws_112233', canRevert: true, canPartialRevert: true,
+        entries: [
+          { index: 0, kind: 'file', rel: 'x.js', reverted: false },
+          { index: 1, kind: 'file', rel: 'y.js', reverted: false }
+        ]
+      };
+      openRevertModal(88);
+      document.getElementById('revertModalConflict').textContent = 'Conflict on x.js';
+      document.getElementById('revertModalConflict').style.display = 'block';
+      document.getElementById('revertModalConfirmBtn').style.display = 'none';
+      document.getElementById('revertModalForceBtn').style.display = '';
+    `);
+    const firstCb = app.document.getElementById('revertModalList').querySelector('input[data-revert-idx]');
+    firstCb.checked = false;
+    app.eval('updateRevertModalSelectionState()');
+    assert.equal(app.document.getElementById('revertModalConflict').style.display, 'none');
+    assert.equal(app.document.getElementById('revertModalConfirmBtn').style.display, '');
+    assert.equal(app.document.getElementById('revertModalForceBtn').style.display, 'none');
+    app.eval('closeRevertModal()');
+
+    // Bug #25: Closing #callDrawer while openLiveCall fetch is in flight leaks 0 intervals
+    const baseIntervals = app.getIntervalCount();
+    const openPromise = app.eval('openLiveCall(777)');
+    app.eval('closeCallDetail()');
+    releaseLiveCallFetch();
+    await openPromise;
+    await app.flush();
+    assert.equal(app.getIntervalCount(), baseIntervals, 'Cancelled openLiveCall must not start a polling interval');
+
+    // Bug #34 & #35: Profiles Custom tab stays on Custom after cancelling + New Profile or deleting custom profile, and sends workspaceId
+    app.eval("setWorkspaceTab('profiles'); openNewProfilePanel(); closeProfileDetailDrawer();");
+    await app.eval('tick()');
+    assert.equal(app.eval('profilesSelectorScope'), 'custom', 'Cancelling + New Profile must not yank back to Built In');
+    await app.eval("deleteProfileById('ctm1', null)");
+    await app.flush();
+    assert.equal(app.eval('profilesSelectorScope'), 'custom', 'Deleting custom profile must remain on Custom tab');
+    const delProfPost = apiPosts.find(p => p.url === '/api/profiles/delete');
+    assert.ok(delProfPost && delProfPost.body.workspaceId, 'Profile delete must include workspaceId');
+
+    // Bug #43: Presets scope switch during Edit deletes old scope entry, and suggested update preserves description
+    app.eval("openPresetsDrawer(); editPreset('workspace', 'lint'); setPresetFormScope('global');");
+    await app.eval('savePresetForm(document.getElementById("presetSaveBtn"))');
+    await app.flush();
+    assert.ok(apiPosts.some(p => p.url === '/api/presets/save' && p.body.scope === 'global' && p.body.name === 'lint'));
+    assert.ok(apiPosts.some(p => p.url === '/api/presets/delete' && p.body.scope === 'workspace' && p.body.name === 'lint'));
+
+    await app.eval('addSuggestedPreset(0, null)');
+    await app.flush();
+    const suggSave = apiPosts.filter(p => p.url === '/api/presets/save' && p.body.scope === 'workspace' && p.body.name === 'lint').pop();
+    assert.equal(suggSave.body.description, 'Custom lint description');
+    app.eval('closePresetsDrawer()');
+
+    // Bug #17: Rapid double-click via flashButtonLabel preserves original label
+    const fakeBtn = app.document.createElement('button');
+    fakeBtn.textContent = 'Copy';
+    app.window._testBtn = fakeBtn;
+    app.eval('flashButtonLabel(window._testBtn, "Copied!", 10, false); flashButtonLabel(window._testBtn, "Copied!", 10, false);');
+    assert.equal(fakeBtn.textContent, 'Copied!');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(fakeBtn.textContent, 'Copy');
   });
 });

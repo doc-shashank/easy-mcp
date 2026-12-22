@@ -18,6 +18,32 @@ function tickUptime(){
   if (el) el.textContent = '⏱ Uptime: ' + fmtUptime(Math.floor((Date.now() - started) / 1000));
 }
 
+function setServerDisconnected(disconnected){
+  serverDisconnected = !!disconnected;
+  if (typeof document === 'undefined') return;
+  const pill = document.getElementById('topbarWsBadge');
+  const statusEl = document.getElementById('statusLine');
+  const flagsEl = document.getElementById('wsStatusFlags');
+  const landingBanner = document.getElementById('landingDisconnectBanner');
+  if (serverDisconnected) {
+    if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
+    if (pill) {
+      pill.classList.add('is-disconnected');
+      pill.classList.remove('is-editable', 'is-editing');
+      pill.title = 'Connection to Easy MCP server lost — retrying…';
+    }
+    if (statusEl) {
+      statusEl.textContent = 'SERVER DISCONNECTED';
+      statusEl.title = 'Connection to Easy MCP server lost — retrying…';
+    }
+    if (flagsEl) flagsEl.style.display = 'none';
+    if (landingBanner) landingBanner.style.display = 'flex';
+  } else {
+    if (pill) pill.classList.remove('is-disconnected');
+    if (landingBanner) landingBanner.style.display = 'none';
+  }
+}
+
 function tickLiveTimes(){
   if (typeof document === 'undefined') return;
   document.querySelectorAll('[data-time-ago]').forEach(el => {
@@ -34,14 +60,22 @@ function tickLiveTimes(){
       if (isFinite(attr) && attr > 0) startMs = attr;
     }
     if (startMs != null && isFinite(startMs)) {
-      const next = formatLiveElapsed(Date.now() - startMs);
+      const next = formatDurationShort(Date.now() - startMs);
       if (el.textContent !== next) el.textContent = next;
     }
   });
   const timerEl = document.getElementById('oauthPopTimer');
   if (timerEl && timerEl.dataset && timerEl.dataset.expiresAt) {
+    const expMs = new Date(timerEl.dataset.expiresAt).getTime();
     const next = formatOAuthCountdown(timerEl.dataset.expiresAt, timerEl.dataset.extraQueued);
     if (next && timerEl.textContent !== next) timerEl.textContent = next;
+    if (isFinite(expMs) && expMs <= Date.now()) {
+      const reqId = timerEl.dataset.reqId || '__expired__';
+      if (expiredOAuthTickReqId !== reqId) {
+        expiredOAuthTickReqId = reqId;
+        tick();
+      }
+    }
   }
 }
 
@@ -86,6 +120,7 @@ async function tick(){
     }
 
     lastDashboard = d;
+    setServerDisconnected(false);
 
     // Sync version labels across landing meta bar
     if (d.version) {
@@ -100,8 +135,11 @@ async function tick(){
     renderLandingWorkspaces(d);
 
     // If user is currently in New Workspace Draft Mode, preserve draft form inputs & hide live banners
+    // while keeping global OAuth approval popups and live Console updates active.
     if (isNewWorkspaceDraft) {
       renderMcpDraftState();
+      renderConsole(d);
+      renderPendingOAuth(d);
       return;
     }
 
@@ -145,7 +183,7 @@ async function tick(){
     setShellWarnVisible(!effDisableShell);
     const secretsWarnEl = document.getElementById('secretsWarn');
     if (secretsWarnEl) secretsWarnEl.style.display = d.protectSecrets === false ? 'flex' : 'none';
-    document.getElementById('togReadOnly').checked = d.readOnly;
+    document.getElementById('togReadOnly').checked = effReadOnly;
     document.getElementById('togDisableShell').checked = effDisableShell;
     const tps = document.getElementById('togProtectSecrets');
     if (tps) tps.checked = d.protectSecrets !== false;
@@ -224,7 +262,7 @@ async function tick(){
       te.style.color = d.tunnelErrorSeverity === 'warn' ? 'var(--gold)' : '#e5484d';
     }
     const rb = document.getElementById('tunReconnectBtn');
-    if (rb) rb.style.display = (wsTunMode === 'cloudflare' && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
+    if (rb) rb.style.display = ((wsTunMode === 'cloudflare' || wsTunMode === 'funnel') && d.tunnelError && (d.tunnelErrorSeverity === 'error' || d.tunnelErrorSeverity === 'warn')) ? 'inline-flex' : 'none';
 
     // Telemetry
     serverStartedAt = d.startedAt || serverStartedAt;
@@ -382,7 +420,7 @@ async function tick(){
             const stHtml = r.unresponsive
               ? '<span>unresponsive</span>'
               : (r.inTurn ? (spinnerIconSvg() + '<span>in turn</span>') : '<span>idle · live</span>');
-            return '<tr class="job-row' + (r.inTurn ? ' job-live row-live' : '') + '">' +
+            return '<tr class="job-row' + (r.inTurn ? ' job-live row-live' : '') + '" data-repl-row-key="' + esc(r.key) + '">' +
               '<td class="mono"><strong>' + esc(r.identifier) + '</strong></td>' +
               '<td class="mono muted">' + esc(r.pid ?? '—') + '</td>' +
               '<td><span class="pill ' + stCls + '">' + stHtml + '</span></td>' +
@@ -399,7 +437,7 @@ async function tick(){
     syncProfileScrollBlurs();
 
   } catch (e) {
-    document.getElementById('statusLine').textContent = 'SERVER DISCONNECTED';
+    setServerDisconnected(true);
   } finally {
     tickInFlight = false;
     if (tickQueued) {
@@ -479,8 +517,7 @@ async function connectDashboardEvents(){
     }
   } catch (e) {
     if (ac.signal.aborted || !dashboardSseActive) return;
-    const statusEl = document.getElementById('statusLine');
-    if (statusEl) statusEl.textContent = 'SERVER DISCONNECTED';
+    setServerDisconnected(true);
   } finally {
     if (dashboardSseAbort === ac) dashboardSseAbort = null;
     if (dashboardSseActive && !document.hidden) scheduleDashboardEventsReconnect();
@@ -502,6 +539,13 @@ function closeIntro(){
 
 if (typeof document !== 'undefined') {
   document.addEventListener('keydown', e => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target && (e.target.id === 'callsCell' || e.target.id === 'sessionsCell' || e.target.id === 'toolsCell')) {
+      e.preventDefault();
+      if (e.target.id === 'callsCell') scrollToCard('callsCard');
+      else if (e.target.id === 'sessionsCell') scrollToCard('sessionsCard');
+      else if (e.target.id === 'toolsCell') openToolList();
+      return;
+    }
     if (e.key !== 'Escape') return;
     if (isOverlayVisible('oauthApprovalOverlay')) return;
     if (isOverlayVisible('revertModalOverlay')) { closeRevertModal(); return; }
@@ -597,13 +641,17 @@ if (typeof document !== 'undefined') {
   window.addEventListener('resize', () => {
     syncScrollFades();
     syncProfileScrollBlurs();
+    if (typeof syncProfileSelectorMarquees === 'function') syncProfileSelectorMarquees();
   });
   window.addEventListener('popstate', () => {
     try {
       const params = new URLSearchParams(window.location.search || '');
+      const isDraftUrl = params.get('draft') === 'new';
       const fromUrl = (params.get('ws') || '').trim();
       const rawTab = (params.get('tab') || '').trim();
-      if (fromUrl) {
+      if (isDraftUrl) {
+        openNewWorkspaceDashboard({ skipHistory: true });
+      } else if (fromUrl) {
         enterWorkspaceView(fromUrl, VALID_WORKSPACE_TABS.has(rawTab) ? rawTab : 'mcp', { skipHistory: true, force: true });
       } else {
         showLandingView({ skipHistory: true, force: true });
@@ -646,6 +694,8 @@ if (typeof document !== 'undefined') {
       if (logBtn) return openReplLogs(logBtn.dataset.cliReplLogs);
       const stopBtn = e.target.closest('button[data-cli-repl-stop]');
       if (stopBtn) return stopCliReplSession(stopBtn.dataset.cliReplStop, stopBtn);
+      const row = e.target.closest('tr.job-row[data-repl-row-key]');
+      if (row) return openReplLogs(row.dataset.replRowKey);
     });
   }
   document.getElementById('callsBody').addEventListener('click', (e) => {
@@ -659,6 +709,9 @@ if (typeof document !== 'undefined') {
     }
   });
   document.addEventListener('click', (e) => {
+    if (shownToolName && !e.target.closest('#toolHoverCard') && !e.target.closest('#toolDrawerBody [data-tool-hover]')) {
+      hideToolHoverCard();
+    }
     const openClientBtn = e.target.closest('#oauthClientsList [data-open-oauth-client]');
     if (openClientBtn) return openOAuthDrawer(openClientBtn.dataset.openOauthClient);
     const moreClientsBtn = e.target.closest('#oauthClientsList [data-open-oauth-drawer]');
@@ -822,24 +875,32 @@ if (typeof document !== 'undefined') {
       return;
     }
     const copyTextBtn = e.target.closest('#callDrawerBody button[data-copy-text]');
-    if (copyTextBtn && navigator.clipboard) {
+    if (copyTextBtn) {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        showToast('Copy failed — clipboard API unavailable.', 'err');
+        return;
+      }
       navigator.clipboard.writeText(copyTextBtn.dataset.copyText || '').then(() => {
-        const orig = copyTextBtn.textContent;
-        copyTextBtn.textContent = 'Copied!';
-        setTimeout(() => { copyTextBtn.textContent = orig; }, 1200);
-      }).catch(() => {});
+        flashButtonLabel(copyTextBtn, 'Copied!', 1200, false);
+      }).catch(() => {
+        showToast('Copy failed — clipboard permission denied.', 'err');
+      });
       return;
     }
     const copyTaBtn = e.target.closest('#callDrawerBody button[data-copy-textarea]');
     if (copyTaBtn) {
       const detail = copyTaBtn.closest('.detail-row');
       const ta = detail && detail.querySelector('textarea');
-      if (ta && navigator.clipboard) {
+      if (ta) {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          showToast('Copy failed — clipboard API unavailable.', 'err');
+          return;
+        }
         navigator.clipboard.writeText(ta.value).then(() => {
-          const orig = copyTaBtn.textContent;
-          copyTaBtn.textContent = 'Copied!';
-          setTimeout(() => { copyTaBtn.textContent = orig; }, 1200);
-        }).catch(() => {});
+          flashButtonLabel(copyTaBtn, 'Copied!', 1200, false);
+        }).catch(() => {
+          showToast('Copy failed — clipboard permission denied.', 'err');
+        });
       }
       return;
     }
@@ -847,6 +908,9 @@ if (typeof document !== 'undefined') {
   document.addEventListener('change', (e) => {
     const cb = e.target.closest('#toolDrawerBody input[data-toggle-tool]');
     if (cb && !cb.disabled) toggleSingleTool(cb.dataset.toggleTool, cb.checked);
+    if (e.target && e.target.id === 'cliFormAllowShell' && cliToolDraft) {
+      cliToolDraft.allowShellBinary = !!e.target.checked;
+    }
     if (e.target && e.target.id === 'profToolAllEligibleCb' && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       const eligible = getEligibleToolsForDraft(profileEditorDraft, lastDashboard);
@@ -872,7 +936,7 @@ if (typeof document !== 'undefined') {
       }
       refreshProfileToolMatrixOnly();
     }
-    if (e.target && e.target.id === 'profEditShellDisabled' && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
+    if (e.target && (e.target.id === 'profEditShellDisabled' || e.target.id === 'profEditReadOnly') && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       refreshProfileToolMatrixOnly();
     }
@@ -905,6 +969,8 @@ if (typeof document !== 'undefined') {
       if (prev) prev.innerHTML = renderCliArgsPreviewHtml(e.target.value);
     }
     if (e.target && e.target.id === 'cliFormPath' && cliToolDraft) {
+      const prevAllowCb = document.getElementById('cliFormAllowShell');
+      if (prevAllowCb) cliToolDraft.allowShellBinary = !!prevAllowCb.checked;
       cliToolDraft.executablePath = e.target.value.trim();
       const warnSlot = document.getElementById('cliShellWarnSlot');
       if (warnSlot) {

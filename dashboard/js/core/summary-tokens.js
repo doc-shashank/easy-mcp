@@ -189,7 +189,7 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       break;
     case 'write_file': {
       const p = _sumBaseOf(m.path || a.path || '(unknown)');
-      v('Created');
+      v(m.created === false ? 'Wrote' : 'Created');
       r(' ' + p);
       if (m.lines != null && Number(m.lines) > 0) {
         sp();

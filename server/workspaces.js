@@ -439,10 +439,16 @@ function createWorkspaceManager({
 
     ws.noteSessionActivity = (sessionId) => {
       if (!sessionId) return;
-      const m = ws.mcpSessions.get(sessionId) || ws.sseSessionMeta.get(sessionId);
-      if (m) {
-        m.lastActivity = Date.now();
-        m.calls = (m.calls || 0) + 1;
+      const now = Date.now();
+      const mcpM = ws.mcpSessions.get(sessionId);
+      const sseM = ws.sseSessionMeta.get(sessionId);
+      if (mcpM) {
+        mcpM.lastActivity = now;
+        mcpM.calls = (mcpM.calls || 0) + 1;
+        if (sseM) sseM.lastActivity = now;
+      } else if (sseM) {
+        sseM.lastActivity = now;
+        sseM.calls = (sseM.calls || 0) + 1;
       }
     };
 
@@ -482,7 +488,7 @@ function createWorkspaceManager({
     };
 
     ws.clearTrackedSessions = () => {
-      const count = ws.mcpSessions.size + ws.sseSessions.size;
+      const count = new Set([...ws.mcpSessions.keys(), ...ws.sseSessions.keys()]).size;
       for (const res of ws.sseSessions.values()) {
         try { if (!res.writableEnded && !res.destroyed) res.end(); } catch {}
       }
@@ -961,27 +967,32 @@ function createWorkspaceManager({
     return [...workspaces.values()];
   }
 
-  function listSummaries() {
-    return [...workspaces.values()].map(ws => ({
-      id: ws.id,
-      name: ws.name,
-      isDefault: ws.isDefault,
-      primaryRoot: ws.projectRoot,
-      rootMissing: ws.rootMissing,
-      extraRootsCount: ws.extraRoots.length,
-      foldersCount: (ws.projectRoot ? 1 : 0) + ws.extraRoots.length,
-      activeProfileId: ws.getActiveProfile().id,
-      readOnly: ws.readOnly,
-      disableShell: ws.disableShell,
-      skipJail: ws.skipJail,
-      protectSecrets: ws.protectSecrets,
-      tunnelMode: ws.tunnelMode,
-      includeTokenInLink: !!ws.includeTokenInLink,
-      activeSessions: ws.mcpSessions.size + ws.sseSessions.size,
-      inFlightCalls: ws.inFlightCalls.size,
-      totalCalls: ws.totalCalls,
-      totalErrors: ws.totalErrors
-    }));
+  function listSummaries({ refreshMissing = false } = {}) {
+    return [...workspaces.values()].map(ws => {
+      if (refreshMissing) {
+        ws.rootMissing = ws.projectRoot ? !dirExistsSync(ws.projectRoot) : false;
+      }
+      return {
+        id: ws.id,
+        name: ws.name,
+        isDefault: ws.isDefault,
+        primaryRoot: ws.projectRoot,
+        rootMissing: ws.rootMissing,
+        extraRootsCount: ws.extraRoots.length,
+        foldersCount: (ws.projectRoot ? 1 : 0) + ws.extraRoots.length,
+        activeProfileId: ws.getActiveProfile().id,
+        readOnly: ws.readOnly,
+        disableShell: ws.disableShell,
+        skipJail: ws.skipJail,
+        protectSecrets: ws.protectSecrets,
+        tunnelMode: ws.tunnelMode,
+        includeTokenInLink: !!ws.includeTokenInLink,
+        activeSessions: new Set([...ws.mcpSessions.keys(), ...ws.sseSessions.keys()]).size,
+        inFlightCalls: ws.inFlightCalls.size,
+        totalCalls: ws.totalCalls,
+        totalErrors: ws.totalErrors
+      };
+    });
   }
 
   function getWorkspace(id) {

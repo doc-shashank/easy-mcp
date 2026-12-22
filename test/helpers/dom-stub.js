@@ -401,8 +401,8 @@ function loadDashboardApp({
   fetchHandler = null
 } = {}) {
   const rawHtml = fs.readFileSync(path.join(DASHBOARD_DIR, 'index.html'), 'utf8')
-    .replace('__EASY_MCP_ADMIN__', adminSecret)
-    .replace('__EASY_MCP_VERSION__', '3.0.0-alpha.2');
+    .replace(/__EASY_MCP_ADMIN__/g, adminSecret)
+    .replace(/__EASY_MCP_VERSION__/g, '3.0.0-alpha.4');
   const scriptEntries = DASHBOARD_SCRIPTS.map(rel => {
     const filePath = path.join(DASHBOARD_DIR, 'js', rel);
     return { filename: filePath, source: fs.readFileSync(filePath, 'utf8') };
@@ -640,6 +640,7 @@ function loadDashboardApp({
     localStorage,
     fetchCalls,
     getSseController: () => sseController,
+    getIntervalCount: () => intervals.size,
     flush,
     destroy,
     eval: (code) => vm.runInContext(code, context)
