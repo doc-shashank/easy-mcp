@@ -462,7 +462,10 @@ function setWorkspaceTab(tab, opts){
     if (typeof refreshProfilesMetaFromApi === 'function') refreshProfilesMetaFromApi();
   }
   if (typeof syncScrollFades === 'function') {
-    setTimeout(() => syncScrollFades(), 40);
+    setTimeout(() => {
+      syncScrollFades();
+      if (typeof syncProfileScrollBlurs === 'function') syncProfileScrollBlurs();
+    }, 40);
   }
 }
 
@@ -2077,11 +2080,31 @@ function closeToolList(){
 }
 let consoleFilter = 'all';
 let prevConsoleKey = '';
+let consoleSeenMaxErrId = 0;
+let consoleSeenAnonErrCount = 0;
+let consoleLastStartedAt = '';
+function markConsoleErrorsSeen(d){
+  const logs = (d && Array.isArray(d.serverLogs)) ? d.serverLogs : [];
+  let maxId = consoleSeenMaxErrId;
+  let anonCount = 0;
+  for (const l of logs) {
+    if (!l || l.level !== 'error') continue;
+    if (l.id != null && Number.isFinite(Number(l.id))) {
+      const n = Number(l.id);
+      if (n > maxId) maxId = n;
+    } else {
+      anonCount++;
+    }
+  }
+  consoleSeenMaxErrId = maxId;
+  consoleSeenAnonErrCount = anonCount;
+}
 function openConsoleDrawer(){
   const drawer = document.getElementById('consoleDrawer');
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   document.getElementById('consoleDrawerOverlay').style.display = 'block';
+  markConsoleErrorsSeen(lastDashboard);
   prevConsoleKey = '';
   renderConsole(lastDashboard);
   syncBodyScrollLock();
@@ -2109,20 +2132,49 @@ function filterConsoleEntries(logs){
 }
 function renderConsole(d){
   if (!d) return;
+  if (d.startedAt && consoleLastStartedAt && d.startedAt !== consoleLastStartedAt) {
+    consoleSeenMaxErrId = 0;
+    consoleSeenAnonErrCount = 0;
+  }
+  if (d.startedAt) consoleLastStartedAt = d.startedAt;
   const logs = d.serverLogs || [];
   const inFlight = d.inFlightCalls || [];
-  const errCount = logs.filter(l => l.level === 'error').length;
+  const drawer = document.getElementById('consoleDrawer');
+  const isOpen = !!(drawer && drawer.classList.contains('open'));
+  if (isOpen) markConsoleErrorsSeen(d);
+  let errCount = 0;
+  let unseenIdErrs = 0;
+  let anonErrs = 0;
+  for (const l of logs) {
+    if (!l || l.level !== 'error') continue;
+    errCount++;
+    if (l.id != null && Number.isFinite(Number(l.id))) {
+      if (Number(l.id) > consoleSeenMaxErrId) unseenIdErrs++;
+    } else {
+      anonErrs++;
+    }
+  }
+  const unseenErrCount = isOpen ? 0 : (unseenIdErrs + Math.max(0, anonErrs - consoleSeenAnonErrCount));
   const badge = document.getElementById('consoleBadge');
   if (badge) {
-    badge.textContent = errCount > 0 ? (errCount + ' err') : String(logs.length);
-    badge.classList.toggle('has-err', errCount > 0);
+    if (unseenErrCount > 0) {
+      badge.textContent = unseenErrCount + ' err';
+      badge.classList.add('has-err');
+      badge.style.display = '';
+    } else {
+      badge.textContent = '';
+      badge.classList.remove('has-err');
+      badge.style.display = 'none';
+    }
   }
   const fab = document.getElementById('consoleFab');
   if (fab) {
-    fab.classList.toggle('has-err', errCount > 0);
+    fab.classList.toggle('has-err', unseenErrCount > 0);
+    fab.title = unseenErrCount > 0
+      ? ('Console (' + unseenErrCount + ' unread error' + (unseenErrCount === 1 ? '' : 's') + ')')
+      : 'Console';
   }
-  const drawer = document.getElementById('consoleDrawer');
-  if (!drawer || !drawer.classList.contains('open')) return;
+  if (!isOpen) return;
   const filtered = filterConsoleEntries(logs);
   const showRunning = consoleFilter === 'all' || consoleFilter === 'tool';
   const liveEntries = showRunning ? [...inFlight].reverse() : [];
@@ -2173,6 +2225,7 @@ async function clearConsoleLog(btn){
       headers: { 'Content-Type': 'application/json', 'X-Easy-Mcp-Admin': ADMIN },
       body: '{}'
     });
+    consoleSeenAnonErrCount = 0;
     prevConsoleKey = '';
     tick();
   } finally {
@@ -2203,6 +2256,29 @@ function syncScrollFades(targetEl){
     el.classList.toggle('fade-bottom', bottom && !top);
     el.classList.toggle('fade-both', top && bottom);
   }
+}
+
+function syncScrollBlurEl(scrollEl){
+  const wrap = scrollEl && (scrollEl.parentElement || scrollEl.parentNode);
+  if (!wrap) return;
+  if (!wrap.classList || !wrap.classList.contains('scroll-blur-wrap')) return;
+  const canScroll = scrollEl.scrollHeight > scrollEl.clientHeight + 2;
+  const top = canScroll && scrollEl.scrollTop > 2;
+  const bottom = canScroll && (scrollEl.scrollTop + scrollEl.clientHeight < scrollEl.scrollHeight - 2);
+  wrap.classList.toggle('has-blur-top', top);
+  wrap.classList.toggle('has-blur-bottom', bottom);
+}
+
+function syncProfileScrollBlurs(targetEl){
+  if (typeof document === 'undefined') return;
+  if (targetEl) {
+    syncScrollBlurEl(targetEl);
+    return;
+  }
+  const listEl = document.getElementById('profilesList');
+  const detailEl = document.getElementById('profileDetailContent');
+  if (listEl) syncScrollBlurEl(listEl);
+  if (detailEl) syncScrollBlurEl(detailEl);
 }
 
 function isOverlayVisible(id){
@@ -2306,9 +2382,11 @@ if (typeof document !== 'undefined') {
   document.addEventListener('scroll', (e) => {
     if (e.target && e.target.id === 'toolDrawer') hideToolHoverCard();
     if (e.target && e.target.classList && e.target.classList.contains('scroll-box')) syncScrollFades(e.target);
+    if (e.target && (e.target.id === 'profilesList' || e.target.id === 'profileDetailContent')) syncProfileScrollBlurs(e.target);
   }, true);
   window.addEventListener('resize', () => {
     syncScrollFades();
+    syncProfileScrollBlurs();
   });
   window.addEventListener('popstate', () => {
     try {
@@ -3358,6 +3436,8 @@ function renderProfilesDrawer(d, opts){
       }).join('');
       syncProfileSelectorMarquees();
     }
+    syncProfileScrollBlurs(listEl);
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => syncProfileScrollBlurs(listEl));
   }
 
   if (profileDetailMode === 'fork') {
@@ -3512,7 +3592,7 @@ function renderCliToolDrawerBodyHtml(){
 }
 
 function openCliToolDrawer(editIndex){
-  if (!profileEditorDraft) return;
+  if (!profileEditorDraft || (profileEditorDraft.builtIn && profileDetailMode !== 'fork')) return;
   const idx = Number.isInteger(editIndex) ? editIndex : -1;
   if (idx >= 0) {
     const entry = (profileEditorDraft.cliTools || [])[idx];
@@ -3600,7 +3680,7 @@ function renderCliToolsSubpanelInnerHtml(p, d, isReadOnly){
         const argsChip = (Array.isArray(entry.defaultArgs) && entry.defaultArgs.length)
           ? '<span class="mono muted" style="font-size:10px;">args: ' + esc(entry.defaultArgs.join(' ')) + '</span>'
           : '';
-        return '<div class="cli-tool-card' + (enabled ? '' : ' is-muted') + '">' +
+        return '<div class="cli-tool-card' + (enabled ? '' : ' is-muted') + (readOnly ? ' is-readonly' : '') + '">' +
           '<div class="cli-tool-head">' +
             '<div class="cli-tool-title">' +
               '<span class="mono">' + esc(entry.identifier) + '</span>' +
@@ -3627,7 +3707,7 @@ function renderCliToolsSubpanelInnerHtml(p, d, isReadOnly){
         '</div>';
       }).join('') + '</div>'
     : (readOnly
-        ? '<div class="profile-readonly-note">Built-in <strong>CLI Sandbox</strong> is a read-only template with no executables and cannot be activated directly. Click <strong>Modify</strong> above to fork it into a custom profile and add local CLI tools.</div>'
+        ? '<input type="text" class="input-text" value="No CLI executables configured" disabled aria-label="Allowed CLI Tools">'
         : '<div class="muted" style="font-size:11.5px;line-height:1.45;">No CLI executables configured yet. Click <strong>+ Add CLI</strong> to allowlist a local executable for <code>available_paths</code> and <code>execute</code>.</div>');
 
   return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
@@ -3657,7 +3737,7 @@ function syncCliToolDraftFromInputs(){
 }
 
 function applyCliToolFormToDraft(){
-  if (!profileEditorDraft || !cliToolDraft) return;
+  if (!profileEditorDraft || !cliToolDraft || (profileEditorDraft.builtIn && profileDetailMode !== 'fork')) return;
   syncCliToolDraftFromInputs();
   const msgEl = document.getElementById('cliToolFormMsg');
   const setErr = (m) => { if (msgEl) { msgEl.textContent = m; msgEl.style.color = 'var(--err)'; } };
@@ -3912,6 +3992,7 @@ function refreshProfileToolMatrixOnly(){
   if (inner) {
     inner.innerHTML = renderProfileToolMatrixGridHtml(profileEditorDraft, lastDashboard, isReadOnly);
   }
+  syncProfileScrollBlurs();
 }
 
 function renderProfileEditor(){
@@ -4070,11 +4151,16 @@ function renderProfileEditor(){
     kindSettingsHtml =
       '<div class="sec-section">' +
         '<div class="sec-title"><span style="color:var(--ico-cli);">CLI Sandbox Settings</span></div>' +
-        '<div class="profile-editor-fields" id="profCliSubpanel">' + renderCliToolsSubpanelInnerHtml(p, lastDashboard, isReadOnly) + '</div>' +
+        '<div class="profile-editor-fields' + (isReadOnly ? ' is-readonly' : '') + '" id="profCliSubpanel">' + renderCliToolsSubpanelInnerHtml(p, lastDashboard, isReadOnly) + '</div>' +
       '</div>';
   }
 
+  const topBannerHtml = (isReadOnly && (p.id === 'cli-sandbox' || p.kind === 'cli_restricted'))
+    ? '<div class="profile-readonly-note profile-top-banner">Built-in <strong>CLI Sandbox</strong> is a read-only template with no executables and cannot be activated directly. Click <strong>Modify</strong> above to fork it into a custom profile and add local CLI tools.</div>'
+    : '';
+
   body.innerHTML =
+    topBannerHtml +
     '<div class="sec-section">' +
       '<div class="sec-title"><span>Profile Details</span></div>' +
       '<div class="profile-editor-fields">' +
@@ -4118,6 +4204,8 @@ function renderProfileEditor(){
       '<div class="sec-title"><span>Tool Access</span></div>' +
       '<div class="profile-editor-fields" id="profToolMatrixBody">' + renderProfileToolMatrixHtml(p, lastDashboard, isReadOnly) + '</div>' +
     '</div>';
+  syncProfileScrollBlurs();
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => syncProfileScrollBlurs());
 }
 
 function closeProfileEditor(){
@@ -4755,9 +4843,6 @@ function renderSecurity(d){
     if (isNonDefault) {
       srcEl.innerHTML = '<span class="pill ok">Workspace Token</span>';
       srcEl.style.display = '';
-    } else if (d.tokenSource === 'ephemeral') {
-      srcEl.innerHTML = '<span class="pill info">Ephemeral · Cloudflare</span>';
-      srcEl.style.display = '';
     } else if (d.tokenSource === 'cli') {
       srcEl.innerHTML = '<span class="pill info">CLI --token override</span>';
       srcEl.style.display = '';
@@ -4772,11 +4857,6 @@ function renderSecurity(d){
   const activeTokenVal = isNonDefault ? (d.workspaceToken || '') : (d.masterToken || '');
   currentDisplayedMasterToken = activeTokenVal || '';
   syncMasterTokenInputDisplay();
-
-  const cfRotRow = document.getElementById('cfRotateTokenRow');
-  if (cfRotRow) cfRotRow.style.display = isNonDefault ? 'none' : '';
-  const togCf = document.getElementById('togSecCfRotate');
-  if (togCf) togCf.checked = !!d.cloudflareRotateToken;
 
   const cfAuto = document.getElementById('cfProtoAuto');
   const cfHttp2 = document.getElementById('cfProtoHttp2');
@@ -4825,8 +4905,7 @@ function renderPendingOAuth(d){
     timerEl.textContent = formatOAuthCountdown(req.expiresAt, extraQueued);
   }
   const reqWsId = req.workspaceId || '';
-  const isOtherWs = !!(reqWsId && reqWsId !== selectedWorkspaceId);
-  const key = req.reqId + '|' + req.verifyCode + '|' + list.length + '|' + reqWsId + '|' + (isOtherWs ? '1' : '0');
+  const key = req.reqId + '|' + req.verifyCode + '|' + list.length + '|' + reqWsId;
   if (key !== prevPendingOAuthKey) {
     prevPendingOAuthKey = key;
     document.getElementById('oauthPopCode').textContent = req.verifyCode || '------';
@@ -4835,23 +4914,6 @@ function renderPendingOAuth(d){
     if (scopeEl) scopeEl.textContent = req.scope || 'mcp';
     document.getElementById('oauthPopHost').textContent = req.redirectHost || '';
     document.getElementById('oauthPopUri').textContent = req.redirectUri || '';
-    const wsBadge = document.getElementById('oauthApprovalWorkspaceBadge');
-    if (wsBadge) {
-      const wsLabel = req.workspaceName || reqWsId || (d && d.workspaceName) || 'Default';
-      const wsRoot = req.workspaceRoot || (d && d.project) || '';
-      if (wsLabel || wsRoot) {
-        wsBadge.style.display = 'flex';
-        wsBadge.classList.toggle('is-other-tab', isOtherWs);
-        wsBadge.innerHTML =
-          '<div class="oauth-ws-meta">' +
-          '<div><strong>Target Workspace:</strong> ' + esc(wsLabel) + (isOtherWs ? ' <em>(different tab)</em>' : '') + '</div>' +
-          (wsRoot ? '<div class="oauth-ws-root" title="' + esc(wsRoot) + '">' + esc(wsRoot) + '</div>' : '') +
-          '</div>' +
-          (isOtherWs ? '<button type="button" class="btn" style="padding:4px 9px;font-size:11px;flex-shrink:0;" data-switch-ws="' + esc(reqWsId) + '">Switch to Tab</button>' : '');
-      } else {
-        wsBadge.style.display = 'none';
-      }
-    }
     const warnEl = document.getElementById('oauthPopLoopback');
     if (warnEl) warnEl.style.display = req.isLoopback ? 'block' : 'none';
     const yesBtn = document.getElementById('oauthPopYes');
@@ -5630,13 +5692,6 @@ if (typeof document !== 'undefined') {
       if (btn) enterWorkspaceView(btn.dataset.wsId, 'mcp');
     });
   }
-  const wsBadgeEl = document.getElementById('oauthApprovalWorkspaceBadge');
-  if (wsBadgeEl) {
-    wsBadgeEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-switch-ws]');
-      if (btn) enterWorkspaceView(btn.dataset.switchWs, 'mcp');
-    });
-  }
   const wsFoldersEl = document.getElementById('workspaceFoldersList');
   if (wsFoldersEl) {
     wsFoldersEl.addEventListener('click', (e) => {
@@ -5753,20 +5808,20 @@ if (typeof document !== 'undefined') {
     const cliReplStopBtn = e.target.closest('#profileEditorBody button[data-cli-repl-stop]');
     if (cliReplStopBtn) return stopCliReplSession(cliReplStopBtn.dataset.cliReplStop, cliReplStopBtn);
     const cliAddBtn = e.target.closest('#profileEditorBody button[data-cli-add]');
-    if (cliAddBtn && profileEditorDraft) {
+    if (cliAddBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       openCliToolDrawer(-1);
       return;
     }
     const cliEditBtn = e.target.closest('#profileEditorBody button[data-cli-edit]');
-    if (cliEditBtn && profileEditorDraft) {
+    if (cliEditBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       const idx = Number(cliEditBtn.dataset.cliEdit);
       openCliToolDrawer(idx);
       return;
     }
     const cliToggleBtn = e.target.closest('#profileEditorBody button[data-cli-toggle]');
-    if (cliToggleBtn && profileEditorDraft) {
+    if (cliToggleBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       if (cliToolFormOpen) syncCliToolDraftFromInputs();
       const idx = Number(cliToggleBtn.dataset.cliToggle);
@@ -5780,7 +5835,7 @@ if (typeof document !== 'undefined') {
       return;
     }
     const cliDelBtn = e.target.closest('#profileEditorBody button[data-cli-delete]');
-    if (cliDelBtn && profileEditorDraft) {
+    if (cliDelBtn && profileEditorDraft && !(profileEditorDraft.builtIn && profileDetailMode !== 'fork')) {
       syncDraftFromEditorInputs();
       if (cliToolFormOpen) syncCliToolDraftFromInputs();
       const idx = Number(cliDelBtn.dataset.cliDelete);
@@ -6879,10 +6934,6 @@ async function tick(){
     const tps = document.getElementById('togProtectSecrets');
     if (tps) tps.checked = d.protectSecrets !== false;
     document.getElementById('togSkipJail').checked = d.skipJail;
-    const copyTokBtn = document.getElementById('copyTokenBtn');
-    if (copyTokBtn && copyTokBtn.textContent !== 'Copied!') {
-      copyTokBtn.textContent = (!d.isDefaultWorkspace) ? 'Copy Workspace Token' : 'Copy Master Token';
-    }
     renderWorkspaceFolders(buildFoldersArray(d));
     const psEl = document.getElementById('presetsSummary');
     if (psEl) {
@@ -7091,6 +7142,7 @@ async function tick(){
       }
     }
     syncScrollFades();
+    syncProfileScrollBlurs();
 
   } catch (e) {
     document.getElementById('statusLine').textContent = 'SERVER DISCONNECTED';

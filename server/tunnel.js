@@ -21,9 +21,14 @@ function execFileAsync(file, fargs, opts = {}) {
 }
 
 const CF_QUIC_UDP_ERR_RE = /Serve tunnel error|Failed to dial a quic connection|failed to dial to edge with quic|datagram manager error|unreachable network/i;
+const CF_BENIGN_STREAM_CANCEL_RE = /\bcanceled by remote with error code 0\b/i;
 
 function isCloudflareQuicUdpError(raw) {
   return CF_QUIC_UDP_ERR_RE.test(String(raw || ''));
+}
+
+function isBenignCloudflareStreamCancel(raw) {
+  return CF_BENIGN_STREAM_CANCEL_RE.test(String(raw || ''));
 }
 
 function friendlyCloudflareMessage(raw, { exitedAfterReady = false, launchError = false } = {}) {
@@ -123,12 +128,6 @@ function createTunnelManager({
   getProjectRoot,
   realpathOrAncestor,
   getToken,
-  getTokenSource,
-  getTokenExplicitOverride,
-  restorePersistentToken,
-  rotateMasterToken,
-  getCloudflareRotateToken,
-  isDefaultWorkspaceCloudflare = () => true,
   getIncludeTokenInLink,
   pushServerLog,
   origConsoleWarn = console.warn.bind(console),
@@ -510,8 +509,6 @@ function createTunnelManager({
     if (provider === 'cloudflare') {
       killCloudflareProc();
       slot.url = overrideCloudflareUrl || '';
-      const explicitOverride = getTokenExplicitOverride();
-      if (getTokenSource() === 'ephemeral' && !explicitOverride) restorePersistentToken();
       if (wasActive) pushServerLog('info', 'tunnel', 'Cloudflare tunnel stopped');
       try { onStateChanged('tunnel'); } catch {}
       return '';
@@ -536,7 +533,6 @@ function createTunnelManager({
     const gen = ++slot.gen;
     slot.active = true;
     setProviderStatus(provider, '', '');
-    const explicitOverride = getTokenExplicitOverride();
 
     if (provider === 'funnel') {
       if (overrideFunnelUrl) {
@@ -544,9 +540,6 @@ function createTunnelManager({
         try { onStateChanged('tunnel'); } catch {}
         pushServerLog('ok', 'tunnel', `Tailscale Funnel ready (override): ${slot.url}`);
         return;
-      }
-      if (!isDefaultWorkspaceCloudflare() && getTokenSource() === 'ephemeral' && !explicitOverride) {
-        restorePersistentToken();
       }
       pushServerLog('info', 'tunnel', `Configuring Tailscale Funnel for 127.0.0.1:${port}...`);
       const tsBin = resolveTailscaleBin() || 'tailscale';
@@ -604,12 +597,6 @@ function createTunnelManager({
       pushServerLog('ok', 'tunnel', `Cloudflare tunnel ready (override): ${slot.url}`);
       return;
     }
-    if (getCloudflareRotateToken() && isDefaultWorkspaceCloudflare() && !explicitOverride && !fallbackAttempted) {
-      rotateMasterToken({ revokeOAuthAndSessions: false, saveToActiveKey: false, ephemeral: true });
-      pushServerLog('info', 'tunnel', 'Generated fresh ephemeral master token for Cloudflare tunnel');
-    } else if (getTokenSource() === 'ephemeral' && !explicitOverride && !isDefaultWorkspaceCloudflare()) {
-      restorePersistentToken();
-    }
     const effectiveProtocol = (protocolOverride === 'auto' || protocolOverride === 'http2') ? protocolOverride : cloudflareProtocol;
     const cfArgs = ['tunnel'];
     if (effectiveProtocol === 'http2') cfArgs.push('--protocol', 'http2');
@@ -634,6 +621,10 @@ function createTunnelManager({
         if (/Registered tunnel connection/i.test(line)) {
           quicUdpErrors = 0;
           if (slot.severity === 'warn') setProviderStatus('cloudflare', '', '');
+        }
+        if (isBenignCloudflareStreamCancel(line)) {
+          pushServerLog('info', 'tunnel', `[cloudflared] ${line.slice(0, 260)}`);
+          continue;
         }
         if (/\b(ERR|WRN|error|failed|unable)\b/i.test(line) || isCloudflareQuicUdpError(line)) {
           lastErrLine = line.slice(0, 260);
@@ -744,10 +735,6 @@ function createTunnelManager({
           if (warn) pushServerLog('warn', 'tunnel', warn);
         }));
       }
-    }
-    if (!want.size && !providers.cloudflare.active && !providers.funnel.active) {
-      const explicitOverride = getTokenExplicitOverride();
-      if (getTokenSource() === 'ephemeral' && !explicitOverride) restorePersistentToken();
     }
     await Promise.all(tasks);
     persistTunnelConfig();
@@ -878,6 +865,7 @@ function createTunnelManager({
     setProviderStatus,
     friendlyCloudflareMessage,
     isCloudflareQuicUdpError,
+    isBenignCloudflareStreamCancel,
     writePidFile,
     clearPidFile,
     startProvider,
@@ -895,6 +883,7 @@ function createTunnelManager({
 
 module.exports = {
   isCloudflareQuicUdpError,
+  isBenignCloudflareStreamCancel,
   friendlyCloudflareMessage,
   extractCloudflaredSha256,
   createTunnelManager

@@ -1,12 +1,21 @@
 # Easy MCP Release Notes
 
-## Unstable Pre-Release (`v3.0.0-alpha.1`)
+## Unstable Pre-Release (`v3.0.0-alpha.2`)
 
 **Status:** Unstable alpha preview for testing and feedback. Expect rough edges and breaking changes before `v3.0.0` reaches general availability.
 
 **Latest Stable Release:** Stay on **[v2.7.1 on GitHub Releases](https://github.com/doc-shashank/easy-mcp/releases/tag/v2.7.1)** for production or daily use. You can run it directly with `npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v2.7.1.tar.gz`.
 
-## Upcoming Features (v3.0.0)
+## Changes in 2nd Alpha (`v3.0.0-alpha.2`)
+
+- **Authorization Modal Cleanup:** Removed the Target Workspace banner from the OAuth approval popup and updated the prompt copy to clearly confirm client access and browser-tab verification code matching.
+- **Console Indicator & Tunnel Log Hygiene:** Opening the Console now marks existing errors as seen—clearing the red dot and error count badge until a new error arrives—and shows only **Console** on hover when there are no unread errors. Downgraded benign `cloudflared` `"canceled by remote with error code 0"` stream disconnects from `error` to `info` so normal client disconnects no longer inflate console error counts.
+- **Cleaner Pill Selectors & Security Page:** Removed active indicator dots from Link, Tunnel, and CF Transport selector pills. Removed the redundant **Copy Master Token** button from OAuth Access & Consent, renamed **Revoke Workspace OAuth** to **Revoke Workspace Access**, and aligned it inline with the **OAuth Access & Consent** heading.
+- **Removed Auto-Rotate on Cloudflare Renewal:** Removed the legacy Cloudflare ephemeral master-token auto-rotation toggle and runtime plumbing cleanly ahead of a future ground-up redesign.
+- **Profiles Studio Polish & Read-Only Stock CLI Sandbox:** Raised the Configuration Card heading/content spacing, added dynamic top/bottom scroll-edge blur overlays to both the Profile Selector and Configuration scrollpanes, moved the Stock **CLI Sandbox** read-only template banner directly above **Profile Details**, and enforced non-editable read-only fields and handlers for **CLI Sandbox Settings** / **Allowed CLI Tools** matching other built-in profiles.
+- **Bundled Release Notes:** Confirmed release notes are served purely from the bundled `RELEASE_NOTES.md` without Git fetching and simplified the modal subtitle to **Release Notes**.
+
+## Upcoming Features (v3.0.0 — Alpha 1)
 
 ### Multi-Workspace & Multi-Root Support
 

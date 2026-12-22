@@ -8,6 +8,7 @@ const { EventEmitter } = require('node:events');
 
 const {
   isCloudflareQuicUdpError,
+  isBenignCloudflareStreamCancel,
   friendlyCloudflareMessage,
   extractCloudflaredSha256,
   createTunnelManager
@@ -31,8 +32,6 @@ function makeTunnelHarness(t, opts = {}) {
   const logs = [];
   const stateChanges = [];
   let token = 'persistent_token_123456';
-  let tokenSource = 'saved';
-  let rotatedCount = 0;
 
   const mgr = createTunnelManager({
     easyMcpHome: homeDir,
@@ -43,16 +42,6 @@ function makeTunnelHarness(t, opts = {}) {
     getProjectRoot: () => homeDir,
     realpathOrAncestor: (p) => p,
     getToken: () => token,
-    getTokenSource: () => tokenSource,
-    getTokenExplicitOverride: () => false,
-    restorePersistentToken: () => { token = 'persistent_token_123456'; tokenSource = 'saved'; },
-    rotateMasterToken: ({ ephemeral }) => {
-      rotatedCount++;
-      token = `ephemeral_token_${rotatedCount}`;
-      tokenSource = ephemeral ? 'ephemeral' : 'saved';
-    },
-    getCloudflareRotateToken: () => !!opts.rotateToken,
-    isDefaultWorkspaceCloudflare: () => true,
     getIncludeTokenInLink: () => false,
     pushServerLog: (lvl, src, msg) => logs.push({ lvl, src, msg }),
     origConsoleWarn: () => {},
@@ -66,7 +55,7 @@ function makeTunnelHarness(t, opts = {}) {
   });
 
   t.after(() => mgr.stopTunnel());
-  return { mgr, homeDir, pidFile, logs, stateChanges, getConfig: () => config, getToken: () => token, getRotatedCount: () => rotatedCount };
+  return { mgr, homeDir, pidFile, logs, stateChanges, getConfig: () => config, getToken: () => token };
 }
 
 describe('tunnel error classification', () => {
@@ -80,6 +69,10 @@ describe('tunnel error classification', () => {
     assert.match(friendlyCloudflareMessage('wsasendto: unreachable network'), /HTTP\/2 protocol/);
     assert.match(friendlyCloudflareMessage('Serve tunnel error'), /HTTP\/2 protocol/);
     assert.match(friendlyCloudflareMessage('dial tcp 198.41.192.1:7844: i/o timeout'), /internet or firewall/);
+
+    assert.equal(isBenignCloudflareStreamCancel('2026-12-22T06:31:22Z ERR error="stream 121 canceled by remote with error code 0" connIndex=0'), true);
+    assert.equal(isBenignCloudflareStreamCancel('2026-12-22T06:31:22Z ERR Request failed error="stream 121 canceled by remote with error code 0"'), true);
+    assert.equal(isBenignCloudflareStreamCancel('2026-12-22T06:31:22Z ERR error="stream 121 canceled by remote with error code 2"'), false);
   });
 });
 
@@ -178,12 +171,6 @@ describe('createTunnelManager lifecycle', () => {
       getProjectRoot: () => projDir,
       realpathOrAncestor: (p) => p,
       getToken: () => 'persistent_token_123456',
-      getTokenSource: () => 'saved',
-      getTokenExplicitOverride: () => false,
-      restorePersistentToken: () => {},
-      rotateMasterToken: () => {},
-      getCloudflareRotateToken: () => false,
-      isDefaultWorkspaceCloudflare: () => true,
       getIncludeTokenInLink: () => false,
       pushServerLog: () => {},
       origConsoleWarn: () => {},
@@ -248,12 +235,6 @@ describe('createTunnelManager lifecycle', () => {
       getProjectRoot: () => projDir,
       realpathOrAncestor: (p) => p,
       getToken: () => 'persistent_token_123456',
-      getTokenSource: () => 'saved',
-      getTokenExplicitOverride: () => false,
-      restorePersistentToken: () => {},
-      rotateMasterToken: () => {},
-      getCloudflareRotateToken: () => false,
-      isDefaultWorkspaceCloudflare: () => true,
       getIncludeTokenInLink: () => false,
       pushServerLog: () => {},
       origConsoleWarn: () => {},
@@ -271,7 +252,7 @@ describe('createTunnelManager lifecycle', () => {
     assert.equal(probed.some(p => p.toLowerCase().includes(path.basename(projDir).toLowerCase())), false);
   });
 
-  it('rotates ephemeral master token on Cloudflare start, restores on stop, supports protocol switch & dual sync', async (t) => {
+  it('supports protocol switch, dual sync, and downgrades benign error code 0 stream cancels to info', async (t) => {
     const spawned = [];
     const spawnFn = (bin, args) => {
       const proc = makeMockProc(6000 + spawned.length);
@@ -287,16 +268,20 @@ describe('createTunnelManager lifecycle', () => {
       return cb(null, '', '');
     };
 
-    const { mgr, getToken, getRotatedCount, getConfig } = makeTunnelHarness(t, {
+    const { mgr, logs, getToken, getConfig } = makeTunnelHarness(t, {
       spawnFn,
       execFileFn,
-      rotateToken: true,
       env: { EASY_MCP_TUNNEL: 'none' }
     });
 
     await mgr.startProvider('cloudflare');
-    assert.equal(getRotatedCount(), 1);
-    assert.match(getToken(), /^ephemeral_token_1$/);
+    assert.equal(getToken(), 'persistent_token_123456');
+
+    // Benign remote stream cancel with error code 0 must log as info (not error)
+    spawned[0].proc.stderr.emit('data', '2026-12-22T06:31:22Z ERR Request failed error="stream 121 canceled by remote with error code 0" connIndex=0\n');
+    const cancelLog = logs.find(l => l.msg.includes('stream 121 canceled by remote with error code 0'));
+    assert.ok(cancelLog, 'Expected stream cancel line to be logged');
+    assert.equal(cancelLog.lvl, 'info');
 
     // Switching protocol to http2 persists config and reconnects active provider
     await mgr.setCloudflareProtocol('http2');
@@ -309,7 +294,6 @@ describe('createTunnelManager lifecycle', () => {
     assert.equal(mgr.getTunnelMode(), 'both');
     assert.equal(mgr.getPublicUrl('funnel'), 'https://dual.tailnet.ts.net');
 
-    // Stopping Cloudflare restores persistent token
     await mgr.stopProvider('cloudflare');
     assert.equal(getToken(), 'persistent_token_123456');
   });

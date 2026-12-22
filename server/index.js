@@ -294,7 +294,7 @@ const TOKEN_EXPLICIT_OVERRIDE = options.tokenExplicit !== undefined
   : (options.token !== undefined ? true : (env.EASY_MCP_TOKEN_EXPLICIT === '1' || !!argValue('--token', '')));
 let TOKEN = options.token !== undefined ? String(options.token) : (env.EASY_MCP_TOKEN || argValue('--token', ''));
 let keyStore = { activeKeyId: null, keys: [] };
-let tokenSource = 'saved'; // 'saved' | 'ephemeral' | 'cli'
+let tokenSource = 'saved'; // 'saved' | 'cli'
 let activeKeyId = null;
 
 function getPersistentActiveKey() {
@@ -375,7 +375,6 @@ const ADMIN_SECRET = crypto.randomBytes(32).toString('hex');
 registerRedactSecret(ADMIN_SECRET);
 
 let INCLUDE_TOKEN_IN_LINK = loadConfig().includeTokenInLink === true;
-let CLOUDFLARE_ROTATE_TOKEN = loadConfig().cloudflareRotateToken === true;
 
 const HAS_READ_ONLY_OVERRIDE = options.readOnly !== undefined || args.includes('--read-only') || env.EASY_MCP_READ_ONLY !== undefined;
 const HAS_PROTECT_SECRETS_OVERRIDE = options.allowSecrets !== undefined || args.includes('--allow-secrets') || env.EASY_MCP_PROTECT_SECRETS !== undefined;
@@ -957,27 +956,21 @@ function recordTransportError(req, status, message, extra = {}) {
   pushServerLog('error', 'http', `${String(req?.method || 'REQ')} ${cleanPath || '/'} -> HTTP ${Number(status) || 0}: ${String(message || 'Transport error').slice(0, 240)}`);
 }
 
-function rotateMasterToken({ revokeOAuthAndSessions = true, saveToActiveKey = true, ephemeral = false } = {}) {
+function rotateMasterToken({ revokeOAuthAndSessions = true } = {}) {
   const fresh = crypto.randomBytes(24).toString('hex');
-  if (ephemeral) {
-    applyRuntimeToken(fresh, 'ephemeral', null);
-  } else if (saveToActiveKey) {
-    const current = getPersistentActiveKey();
-    if (current) {
-      current.token = fresh;
-      current.createdAt = new Date().toISOString();
-      keyStore.activeKeyId = current.id;
-      saveKeyStore();
-      applyRuntimeToken(fresh, 'saved', current.id);
-    } else {
-      const entry = { id: 'key_' + crypto.randomBytes(6).toString('hex'), name: 'Default Token', token: fresh, createdAt: new Date().toISOString() };
-      keyStore.keys.push(entry);
-      keyStore.activeKeyId = entry.id;
-      saveKeyStore();
-      applyRuntimeToken(fresh, 'saved', entry.id);
-    }
+  const current = getPersistentActiveKey();
+  if (current) {
+    current.token = fresh;
+    current.createdAt = new Date().toISOString();
+    keyStore.activeKeyId = current.id;
+    saveKeyStore();
+    applyRuntimeToken(fresh, 'saved', current.id);
   } else {
-    applyRuntimeToken(fresh, 'ephemeral', null);
+    const entry = { id: 'key_' + crypto.randomBytes(6).toString('hex'), name: 'Default Token', token: fresh, createdAt: new Date().toISOString() };
+    keyStore.keys.push(entry);
+    keyStore.activeKeyId = entry.id;
+    saveKeyStore();
+    applyRuntimeToken(fresh, 'saved', entry.id);
   }
   let closedSessions = 0;
   let revokedClients = 0;
@@ -986,7 +979,7 @@ function rotateMasterToken({ revokeOAuthAndSessions = true, saveToActiveKey = tr
     closedSessions = workspaceManager.getDefaultWorkspace().clearTrackedSessions();
     if (oauth) ({ revokedClients, revokedTokens } = oauth.revokeWorkspaceOAuthState('default'));
   }
-  console.log(`Security: master token rotated (${ephemeral ? 'ephemeral' : 'persistent'}; closed ${closedSessions} session(s), revoked ${revokedClients} OAuth client(s) / ${revokedTokens} token(s))`);
+  console.log(`Security: master token rotated (closed ${closedSessions} session(s), revoked ${revokedClients} OAuth client(s) / ${revokedTokens} token(s))`);
   return { closedSessions, revokedClients, revokedTokens };
 }
 
@@ -999,12 +992,6 @@ const tunnel = createTunnelManager({
   getProjectRoot: () => workspaceManager.getDefaultWorkspace().projectRoot,
   realpathOrAncestor,
   getToken: () => TOKEN,
-  getTokenSource: () => tokenSource,
-  getTokenExplicitOverride: () => TOKEN_EXPLICIT_OVERRIDE,
-  restorePersistentToken,
-  rotateMasterToken,
-  getCloudflareRotateToken: () => CLOUDFLARE_ROTATE_TOKEN,
-  isDefaultWorkspaceCloudflare: () => workspaceManager.getDefaultWorkspace().tunnelMode === 'cloudflare',
   getIncludeTokenInLink: () => !!workspaceManager.getDefaultWorkspace().includeTokenInLink,
   pushServerLog,
   origConsoleWarn,
@@ -1477,7 +1464,6 @@ function dashboardData(wsId = 'default') {
     localMcpBaseUrl: `${localOrigin}${mcpPath}`,
     localMcpUrl: `${localOrigin}${mcpPath}${activeTok ? '/' + activeTok : ''}`,
     includeTokenInLink: !!ws.includeTokenInLink,
-    cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
     tokenSource,
     activeKeyId,
     activeKeyName: activeKeyObj ? activeKeyObj.name : null,
@@ -2234,10 +2220,6 @@ const server = http.createServer(async (req, res) => {
           saveConfig({ includeTokenInLink: INCLUDE_TOKEN_IN_LINK });
         }
       }
-      if (typeof body.cloudflareRotateToken === 'boolean') {
-        CLOUDFLARE_ROTATE_TOKEN = body.cloudflareRotateToken;
-        saveConfig({ cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN });
-      }
       if (body.cloudflareProtocol === 'auto' || body.cloudflareProtocol === 'http2') {
         try {
           await tunnel.setCloudflareProtocol(body.cloudflareProtocol);
@@ -2272,7 +2254,6 @@ const server = http.createServer(async (req, res) => {
         protectSecrets: ws.protectSecrets,
         workspaceTunnelMode: ws.tunnelMode,
         includeTokenInLink: !!ws.includeTokenInLink,
-        cloudflareRotateToken: CLOUDFLARE_ROTATE_TOKEN,
         cloudflareProtocol: tunnel.getCloudflareProtocol(),
         disabledTools: [...ws.disabledTools]
       });
@@ -2850,9 +2831,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/keys/rotate') {
       const body = await readJsonBody(req);
       const stats = rotateMasterToken({
-        revokeOAuthAndSessions: body.revokeOAuthAndSessions !== false,
-        saveToActiveKey: body.saveToActiveKey !== false,
-        ephemeral: false
+        revokeOAuthAndSessions: body.revokeOAuthAndSessions !== false
       });
       return sendJson(res, 200, { success: true, ...stats });
     }

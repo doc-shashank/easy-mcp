@@ -250,12 +250,12 @@ describe('dashboard pure UI helper functions', () => {
       'navMcp', 'navToolCalls', 'navSecurity', 'navProfiles',
       'pageMcp', 'pageToolCalls', 'pageSecurity', 'pageProfiles',
       'mcpUrl', 'cfProtoRow', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
-      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn',
+      'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
       'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
-      'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesSelectorFoot', 'newProfileBtn',
-      'profileDetailPane', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profSaveBtn', 'profDeleteBtn',
+      'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesListWrap', 'profilesSelectorFoot', 'newProfileBtn',
+      'profileDetailPane', 'profileDetailScrollWrap', 'profileDetailContent', 'profActivateBtn', 'profModifyBtn', 'profCancelForkBtn', 'profSaveBtn', 'profDeleteBtn',
       'presetScopeWorkspace', 'presetDescInput', 'presetCwdInput', 'presetReadOnlyCb', 'presetShellWarnBox',
       'revertModalOverlay', 'releaseNotesOverlay', 'tailscaleMissingOverlay', 'deleteWorkspaceOverlay', 'toastStack'
     ];
@@ -266,13 +266,17 @@ describe('dashboard pure UI helper functions', () => {
     // Reset Workspace option must be completely removed from dashboard HTML
     assert.equal(dom.getElementById('wsResetBtn'), null);
 
-    // Security page wording & ordering checks
+    // Security page, OAuth modal, and Release Notes wording & ordering checks
     const html = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'index.html'), 'utf8');
     assert.match(html, /Disable Workspace Jail/);
     assert.doesNotMatch(html, /Disable Folder Jail/);
     assert.doesNotMatch(html, /Persists across runs until rotated\./);
     assert.match(html, /Persists until rotated/);
     assert.match(html, /Persists until revoked/);
+    assert.match(html, /Revoke Workspace Access/);
+    assert.doesNotMatch(html, /Revoke Workspace OAuth/);
+    assert.match(html, /An AI client is requesting access to Easy MCP server\. Please confirm the details and that the verification code matches the one on your browser tab\./);
+    assert.equal(dom.getElementById('releaseNotesSubtitle').textContent.trim(), 'Release Notes');
     assert.ok(
       html.indexOf('Disable Workspace Jail') < html.indexOf('Allowlisted Presets'),
       'Disable Workspace Jail must appear above Allowlisted Presets'
@@ -308,6 +312,10 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(dom.getElementById('newProfileMsg'), null);
     assert.equal(dom.getElementById('workspaceModalOverlay'), null);
     assert.equal(dom.getElementById('savedKeysSection'), null);
+    assert.equal(dom.getElementById('copyTokenBtn'), null);
+    assert.equal(dom.getElementById('cfRotateTokenRow'), null);
+    assert.equal(dom.getElementById('togSecCfRotate'), null);
+    assert.equal(dom.getElementById('oauthApprovalWorkspaceBadge'), null);
     assert.equal(dom.getElementById('profilesScrollPrev'), null);
     assert.equal(dom.getElementById('profilesScrollNext'), null);
   });

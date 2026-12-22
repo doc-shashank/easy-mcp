@@ -65,7 +65,7 @@
 <div id="workspaceView" class="workspace-view" aria-hidden="true">
   <!-- Sticky Top Navigation Strip -->
   <header id="wsTopbar" class="ws-topbar">
-    <button type="button" class="shell-fab topbar-console-btn" id="consoleFab" onclick="openConsoleDrawer()" aria-label="Open Console" title="Open live server &amp; tool execution console">
+    <button type="button" class="shell-fab topbar-console-btn" id="consoleFab" onclick="openConsoleDrawer()" aria-label="Open Console" title="Console">
       <span class="console-fab-icon-wrap" aria-hidden="true">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         <span class="console-err-dot" id="consoleErrDot"></span>
@@ -73,7 +73,7 @@
       <span class="console-fab-expand">
         <span class="console-fab-expand-inner">
           <span class="console-fab-label">Console</span>
-          <span class="shell-badge" id="consoleBadge">0</span>
+          <span class="shell-badge" id="consoleBadge" style="display:none;"></span>
         </span>
       </span>
     </button>
@@ -502,16 +502,13 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               OAuth Access &amp; Consent
             </div>
+            <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:5px 10px; font-size:11px; flex-shrink:0;" onclick="revokeOAuth(this)">Revoke Workspace Access</button>
           </div>
 
           <div class="toggle-item" style="padding-top:0;border-bottom:none;">
             <div class="toggle-meta">
               <div class="t-title">Approved Clients</div>
               <div class="t-desc" id="oauthSummary"><div>0 approved clients</div><div>0 access · 0 refresh</div></div>
-            </div>
-            <div style="display:flex; gap:6px; flex-shrink:0; margin-left:14px; flex-wrap:wrap;">
-              <button class="btn" type="button" id="copyTokenBtn" style="padding:6px 10px; font-size:11px;" onclick="copyMasterToken(this)">Copy Master Token</button>
-              <button class="btn btn-danger-ghost" type="button" id="revokeOAuthBtn" style="padding:6px 10px; font-size:11px;" onclick="revokeOAuth(this)">Revoke Workspace OAuth</button>
             </div>
           </div>
           <div id="oauthClientsList" class="oauth-clients-list"></div>
@@ -572,17 +569,6 @@
             </button>
             <button class="btn" type="button" style="padding:8px 12px;font-size:11.5px;" onclick="copyMasterToken(this)">Copy</button>
           </div>
-
-          <div class="toggle-item" id="cfRotateTokenRow" style="margin-top:12px;padding:12px 0 0;border-bottom:none;border-top:1px solid var(--border);" data-tip="Optional: mint a fresh ephemeral master token whenever a Cloudflare quick tunnel URL is created/renewed without overwriting your saved token.">
-            <div class="toggle-meta">
-              <div class="t-title">Auto-Rotate on Cloudflare Renewal</div>
-              <div class="t-desc">Generates a transient master token on every Cloudflare tunnel run</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="togSecCfRotate" onchange="saveSetting('cloudflareRotateToken', this.checked)">
-              <span class="slider"></span>
-            </label>
-          </div>
         </div>
       </div>
     </section>
@@ -603,7 +589,11 @@
               <span id="profilesSelectorTitle">Built In</span>
               <span class="mono muted" id="profilesMetaCount" style="font-size:11px;font-weight:500;">0</span>
             </div>
-            <div id="profilesList" class="profile-selector-list" role="listbox" aria-label="Available Profiles"></div>
+            <div class="scroll-blur-wrap profiles-selector-scroll-wrap" id="profilesListWrap">
+              <div class="scroll-edge-blur is-top" aria-hidden="true"></div>
+              <div id="profilesList" class="profile-selector-list" role="listbox" aria-label="Available Profiles"></div>
+              <div class="scroll-edge-blur is-bottom" aria-hidden="true"></div>
+            </div>
             <div class="profiles-selector-foot" id="profilesSelectorFoot" style="display:none;">
               <button type="button" class="btn btn-primary profiles-new-btn" id="newProfileBtn" onclick="openNewProfilePanel()">+ New Profile</button>
             </div>
@@ -631,8 +621,10 @@
             </div>
           </div>
 
-          <div class="profile-detail-content">
-            <div id="profileDetailEmpty" class="profile-detail-empty">
+          <div class="scroll-blur-wrap profile-detail-scroll-wrap" id="profileDetailScrollWrap">
+            <div class="scroll-edge-blur is-top" aria-hidden="true"></div>
+            <div class="profile-detail-content" id="profileDetailContent">
+              <div id="profileDetailEmpty" class="profile-detail-empty">
               <p class="muted">Select a profile on the left to inspect or configure its details, tool policies, language settings, or CLI sandbox entries.</p>
             </div>
 
@@ -672,9 +664,11 @@
               </div>
             </div>
 
-            <div id="profileEditorSection" style="display:none;">
-              <div id="profileEditorBody"></div>
+              <div id="profileEditorSection" style="display:none;">
+                <div id="profileEditorBody"></div>
+              </div>
             </div>
+            <div class="scroll-edge-blur is-bottom" aria-hidden="true"></div>
           </div>
         </div>
       </div>
@@ -857,8 +851,7 @@
 <div id="oauthApprovalOverlay">
   <div class="modal-card">
     <h2>Approve MCP Client Access?</h2>
-    <p>An AI client is requesting OAuth 2.1 access to your Easy MCP server. Confirm the details and verification code match your browser tab:</p>
-    <div id="oauthApprovalWorkspaceBadge" class="oauth-ws-badge" style="display:none;"></div>
+    <p>An AI client is requesting access to Easy MCP server. Please confirm the details and that the verification code matches the one on your browser tab.</p>
     <div class="verify-code-box">
       <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);">Verification Code</div>
       <div class="verify-code-val" id="oauthPopCode">------</div>
@@ -903,7 +896,7 @@
     <div class="release-notes-head">
       <div>
         <h2 id="releaseNotesTitle">New in v__EASY_MCP_VERSION__</h2>
-        <div class="mono muted" id="releaseNotesSubtitle" style="font-size:11px;">GitHub Release Notes</div>
+        <div class="mono muted" id="releaseNotesSubtitle" style="font-size:11px;">Release Notes</div>
       </div>
       <button type="button" class="btn" style="padding:6px 12px;font-size:12px;" onclick="closeReleaseNotesModal()">Close</button>
     </div>

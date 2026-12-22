@@ -954,15 +954,6 @@
     font-weight: 600;
     box-shadow: 0 2px 10px var(--gold-glow);
   }
-  .pill-option.active::before {
-    content: '';
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--gold);
-    box-shadow: 0 0 6px rgba(245, 158, 11, 0.75);
-    flex-shrink: 0;
-  }
   .pill-option:disabled {
     cursor: not-allowed;
   }
@@ -1041,6 +1032,52 @@
   .profiles-available-head {
     margin-bottom: 0;
   }
+  .scroll-blur-wrap {
+    position: relative;
+    min-width: 0;
+  }
+  .profiles-selector-scroll-wrap {
+    margin-right: -13px;
+  }
+  .profile-detail-scroll-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .scroll-edge-blur {
+    position: absolute;
+    left: 0;
+    right: 8px;
+    height: 28px;
+    pointer-events: none;
+    z-index: 4;
+    opacity: 0;
+    transition: opacity 0.16s ease;
+    backdrop-filter: blur(5px);
+    -webkit-backdrop-filter: blur(5px);
+  }
+  .profiles-selector-scroll-wrap .scroll-edge-blur {
+    height: 22px;
+    right: 10px;
+  }
+  .scroll-edge-blur.is-top {
+    top: 0;
+    background: linear-gradient(to bottom, color-mix(in srgb, var(--card) 78%, transparent) 0%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
+  }
+  .scroll-edge-blur.is-bottom {
+    bottom: 0;
+    background: linear-gradient(to top, color-mix(in srgb, var(--card) 78%, transparent) 0%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
+    mask-image: linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0.72) 48%, transparent 100%);
+  }
+  .scroll-blur-wrap.has-blur-top > .scroll-edge-blur.is-top,
+  .scroll-blur-wrap.has-blur-bottom > .scroll-edge-blur.is-bottom {
+    opacity: 1;
+  }
   .profile-selector-list {
     display: flex;
     flex-direction: column;
@@ -1050,7 +1087,6 @@
     max-height: 253px;
     overflow-y: auto;
     overflow-x: hidden;
-    margin-right: -13px;
     padding-right: 10px;
     scrollbar-width: thin;
     scrollbar-color: rgba(150, 137, 123, 0.42) transparent;
@@ -1157,8 +1193,8 @@
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 20px 22px 14px;
+    gap: 4px;
+    padding: 13px 22px 11px;
     margin-bottom: 0;
     border-bottom: 1px solid var(--border);
   }
@@ -1167,7 +1203,7 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    margin-top: 4px;
+    margin-top: 2px;
     font-size: 11px;
   }
   .profile-editor-badges {
@@ -1209,6 +1245,13 @@
   .profile-editor-readonly .switch input:disabled + .slider {
     opacity: 0.72;
     cursor: default;
+  }
+  .profile-editor-readonly .cli-tool-card {
+    opacity: 0.82;
+    cursor: default;
+  }
+  .profile-top-banner {
+    margin-bottom: 14px;
   }
   .profile-readonly-note {
     padding: 9px 12px;
@@ -1255,6 +1298,8 @@
     .profiles-page-grid { grid-template-columns: 1fr; }
     .profiles-sidebar-col { position: static; }
     .profiles-pane-editor { height: auto; overflow: visible; }
+    .profile-detail-scroll-wrap { overflow: visible; }
+    .profile-detail-scroll-wrap > .scroll-edge-blur { display: none; }
     .profile-detail-content { overflow: visible; }
   }
 
@@ -2316,7 +2361,7 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 16px 22px 22px;
+    padding: 12px 22px 20px;
     display: flex; flex-direction: column; gap: 0;
     scrollbar-width: thin;
     scrollbar-color: rgba(150, 137, 123, 0.36) transparent;
@@ -3018,42 +3063,6 @@
     min-height: 0;
   }
   .ws-modal-msg:empty { display: none; }
-
-  /* Cross-tab OAuth Target Workspace Badge */
-  .oauth-ws-badge {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding: 8px 11px;
-    margin-bottom: 10px;
-    border-radius: 9px;
-    font-size: 11.5px;
-    background: var(--input-bg);
-    border: 1px solid var(--border);
-    color: var(--text);
-  }
-  .oauth-ws-badge.is-other-tab {
-    border-color: rgba(245, 158, 11, 0.65);
-    background: rgba(245, 158, 11, 0.12);
-    color: var(--warn-text);
-  }
-  .oauth-ws-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-    flex: 1;
-  }
-  .oauth-ws-root {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 10px;
-    color: var(--muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
 
   @media (prefers-reduced-motion: reduce) {
     .ws-tab-oauth-badge, .ws-tab-live-dot, .ws-nav-live-dot, .status-dot { animation: none; }

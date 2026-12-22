@@ -7,7 +7,7 @@ const { loadDashboardApp } = require('../helpers/dom-stub');
 
 function sampleDashboardPayload(overrides = {}) {
   return {
-    version: '3.0.0-alpha.1',
+    version: '3.0.0-alpha.2',
     workspaceId: 'default',
     workspaceName: 'Default',
     isDefaultWorkspace: true,
@@ -198,7 +198,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
       fetchHandler: (url) => {
         if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
         if (url === '/api/release-notes') {
-          return { status: 200, json: { version: '3.0.0-alpha.1', githubUrl: 'https://github.com/doc-shashank/easy-mcp', markdown: '# Notes\n- **Fast** <script>evil()</script>' } };
+          return { status: 200, json: { version: '3.0.0-alpha.2', githubUrl: 'https://github.com/doc-shashank/easy-mcp', markdown: '# Notes\n- **Fast** <script>evil()</script>' } };
         }
         return { status: 200, json: {} };
       }
@@ -553,10 +553,70 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles.rust)");
     assert.equal(app.eval('isProfileEditorDirty()'), false);
 
-    // Stock CLI Sandbox built-in hides Activate button completely, shows only Modify
+    // Stock CLI Sandbox built-in hides Activate button completely, shows only Modify,
+    // places the read-only banner above Profile Details, and keeps CLI Sandbox Settings non-editable
     app.eval("loadProfileIntoEditor(lastDashboard.profilesState.profiles['cli-sandbox'])");
     assert.equal(app.document.getElementById('profActivateBtn').style.display, 'none');
     assert.equal(app.document.getElementById('profModifyBtn').style.display, 'inline-flex');
+    const cliSandboxHtml = app.document.getElementById('profileEditorBody').innerHTML;
+    assert.ok(
+      cliSandboxHtml.indexOf('profile-readonly-note') >= 0 &&
+      cliSandboxHtml.indexOf('profile-readonly-note') < cliSandboxHtml.indexOf('Profile Details'),
+      'Stock CLI Sandbox read-only banner must appear above Profile Details'
+    );
+    assert.match(cliSandboxHtml, /No CLI executables configured" disabled/);
+    app.eval('openCliToolDrawer(-1)');
+    assert.equal(app.document.getElementById('cliToolDrawer').classList.contains('open'), false, 'Stock CLI Sandbox must block CLI drawer edits');
+
+    // Console indicator clears red dot and error badge once opened, shows only "Console" in non-error state,
+    // and lights up again only when a newer error arrives
+    app.eval(`
+      lastDashboard.serverLogs = [
+        { id: 1, ts: new Date().toISOString(), level: 'info', source: 'server', text: 'Started' }
+      ];
+      renderConsole(lastDashboard);
+    `);
+    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), false);
+    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+    assert.equal(app.document.getElementById('consoleFab').title, 'Console');
+    app.eval(`
+      lastDashboard.serverLogs.push({ id: 2, ts: new Date().toISOString(), level: 'error', source: 'tunnel', text: 'boom' });
+      renderConsole(lastDashboard);
+    `);
+    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), true);
+    assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
+    assert.notEqual(app.document.getElementById('consoleBadge').style.display, 'none');
+    app.eval('openConsoleDrawer()');
+    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), false);
+    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+    assert.equal(app.document.getElementById('consoleFab').title, 'Console');
+    app.eval('closeConsoleDrawer(); renderConsole(lastDashboard);');
+    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), false);
+    assert.equal(app.document.getElementById('consoleBadge').style.display, 'none');
+    app.eval(`
+      lastDashboard.serverLogs.push({ id: 3, ts: new Date().toISOString(), level: 'error', source: 'tunnel', text: 'boom 2' });
+      renderConsole(lastDashboard);
+    `);
+    assert.equal(app.document.getElementById('consoleFab').classList.contains('has-err'), true);
+    assert.equal(app.document.getElementById('consoleBadge').textContent, '1 err');
+
+    // Scroll-edge blur classes toggle dynamically on Profile Selector and Configuration scrollpanes
+    app.eval(`(() => {
+      const detail = document.getElementById('profileDetailContent');
+      detail.scrollHeight = 900;
+      detail.clientHeight = 400;
+      detail.scrollTop = 100;
+      syncProfileScrollBlurs(detail);
+    })()`);
+    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-top'), true);
+    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-bottom'), true);
+    app.eval(`(() => {
+      const detail = document.getElementById('profileDetailContent');
+      detail.scrollTop = 0;
+      syncProfileScrollBlurs(detail);
+    })()`);
+    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-top'), false);
+    assert.equal(app.document.getElementById('profileDetailScrollWrap').classList.contains('has-blur-bottom'), true);
 
     // Clicking Modify opens Fork mode pre-filled with "<Name> - Fork", "Modified from <Name> profile", ctm... ID, and shows Activate
     app.eval('startForkBuiltInProfile()');

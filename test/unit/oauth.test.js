@@ -78,7 +78,7 @@ function makeOAuthHarness(t, opts = {}) {
 
   const mgr = createOAuthManager({
     easyMcpHome: homeDir,
-    version: '3.0.0-alpha.1',
+    version: '3.0.0-alpha.2',
     port: 9494,
     getPort: () => 9494,
     getPublicUrl: () => '',
