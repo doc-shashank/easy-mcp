@@ -36,6 +36,13 @@ let currentCallDetailData = null;
 let activeRevertModalCall = null;
 let activeDrawerPoll = null;
 let callDrawerOpenSeq = 0;
+let callDrawerWideManual = false;
+let callDrawerWideAuto = false;
+try {
+  if (typeof localStorage !== 'undefined') {
+    callDrawerWideManual = localStorage.getItem('emcp-call-drawer-wide') === '1';
+  }
+} catch {}
 let callsFilterMode = 'all';
 let callsSearchQuery = '';
 let jobsTableHydrated = false;

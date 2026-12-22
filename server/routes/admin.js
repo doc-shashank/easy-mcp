@@ -377,9 +377,28 @@ function createAdminRouter({
       serverLogs: serverLogs.slice(-250),
       recentCalls: ws.recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {
         const snap = ws.snapshots.getSnapshotMeta(summary.id);
-        const compactMeta = ((summary.tool === 'batch' || summary.tool === 'batch_read' || summary.tool === 'batch_search') && summary.meta && typeof summary.meta === 'object')
-          ? { ...summary.meta, steps: undefined }
-          : summary.meta;
+        let compactMeta = summary.meta;
+        if (summary.meta && typeof summary.meta === 'object') {
+          if (summary.tool === 'batch' || summary.tool === 'batch_read' || summary.tool === 'batch_search') {
+            compactMeta = { ...summary.meta, steps: undefined };
+          } else if (summary.tool === 'write_file' || summary.tool === 'delete_file') {
+            const { removedText, insertedText, ...rest } = summary.meta;
+            compactMeta = rest;
+          } else if (summary.tool === 'write_files' && Array.isArray(summary.meta.files)) {
+            compactMeta = {
+              ...summary.meta,
+              files: summary.meta.files.map(({ removedText, insertedText, ...rest }) => rest)
+            };
+          } else if (summary.tool === 'edit_file' && Array.isArray(summary.meta.edits)) {
+            const { edits, ...rest } = summary.meta;
+            compactMeta = rest;
+          } else if (summary.tool === 'edit_files' && Array.isArray(summary.meta.files)) {
+            compactMeta = {
+              ...summary.meta,
+              files: summary.meta.files.map(({ edits, ...rest }) => rest)
+            };
+          }
+        }
         return {
           ...summary,
           meta: compactMeta,

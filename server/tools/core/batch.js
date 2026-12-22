@@ -366,8 +366,16 @@ const tools = [
             if (!e || typeof e !== 'object') return {};
             const out = {};
             if (includePath && e.path !== undefined) out.path = e.path;
-            if (typeof e.old_text === 'string') out.old_text = e.old_text.length > 4000 ? e.old_text.slice(0, 4000) + '…' : e.old_text;
-            if (typeof e.new_text === 'string') out.new_text = e.new_text.length > 4000 ? e.new_text.slice(0, 4000) + '…' : e.new_text;
+            if (typeof e.old_text === 'string') {
+              const trunc = e.old_text.length > 4000;
+              out.old_text = trunc ? e.old_text.slice(0, 4000) + '…' : e.old_text;
+              if (trunc) out.oldTextTruncated = true;
+            }
+            if (typeof e.new_text === 'string') {
+              const trunc = e.new_text.length > 4000;
+              out.new_text = trunc ? e.new_text.slice(0, 4000) + '…' : e.new_text;
+              if (trunc) out.newTextTruncated = true;
+            }
             for (const k of ['start_line', 'end_line', 'insert_after_line', 'expected_start', 'expected_end', 'replace_all']) {
               if (e[k] !== undefined) out[k] = typeof e[k] === 'string' && e[k].length > 500 ? e[k].slice(0, 500) + '…' : e[k];
             }
@@ -457,9 +465,21 @@ const tools = [
                 totalAddedLines += Number(stepMeta.addedLines || 0);
                 totalRemovedLines += Number(stepMeta.removedLines || 0);
               } else if (st.toolName === 'write_file') {
-                totalAddedLines += Number(stepMeta.lines || 0);
-              } else if (st.toolName === 'write_files' && Array.isArray(stepMeta.files)) {
-                for (const f of stepMeta.files) totalAddedLines += Number(f?.lines || 0);
+                if (stepMeta.addedLines != null || stepMeta.removedLines != null) {
+                  totalAddedLines += Number(stepMeta.addedLines || 0);
+                  totalRemovedLines += Number(stepMeta.removedLines || 0);
+                } else {
+                  totalAddedLines += Number(stepMeta.lines || 0);
+                }
+              } else if (st.toolName === 'write_files') {
+                if (stepMeta.addedLines != null || stepMeta.removedLines != null) {
+                  totalAddedLines += Number(stepMeta.addedLines || 0);
+                  totalRemovedLines += Number(stepMeta.removedLines || 0);
+                } else if (Array.isArray(stepMeta.files)) {
+                  for (const f of stepMeta.files) totalAddedLines += Number(f?.lines || 0);
+                }
+              } else if (st.toolName === 'delete_file') {
+                totalRemovedLines += Number(stepMeta.removedLines || 0);
               }
             }
             const summary = deps.formatCallSummary(st.toolName, st.args, stepMeta);

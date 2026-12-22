@@ -1261,6 +1261,7 @@ function formatEditShiftBullets(applied, indent = '') {
 }
 
 module.exports = {
+  MAX_EDIT_DIFF_CHARS,
   countLineDiff,
   lineSpanAt,
   findAllOccurrences,

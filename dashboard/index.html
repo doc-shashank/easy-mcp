@@ -716,7 +716,10 @@
   <div class="call-drawer-head">
     <div class="call-drawer-top">
       <span class="drawer-eyebrow">TOOL CALL DETAIL</span>
-      <button class="btn" type="button" onclick="closeCallDetail()">Close</button>
+      <div class="call-drawer-top-actions">
+        <button class="btn call-drawer-wide-btn" id="callDrawerWideBtn" type="button" onclick="toggleCallDrawerWide()" title="Toggle wide drawer view" aria-pressed="false">Wide</button>
+        <button class="btn" type="button" onclick="closeCallDetail()">Close</button>
+      </div>
     </div>
     <div id="callDrawerHeaderMeta"></div>
   </div>

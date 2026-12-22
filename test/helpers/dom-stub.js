@@ -192,6 +192,15 @@ class FakeElement {
     if (k === 'value') this.value = v;
     if (k === 'checked') this.checked = true;
     if (k === 'disabled') this.disabled = true;
+    if (k === 'style') {
+      for (const decl of v.split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const prop = decl.slice(0, colon).trim().replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        const val = decl.slice(colon + 1).trim();
+        if (prop) this.style[prop] = val;
+      }
+    }
     this._attrs.set(k, v);
   }
   getAttribute(name) {
@@ -304,6 +313,10 @@ class FakeElement {
       for (const fn of [...list]) fn.call(cur, event);
       if (event.propagationStopped) break;
       cur = cur.parentNode;
+    }
+    if (!event.propagationStopped && this.ownerDocument && typeof this.ownerDocument.dispatchEvent === 'function') {
+      event.currentTarget = this.ownerDocument;
+      this.ownerDocument.dispatchEvent(event);
     }
     return !event.defaultPrevented;
   }

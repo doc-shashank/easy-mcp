@@ -3,8 +3,36 @@
 const fs = require('fs');
 const path = require('path');
 const { sha256Buf } = require('../../security');
+const { buildDiffTextMeta, MAX_EDIT_DIFF_CHARS } = require('../shared/edit-engine');
 const { pathExists, movePathCrossDevice } = require('../shared/fs-helpers');
 const { formatBytesShort } = require('../shared/output');
+
+function isBinaryBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  const sample = buf.subarray(0, Math.min(buf.length, 8192));
+  return sample.includes(0);
+}
+
+function buildWriteDiffMeta(existed, prevBuf, finalContent) {
+  if (!existed) {
+    return buildDiffTextMeta('', finalContent, 1);
+  }
+  if (!Buffer.isBuffer(prevBuf)) {
+    return {
+      prevUnavailable: true,
+      insertedText: finalContent.slice(0, MAX_EDIT_DIFF_CHARS),
+      insertedTruncated: finalContent.length > MAX_EDIT_DIFF_CHARS
+    };
+  }
+  if (isBinaryBuffer(prevBuf)) {
+    return {
+      binaryPrev: true,
+      insertedText: finalContent.slice(0, MAX_EDIT_DIFF_CHARS),
+      insertedTruncated: finalContent.length > MAX_EDIT_DIFF_CHARS
+    };
+  }
+  return buildDiffTextMeta(prevBuf.toString('utf8'), finalContent, 1);
+}
 
 function isWorkspaceRootPath(pathGuard, abs, getProjectRoot) {
   return typeof pathGuard.isWorkspaceRoot === 'function'
@@ -80,9 +108,10 @@ const tools = [
             }
             const bytes = newBuf.length;
             const lines = finalContent.length === 0 ? 0 : finalContent.split('\n').length;
+            const diffMeta = buildWriteDiffMeta(existed, prevBuf, finalContent);
             return {
               text: `${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`,
-              meta: { path: rel, bytes, lines, created: !existed }
+              meta: { path: rel, bytes, lines, created: !existed, ...diffMeta }
             };
           } catch (err) {
             throw deps.fs.wrapFsErr(err, rel);
@@ -199,7 +228,8 @@ const tools = [
               }
               const bytes = newBuf.length;
               const lines = content.length === 0 ? 0 : content.split('\n').length;
-              metaFiles.push({ path: rel, bytes, lines, created: !existed });
+              const diffMeta = buildWriteDiffMeta(existed, prevBuf, content);
+              metaFiles.push({ path: rel, bytes, lines, created: !existed, ...diffMeta });
               linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
             }
           } catch (err) {
@@ -220,7 +250,9 @@ const tools = [
           if (ctx?.recordSnapshot) {
             ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
           }
-          return { text: linesOut.join('\n'), meta: { files: metaFiles } };
+          const addedLines = metaFiles.reduce((s, f) => s + (f.addedLines || 0), 0);
+          const removedLines = metaFiles.reduce((s, f) => s + (f.removedLines || 0), 0);
+          return { text: linesOut.join('\n'), meta: { files: metaFiles, addedLines, removedLines } };
         });
       }
     },
@@ -282,7 +314,17 @@ const tools = [
               snapReason
             );
           }
-          return { text: `Deleted ${rel}`, meta: { path: rel } };
+          let delMeta = { path: rel, bytes: st.size };
+          if (!Buffer.isBuffer(prevBuf)) {
+            delMeta.prevUnavailable = true;
+          } else if (isBinaryBuffer(prevBuf)) {
+            delMeta.binary = true;
+          } else {
+            const prevText = prevBuf.toString('utf8');
+            const lines = prevText.length === 0 ? 0 : prevText.split('\n').length;
+            delMeta = { ...delMeta, lines, ...buildDiffTextMeta(prevText, '', 1) };
+          }
+          return { text: `Deleted ${rel}`, meta: delMeta };
         });
       }
     },

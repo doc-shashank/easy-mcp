@@ -196,8 +196,89 @@ function withCallWsQuery(url, wsId){
   return url + sep + 'ws=' + encodeURIComponent(target);
 }
 
+function syncCallDrawerWidth(){
+  if (typeof document === 'undefined') return;
+  const drawer = document.getElementById('callDrawer');
+  const btn = document.getElementById('callDrawerWideBtn');
+  const isWide = !!(callDrawerWideManual || callDrawerWideAuto);
+  if (drawer) drawer.classList.toggle('is-wide', isWide);
+  if (btn) {
+    btn.classList.toggle('is-active', isWide);
+    btn.setAttribute('aria-pressed', isWide ? 'true' : 'false');
+    btn.title = isWide
+      ? (callDrawerWideManual ? 'Switch to standard drawer width' : 'Wide view (auto-expanded for Split diff) — click to collapse')
+      : 'Expand drawer for side-by-side diffs';
+  }
+}
+
+function syncCallDrawerAutoWideFromDom(){
+  if (typeof document === 'undefined') return;
+  const body = document.getElementById('callDrawerBody');
+  const hasOpenSplit = !!(body && [...body.querySelectorAll('.diff-block')].some(
+    b => (b.dataset?.diffModeCur || b.getAttribute('data-diff-mode-cur')) === 'split' && !b.classList.contains('is-collapsed')
+  ));
+  callDrawerWideAuto = hasOpenSplit;
+  syncCallDrawerWidth();
+}
+
+function syncSplitDiffRowHeights(block){
+  if (typeof document === 'undefined' || !block) return;
+  const spl = block.querySelector('.diff-split');
+  if (!spl) return;
+  const cols = spl.querySelectorAll('.diff-split-col');
+  if (cols.length !== 2) return;
+  const leftRows = cols[0].querySelectorAll('.diff-split-row[data-split-row]');
+  const rightRows = cols[1].querySelectorAll('.diff-split-row[data-split-row]');
+  const n = Math.min(leftRows.length, rightRows.length);
+  const isSplitMode = (block.dataset?.diffModeCur || block.getAttribute('data-diff-mode-cur')) === 'split';
+  const isWrappedSplit = block.classList.contains('is-wrapped') && isSplitMode && !block.classList.contains('is-collapsed');
+  for (let i = 0; i < n; i++) {
+    leftRows[i].style.minHeight = '';
+    rightRows[i].style.minHeight = '';
+  }
+  if (!isWrappedSplit) return;
+  for (let i = 0; i < n; i++) {
+    const lh = leftRows[i].offsetHeight || 0;
+    const rh = rightRows[i].offsetHeight || 0;
+    const maxH = Math.max(lh, rh);
+    if (maxH > 0) {
+      leftRows[i].style.minHeight = maxH + 'px';
+      rightRows[i].style.minHeight = maxH + 'px';
+    }
+  }
+}
+
+function syncAllSplitDiffHeights(){
+  if (typeof document === 'undefined') return;
+  const body = document.getElementById('callDrawerBody');
+  if (!body) return;
+  body.querySelectorAll('.diff-block').forEach(b => syncSplitDiffRowHeights(b));
+}
+
+function toggleCallDrawerWide(){
+  if (!callDrawerWideManual && callDrawerWideAuto) {
+    callDrawerWideAuto = false;
+  } else {
+    callDrawerWideManual = !callDrawerWideManual;
+    if (!callDrawerWideManual) callDrawerWideAuto = false;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('emcp-call-drawer-wide', callDrawerWideManual ? '1' : '0');
+      }
+    } catch {}
+  }
+  syncCallDrawerWidth();
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => syncAllSplitDiffHeights());
+  } else {
+    syncAllSplitDiffHeights();
+  }
+}
+
 async function openLiveCall(id, opts){
   stopDrawerPoll();
+  callDrawerWideAuto = false;
+  syncCallDrawerWidth();
   const seq = ++callDrawerOpenSeq;
   const reqWsId = (opts && opts.workspaceId) || '';
   const drawer = document.getElementById('callDrawer');
@@ -301,6 +382,8 @@ async function openLiveCall(id, opts){
 
 async function openCallDetail(id, opts){
   stopDrawerPoll();
+  callDrawerWideAuto = false;
+  syncCallDrawerWidth();
   const seq = ++callDrawerOpenSeq;
   const reqWsId = (opts && opts.workspaceId) || '';
   currentCallDetailData = null;
@@ -351,7 +434,11 @@ async function openCallDetail(id, opts){
 
     let parsedArgs = null;
     try { parsedArgs = JSON.parse(d.args || '{}'); } catch (e) {}
-    const structured = renderStructuredArgs(d.tool, parsedArgs, d.meta);
+    const structured = renderStructuredArgs(d.tool, parsedArgs, d.meta, {
+      ok: d.ok,
+      reverted: !!d.reverted,
+      entries: d.entries
+    });
     const resultHtml = renderToolResult(d);
     const showRawJson = shouldShowRawJsonArgs(d.tool, parsedArgs, d.args);
 
@@ -377,15 +464,22 @@ async function openCallDetail(id, opts){
         '<div style="margin-top:6px;">' + textareaRowMarkup(prettyJson(d.args || ''), { wrap: false }) + '</div></details>'
       : '';
 
+    const errorHtml = d.ok ? '' : detailTextareaRow('Error', d.error || '(no error message)', { variant: 'err', wrap: true, copyable: true });
     body.innerHTML =
       undoHtml +
       (d.summary ? detailRow('Summary', d.summary) : '') +
       detailHtmlRow('Time', '<span class="mono" title="' + esc(d.ts || '') + '">' + formatCallTimeHtml(d.ts) + '</span>') +
       (d.ua ? detailRow('Client (User-Agent)', d.ua, false) : '') +
+      errorHtml +
       structured +
       resultHtml +
-      (d.ok ? '' : detailTextareaRow('Error', d.error || '(no error message)', { variant: 'err', wrap: true, copyable: true })) +
       rawJsonHtml;
+    syncCallDrawerAutoWideFromDom();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => syncAllSplitDiffHeights());
+    } else {
+      syncAllSplitDiffHeights();
+    }
 
     if (opts && opts.focusStepIndex != null) {
       const targetStep = body.querySelector('.batch-step-card[data-step-index="' + String(opts.focusStepIndex) + '"]');
@@ -408,6 +502,8 @@ async function openCallDetail(id, opts){
 function closeCallDetail(){
   callDrawerOpenSeq++;
   stopDrawerPoll();
+  callDrawerWideAuto = false;
+  syncCallDrawerWidth();
   const drawer = document.getElementById('callDrawer');
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
@@ -536,6 +632,8 @@ function exportCallHistory(btn){
 
 async function openJobLogs(jobId, wsId){
   stopDrawerPoll();
+  callDrawerWideAuto = false;
+  syncCallDrawerWidth();
   const seq = ++callDrawerOpenSeq;
   const targetWsId = wsId || selectedWorkspaceId;
   const drawer = document.getElementById('callDrawer');
@@ -639,6 +737,8 @@ async function openJobLogs(jobId, wsId){
 
 async function openReplLogs(key, wsId){
   stopDrawerPoll();
+  callDrawerWideAuto = false;
+  syncCallDrawerWidth();
   const seq = ++callDrawerOpenSeq;
   const targetWsId = wsId || selectedWorkspaceId;
   const drawer = document.getElementById('callDrawer');

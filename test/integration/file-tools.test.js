@@ -476,4 +476,53 @@ describe('file tools integration', () => {
     assert.equal(results.every(r => r.status === 'fulfilled' && r.value.isError === false), true);
     assert.equal(fs.existsSync(path.join(dir, 'race.txt')), false);
   });
+
+  it('populates diff metadata for write_file overwrites, write_files, and delete_file (including binary handling)', async (t) => {
+    const { dir, registry } = createTestRegistry(t, {
+      files: {
+        'notes.txt': 'line one\nline two\n',
+        'multi1.txt': 'alpha\n',
+        'todel.txt': 'gone1\ngone2\n'
+      }
+    });
+    fs.writeFileSync(path.join(dir, 'bin.dat'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    fs.writeFileSync(path.join(dir, 'delbin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+
+    const ow = await registry.callToolDetailed('write_file', { path: 'notes.txt', content: 'line one\nline TWO\nline three\n' });
+    assert.equal(ow.isError, false);
+    assert.equal(ow.meta.created, false);
+    assert.equal(ow.meta.removedText, 'line one\nline two\n');
+    assert.equal(ow.meta.insertedText, 'line one\nline TWO\nline three\n');
+    assert.equal(ow.meta.addedLines, 2);
+    assert.equal(ow.meta.removedLines, 1);
+
+    const binOw = await registry.callToolDetailed('write_file', { path: 'bin.dat', content: 'now text\n' });
+    assert.equal(binOw.isError, false);
+    assert.equal(binOw.meta.binaryPrev, true);
+    assert.equal(binOw.meta.insertedText, 'now text\n');
+
+    const wf = await registry.callToolDetailed('write_files', {
+      files: [
+        { path: 'multi1.txt', content: 'beta\n' },
+        { path: 'multi2.txt', content: 'fresh\nline2' }
+      ]
+    });
+    assert.equal(wf.isError, false);
+    assert.equal(wf.meta.files[0].removedText, 'alpha\n');
+    assert.equal(wf.meta.files[0].insertedText, 'beta\n');
+    assert.equal(wf.meta.files[1].created, true);
+    assert.equal(wf.meta.files[1].removedText, '');
+    assert.equal(wf.meta.addedLines, 3);
+    assert.equal(wf.meta.removedLines, 1);
+
+    const delTxt = await registry.callToolDetailed('delete_file', { path: 'todel.txt' });
+    assert.equal(delTxt.isError, false);
+    assert.equal(delTxt.meta.removedText, 'gone1\ngone2\n');
+    assert.ok(delTxt.meta.removedLines >= 2);
+
+    const delBin = await registry.callToolDetailed('delete_file', { path: 'delbin.dat' });
+    assert.equal(delBin.isError, false);
+    assert.equal(delBin.meta.binary, true);
+    assert.equal(delBin.meta.removedText, undefined);
+  });
 });

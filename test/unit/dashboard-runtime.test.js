@@ -1131,4 +1131,103 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     assert.equal(app.document.getElementById('togProtectSecrets').checked, true);
     assert.equal(apiPosts.some(p => p.url === '/api/settings'), false);
   });
+
+  it('drives Diff Viewer Overhaul interactions (Wide toggle, Split auto-expand + persistence, Wrap, Collapse, Sep expand, per-mode preview cap, Failed error order)', async (t) => {
+    const old200 = Array.from({ length: 200 }, (_, i) => `old line ${i}`).join('\n');
+    const new200 = Array.from({ length: 200 }, (_, i) => `new line ${i}`).join('\n');
+    const sepOld = ['h0', 'a1', ...Array.from({ length: 10 }, (_, i) => `mid ${i}`), 'a2', 't0'].join('\n');
+    const sepNew = ['h0', 'b1', ...Array.from({ length: 10 }, (_, i) => `mid ${i}`), 'b2', 't0'].join('\n');
+
+    const callDetailsById = {
+      501: {
+        running: false, workspaceId: 'default', id: 501, tool: 'edit_file', ok: true, ms: 9,
+        ts: new Date().toISOString(), summary: 'Edited app.js +200 -200', source: 'MCP',
+        args: JSON.stringify({ path: 'src/app.js', old_text: old200, new_text: new200 }),
+        meta: {
+          path: 'src/app.js',
+          edits: [
+            { startLine: 1, endLine: 200, origStartLine: 1, finalStartLine: 1, removedText: old200, insertedText: new200 },
+            { startLine: 300, endLine: 313, origStartLine: 300, finalStartLine: 300, removedText: sepOld, insertedText: sepNew }
+          ]
+        },
+        entries: [{ index: 0, kind: 'file', rel: 'src/app.js', reverted: false }]
+      },
+      502: {
+        running: false, workspaceId: 'default', id: 502, tool: 'edit_file', ok: false, ms: 4,
+        ts: new Date().toISOString(), summary: 'Edited app.js', source: 'MCP',
+        args: JSON.stringify({ path: 'src/app.js', old_text: 'missing()', new_text: 'fixed()' }),
+        error: 'old_text not found in src/app.js',
+        meta: null
+      }
+    };
+
+    const app = loadDashboardApp({
+      fetchHandler: (url) => {
+        if (url.startsWith('/api/dashboard')) return { status: 200, json: sampleDashboardPayload() };
+        if (url.startsWith('/api/call-details')) {
+          const m = url.match(/id=(\d+)/);
+          const rec = m && callDetailsById[Number(m[1])];
+          return rec ? { status: 200, json: rec } : { status: 404, json: { error: 'Not found' } };
+        }
+        return { status: 200, json: { success: true } };
+      }
+    });
+    t.after(() => app.destroy());
+    await app.flush();
+
+    // Open call #501 in default Unified mode -> drawer is standard width, expand btn visible for 400-op block
+    await app.eval('openCallDetail(501)');
+    await app.flush();
+    const drawer = app.document.getElementById('callDrawer');
+    const body = app.document.getElementById('callDrawerBody');
+    assert.equal(drawer.classList.contains('is-wide'), false);
+    const blocks = body.querySelectorAll('.diff-block');
+    assert.equal(blocks.length, 2);
+    const firstExpBtn = blocks[0].querySelector('button[data-diff-expand]');
+    assert.ok(firstExpBtn);
+    assert.notEqual(firstExpBtn.style.display, 'none');
+
+    // Click Split mode on first block -> hides expand btn (split has 200 <= 250 rows), auto-widens drawer, persists preference
+    const clickDoc = (target) => app.document.dispatchEvent({ type: 'click', target });
+    const modeBtn = blocks[0].querySelector('button[data-diff-mode]');
+    clickDoc(modeBtn);
+    assert.equal(modeBtn.textContent, 'Unified');
+    assert.equal(firstExpBtn.style.display, 'none');
+    assert.equal(drawer.classList.contains('is-wide'), true);
+    assert.equal(app.eval('getPreferredDiffMode()'), 'split');
+
+    // Toggle Wrap and Collapse on second block
+    const wrapBtn = blocks[1].querySelector('button[data-diff-wrap]');
+    clickDoc(wrapBtn);
+    assert.equal(blocks[1].classList.contains('is-wrapped'), true);
+    assert.equal(wrapBtn.getAttribute('aria-pressed'), 'true');
+
+    const sepBtn = blocks[1].querySelector('button[data-diff-sep]');
+    assert.ok(sepBtn, 'Expected expandable unchanged context separator button');
+    clickDoc(sepBtn);
+    assert.equal(blocks[1].querySelector('.diff-sep-hidden').style.display, 'block');
+
+    const colBtn = blocks[1].querySelector('button[data-diff-collapse]');
+    clickDoc(colBtn);
+    assert.equal(blocks[1].classList.contains('is-collapsed'), true);
+    assert.equal(colBtn.getAttribute('aria-expanded'), 'false');
+
+    // Switch back to Unified -> auto-wide collapses; manual Wide toggle persists
+    clickDoc(modeBtn);
+    assert.equal(drawer.classList.contains('is-wide'), false);
+    assert.notEqual(firstExpBtn.style.display, 'none');
+    app.eval('toggleCallDrawerWide()');
+    assert.equal(drawer.classList.contains('is-wide'), true);
+    assert.equal(app.document.getElementById('callDrawerWideBtn').getAttribute('aria-pressed'), 'true');
+    app.eval('toggleCallDrawerWide()');
+    assert.equal(drawer.classList.contains('is-wide'), false);
+
+    // Failed edit #502 places Error block ABOVE collapsed Attempted Diff
+    await app.eval('openCallDetail(502)');
+    await app.flush();
+    const errHtml = body.innerHTML;
+    assert.ok(errHtml.indexOf('old_text not found') < errHtml.indexOf('Attempted Diff'), 'Error must render above collapsed Attempted Diff');
+    assert.match(errHtml, /diff-block is-unapplied is-collapsed/);
+    assert.equal(drawer.classList.contains('is-wide'), false);
+  });
 });

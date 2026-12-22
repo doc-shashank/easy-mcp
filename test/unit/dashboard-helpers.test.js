@@ -281,6 +281,7 @@ describe('dashboard pure UI helper functions', () => {
       'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
       'shellWarnCollapse', 'shellWarn',
+      'callDrawer', 'callDrawerWideBtn', 'callDrawerHeaderMeta', 'callDrawerBody',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
       'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
       'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesListWrap', 'profilesSelectorFoot', 'newProfileBtn',
@@ -412,8 +413,8 @@ describe('dashboard pure UI helper functions', () => {
     const splitHtml = ui.renderDiffBlock('Boundary Hunk', linesBefore.join('\n'), linesAfter.join('\n'));
     const cols = splitHtml.split('<div class="diff-split-col">');
     assert.equal(cols.length, 3);
-    assert.match(cols[1], /- old hunk 0/);
-    assert.match(cols[2], /\+ new hunk 0/);
+    assert.match(cols[1], /class="diff-sign">-<\/span>[\s\S]*?<mark class="diff-word-del">old<\/mark> hunk 0/);
+    assert.match(cols[2], /class="diff-sign">\+<\/span>[\s\S]*?<mark class="diff-word-add">new<\/mark> hunk 0/);
     assert.equal(cols[2].includes('diff-empty-slot'), false);
 
     // Bug #28: Failed line-range edit_file renders attempted range without misleading "(no changes)"
@@ -455,5 +456,126 @@ describe('dashboard pure UI helper functions', () => {
     // Bug #41: Expired OAuth countdown shows refreshing notice
     const pastIso = new Date(Date.now() - 5000).toISOString();
     assert.equal(ui.formatOAuthCountdown(pastIso, 0), 'Expired — refreshing…');
+  });
+
+  it('covers Diff Viewer Overhaul helpers (line gutters, intraline highlights, expandable separators, per-mode preview cap, git diff, write/delete/failed/reverted states)', () => {
+    // Intraline token diff highlights changed token while escaping HTML
+    const inline = ui.computeInlineDiffHtml('const val = foo(1);', 'const val = bar(1);');
+    assert.equal(inline.changed, true);
+    assert.match(inline.oldHtml, /<mark class="diff-word-del">foo<\/mark>/);
+    assert.match(inline.newHtml, /<mark class="diff-word-add">bar<\/mark>/);
+    const xssInline = ui.computeInlineDiffHtml('const s = "<a>";', 'const s = "<b>";');
+    assert.equal(xssInline.oldHtml.includes('<a>'), false);
+    assert.match(xssInline.newHtml, /&lt;<mark class="diff-word-add">b<\/mark>&gt;/);
+
+    // computeLineDiff tracks old/new line numbers and emits expandable sep ops for long unchanged runs
+    const oldLines = ['a0', 'x1', ...Array.from({ length: 10 }, (_, i) => `same ${i}`), 'x2', 'z0'];
+    const newLines = ['a0', 'y1', ...Array.from({ length: 10 }, (_, i) => `same ${i}`), 'y2', 'z0'];
+    const diff = ui.computeLineDiff(oldLines.join('\n'), newLines.join('\n'), { oldStartLine: 10, newStartLine: 20 });
+    assert.equal(diff.hasLineNums, true);
+    const sepOp = diff.ops.find(op => op.type === 'sep');
+    assert.ok(sepOp, 'Expected expandable sep op for 10 unchanged interior lines');
+    assert.equal(sepOp.hiddenCount, 4);
+    assert.equal(sepOp.hiddenOps.length, 4);
+    assert.equal(diff.ops[0].oldLine, 10);
+    assert.equal(diff.ops[0].newLine, 20);
+
+    const renderedSep = ui.renderDiffBlock('src/sample.js', oldLines.join('\n'), newLines.join('\n'), {
+      oldStartLine: 10,
+      newStartLine: 20,
+      occurrences: 3,
+      badges: [{ text: 'Reverted', variant: 'info' }]
+    });
+    assert.match(renderedSep, /diff-ln-old">10</);
+    assert.match(renderedSep, /diff-ln-new">20</);
+    assert.match(renderedSep, /data-diff-sep="1"/);
+    assert.match(renderedSep, /×3 occurrences/);
+    assert.match(renderedSep, /diff-badge-info">Reverted</);
+    assert.match(renderedSep, /data-diff-wrap="1"/);
+    assert.match(renderedSep, /data-copy-text=/);
+
+    // Per-mode PREVIEW_CAP: 200-line replacement has 400 unified ops (>250) but 200 split rows (<=250)
+    const old200 = Array.from({ length: 200 }, (_, i) => `before ${i}`).join('\n');
+    const new200 = Array.from({ length: 200 }, (_, i) => `after ${i}`).join('\n');
+    const capHtml = ui.renderDiffBlock('200-line replace', old200, new200);
+    assert.match(capHtml, /data-uni-total="400"/);
+    assert.match(capHtml, /data-uni-rest="150"/);
+    assert.match(capHtml, /data-split-total="200"/);
+    assert.match(capHtml, /data-split-rest="0"/);
+
+    // Failed edit_file renders unapplied collapsed diff with Attempted badge and 4,000-char cap when from batch fallback
+    const failedHtml = ui.renderStructuredArgs(
+      'edit_file',
+      { path: 'src/app.js', old_text: 'oldFn()', new_text: 'newFn()', oldTextTruncated: true },
+      null,
+      { ok: false }
+    );
+    assert.match(failedHtml, /Attempted Diff/);
+    assert.match(failedHtml, /diff-block is-unapplied is-collapsed/);
+    assert.match(failedHtml, /Attempted · Not applied/);
+    assert.match(failedHtml, /Preview truncated at 4,000 chars per side/);
+
+    // Reverted path badge propagates on edit_file & write_file & delete_file
+    const writeOverwrite = ui.renderStructuredArgs(
+      'write_file',
+      { path: 'src/cfg.json', content: '{"a":2}\n' },
+      { path: 'src/cfg.json', lines: 2, created: false, removedText: '{"a":1}\n', insertedText: '{"a":2}\n' },
+      { ok: true, reverted: false, entries: [{ rel: 'src/cfg.json', reverted: true }] }
+    );
+    assert.match(writeOverwrite, /diff-badge-info">Overwritten</);
+    assert.match(writeOverwrite, /diff-badge-info">Reverted</);
+    assert.match(writeOverwrite, /<mark class="diff-word-del">1<\/mark>/);
+    assert.match(writeOverwrite, /<mark class="diff-word-add">2<\/mark>/);
+
+    const delHtml = ui.renderStructuredArgs(
+      'delete_file',
+      { path: 'src/old.js' },
+      { path: 'src/old.js', removedText: 'console.log(1);\nconsole.log(2);', removedLines: 2 },
+      { ok: true }
+    );
+    assert.match(delHtml, /diff-badge-err">Deleted</);
+    assert.match(delHtml, /diff-ln-old">1</);
+    assert.match(delHtml, /console\.log\(1\);/);
+
+    // Git diff & git show parser turns unified patches into per-file diff blocks
+    const rawGitDiff = [
+      'commit abc1234',
+      'Author: Dev <dev@example.com>',
+      '',
+      'diff --git a/src/a.js b/src/a.js',
+      'index 111..222 100644',
+      '--- a/src/a.js',
+      '+++ b/src/a.js',
+      '@@ -4,3 +4,3 @@ function greet()',
+      ' const x = 1;',
+      '-const msg = "hi";',
+      '+const msg = "hello";',
+      ' return msg;',
+      'diff --git a/assets/logo.png b/assets/logo.png',
+      'new file mode 100644',
+      'Binary files /dev/null and b/assets/logo.png differ',
+      '',
+      '[note: omitted 1 protected secret file(s)]'
+    ].join('\n');
+    const parsedGit = ui.parseUnifiedGitDiff(rawGitDiff);
+    assert.equal(parsedGit.files.length, 2);
+    assert.equal(parsedGit.files[0].adds, 1);
+    assert.equal(parsedGit.files[0].dels, 1);
+    assert.equal(parsedGit.files[1].binary, true);
+    assert.equal(parsedGit.files[1].status, 'created');
+    assert.equal(parsedGit.notes.length, 1);
+
+    const gitResultHtml = ui.renderToolResult({
+      ok: true,
+      tool: 'git',
+      meta: { action: 'show', patch: true },
+      result: rawGitDiff
+    });
+    assert.match(gitResultHtml, /Commit/);
+    assert.match(gitResultHtml, /Diff \(2 files\)/);
+    assert.match(gitResultHtml, /@@ -4 \+4 @@ function greet\(\)/);
+    assert.match(gitResultHtml, /<mark class="diff-word-add">hello<\/mark>/);
+    assert.match(gitResultHtml, /Binary files \/dev\/null and b\/assets\/logo\.png differ/);
+    assert.match(gitResultHtml, /omitted 1 protected secret file/);
   });
 });

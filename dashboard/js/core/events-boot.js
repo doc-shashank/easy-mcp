@@ -949,6 +949,45 @@ if (typeof document !== 'undefined') {
       const block = expandBtn.closest('.diff-block');
       if (block) block.querySelectorAll('.diff-lines-rest').forEach(el => { el.style.display = 'block'; });
       expandBtn.remove();
+      if (block && typeof syncSplitDiffRowHeights === 'function') syncSplitDiffRowHeights(block);
+      return;
+    }
+    const sepBtn = e.target.closest('#callDrawerBody button[data-diff-sep]');
+    if (sepBtn) {
+      const block = sepBtn.closest('.diff-block');
+      const sepId = sepBtn.dataset.sepId;
+      if (block && sepId) {
+        block.querySelectorAll('.diff-sep-wrap[data-sep-id="' + sepId + '"]').forEach(wrap => {
+          const hidden = wrap.querySelector('.diff-sep-hidden');
+          if (hidden) hidden.style.display = 'block';
+          const btn = wrap.querySelector('button[data-diff-sep]');
+          if (btn) btn.remove();
+        });
+        if (typeof syncSplitDiffRowHeights === 'function') syncSplitDiffRowHeights(block);
+      }
+      return;
+    }
+    const wrapBtn = e.target.closest('#callDrawerBody button[data-diff-wrap]');
+    if (wrapBtn) {
+      const block = wrapBtn.closest('.diff-block');
+      if (block) {
+        const wrapped = block.classList.toggle('is-wrapped');
+        wrapBtn.classList.toggle('is-active', wrapped);
+        wrapBtn.setAttribute('aria-pressed', wrapped ? 'true' : 'false');
+        if (typeof syncSplitDiffRowHeights === 'function') syncSplitDiffRowHeights(block);
+      }
+      return;
+    }
+    const collapseBtn = e.target.closest('#callDrawerBody button[data-diff-collapse]');
+    if (collapseBtn) {
+      const block = collapseBtn.closest('.diff-block');
+      if (block) {
+        const collapsed = block.classList.toggle('is-collapsed');
+        collapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        collapseBtn.title = collapsed ? 'Expand diff' : 'Collapse diff';
+        if (typeof syncCallDrawerAutoWideFromDom === 'function') syncCallDrawerAutoWideFromDom();
+        if (!collapsed && typeof syncSplitDiffRowHeights === 'function') syncSplitDiffRowHeights(block);
+      }
       return;
     }
     const modeBtn = e.target.closest('#callDrawerBody button[data-diff-mode]');
@@ -957,10 +996,26 @@ if (typeof document !== 'undefined') {
       const uni = block && block.querySelector('.diff-unified');
       const spl = block && block.querySelector('.diff-split');
       if (uni && spl) {
-        const showSplit = spl.style.display === 'none';
+        const curMode = block.dataset.diffModeCur || (spl.style.display === 'none' ? 'unified' : 'split');
+        const showSplit = curMode !== 'split';
         uni.style.display = showSplit ? 'none' : 'block';
         spl.style.display = showSplit ? 'grid' : 'none';
+        block.dataset.diffModeCur = showSplit ? 'split' : 'unified';
         modeBtn.textContent = showSplit ? 'Unified' : 'Split';
+        if (typeof setPreferredDiffMode === 'function') setPreferredDiffMode(showSplit ? 'split' : 'unified');
+        const expBtn = block.querySelector('button[data-diff-expand]');
+        if (expBtn) {
+          const rest = Number(showSplit ? expBtn.dataset.splitRest : expBtn.dataset.uniRest) || 0;
+          const total = Number(showSplit ? expBtn.dataset.splitTotal : expBtn.dataset.uniTotal) || 0;
+          if (rest > 0) {
+            expBtn.style.display = '';
+            expBtn.textContent = 'Show all ' + total + ' lines (+' + rest + ' more)';
+          } else {
+            expBtn.style.display = 'none';
+          }
+        }
+        if (typeof syncCallDrawerAutoWideFromDom === 'function') syncCallDrawerAutoWideFromDom();
+        if (typeof syncSplitDiffRowHeights === 'function') syncSplitDiffRowHeights(block);
       }
       return;
     }
@@ -1095,6 +1150,28 @@ if (typeof document !== 'undefined') {
   });
   window.addEventListener('pagehide', () => stopDashboardEvents());
   window.addEventListener('beforeunload', () => stopDashboardEvents());
+
+  const callDrawerBodyEl = document.getElementById('callDrawerBody');
+  if (callDrawerBodyEl) {
+    callDrawerBodyEl.addEventListener('scroll', (e) => {
+      const col = e.target;
+      if (!col || !col.classList || !col.classList.contains('diff-split-col')) return;
+      const split = col.parentElement;
+      if (!split || !split.classList || !split.classList.contains('diff-split') || split._syncingScroll) return;
+      const cols = split.querySelectorAll('.diff-split-col');
+      if (cols.length !== 2) return;
+      const other = cols[0] === col ? cols[1] : cols[0];
+      if (!other || other.scrollLeft === col.scrollLeft) return;
+      split._syncingScroll = true;
+      other.scrollLeft = col.scrollLeft;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => { split._syncingScroll = false; });
+      } else {
+        split._syncingScroll = false;
+      }
+    }, true);
+  }
+  if (typeof syncCallDrawerWidth === 'function') syncCallDrawerWidth();
 
   applyViewStateToDom();
   try {

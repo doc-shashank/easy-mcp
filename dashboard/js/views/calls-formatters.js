@@ -112,11 +112,123 @@ function shouldShowRawJsonArgs(tool, parsedArgs, rawArgsStr){
   return true;
 }
 
-function computeLineDiff(oldText, newText){
+function getPreferredDiffMode(){
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem('emcp-diff-mode') === 'split' ? 'split' : 'unified';
+    }
+  } catch {}
+  return 'unified';
+}
+
+function setPreferredDiffMode(mode){
+  const norm = mode === 'split' ? 'split' : 'unified';
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('emcp-diff-mode', norm);
+    }
+  } catch {}
+  return norm;
+}
+
+function isPathRevertedInEntries(pathStr, entries, callReverted){
+  if (callReverted) return true;
+  if (!pathStr || !Array.isArray(entries) || !entries.length) return false;
+  const norm = (s) => String(s || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  const target = norm(pathStr);
+  if (!target) return false;
+  return entries.some(e => e && e.reverted && (norm(e.rel) === target || norm(e.dstRel) === target || norm(e.srcRel) === target));
+}
+
+function computeInlineDiffHtml(oldLine, newLine){
+  const aStr = oldLine == null ? '' : String(oldLine);
+  const bStr = newLine == null ? '' : String(newLine);
+  if (aStr === bStr) return { oldHtml: esc(aStr), newHtml: esc(bStr), changed: false };
+  if (!aStr || !bStr || aStr.length > 400 || bStr.length > 400) {
+    return { oldHtml: esc(aStr), newHtml: esc(bStr), changed: false };
+  }
+  const tokA = aStr.match(/\w+|\s+|[^\w\s]+/g) || [];
+  const tokB = bStr.match(/\w+|\s+|[^\w\s]+/g) || [];
+  let pre = 0;
+  while (pre < tokA.length && pre < tokB.length && tokA[pre] === tokB[pre]) pre++;
+  let suf = 0;
+  while (suf < (tokA.length - pre) && suf < (tokB.length - pre) && tokA[tokA.length - 1 - suf] === tokB[tokB.length - 1 - suf]) {
+    suf++;
+  }
+  const midA = tokA.slice(pre, tokA.length - suf);
+  const midB = tokB.slice(pre, tokB.length - suf);
+  const m = midA.length;
+  const n = midB.length;
+  if (m * n > 16000) {
+    return { oldHtml: esc(aStr), newHtml: esc(bStr), changed: false };
+  }
+
+  const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : (dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1]);
+    }
+  }
+  const oldSegs = [];
+  const newSegs = [];
+  const pushSeg = (arr, same, text) => {
+    if (!text) return;
+    if (arr.length && arr[arr.length - 1].same === same) arr[arr.length - 1].text += text;
+    else arr.push({ same, text });
+  };
+
+  let sharedChars = 0;
+  for (let k = 0; k < pre; k++) {
+    sharedChars += tokA[k].length;
+    pushSeg(oldSegs, true, tokA[k]);
+    pushSeg(newSegs, true, tokB[k]);
+  }
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (midA[i] === midB[j]) {
+      sharedChars += midA[i].length;
+      pushSeg(oldSegs, true, midA[i]);
+      pushSeg(newSegs, true, midB[j]);
+      i++; j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      pushSeg(oldSegs, false, midA[i++]);
+    } else {
+      pushSeg(newSegs, false, midB[j++]);
+    }
+  }
+  while (i < m) pushSeg(oldSegs, false, midA[i++]);
+  while (j < n) pushSeg(newSegs, false, midB[j++]);
+  for (let k = 0; k < suf; k++) {
+    const t = tokA[tokA.length - suf + k];
+    sharedChars += t.length;
+    pushSeg(oldSegs, true, t);
+    pushSeg(newSegs, true, t);
+  }
+
+  const maxLen = Math.max(aStr.length, bStr.length);
+  if (maxLen > 0 && (sharedChars / maxLen) < 0.25) {
+    return { oldHtml: esc(aStr), newHtml: esc(bStr), changed: false };
+  }
+  const renderSegs = (segs, cls) => segs.map(s => s.same ? esc(s.text) : '<mark class="' + cls + '">' + esc(s.text) + '</mark>').join('');
+  return {
+    oldHtml: renderSegs(oldSegs, 'diff-word-del'),
+    newHtml: renderSegs(newSegs, 'diff-word-add'),
+    changed: true
+  };
+}
+
+function computeLineDiff(oldText, newText, opts){
   const oldStr = oldText == null ? '' : String(oldText).replace(/\r\n/g, '\n');
   const newStr = newText == null ? '' : String(newText).replace(/\r\n/g, '\n');
   const a = oldStr === '' ? [] : oldStr.split('\n');
   const b = newStr === '' ? [] : newStr.split('\n');
+  const hasOldNums = !!(opts && Number.isInteger(opts.oldStartLine) && opts.oldStartLine > 0);
+  const hasNewNums = !!(opts && Number.isInteger(opts.newStartLine) && opts.newStartLine > 0);
+  const hasLineNums = hasOldNums || hasNewNums;
+  const oldBase = hasOldNums ? opts.oldStartLine : 1;
+  const newBase = hasNewNums ? opts.newStartLine : 1;
+
   let prefix = 0;
   while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
   let suffix = 0;
@@ -127,12 +239,22 @@ function computeLineDiff(oldText, newText){
   const midB = b.slice(prefix, b.length - suffix);
   const ops = [];
   const ctxStart = Math.max(0, prefix - 3);
-  for (let i = ctxStart; i < prefix; i++) ops.push({ type: 'ctx', line: a[i] });
+  for (let i = ctxStart; i < prefix; i++) {
+    ops.push({ type: 'ctx', line: a[i], oldLine: hasOldNums ? (oldBase + i) : null, newLine: hasNewNums ? (newBase + i) : null });
+  }
 
+  let curOld = oldBase + prefix;
+  let curNew = newBase + prefix;
   if (midA.length === 0) {
-    for (const line of midB) ops.push({ type: 'add', line });
+    for (const line of midB) {
+      ops.push({ type: 'add', line, oldLine: null, newLine: hasNewNums ? curNew : null });
+      curNew++;
+    }
   } else if (midB.length === 0) {
-    for (const line of midA) ops.push({ type: 'del', line });
+    for (const line of midA) {
+      ops.push({ type: 'del', line, oldLine: hasOldNums ? curOld : null, newLine: null });
+      curOld++;
+    }
   } else if (midA.length * midB.length <= 160000) {
     const m = midA.length;
     const n = midB.length;
@@ -147,20 +269,26 @@ function computeLineDiff(oldText, newText){
     let j = 0;
     while (i < m && j < n) {
       if (midA[i] === midB[j]) {
-        rawMid.push({ type: 'ctx', line: midA[i] });
-        i++; j++;
+        rawMid.push({ type: 'ctx', line: midA[i], oldLine: hasOldNums ? curOld : null, newLine: hasNewNums ? curNew : null });
+        curOld++; curNew++; i++; j++;
       } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-        rawMid.push({ type: 'del', line: midA[i] });
-        i++;
+        rawMid.push({ type: 'del', line: midA[i], oldLine: hasOldNums ? curOld : null, newLine: null });
+        curOld++; i++;
       } else {
-        rawMid.push({ type: 'add', line: midB[j] });
-        j++;
+        rawMid.push({ type: 'add', line: midB[j], oldLine: null, newLine: hasNewNums ? curNew : null });
+        curNew++; j++;
       }
     }
-    while (i < m) rawMid.push({ type: 'del', line: midA[i++] });
-    while (j < n) rawMid.push({ type: 'add', line: midB[j++] });
+    while (i < m) {
+      rawMid.push({ type: 'del', line: midA[i++], oldLine: hasOldNums ? curOld : null, newLine: null });
+      curOld++;
+    }
+    while (j < n) {
+      rawMid.push({ type: 'add', line: midB[j++], oldLine: null, newLine: hasNewNums ? curNew : null });
+      curNew++;
+    }
 
-    // Collapse long unchanged interior runs
+    // Collapse long unchanged interior runs into dedicated expandable separator ops
     let runStart = 0;
     while (runStart < rawMid.length) {
       if (rawMid[runStart].type !== 'ctx') {
@@ -171,7 +299,13 @@ function computeLineDiff(oldText, newText){
       while (runEnd < rawMid.length && rawMid[runEnd].type === 'ctx') runEnd++;
       if (runEnd - runStart > 6) {
         for (let k = runStart; k < runStart + 3; k++) ops.push(rawMid[k]);
-        ops.push({ type: 'ctx', line: '… (' + (runEnd - runStart - 6) + ' unchanged lines) …' });
+        const hiddenOps = rawMid.slice(runStart + 3, runEnd - 3);
+        ops.push({
+          type: 'sep',
+          hiddenCount: hiddenOps.length,
+          hiddenOps,
+          line: hiddenOps.length + ' unchanged line' + (hiddenOps.length === 1 ? '' : 's')
+        });
         for (let k = runEnd - 3; k < runEnd; k++) ops.push(rawMid[k]);
       } else {
         for (let k = runStart; k < runEnd; k++) ops.push(rawMid[k]);
@@ -179,13 +313,27 @@ function computeLineDiff(oldText, newText){
       runStart = runEnd;
     }
   } else {
-    for (const line of midA) ops.push({ type: 'del', line });
-    for (const line of midB) ops.push({ type: 'add', line });
+    for (const line of midA) {
+      ops.push({ type: 'del', line, oldLine: hasOldNums ? curOld : null, newLine: null });
+      curOld++;
+    }
+    for (const line of midB) {
+      ops.push({ type: 'add', line, oldLine: null, newLine: hasNewNums ? curNew : null });
+      curNew++;
+    }
   }
 
-  const sufStart = a.length - suffix;
-  const sufEnd = Math.min(a.length, sufStart + 3);
-  for (let i = sufStart; i < sufEnd; i++) ops.push({ type: 'ctx', line: a[i] });
+  const sufStartA = a.length - suffix;
+  const sufStartB = b.length - suffix;
+  const sufCount = Math.min(3, suffix);
+  for (let k = 0; k < sufCount; k++) {
+    ops.push({
+      type: 'ctx',
+      line: a[sufStartA + k],
+      oldLine: hasOldNums ? (oldBase + sufStartA + k) : null,
+      newLine: hasNewNums ? (newBase + sufStartB + k) : null
+    });
+  }
 
   let adds = 0;
   let dels = 0;
@@ -193,86 +341,401 @@ function computeLineDiff(oldText, newText){
     if (op.type === 'add') adds++;
     else if (op.type === 'del') dels++;
   }
-  return { ops, adds, dels };
+  return { ops, adds, dels, hasLineNums };
+}
+
+function annotateInlineDiffOps(ops){
+  const out = ops.map(op => ({ ...op }));
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].type !== 'del') continue;
+    const delStart = i;
+    while (i < out.length && out[i].type === 'del') i++;
+    const addStart = i;
+    while (i < out.length && out[i].type === 'add') i++;
+    const delLen = addStart - delStart;
+    const addLen = i - addStart;
+    const pairCount = Math.min(delLen, addLen);
+    for (let k = 0; k < pairCount; k++) {
+      const res = computeInlineDiffHtml(out[delStart + k].line, out[addStart + k].line);
+      if (res.changed) {
+        out[delStart + k]._html = res.oldHtml;
+        out[addStart + k]._html = res.newHtml;
+      }
+    }
+    i--;
+  }
+  return out;
+}
+
+function renderDiffChevronSvg(){
+  return '<svg class="diff-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+}
+
+function renderOpsDiffBlock(label, rawOps, statsObj, opts){
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const ops = annotateInlineDiffOps(Array.isArray(rawOps) ? rawOps : []);
+  const adds = Number(statsObj?.adds || 0);
+  const dels = Number(statsObj?.dels || 0);
+  const hasLineNums = !!statsObj?.hasLineNums;
+  const PREVIEW_CAP = 250;
+
+  const renderUnifiedLine = (op, sepCounter) => {
+    if (op.type === 'sep') {
+      if (Array.isArray(op.hiddenOps) && op.hiddenOps.length) {
+        const sid = 'u-' + (sepCounter.n++);
+        const hiddenHtml = op.hiddenOps.map(h => renderUnifiedLine(h, sepCounter)).join('');
+        return '<div class="diff-sep-wrap" data-sep-id="' + sid + '">' +
+          '<button type="button" class="diff-sep-row is-expandable" data-diff-sep="1" data-sep-id="' + sid + '">⋯ ' + esc(op.line) + ' — click to expand</button>' +
+          '<div class="diff-sep-hidden" style="display:none">' + hiddenHtml + '</div>' +
+          '</div>';
+      }
+      return '<div class="diff-sep-row diff-hunk-hdr">' + esc(op.line) + '</div>';
+    }
+    if (op.type === 'meta') {
+      return '<div class="diff-line diff-meta"><span class="diff-code">' + esc(op.line) + '</span></div>';
+    }
+    const cls = op.type === 'del' ? 'diff-del' : (op.type === 'add' ? 'diff-add' : 'diff-ctx');
+    const sign = op.type === 'del' ? '-' : (op.type === 'add' ? '+' : ' ');
+    const gutter = hasLineNums
+      ? '<span class="diff-gutter" aria-hidden="true">' +
+          '<span class="diff-ln diff-ln-old">' + (op.oldLine != null ? esc(op.oldLine) : '') + '</span>' +
+          '<span class="diff-ln diff-ln-new">' + (op.newLine != null ? esc(op.newLine) : '') + '</span>' +
+          '<span class="diff-sign">' + sign + '</span>' +
+        '</span>'
+      : '<span class="diff-gutter diff-gutter-compact" aria-hidden="true"><span class="diff-sign">' + sign + '</span></span>';
+    const codeHtml = op._html !== undefined ? op._html : esc(op.line);
+    return '<div class="diff-line ' + cls + '">' + gutter + '<span class="diff-code">' + codeHtml + '</span></div>';
+  };
+
+  const renderSplitCell = (side, op, rowIdx) => {
+    const rowAttr = ' data-split-row="' + rowIdx + '"';
+    if (!op) {
+      const emptyGutter = hasLineNums
+        ? '<span class="diff-gutter diff-gutter-split" aria-hidden="true"><span class="diff-ln"></span><span class="diff-sign"> </span></span>'
+        : '<span class="diff-gutter diff-gutter-compact" aria-hidden="true"><span class="diff-sign"> </span></span>';
+      return '<div class="diff-line diff-split-row diff-empty-slot"' + rowAttr + '>' + emptyGutter + '<span class="diff-code">&nbsp;</span></div>';
+    }
+    if (op.type === 'meta') {
+      return '<div class="diff-line diff-split-row diff-meta"' + rowAttr + '><span class="diff-code">' + esc(op.line) + '</span></div>';
+    }
+    const cls = op.type === 'del' ? 'diff-del' : (op.type === 'add' ? 'diff-add' : 'diff-ctx');
+    const sign = op.type === 'del' ? '-' : (op.type === 'add' ? '+' : ' ');
+    const ln = side === 'left' ? op.oldLine : op.newLine;
+    const gutter = hasLineNums
+      ? '<span class="diff-gutter diff-gutter-split" aria-hidden="true">' +
+          '<span class="diff-ln">' + (ln != null ? esc(ln) : '') + '</span>' +
+          '<span class="diff-sign">' + sign + '</span>' +
+        '</span>'
+      : '<span class="diff-gutter diff-gutter-compact" aria-hidden="true"><span class="diff-sign">' + sign + '</span></span>';
+    const codeHtml = op._html !== undefined ? op._html : esc(op.line);
+    return '<div class="diff-line diff-split-row ' + cls + '"' + rowAttr + '>' + gutter + '<span class="diff-code">' + codeHtml + '</span></div>';
+  };
+
+  const uSep = { n: 0 };
+  const headOps = ops.slice(0, PREVIEW_CAP);
+  const restOps = ops.slice(PREVIEW_CAP);
+  const headHtml = headOps.map(op => renderUnifiedLine(op, uSep)).join('');
+  const restHtml = restOps.length
+    ? '<div class="diff-lines-rest" style="display:none">' + restOps.map(op => renderUnifiedLine(op, uSep)).join('') + '</div>'
+    : '';
+
+  // Build side-by-side split view across full ops first so del+add hunks crossing PREVIEW_CAP stay aligned
+  const splitLeft = [];
+  const splitRight = [];
+  let splitRowIdx = 0;
+  let splitSepIdx = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.type === 'sep') {
+      if (Array.isArray(op.hiddenOps) && op.hiddenOps.length) {
+        const sid = 's-' + (splitSepIdx++);
+        const lHidden = [];
+        const rHidden = [];
+        for (const h of op.hiddenOps) {
+          const rIdx = 'h' + sid + '-' + (splitRowIdx++);
+          lHidden.push(renderSplitCell('left', h, rIdx));
+          rHidden.push(renderSplitCell('right', h, rIdx));
+        }
+        const sepBtn = '<button type="button" class="diff-sep-row is-expandable" data-diff-sep="1" data-sep-id="' + sid + '">⋯ ' + esc(op.line) + ' — expand</button>';
+        splitLeft.push('<div class="diff-sep-wrap" data-sep-id="' + sid + '">' + sepBtn + '<div class="diff-sep-hidden" style="display:none">' + lHidden.join('') + '</div></div>');
+        splitRight.push('<div class="diff-sep-wrap" data-sep-id="' + sid + '">' + sepBtn + '<div class="diff-sep-hidden" style="display:none">' + rHidden.join('') + '</div></div>');
+      } else {
+        const hunkDiv = '<div class="diff-sep-row diff-hunk-hdr">' + esc(op.line) + '</div>';
+        splitLeft.push(hunkDiv);
+        splitRight.push(hunkDiv);
+      }
+    } else if (op.type === 'ctx' || op.type === 'meta') {
+      const rIdx = splitRowIdx++;
+      splitLeft.push(renderSplitCell('left', op, rIdx));
+      splitRight.push(renderSplitCell('right', op, rIdx));
+    } else if (op.type === 'del') {
+      const delRun = [];
+      while (i < ops.length && ops[i].type === 'del') delRun.push(ops[i++]);
+      const addRun = [];
+      while (i < ops.length && ops[i].type === 'add') addRun.push(ops[i++]);
+      i--;
+      const rows = Math.max(delRun.length, addRun.length);
+      for (let r = 0; r < rows; r++) {
+        const rIdx = splitRowIdx++;
+        splitLeft.push(renderSplitCell('left', r < delRun.length ? delRun[r] : null, rIdx));
+        splitRight.push(renderSplitCell('right', r < addRun.length ? addRun[r] : null, rIdx));
+      }
+    } else if (op.type === 'add') {
+      const rIdx = splitRowIdx++;
+      splitLeft.push(renderSplitCell('left', null, rIdx));
+      splitRight.push(renderSplitCell('right', op, rIdx));
+    }
+  }
+
+  const splitTotal = splitLeft.length;
+  const splitLeftHead = splitLeft.slice(0, PREVIEW_CAP).join('');
+  const splitRightHead = splitRight.slice(0, PREVIEW_CAP).join('');
+  const splitLeftRestRows = splitLeft.slice(PREVIEW_CAP);
+  const splitRightRestRows = splitRight.slice(PREVIEW_CAP);
+  const splitRestCount = splitLeftRestRows.length;
+  const uniRestCount = restOps.length;
+  const splitLeftRest = splitRestCount ? '<div class="diff-lines-rest" style="display:none">' + splitLeftRestRows.join('') + '</div>' : '';
+  const splitRightRest = splitRightRestRows.length ? '<div class="diff-lines-rest" style="display:none">' + splitRightRestRows.join('') + '</div>' : '';
+
+  const startSplit = (o.defaultMode || getPreferredDiffMode()) === 'split';
+  const splitHtml = '<div class="diff-body diff-split" style="display:' + (startSplit ? 'grid' : 'none') + '">' +
+    '<div class="diff-split-col">' + (splitLeftHead || '<div class="diff-line diff-ctx"><span class="diff-code">(none)</span></div>') + splitLeftRest + '</div>' +
+    '<div class="diff-split-col">' + (splitRightHead || '<div class="diff-line diff-ctx"><span class="diff-code">(none)</span></div>') + splitRightRest + '</div>' +
+    '</div>';
+
+  let expandBtn = '';
+  if (uniRestCount > 0 || splitRestCount > 0) {
+    const activeTotal = startSplit ? splitTotal : ops.length;
+    const activeRest = startSplit ? splitRestCount : uniRestCount;
+    expandBtn = '<button type="button" class="diff-expand-btn" data-diff-expand="1"' +
+      ' data-uni-total="' + ops.length + '" data-uni-rest="' + uniRestCount + '"' +
+      ' data-split-total="' + splitTotal + '" data-split-rest="' + splitRestCount + '"' +
+      (activeRest === 0 ? ' style="display:none"' : '') + '>' +
+      'Show all ' + activeTotal + ' lines (+' + activeRest + ' more)</button>';
+  }
+
+  const notes = [];
+  if (o.note) notes.push(String(o.note));
+  if (o.removedTruncated || o.insertedTruncated) {
+    const capNum = Number(o.truncationCap) || 16000;
+    notes.push('Preview truncated at ' + capNum.toLocaleString('en-US') + ' chars per side for large edit.');
+  }
+  const notesHtml = notes.map(n => '<div class="diff-note">' + esc(n) + '</div>').join('');
+
+  const badges = [];
+  if (Array.isArray(o.badges)) {
+    for (const b of o.badges) {
+      if (!b || !b.text) continue;
+      const v = (b.variant === 'ok' || b.variant === 'err' || b.variant === 'warn' || b.variant === 'info') ? b.variant : 'info';
+      badges.push('<span class="diff-badge diff-badge-' + v + '">' + esc(b.text) + '</span>');
+    }
+  }
+  if (o.occurrences != null && Number(o.occurrences) > 1) {
+    badges.push('<span class="diff-badge diff-badge-info">×' + esc(o.occurrences) + ' occurrences</span>');
+  }
+
+  const collapsible = !!o.collapsible || !!o.collapsed;
+  const collapsed = !!o.collapsed;
+  const collapseBtn = collapsible
+    ? '<button type="button" class="diff-collapse-btn" data-diff-collapse="1" aria-expanded="' + (collapsed ? 'false' : 'true') + '" title="' + (collapsed ? 'Expand diff' : 'Collapse diff') + '">' + renderDiffChevronSvg() + '</button>'
+    : '';
+  const copyBtn = (typeof o.copyText === 'string' && o.copyText.length > 0)
+    ? '<button type="button" class="diff-tool-btn" data-copy-text="' + esc(o.copyText) + '" title="' + esc(o.copyTitle || 'Copy updated content') + '">Copy</button>'
+    : '';
+  const controlsHtml = '<span class="diff-hdr-right">' +
+    copyBtn +
+    '<button type="button" class="diff-tool-btn" data-diff-wrap="1" aria-pressed="false" title="Toggle line wrapping">Wrap</button>' +
+    '<button type="button" class="diff-mode-btn" data-diff-mode="1" title="Toggle Unified / Split diff view">' + (startSplit ? 'Unified' : 'Split') + '</button>' +
+    '<span class="diff-stats"><span class="diff-stat-add">+' + adds + '</span><span class="diff-stat-del">-' + dels + '</span></span>' +
+    '</span>';
+
+  const blockCls = 'diff-block' +
+    (o.unapplied ? ' is-unapplied' : '') +
+    (collapsed ? ' is-collapsed' : '');
+  const emptyText = o.emptyText || '(no changes)';
+
+  return '<div class="' + blockCls + '" data-diff-mode-cur="' + (startSplit ? 'split' : 'unified') + '">' +
+    '<div class="diff-hdr">' +
+      '<span class="diff-hdr-left">' + collapseBtn + '<span class="diff-title" title="' + esc(label) + '">' + esc(label) + '</span>' + badges.join('') + '</span>' +
+      controlsHtml +
+    '</div>' +
+    '<div class="diff-content">' +
+      '<div class="diff-body diff-unified" style="display:' + (startSplit ? 'none' : 'block') + '">' + (headHtml || '<div class="diff-line diff-ctx"><span class="diff-code">' + esc(emptyText) + '</span></div>') + restHtml + '</div>' +
+      splitHtml +
+      notesHtml +
+      expandBtn +
+    '</div>' +
+    '</div>';
 }
 
 function renderDiffBlock(label, oldText, newText, opts){
-  const { ops, adds, dels } = computeLineDiff(oldText, newText);
-  const renderOp = (op) => {
-    if (op.type === 'del') return '<div class="diff-line diff-del">- ' + esc(op.line) + '</div>';
-    if (op.type === 'add') return '<div class="diff-line diff-add">+ ' + esc(op.line) + '</div>';
-    return '<div class="diff-line diff-ctx">  ' + esc(op.line) + '</div>';
-  };
-  const PREVIEW_CAP = 250;
-  const headOps = ops.slice(0, PREVIEW_CAP);
-  const headHtml = headOps.map(renderOp).join('');
-  const restOps = ops.slice(PREVIEW_CAP);
-  const restHtml = restOps.length
-    ? '<div class="diff-lines-rest" style="display:none">' + restOps.map(renderOp).join('') + '</div>'
-    : '';
-  const expandBtn = restOps.length
-    ? '<button type="button" class="diff-expand-btn" data-diff-expand="1">Show all ' + ops.length + ' lines (+' + restOps.length + ' more)</button>'
-    : '';
-  // Build side-by-side split view across full ops first so del+add hunks crossing PREVIEW_CAP stay aligned
-  const buildSplitCols = (opsSlice) => {
-    const left = [];
-    const right = [];
-    for (let i = 0; i < opsSlice.length; i++) {
-      const op = opsSlice[i];
-      if (op.type === 'ctx') {
-        left.push('<div class="diff-line diff-split-row diff-ctx">  ' + esc(op.line) + '</div>');
-        right.push('<div class="diff-line diff-split-row diff-ctx">  ' + esc(op.line) + '</div>');
-      } else if (op.type === 'del') {
-        const delRun = [];
-        while (i < opsSlice.length && opsSlice[i].type === 'del') delRun.push(opsSlice[i++].line);
-        const addRun = [];
-        while (i < opsSlice.length && opsSlice[i].type === 'add') addRun.push(opsSlice[i++].line);
-        i--;
-        const rows = Math.max(delRun.length, addRun.length);
-        for (let r = 0; r < rows; r++) {
-          left.push(r < delRun.length
-            ? '<div class="diff-line diff-split-row diff-del">- ' + esc(delRun[r]) + '</div>'
-            : '<div class="diff-line diff-split-row diff-empty-slot">&nbsp;</div>');
-          right.push(r < addRun.length
-            ? '<div class="diff-line diff-split-row diff-add">+ ' + esc(addRun[r]) + '</div>'
-            : '<div class="diff-line diff-split-row diff-empty-slot">&nbsp;</div>');
-        }
-      } else if (op.type === 'add') {
-        left.push('<div class="diff-line diff-split-row diff-empty-slot">&nbsp;</div>');
-        right.push('<div class="diff-line diff-split-row diff-add">+ ' + esc(op.line) + '</div>');
-      }
-    }
-    return { left, right };
-  };
-  const fullSplit = buildSplitCols(ops);
-  const splitLeftHead = fullSplit.left.slice(0, PREVIEW_CAP).join('');
-  const splitRightHead = fullSplit.right.slice(0, PREVIEW_CAP).join('');
-  const splitLeftRestRows = fullSplit.left.slice(PREVIEW_CAP);
-  const splitRightRestRows = fullSplit.right.slice(PREVIEW_CAP);
-  const splitLeftRest = splitLeftRestRows.length ? '<div class="diff-lines-rest" style="display:none">' + splitLeftRestRows.join('') + '</div>' : '';
-  const splitRightRest = splitRightRestRows.length ? '<div class="diff-lines-rest" style="display:none">' + splitRightRestRows.join('') + '</div>' : '';
-  const splitHtml = '<div class="diff-body diff-split" style="display:none">' +
-    '<div class="diff-split-col">' + (splitLeftHead || '<div class="diff-line diff-ctx">(none)</div>') + splitLeftRest + '</div>' +
-    '<div class="diff-split-col">' + (splitRightHead || '<div class="diff-line diff-ctx">(none)</div>') + splitRightRest + '</div>' +
-    '</div>';
-  const truncNote = (opts && (opts.removedTruncated || opts.insertedTruncated))
-    ? '<div class="diff-note">Preview truncated at 16,000 chars per side for large edit.</div>'
-    : '';
-  const stats = '<span class="diff-hdr-right">' +
-    '<button type="button" class="diff-mode-btn" data-diff-mode="1" title="Toggle Unified / Split diff view">Split</button>' +
-    '<span class="diff-stats"><span class="diff-stat-add">+' + adds + '</span><span class="diff-stat-del">-' + dels + '</span></span>' +
-    '</span>';
-  return '<div class="diff-block">' +
-    '<div class="diff-hdr"><span>' + esc(label) + '</span>' + stats + '</div>' +
-    '<div class="diff-body diff-unified">' + (headHtml || '<div class="diff-line diff-ctx">(no changes)</div>') + restHtml + '</div>' +
-    splitHtml +
-    truncNote + expandBtn +
-    '</div>';
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const diff = computeLineDiff(oldText, newText, {
+    oldStartLine: o.oldStartLine,
+    newStartLine: o.newStartLine
+  });
+  const copyText = o.copyText !== undefined
+    ? o.copyText
+    : (o.copyOld ? (oldText == null ? '' : String(oldText)) : (newText == null ? '' : String(newText)));
+  return renderOpsDiffBlock(label, diff.ops, diff, {
+    ...o,
+    copyText,
+    copyTitle: o.copyTitle || (o.copyOld ? 'Copy removed content' : 'Copy updated content')
+  });
 }
 
-function renderStructuredArgs(tool, parsedArgs, meta){
+function parseUnifiedGitDiff(rawText){
+  const text = String(rawText || '').replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const trailingNotes = [];
+  while (lines.length > 0) {
+    const tail = lines[lines.length - 1];
+    if (tail === '') { lines.pop(); continue; }
+    if (/^\[(?:note:|output truncated\b)/i.test(tail)) {
+      trailingNotes.unshift(lines.pop());
+      continue;
+    }
+    break;
+  }
+
+  const preambleLines = [];
+  const files = [];
+  let cur = null;
+  let oldLn = 0;
+  let newLn = 0;
+  let inHunk = false;
+
+  const parseGitHeaderPath = (hdr) => {
+    const rest = hdr.slice('diff --git '.length);
+    const quoted = rest.match(/^"a\/((?:[^"\\]|\\.)+)"\s+"b\/((?:[^"\\]|\\.)+)"$/);
+    if (quoted) return { oldPath: quoted[1].replace(/\\(.)/g, '$1'), newPath: quoted[2].replace(/\\(.)/g, '$1') };
+    const plain = rest.match(/^a\/(.+?)\s+b\/(.+)$/);
+    if (plain) return { oldPath: plain[1], newPath: plain[2] };
+    return { oldPath: rest, newPath: rest };
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('diff --git ')) {
+      const { oldPath, newPath } = parseGitHeaderPath(line);
+      cur = {
+        oldPath,
+        newPath,
+        status: 'modified',
+        binary: false,
+        binaryNote: '',
+        ops: [],
+        adds: 0,
+        dels: 0,
+        hunkCount: 0
+      };
+      files.push(cur);
+      inHunk = false;
+      continue;
+    }
+    if (!cur) {
+      preambleLines.push(line);
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith('new file mode ')) { cur.status = 'created'; continue; }
+      if (line.startsWith('deleted file mode ')) { cur.status = 'deleted'; continue; }
+      if (line.startsWith('rename from ')) { cur.status = 'renamed'; cur.oldPath = line.slice('rename from '.length); continue; }
+      if (line.startsWith('rename to ')) { cur.status = 'renamed'; cur.newPath = line.slice('rename to '.length); continue; }
+      if (/^Binary files .* differ$/.test(line) || line === 'GIT binary patch') {
+        cur.binary = true;
+        cur.binaryNote = line;
+        continue;
+      }
+      if (line.startsWith('@@ ')) {
+        // fall through to hunk header parser below
+      } else {
+        continue;
+      }
+    }
+    if (line.startsWith('@@ ')) {
+      const hm = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/);
+      if (hm) {
+        oldLn = Number(hm[1]);
+        newLn = Number(hm[2]);
+        inHunk = true;
+        cur.hunkCount++;
+        const fnCtx = (hm[3] || '').trim();
+        cur.ops.push({
+          type: 'sep',
+          hunkHeader: true,
+          line: fnCtx ? ('@@ -' + hm[1] + ' +' + hm[2] + ' @@ ' + fnCtx) : ('@@ -' + hm[1] + ' +' + hm[2] + ' @@')
+        });
+        continue;
+      }
+    }
+    if (inHunk) {
+      if (line.startsWith('+')) {
+        cur.ops.push({ type: 'add', line: line.slice(1), oldLine: null, newLine: newLn++ });
+        cur.adds++;
+      } else if (line.startsWith('-')) {
+        cur.ops.push({ type: 'del', line: line.slice(1), oldLine: oldLn++, newLine: null });
+        cur.dels++;
+      } else if (line.startsWith(' ')) {
+        cur.ops.push({ type: 'ctx', line: line.slice(1), oldLine: oldLn++, newLine: newLn++ });
+      } else if (line.startsWith('\\ ')) {
+        cur.ops.push({ type: 'meta', line: line.slice(2), oldLine: null, newLine: null });
+      } else if (line === '') {
+        cur.ops.push({ type: 'ctx', line: '', oldLine: oldLn++, newLine: newLn++ });
+      }
+    }
+  }
+
+  return {
+    preamble: preambleLines.join('\n').trim(),
+    files,
+    notes: trailingNotes
+  };
+}
+
+function renderGitDiffResult(resultStr, meta){
+  const parsed = parseUnifiedGitDiff(resultStr);
+  if (!parsed.files.length) return '';
+  let out = '';
+  if (parsed.preamble) {
+    const preRows = Math.min(10, Math.max(2, parsed.preamble.split('\n').length));
+    out += detailTextareaRow(meta && meta.action === 'show' ? 'Commit' : 'Summary', parsed.preamble, { wrap: false, rows: preRows, copyable: true });
+  }
+  const multi = parsed.files.length > 1;
+  const blocks = parsed.files.map((f, idx) => {
+    const label = f.status === 'renamed' && f.oldPath !== f.newPath
+      ? (f.oldPath + ' → ' + f.newPath)
+      : (f.newPath || f.oldPath || '(file)');
+    const badges = [];
+    if (f.status === 'created') badges.push({ text: 'Created', variant: 'ok' });
+    else if (f.status === 'deleted') badges.push({ text: 'Deleted', variant: 'err' });
+    else if (f.status === 'renamed') badges.push({ text: 'Renamed', variant: 'info' });
+    if (f.binary) badges.push({ text: 'Binary', variant: 'info' });
+    if (f.binary) {
+      return '<div class="diff-block"><div class="diff-hdr">' +
+        '<span class="diff-hdr-left"><span class="diff-title" title="' + esc(label) + '">' + esc(label) + '</span>' +
+        badges.map(b => '<span class="diff-badge diff-badge-' + b.variant + '">' + esc(b.text) + '</span>').join('') +
+        '</span></div><div class="diff-note">' + esc(f.binaryNote || 'Binary file changed.') + '</div></div>';
+    }
+    const copyLines = f.ops.filter(op => op.type === 'add' || op.type === 'ctx').map(op => op.line);
+    return renderOpsDiffBlock(label, f.ops, { adds: f.adds, dels: f.dels, hasLineNums: true }, {
+      badges,
+      collapsible: multi,
+      collapsed: parsed.files.length > 5 && idx >= 3,
+      copyText: copyLines.length ? copyLines.join('\n') : '',
+      copyTitle: 'Copy visible new lines'
+    });
+  });
+  const notesHtml = parsed.notes.map(n => '<div class="diff-note" style="margin-top:6px;border:1px solid var(--border);border-radius:6px;">' + esc(n) + '</div>').join('');
+  out += detailHtmlRow('Diff (' + parsed.files.length + ' file' + (parsed.files.length === 1 ? '' : 's') + ')', blocks.join('') + notesHtml);
+  return out;
+}
+
+function renderStructuredArgs(tool, parsedArgs, meta, ctx){
   const a = (parsedArgs && typeof parsedArgs === 'object') ? parsedArgs : {};
   const m = (meta && typeof meta === 'object') ? meta : {};
+  const c = (ctx && typeof ctx === 'object') ? ctx : {};
+  const isFailed = c.ok === false;
   let html = '';
   if (tool === 'edit_file') {
     const p = m.path || a.path || '';
@@ -280,10 +743,11 @@ function renderStructuredArgs(tool, parsedArgs, meta){
     const parsedItems = Array.isArray(a.edits) && a.edits.length
       ? a.edits
       : ((a.old_text !== undefined || a.new_text !== undefined || a.start_line !== undefined || a.insert_after_line !== undefined)
-        ? [{ old_text: a.old_text, new_text: a.new_text, start_line: a.start_line, end_line: a.end_line, insert_after_line: a.insert_after_line }]
+        ? [{ old_text: a.old_text, new_text: a.new_text, start_line: a.start_line, end_line: a.end_line, insert_after_line: a.insert_after_line, oldTextTruncated: a.oldTextTruncated, newTextTruncated: a.newTextTruncated }]
         : []);
     const metaEdits = Array.isArray(m.edits) ? m.edits : [];
     const editCount = Math.max(parsedItems.length, metaEdits.length);
+    const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
     const blocks = [];
     for (let idx = 0; idx < editCount; idx++) {
       const it = parsedItems[idx] || {};
@@ -303,17 +767,38 @@ function renderStructuredArgs(tool, parsedArgs, meta){
         const preview = (it.new_text != null && it.new_text !== '')
           ? textareaRowMarkup(it.new_text, { rows: Math.min(10, Math.max(2, String(it.new_text).split('\n').length)), wrap: false })
           : '<div class="muted mono" style="font-size:11px;padding:6px 8px;">(empty replacement — deletes target line range)</div>';
-        blocks.push('<div class="diff-block"><div class="diff-hdr"><span>' + esc(title) + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div style="padding:6px;">' + preview + '</div></div>');
+        const badgeHtml = isFailed
+          ? '<span class="diff-badge diff-badge-warn">Attempted · Not applied</span>'
+          : '';
+        const collapseBtn = isFailed
+          ? '<button type="button" class="diff-collapse-btn" data-diff-collapse="1" aria-expanded="false" title="Expand diff">' + renderDiffChevronSvg() + '</button>'
+          : '';
+        blocks.push('<div class="diff-block' + (isFailed ? ' is-unapplied is-collapsed' : '') + '"><div class="diff-hdr"><span class="diff-hdr-left">' + collapseBtn + '<span class="diff-title">' + esc(title) + '</span>' + badgeHtml + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div class="diff-content" style="padding:6px;">' + preview + '</div></div>');
         continue;
       }
       const beforeText = (mInfo && mInfo.removedText !== undefined) ? mInfo.removedText : (it.old_text ?? '');
       const afterText = (mInfo && mInfo.insertedText !== undefined) ? mInfo.insertedText : (it.new_text ?? '');
+      const multiOcc = mInfo && Number(mInfo.occurrences) > 1;
+      const oldStartLine = multiOcc ? null : (mInfo ? (mInfo.mode === 'insert-after' ? null : (mInfo.origStartLine ?? mInfo.startLine ?? null)) : (Number.isInteger(it.start_line) ? it.start_line : null));
+      const newStartLine = multiOcc ? null : (mInfo ? (mInfo.finalStartLine ?? (mInfo.mode === 'insert-after' ? ((mInfo.origAfterLine ?? mInfo.afterLine ?? 0) + 1) : (mInfo.startLine ?? null))) : (Number.isInteger(it.insert_after_line) ? (it.insert_after_line + 1) : (Number.isInteger(it.start_line) ? it.start_line : null)));
+      const badges = [];
+      if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
+      else if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
+      const fromCompactFallback = !mInfo && (it.oldTextTruncated || it.newTextTruncated);
       blocks.push(renderDiffBlock(title, beforeText, afterText, {
-        removedTruncated: !!(mInfo && mInfo.removedTruncated),
-        insertedTruncated: !!(mInfo && mInfo.insertedTruncated)
+        oldStartLine,
+        newStartLine,
+        occurrences: mInfo ? mInfo.occurrences : undefined,
+        badges,
+        unapplied: isFailed,
+        collapsible: editCount > 1 || isFailed,
+        collapsed: isFailed,
+        removedTruncated: !!(mInfo ? mInfo.removedTruncated : it.oldTextTruncated),
+        insertedTruncated: !!(mInfo ? mInfo.insertedTruncated : it.newTextTruncated),
+        truncationCap: fromCompactFallback ? 4000 : 16000
       }));
     }
-    if (blocks.length) html += detailHtmlRow('Diff', blocks.join(''));
+    if (blocks.length) html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', blocks.join(''));
   } else if (tool === 'edit_files') {
     const metaFiles = Array.isArray(m.files) ? m.files : [];
     const argEdits = Array.isArray(a.edits) ? a.edits : [];
@@ -331,6 +816,8 @@ function renderStructuredArgs(tool, parsedArgs, meta){
               start_line: it?.start_line,
               end_line: it?.end_line,
               insert_after_line: it?.insert_after_line,
+              oldTextTruncated: it?.oldTextTruncated,
+              newTextTruncated: it?.newTextTruncated,
               removedText: it?.old_text ?? '',
               insertedText: it?.new_text ?? ''
             });
@@ -339,9 +826,11 @@ function renderStructuredArgs(tool, parsedArgs, meta){
         })();
     if (filesForView.length) {
       html += detailRow('Target Files', filesForView.map(f => f.path).join(', '));
+      const totalBlocks = filesForView.reduce((sum, f) => sum + (Array.isArray(f.edits) ? f.edits.length : 0), 0);
       const allBlocks = [];
       for (const f of filesForView) {
         const editsArr = Array.isArray(f.edits) ? f.edits : [];
+        const revertedPath = !isFailed && isPathRevertedInEntries(f.path, c.entries, c.reverted);
         editsArr.forEach((mInfo, idx) => {
           let lineTag = '';
           if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
@@ -358,25 +847,156 @@ function renderStructuredArgs(tool, parsedArgs, meta){
             const preview = (mInfo.new_text != null && mInfo.new_text !== '')
               ? textareaRowMarkup(mInfo.new_text, { rows: Math.min(10, Math.max(2, String(mInfo.new_text).split('\n').length)), wrap: false })
               : '<div class="muted mono" style="font-size:11px;padding:6px 8px;">(empty replacement — deletes target line range)</div>';
-            allBlocks.push('<div class="diff-block"><div class="diff-hdr"><span>' + esc(title) + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div style="padding:6px;">' + preview + '</div></div>');
+            const badgeHtml = isFailed ? '<span class="diff-badge diff-badge-warn">Attempted · Not applied</span>' : '';
+            const collapseBtn = isFailed
+              ? '<button type="button" class="diff-collapse-btn" data-diff-collapse="1" aria-expanded="false" title="Expand diff">' + renderDiffChevronSvg() + '</button>'
+              : '';
+            allBlocks.push('<div class="diff-block' + (isFailed ? ' is-unapplied is-collapsed' : '') + '"><div class="diff-hdr"><span class="diff-hdr-left">' + collapseBtn + '<span class="diff-title">' + esc(title) + '</span>' + badgeHtml + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div class="diff-content" style="padding:6px;">' + preview + '</div></div>');
             return;
           }
+          const multiOcc = mInfo && Number(mInfo.occurrences) > 1;
+          const fromArgs = !!(mInfo && mInfo._fromArgs);
+          const oldStartLine = multiOcc ? null : (fromArgs ? (Number.isInteger(mInfo.start_line) ? mInfo.start_line : null) : (mInfo && mInfo.mode === 'insert-after' ? null : (mInfo?.origStartLine ?? mInfo?.startLine ?? null)));
+          const newStartLine = multiOcc ? null : (fromArgs ? (Number.isInteger(mInfo.insert_after_line) ? (mInfo.insert_after_line + 1) : (Number.isInteger(mInfo.start_line) ? mInfo.start_line : null)) : (mInfo?.finalStartLine ?? (mInfo?.mode === 'insert-after' ? ((mInfo.origAfterLine ?? mInfo.afterLine ?? 0) + 1) : (mInfo?.startLine ?? null))));
+          const badges = [];
+          if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
+          else if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
+          const fromCompactFallback = fromArgs && (mInfo.oldTextTruncated || mInfo.newTextTruncated);
           allBlocks.push(renderDiffBlock(title, mInfo?.removedText ?? '', mInfo?.insertedText ?? '', {
-            removedTruncated: !!(mInfo && mInfo.removedTruncated),
-            insertedTruncated: !!(mInfo && mInfo.insertedTruncated)
+            oldStartLine,
+            newStartLine,
+            occurrences: mInfo ? mInfo.occurrences : undefined,
+            badges,
+            unapplied: isFailed,
+            collapsible: totalBlocks > 1 || isFailed,
+            collapsed: isFailed,
+            removedTruncated: !!(fromArgs ? mInfo.oldTextTruncated : (mInfo && mInfo.removedTruncated)),
+            insertedTruncated: !!(fromArgs ? mInfo.newTextTruncated : (mInfo && mInfo.insertedTruncated)),
+            truncationCap: fromCompactFallback ? 4000 : 16000
           }));
         });
       }
-      if (allBlocks.length) html += detailHtmlRow('Diff', allBlocks.join(''));
+      if (allBlocks.length) html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', allBlocks.join(''));
     }
   } else if (tool === 'write_file') {
     const p = m.path || a.path || '';
     if (p) html += detailRow('Target File', p + (m.lines != null ? ' (' + m.lines + ' lines)' : ''), false, p, p);
-    if (typeof a.content === 'string') html += detailTextareaRow('File Content', a.content, { copyable: true });
-  } else if (tool === 'write_files' && Array.isArray(a.files)) {
-    html += a.files.map((f, idx) =>
-      detailTextareaRow('File #' + (idx + 1) + ': ' + (f?.path || ''), String(f?.content ?? ''), { copyable: true })
-    ).join('');
+    const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
+    const badges = [];
+    if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
+    else if (m.created === false) badges.push({ text: 'Overwritten', variant: 'info' });
+    else if (m.created === true) badges.push({ text: 'Created', variant: 'ok' });
+    if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
+    const hasMetaDiff = m.removedText !== undefined || m.insertedText !== undefined;
+    if (m.binaryPrev || m.prevUnavailable) {
+      const nextContent = m.insertedText !== undefined ? m.insertedText : (typeof a.content === 'string' ? a.content : '');
+      const note = m.binaryPrev
+        ? 'Previous file was binary — showing new text content.'
+        : 'Previous file exceeded snapshot limit — showing new content only.';
+      html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', renderDiffBlock(p || 'File Content', '', nextContent, {
+        newStartLine: 1,
+        badges,
+        note,
+        unapplied: isFailed,
+        collapsible: isFailed,
+        collapsed: isFailed,
+        insertedTruncated: !!(m.insertedTruncated || a.contentTruncated)
+      }));
+    } else if (hasMetaDiff) {
+      const beforeText = m.removedText ?? '';
+      const afterText = m.insertedText !== undefined ? m.insertedText : (typeof a.content === 'string' ? a.content : '');
+      html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', renderDiffBlock(p || 'File Content', beforeText, afterText, {
+        oldStartLine: m.created === true ? null : 1,
+        newStartLine: 1,
+        badges,
+        unapplied: isFailed,
+        collapsible: isFailed,
+        collapsed: isFailed,
+        removedTruncated: !!m.removedTruncated,
+        insertedTruncated: !!m.insertedTruncated
+      }));
+    } else if (typeof a.content === 'string') {
+      html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', renderDiffBlock(p || 'File Content', '', a.content, {
+        newStartLine: 1,
+        badges,
+        unapplied: isFailed,
+        collapsible: isFailed,
+        collapsed: isFailed,
+        insertedTruncated: !!a.contentTruncated
+      }));
+    }
+  } else if (tool === 'write_files' && (Array.isArray(m.files) || Array.isArray(a.files))) {
+    const metaFiles = Array.isArray(m.files) ? m.files : [];
+    const argFiles = Array.isArray(a.files) ? a.files : [];
+    const count = Math.max(metaFiles.length, argFiles.length);
+    const blocks = [];
+    for (let idx = 0; idx < count; idx++) {
+      const mf = metaFiles[idx] || {};
+      const af = argFiles[idx] || {};
+      const fp = mf.path || af.path || ('File #' + (idx + 1));
+      const revertedPath = !isFailed && isPathRevertedInEntries(fp, c.entries, c.reverted);
+      const badges = [];
+      if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
+      else if (mf.created === false) badges.push({ text: 'Overwritten', variant: 'info' });
+      else if (mf.created === true) badges.push({ text: 'Created', variant: 'ok' });
+      if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
+      if (mf.binaryPrev || mf.prevUnavailable) {
+        const nextContent = mf.insertedText !== undefined ? mf.insertedText : String(af.content ?? '');
+        const note = mf.binaryPrev
+          ? 'Previous file was binary — showing new text content.'
+          : 'Previous file exceeded snapshot limit — showing new content only.';
+        blocks.push(renderDiffBlock(fp, '', nextContent, {
+          newStartLine: 1,
+          badges,
+          note,
+          unapplied: isFailed,
+          collapsible: count > 1 || isFailed,
+          collapsed: isFailed,
+          insertedTruncated: !!(mf.insertedTruncated || af.contentTruncated)
+        }));
+      } else {
+        const beforeText = mf.removedText !== undefined ? mf.removedText : '';
+        const afterText = mf.insertedText !== undefined ? mf.insertedText : String(af.content ?? '');
+        blocks.push(renderDiffBlock(fp, beforeText, afterText, {
+          oldStartLine: (mf.created === false && mf.removedText !== undefined) ? 1 : null,
+          newStartLine: 1,
+          badges,
+          unapplied: isFailed,
+          collapsible: count > 1 || isFailed,
+          collapsed: isFailed,
+          removedTruncated: !!mf.removedTruncated,
+          insertedTruncated: !!(mf.insertedTruncated || af.contentTruncated)
+        }));
+      }
+    }
+    if (blocks.length) html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', blocks.join(''));
+  } else if (tool === 'delete_file') {
+    const p = m.path || a.path || '';
+    if (p) html += detailRow('Target File', p, false, p, p);
+    const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
+    const badges = [];
+    if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
+    else badges.push({ text: 'Deleted', variant: 'err' });
+    if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
+    if (m.binary) {
+      badges.push({ text: 'Binary', variant: 'info' });
+      const sizeStr = m.bytes != null ? (' (' + fmtBytesShort(m.bytes) + ')') : '';
+      html += detailHtmlRow('Diff', '<div class="diff-block"><div class="diff-hdr"><span class="diff-hdr-left"><span class="diff-title">' + esc(p || '(file)') + '</span>' +
+        badges.map(b => '<span class="diff-badge diff-badge-' + b.variant + '">' + esc(b.text) + '</span>').join('') +
+        '</span></div><div class="diff-note">Binary file deleted' + esc(sizeStr) + '.</div></div>');
+    } else if (m.prevUnavailable) {
+      html += detailHtmlRow('Diff', '<div class="diff-block"><div class="diff-hdr"><span class="diff-hdr-left"><span class="diff-title">' + esc(p || '(file)') + '</span>' +
+        badges.map(b => '<span class="diff-badge diff-badge-' + b.variant + '">' + esc(b.text) + '</span>').join('') +
+        '</span></div><div class="diff-note">Deleted file exceeded snapshot limit — content preview unavailable.</div></div>');
+    } else if (typeof m.removedText === 'string') {
+      html += detailHtmlRow('Diff', renderDiffBlock(p || '(file)', m.removedText, '', {
+        oldStartLine: 1,
+        badges,
+        copyOld: true,
+        removedTruncated: !!m.removedTruncated,
+        emptyText: '(empty file deleted)'
+      }));
+    }
   } else if (tool === 'execute_command' || (tool === 'background_job' && a.action === 'start')) {
     if (a.command) html += detailTextareaRow('Shell Command', '$ ' + a.command, { wrap: true, rows: 2, copyable: true });
     if (a.shell && a.shell !== 'auto') html += detailRow('Shell', a.shell);
@@ -464,22 +1084,17 @@ function renderStructuredArgs(tool, parsedArgs, meta){
         if (st.error) {
           bodyHtml += detailTextareaRow('Error', st.error, { variant: 'err', wrap: true, rows: 3 });
         }
-        if (stTool === 'write_file') {
-          const p = stMeta.path || stArgs.path || '(file)';
-          bodyHtml += detailRow('Target File', p + (stMeta.lines != null ? ' (' + stMeta.lines + ' lines)' : ''), false, p, p);
-          if (typeof stArgs.content === 'string') {
-            bodyHtml += detailHtmlRow('Diff', renderDiffBlock(p, '', stArgs.content, { insertedTruncated: !!stArgs.contentTruncated }));
-          }
-        } else if (stTool === 'write_files' && Array.isArray(stArgs.files)) {
-          const wBlocks = stArgs.files.map(f => renderDiffBlock(f?.path || '(file)', '', String(f?.content ?? ''), { insertedTruncated: !!f?.contentTruncated }));
-          if (wBlocks.length) bodyHtml += detailHtmlRow('Diff', wBlocks.join(''));
-        } else if (!isBatchToolName(stTool)) {
-          bodyHtml += renderStructuredArgs(stTool, stArgs, stMeta);
+        if (!isBatchToolName(stTool)) {
+          bodyHtml += renderStructuredArgs(stTool, stArgs, stMeta, {
+            ok: st.ok,
+            reverted: c.reverted,
+            entries: c.entries
+          });
         }
         if (!bodyHtml) {
           bodyHtml = '<div class="muted mono" style="font-size:11px;">No additional step details.</div>';
         }
-        const openAttr = (st.ok === false || stTool === 'edit_file' || stTool === 'edit_files' || stTool === 'write_file') ? ' open' : '';
+        const openAttr = (st.ok === false || stTool === 'edit_file' || stTool === 'edit_files' || stTool === 'write_file' || stTool === 'write_files' || stTool === 'delete_file') ? ' open' : '';
         return '<details class="batch-step-card" data-step-index="' + esc(stepNum) + '"' + openAttr + '>' +
           '<summary class="batch-step-head">' +
           '<span class="batch-step-idx">#' + esc(stepNum) + '</span>' +
@@ -579,6 +1194,10 @@ function renderToolResult(d){
       out += detailTextareaRow('Output', outBody || '(no output)', { wrap: true, copyable: true });
     }
     return out;
+  }
+  if (d.tool === 'git' && resultStr && (m.action === 'diff' || m.action === 'show' || resultStr.includes('diff --git '))) {
+    const gitDiffHtml = renderGitDiffResult(resultStr, m);
+    if (gitDiffHtml) return gitDiffHtml;
   }
   if (d.tool === 'available_paths') {
     return resultStr ? detailTextareaRow('Available CLI Paths', resultStr, { wrap: false, copyable: true }) : '';
