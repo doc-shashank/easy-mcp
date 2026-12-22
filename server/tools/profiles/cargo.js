@@ -2,6 +2,7 @@
 
 const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
+const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
 
   function validateCargoIdent(raw, fieldName) {
     if (raw === undefined || raw === null || raw === '') return '';
@@ -114,10 +115,7 @@ const tools = [
           all_targets: { type: 'boolean', description: 'Check all targets including tests, benches, and examples (--all-targets; defaults to profile allTargets).' },
           features: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional list of Cargo features to activate (--features).' },
           no_default_features: { type: 'boolean', description: 'Disable default Cargo features (--no-default-features).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ manifest_path, package: pkg, release, all_targets, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -163,10 +161,7 @@ const tools = [
           release: { type: 'boolean', description: 'Build optimized release artifacts (--release; defaults to profile defaultRelease).' },
           features: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional list of Cargo features to activate (--features).' },
           no_default_features: { type: 'boolean', description: 'Disable default Cargo features (--no-default-features).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ manifest_path, package: pkg, bin, release, features, no_default_features, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -212,10 +207,7 @@ const tools = [
           release: { type: 'boolean', description: 'Run tests in release mode (--release; defaults to profile defaultRelease).' },
           nocapture: { type: 'boolean', description: 'Show test stdout/stderr directly (-- --nocapture).' },
           lib_only: { type: 'boolean', description: 'Run only library unit tests (--lib).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ manifest_path, package: pkg, filter, release, nocapture, lib_only, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -264,9 +256,7 @@ const tools = [
           package: { type: 'string', description: 'Optional workspace package name (-p <package>).' },
           all_targets: { type: 'boolean', description: 'For clippy: lint all targets (--all-targets; defaults to profile allTargets).' },
           deny_warnings: { type: 'boolean', description: 'For clippy: treat warnings as errors (-- -D warnings).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_NO_DETACH_PROPS
         }
       },
       async run({ action = 'clippy', manifest_path, package: pkg, all_targets, deny_warnings, timeout_ms, max_output_chars, force }, ctx, deps) {

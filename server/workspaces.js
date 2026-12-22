@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const security = require('./security');
 const { HttpError, createPathGuard, realpathOrAncestor } = security;
 const { createSnapshotStore } = require('./snapshots');
-const { createToolRegistry, formatCallSummary } = require('./tools');
+const { createToolRegistry, formatCallSummary, formatCallSummaryTokens } = require('./tools');
 
 const WORKSPACES_SCHEMA_VERSION = 1;
 const DEFAULT_WORKSPACE_ID = 'default';
@@ -134,8 +134,7 @@ function createWorkspaceManager({
   initialIncludeTokenInLink = false,
   legacyRecentProjects = [],
   profileManager,
-  loadPresetsDetailedForRoot = () => ({ globalPresets: {}, projectPresets: {}, effectivePresets: {}, projectKey: '' }),
-  onRecentProjectAdded = () => {},
+  loadPresetsDetailedForRoot = () => ({ globalPresets: {}, workspacePresets: {}, effectivePresets: {}, projectKey: '' }),
   registerRedactSecret = () => {},
   redactLogSecrets = (s) => String(s ?? ''),
   pushServerLog = () => {},
@@ -538,6 +537,7 @@ function createWorkspaceManager({
       const fullResult = (ok && RESULT_PREVIEW_TOOLS.has(tool) && extra.result != null)
         ? redactLogSecrets(String(extra.result)).slice(0, 20000)
         : '';
+      const summaryTokens = formatCallSummaryTokens(tool, extra.args, extra.meta);
       const summary = extra.summary || formatCallSummary(tool, extra.args, extra.meta);
       const callId = extra.id || allocateCallId();
       ws.recentCalls.unshift({
@@ -547,6 +547,7 @@ function createWorkspaceManager({
         ok,
         ms,
         summary: String(summary || '').slice(0, 300),
+        summaryTokens,
         meta: extra.meta || null,
         args: fullArgs.slice(0, 400),
         error: fullError.slice(0, 600),
@@ -585,9 +586,6 @@ function createWorkspaceManager({
       ws.projectRoot = abs;
       ws.primaryReadOnly = false;
       ws.rootMissing = false;
-      if (typeof onRecentProjectAdded === 'function') {
-        onRecentProjectAdded(abs);
-      }
       if (changed) {
         ws.stopActiveReplSessions('project-changed');
         if (ws.toolRegistry && typeof ws.toolRegistry.clearCommandDedupCache === 'function') {
@@ -1079,9 +1077,6 @@ function createWorkspaceManager({
 
     workspaces.set(id, ws);
     save();
-    if (absPrimary && typeof onRecentProjectAdded === 'function') {
-      onRecentProjectAdded(absPrimary);
-    }
     pushServerLog('info', 'server', `Created workspace "${ws.name}" (${ws.id}) -> ${ws.projectRoot || '(no active folder)'}`, { workspaceId: ws.id });
     scheduleDashboardPush('workspaces');
     return ws;

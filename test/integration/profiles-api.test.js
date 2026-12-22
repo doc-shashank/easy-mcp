@@ -69,7 +69,7 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
     assert.equal(dash.data.profilesSummary.activeProfileId, 'csharp');
 
     assert.equal((await app.admin('/api/profiles/save', { method: 'POST', body: { profile: { ...listRes.data.profiles.csharp, name: 'Tampered' } } })).status, 400);
-    assert.equal((await app.admin('/api/profiles/reset', { method: 'POST', body: { id: 'csharp' } })).status, 400);
+    assert.equal((await app.admin('/api/profiles/reset', { method: 'POST', body: { id: 'csharp' } })).status, 404);
     assert.equal((await app.admin('/api/profiles/activate', { method: 'POST', body: { id: 'cli-sandbox' } })).status, 400);
     assert.equal((await app.admin('/api/profiles/delete', { method: 'POST', body: { id: 'minimal' } })).status, 200);
   });

@@ -8,6 +8,7 @@
 const DASHBOARD_SCRIPTS = [
   'core/state.js',
   'core/tool-metadata.js',
+  'core/summary-tokens.js',
   'core/dom-utils.js',
   'views/calls-formatters.js',
   'views/navigation.js',

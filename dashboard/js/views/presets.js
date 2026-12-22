@@ -91,7 +91,7 @@ function normalizePresetItem(raw){
 }
 
 function setPresetFormScope(scope){
-  presetFormScope = scope === 'global' ? 'global' : (scope === 'project' ? 'project' : 'workspace');
+  presetFormScope = scope === 'global' ? 'global' : 'workspace';
   const bw = document.getElementById('presetScopeWorkspace');
   const bg = document.getElementById('presetScopeGlobal');
   if (bw) bw.classList.toggle('active', presetFormScope !== 'global');
@@ -164,7 +164,6 @@ function resetPresetForm(){
 function renderPresetsDrawer(d){
   if (!d) return;
   const wsMap = d.workspacePresets || {};
-  const proj = d.projectPresets || {};
   const glob = d.globalPresets || {};
   const effCount = Object.keys(d.effectivePresets || {}).length;
   const curWsKey = String(d.workspaceId || 'default') + '|' + String(d.project || '');
@@ -182,11 +181,11 @@ function renderPresetsDrawer(d){
     cwdListEl.innerHTML = '<option value="."></option>' + extras.map(r => '<option value="@' + esc(r.alias) + '"></option>').join('');
   }
 
-  const key = JSON.stringify([curWsKey, wsMap, proj, glob]);
+  const key = JSON.stringify([curWsKey, wsMap, glob]);
   if (key === prevPresetsKey) return;
   prevPresetsKey = key;
 
-  const wsCount = Object.keys(wsMap).length + Object.keys(proj).length;
+  const wsCount = Object.keys(wsMap).length;
   const metaEl = document.getElementById('presetsDrawerMeta');
   if (metaEl) metaEl.textContent = effCount + ' active (' + wsCount + ' workspace · ' + Object.keys(glob).length + ' global)';
 
@@ -196,11 +195,8 @@ function renderPresetsDrawer(d){
   for (const name of Object.keys(wsMap).sort()) {
     rows.push({ scope: 'workspace', name, spec: normalizePresetItem(wsMap[name]), shadowed: false });
   }
-  for (const name of Object.keys(proj).sort()) {
-    rows.push({ scope: 'project', name, spec: normalizePresetItem(proj[name]), shadowed: Object.prototype.hasOwnProperty.call(wsMap, name) });
-  }
   for (const name of Object.keys(glob).sort()) {
-    const shadowed = Object.prototype.hasOwnProperty.call(wsMap, name) || Object.prototype.hasOwnProperty.call(proj, name);
+    const shadowed = Object.prototype.hasOwnProperty.call(wsMap, name);
     rows.push({ scope: 'global', name, spec: normalizePresetItem(glob[name]), shadowed });
   }
   if (!rows.length) {
@@ -316,7 +312,7 @@ async function savePresetForm(btn){
   if (btn) btn.disabled = true;
   setPresetFormMsg('');
   try {
-    const scope = presetFormScope === 'global' ? 'global' : (presetFormScope === 'project' ? 'project' : 'workspace');
+    const scope = presetFormScope === 'global' ? 'global' : 'workspace';
     const payload = {
       workspaceId: selectedWorkspaceId,
       scope,
@@ -357,7 +353,7 @@ function editPreset(scope, name){
   if (!lastDashboard) return;
   const map = scope === 'global'
     ? (lastDashboard.globalPresets || {})
-    : (scope === 'workspace' ? (lastDashboard.workspacePresets || {}) : (lastDashboard.projectPresets || {}));
+    : (lastDashboard.workspacePresets || {});
   const raw = map[name];
   if (!raw) return;
   const spec = normalizePresetItem(raw);

@@ -2,6 +2,7 @@
 
 const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
+const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
 
   function validateSingleLineOpt(val, fieldName) {
     if (val === undefined || val === null || val === '') return '';
@@ -62,10 +63,7 @@ const tools = [
           marker: { type: 'string', description: 'Optional pytest -m marker expression (single-line).' },
           maxfail: { type: 'integer', minimum: 1, maximum: 1000, description: 'Stop after N failures (--maxfail=N).' },
           verbose: { type: 'boolean', description: 'Enable verbose pytest output (-v).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ paths, k_expr, marker, maxfail, verbose, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -118,9 +116,7 @@ const tools = [
           action: { type: 'string', enum: ['check', 'format_check', 'format'], description: 'Ruff action: "check" (default), "format_check", or "format".' },
           paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative files or directories inside the project folder.' },
           fix: { type: 'boolean', description: 'For action="check": auto-fix safe lint violations (--fix).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_NO_DETACH_PROPS
         }
       },
       async run({ action = 'check', paths, fix, timeout_ms, max_output_chars, force }, ctx, deps) {
@@ -169,9 +165,7 @@ const tools = [
         properties: {
           tool: { type: 'string', enum: ['pyright', 'mypy'], description: 'Typechecker module to invoke (defaults to profile pythonConfig.typechecker).' },
           paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative files or directories inside the project folder.' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_NO_DETACH_PROPS
         }
       },
       async run({ tool, paths, timeout_ms, max_output_chars, force }, ctx, deps) {

@@ -94,7 +94,7 @@ describe('profile manager unit behavior', () => {
       name: 'My C# Setup',
       csharpConfig: { dotnetPath: 'dotnet', defaultConfiguration: 'Release', defaultTarget: 'App.sln' }
     }), 'BUILTIN_PROFILE_IMMUTABLE');
-    assertThrowsCode(() => mgr2.resetBuiltInProfile('csharp'), 'BUILTIN_PROFILE_IMMUTABLE');
+    assert.equal(mgr2.resetBuiltInProfile, undefined);
     assert.equal(mgr2.getState().profiles.csharp.modified, false);
     assert.equal(isProfileActivatable(mgr2.getProfile('cli-sandbox')), false);
     assert.equal(isProfileActivatable(mgr2.getProfile('csharp')), true);

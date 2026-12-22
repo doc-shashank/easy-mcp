@@ -79,7 +79,8 @@ const {
   TOOL_SUMMARIES,
   isToolAllowedByScope,
   requiredScopeForTool,
-  formatCallSummary
+  formatCallSummary,
+  formatCallSummaryTokens
 } = deriveToolMetadata(ALL_TOOL_SPECS);
 
 function createToolRegistry({
@@ -475,6 +476,7 @@ function createToolRegistry({
       startedAt: t0,
       tool: String(name || '(unknown)'),
       summary: formatCallSummary(name, toolArgs, null),
+      summaryTokens: formatCallSummaryTokens(name, toolArgs, null),
       args: argsPreview,
       argsFull,
       liveLog: '',
@@ -611,5 +613,6 @@ module.exports = {
   findSensitiveGitPaths: gitMod.findSensitiveGitPaths,
   redactSensitiveDiffOutput: gitMod.redactSensitiveDiffOutput,
   formatCallSummary,
+  formatCallSummaryTokens,
   createToolRegistry
 };

@@ -357,16 +357,12 @@ async function main() {
   if (args.includes('--disable-shell')) serverArgs.push('--disable-shell');
   if (args.includes('--allow-secrets')) serverArgs.push('--allow-secrets');
   if (SKIP_JAIL) serverArgs.push('--dangerously-skip-jail');
-  // A full restart from the dashboard re-launches this exact command detached,
-  // pinned to the resolved port and without repeating --rotate-token.
-  const launchCmd = [process.execPath, __filename, ...buildRestartArgs(args, PORT)];
   const hasExplicitProject = Boolean(projectArg || SKIP_JAIL);
   const server = spawn(process.execPath, serverArgs, {
     env: { ...process.env, EASY_MCP_PORT: String(PORT), EASY_MCP_TOKEN: TOKEN, EASY_MCP_PROJECT: projectDir,
            EASY_MCP_PROJECT_EXPLICIT: hasExplicitProject ? '1' : '0',
            ...(TOKEN_EXPLICIT ? { EASY_MCP_TOKEN_EXPLICIT: '1' } : {}),
-           ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}),
-           EASY_MCP_LAUNCH_CMD: JSON.stringify(launchCmd) },
+           ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}) },
     stdio: ['ignore', 'pipe', 'pipe']
   });
 

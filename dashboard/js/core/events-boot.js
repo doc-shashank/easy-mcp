@@ -154,7 +154,7 @@ async function tick(){
     const psEl = document.getElementById('presetsSummary');
     if (psEl) {
       const gCnt = Object.keys(d.globalPresets || {}).length;
-      const wCnt = Object.keys(d.workspacePresets || {}).length + Object.keys(d.projectPresets || {}).length;
+      const wCnt = Object.keys(d.workspacePresets || {}).length;
       const effCnt = d.presetsCount ?? Object.keys(d.effectivePresets || {}).length;
       psEl.textContent = effCnt
         ? effCnt + ' active (' + wCnt + ' workspace · ' + gCnt + ' global) · runs with shell: false'

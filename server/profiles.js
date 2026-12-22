@@ -979,17 +979,6 @@ function createProfileManager({
     };
   }
 
-  function resetBuiltInProfile(id) {
-    const targetId = String(id || '').trim().toLowerCase();
-    if (!Object.prototype.hasOwnProperty.call(BUILT_IN_PROFILES, targetId)) {
-      throw new Error(`Profile "${id || '(empty)'}" is not a built-in profile`);
-    }
-    throw codedError(
-      'BUILTIN_PROFILE_IMMUTABLE',
-      `Built-in profile "${targetId}" is immutable and cannot be modified or reset.`
-    );
-  }
-
   function setProjectBinding({ autoSwitchByProject, pinCurrentProject, unpinCurrentProject, projectRoot, profileId } = {}) {
     if (typeof autoSwitchByProject === 'boolean') {
       state.autoSwitchByProject = autoSwitchByProject;
@@ -1047,7 +1036,6 @@ function createProfileManager({
     activateProfile,
     saveProfile,
     deleteProfile,
-    resetBuiltInProfile,
     setProjectBinding,
     handleProjectChanged,
     reload: loadState

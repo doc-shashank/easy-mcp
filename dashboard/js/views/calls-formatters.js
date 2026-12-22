@@ -1,3 +1,21 @@
+function renderSummaryTokensHtml(tokens, cat){
+  if (!Array.isArray(tokens) || !tokens.length) return '';
+  return tokens.map(tok => {
+    if (!tok || tok.s == null) return '';
+    const s = String(tok.s);
+    switch (tok.t) {
+      case 'v': return '<span class="sum-verb' + (cat ? ' ico-' + cat : '') + '">' + esc(s) + '</span>';
+      case 'r': return '<span class="sum-rest">' + esc(s) + '</span>';
+      case 'sp': return ' ';
+      case 'range': return '<span class="sum-range">' + esc(s) + '</span>';
+      case 'add': return '<span class="sum-add">' + esc(s) + '</span>';
+      case 'del': return '<span class="sum-del">' + esc(s) + '</span>';
+      case 'detach': return '<span class="sum-detach">' + esc(s) + '</span>';
+      default: return esc(s);
+    }
+  }).join('');
+}
+
 function formatCallTableSummaryHtml(c){
   if (!c) return '';
   if (c.ok === false) {
@@ -5,308 +23,17 @@ function formatCallTableSummaryHtml(c){
   }
   const tool = c.tool || '';
   const cat = TOOL_ICON_CAT[tool] || '';
-  const verb = (text) => '<span class="sum-verb' + (cat ? ' ico-' + cat : '') + '">' + esc(text) + '</span>';
-  const rest = (text) => '<span class="sum-rest">' + esc(text) + '</span>';
-  const rangeSpan = (text) => '<span class="sum-range">' + esc(text) + '</span>';
-  const addSpan = (text) => '<span class="sum-add">' + esc(text) + '</span>';
-  const delSpan = (text) => '<span class="sum-del">' + esc(text) + '</span>';
-
+  if (Array.isArray(c.summaryTokens) && c.summaryTokens.length) {
+    return renderSummaryTokensHtml(c.summaryTokens, cat);
+  }
   let a = {};
   if (c.argsObj && typeof c.argsObj === 'object') a = c.argsObj;
   else if (typeof c.args === 'string' && c.args.trim()) {
     try { const parsed = JSON.parse(c.args); if (parsed && typeof parsed === 'object') a = parsed; } catch {}
   }
   const m = (c.meta && typeof c.meta === 'object') ? c.meta : {};
-  const isDot = (v) => {
-    const s = String(v || '').trim();
-    return !s || s === '.' || s === './';
-  };
-  const baseOf = (p) => String(p || '').replace(/\\/g, '/').split('/').pop() || String(p || '');
-  const dirOf = (p) => {
-    const parts = String(p || '').replace(/\\/g, '/').split('/');
-    parts.pop();
-    return parts.length ? parts.join('/') : '.';
-  };
-
-  const bodyHtml = (() => {
-  switch (tool) {
-    case 'project_summary':
-      return verb('Checked project summary');
-    case 'list_directory': {
-      const p = m.path || a.path || '.';
-      return verb('Listed Folders') + (isDot(p) ? '' : rest(': ' + p));
-    }
-    case 'find_files': {
-      const pat = m.pattern ?? a.pattern ?? '';
-      const cnt = m.matchCount != null ? ' (' + m.matchCount + ' match' + (m.matchCount === 1 ? '' : 'es') + ')' : '';
-      return verb('Found Files') + rest((pat ? ': ' + pat : '') + cnt);
-    }
-    case 'git': {
-      const act = m.action || a.action || '';
-      if (act === 'status') return verb('Checked Git status');
-      if (act === 'branches') return verb('Listed Git branches');
-      if (act === 'diff') {
-        const p = m.path || a.path || '';
-        const flags = [((m.staged ?? a.staged) ? 'staged' : ''), ((m.stat_only ?? a.stat_only) ? 'stat' : '')].filter(Boolean);
-        const suffix = (!isDot(p) && p ? ': ' + baseOf(p) : '') + (flags.length ? ' (' + flags.join(', ') + ')' : '');
-        return verb('Checked Git diff') + (suffix ? rest(suffix) : '');
-      }
-      if (act === 'log') {
-        const p = m.path || a.path || '';
-        const lim = m.limit ?? a.limit ?? 20;
-        return verb('Checked Git log') + rest(' for last ' + lim + ' entries' + (!isDot(p) && p ? ' (' + baseOf(p) + ')' : ''));
-      }
-      if (act === 'show') {
-        const cnt = m.commitCount != null ? Number(m.commitCount) : 1;
-        return verb('Checked recent git commits') + rest(' : ' + cnt + ' ' + (cnt === 1 ? 'entry' : 'entries'));
-      }
-      return verb('Git') + (act ? rest(': ' + act) : '');
-    }
-    case 'background_job': {
-      const act = m.action || a.action || '';
-      if (act === 'start') {
-        const id = m.id || '';
-        const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
-        return verb('Started a job') + (id ? rest(': ' + id) : (cmd ? rest(': ' + cmd) : ''));
-      }
-      if (act === 'status') return verb('Checked job status') + rest(' for ' + (m.id || a.id || '(unknown)'));
-      if (act === 'stop') return verb('Stopped') + rest(' ' + (m.id || a.id || '(unknown)'));
-      if (act === 'list') {
-        if (m.count === 0) return verb('Listed jobs') + rest(' : found none');
-        if (m.count != null) return verb('Listed jobs') + rest(' : found ' + m.count + ' job' + (m.count === 1 ? '' : 's'));
-        return verb('Listed jobs');
-      }
-      return verb('Background job') + (act ? rest(': ' + act) : '');
-    }
-    case 'read_file': {
-      const p = baseOf(m.path || a.path || '(unknown)');
-      const hasRange = (m.startLine != null && m.endLine != null && (m.ranged || a.start_line != null || a.end_line != null))
-        || (a.start_line != null || a.end_line != null);
-      let rHtml = '';
-      if (hasRange) {
-        const s = m.startLine ?? a.start_line ?? 1;
-        const e = m.endLine ?? a.end_line ?? m.totalLines ?? 'end';
-        rHtml = ' ' + rangeSpan('#' + s + ' - #' + e);
-      }
-      return verb('Read') + ' ' + rest(p) + rHtml;
-    }
-    case 'read_files': {
-      const items = Array.isArray(m.files) && m.files.length
-        ? m.files
-        : (Array.isArray(m.paths) && m.paths.length
-          ? m.paths.map(p => ({ path: p }))
-          : (Array.isArray(a.ranges)
-            ? a.ranges.map(r => ({ path: r?.path, startLine: r?.start_line, endLine: r?.end_line, ranged: r?.start_line != null || r?.end_line != null })).filter(x => x.path)
-            : (Array.isArray(a.paths) ? a.paths.map(p => ({ path: p })) : [])));
-      const head = verb('Read ' + items.length + ' file' + (items.length === 1 ? '' : 's'));
-      if (!items.length) return head;
-      const itemHtml = items.slice(0, 3).map(it => {
-        const ranged = it.ranged !== false && (it.ranged === true || it.startLine != null || it.endLine != null);
-        const r = (ranged && it.startLine != null && it.endLine != null) ? ' ' + rangeSpan('#' + it.startLine + ' - #' + it.endLine) : '';
-        return rest(baseOf(it.path || '?')) + r;
-      }).join(rest(', ')) + (items.length > 3 ? rest(', +' + (items.length - 3) + ' more') : '');
-      return head + rest(' : ') + itemHtml;
-    }
-    case 'file_outline':
-      return verb('Checked outline') + rest(' of ' + baseOf(m.path || a.path || '(unknown)'));
-    case 'get_file_info':
-      return verb('Checked file info') + rest(' of ' + baseOf(m.path || a.path || '(unknown)'));
-    case 'search_files': {
-      const q = String(m.query ?? a.query ?? '').slice(0, 60);
-      const p = m.path || a.path || '.';
-      const scopePart = isDot(p) ? '' : ' in ' + p;
-      const cnt = m.matchCount != null ? ' (' + m.matchCount + ' match' + (m.matchCount === 1 ? '' : 'es') + ')' : '';
-      return verb('Searched') + rest(' "' + q + '"' + scopePart + cnt);
-    }
-    case 'fetch_url': {
-      const raw = String(m.url || a.url || '');
-      let disp = raw;
-      try { const u = new URL(raw); disp = u.host + (u.pathname === '/' ? '' : u.pathname); } catch {}
-      return verb('Browsed') + rest(' ' + disp.slice(0, 90));
-    }
-    case 'create_directory':
-      return verb('Created directory') + rest(': ' + (m.path || a.path || '(unknown)'));
-    case 'write_file': {
-      const p = baseOf(m.path || a.path || '(unknown)');
-      const linesHtml = (m.lines != null && Number(m.lines) > 0) ? ' ' + addSpan('+' + m.lines) : '';
-      return verb('Created') + rest(' ' + p) + linesHtml;
-    }
-    case 'write_files': {
-      const list = (Array.isArray(m.files)
-        ? m.files.map(x => x.path)
-        : (Array.isArray(a.files) ? a.files.map(x => x?.path).filter(Boolean) : [])).map(baseOf);
-      if (list.length === 1) return verb('Written') + rest(' to ' + list[0]);
-      const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ' +' + (list.length - 3) + ' more' : '');
-      return verb('Written') + rest(' to ' + list.length + ' files' + (preview ? ': ' + preview : ''));
-    }
-    case 'edit_file': {
-      const p = baseOf(m.path || a.path || '(unknown)');
-      const adds = Number(m.addedLines || 0);
-      const dels = Number(m.removedLines || 0);
-      const parts = [
-        verb('Edited'),
-        rest(' ' + p),
-        adds > 0 ? ' ' + addSpan('+' + adds) : '',
-        dels > 0 ? ' ' + delSpan('-' + dels) : ''
-      ];
-      return parts.join('');
-    }
-    case 'edit_files': {
-      const list = (Array.isArray(m.files)
-        ? m.files.map(x => x.path)
-        : (Array.isArray(a.edits) ? [...new Set(a.edits.map(x => x?.path).filter(Boolean))] : [])).map(baseOf);
-      const adds = Number(m.addedLines || 0);
-      const dels = Number(m.removedLines || 0);
-      const label = list.length === 1
-        ? list[0]
-        : (list.length + ' files' + (list.length ? ': ' + list.slice(0, 3).join(', ') + (list.length > 3 ? ' +' + (list.length - 3) + ' more' : '') : ''));
-      const parts = [
-        verb('Edited'),
-        rest(' ' + label),
-        adds > 0 ? ' ' + addSpan('+' + adds) : '',
-        dels > 0 ? ' ' + delSpan('-' + dels) : ''
-      ];
-      return parts.join('');
-    }
-    case 'move_file': {
-      const from = m.from || a.from || '?';
-      const to = m.to || a.to || '?';
-      const oldDir = dirOf(from);
-      const newDir = dirOf(to);
-      const oldBase = baseOf(from);
-      const newBase = baseOf(to);
-      if (m.renamed || oldDir === newDir) {
-        return verb('Renamed') + rest(' ' + oldBase + ' to ' + newBase);
-      }
-      return verb('Moved') + rest(' ' + oldBase + ' from ' + oldDir + ' to ' + newDir);
-    }
-    case 'execute_command': {
-      const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
-      return verb('Ran Command') + (cmd ? rest(': ' + cmd) : '');
-    }
-    case 'delete_file':
-      return verb('Deleted') + rest(' ' + baseOf(m.path || a.path || '(unknown)'));
-    case 'run_preset': {
-      const name = m.name || a.name || '(unknown)';
-      return verb('Ran preset') + rest(': ' + name);
-    }
-    case 'set_project':
-      return verb('Switched project') + rest(': ' + (m.project || a.path || ''));
-    case 'dotnet_build': {
-      const target = m.target || a.target || '';
-      const cfg = m.configuration || a.configuration || '';
-      const bits = [target ? baseOf(target) : '', cfg].filter(Boolean).join(' · ');
-      return verb('dotnet build') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'dotnet_test': {
-      const target = m.target || a.target || '';
-      const filt = m.filter || a.filter || '';
-      const bits = [target ? baseOf(target) : '', filt ? 'filter: ' + String(filt).slice(0, 40) : ''].filter(Boolean).join(' · ');
-      return verb('dotnet test') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'dotnet_format': {
-      const target = m.target || a.target || '';
-      const ver = (m.verifyNoChanges ?? a.verify_no_changes) ? 'verify' : '';
-      const bits = [target ? baseOf(target) : '', ver].filter(Boolean).join(' · ');
-      return verb('dotnet format') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'dotnet_project': {
-      const act = m.action || a.action || 'project';
-      const target = m.target || a.target || '';
-      return verb('dotnet ' + act) + (target ? rest(' (' + baseOf(target) + ')') : '');
-    }
-    case 'cargo_check': {
-      const pkg = m.package || a.package || '';
-      const rel = (m.release ?? a.release) ? 'release' : '';
-      const bits = [pkg, rel].filter(Boolean).join(' · ');
-      return verb('cargo check') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'cargo_build': {
-      const pkg = m.package || a.package || m.bin || a.bin || '';
-      const rel = (m.release ?? a.release) ? 'release' : '';
-      const bits = [pkg, rel].filter(Boolean).join(' · ');
-      return verb('cargo build') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'cargo_test': {
-      const pkg = m.package || a.package || '';
-      const filt = m.filter || a.filter || '';
-      const bits = [pkg, filt ? 'filter: ' + String(filt).slice(0, 40) : ''].filter(Boolean).join(' · ');
-      return verb('cargo test') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'cargo_lint': {
-      const act = m.action || a.action || 'clippy';
-      const pkg = m.package || a.package || '';
-      return verb('cargo ' + act) + (pkg ? rest(' (' + pkg + ')') : '');
-    }
-    case 'node_script': {
-      if (m.listOnly || a.list_only) return verb('Listed scripts') + rest(m.count != null ? ' (' + m.count + ')' : '');
-      const pm = m.packageManager || 'npm';
-      const script = m.script || a.script || '(script)';
-      return verb(pm + ' run') + rest(' ' + script);
-    }
-    case 'node_test': {
-      const runner = m.runner || a.runner || 'node';
-      const pat = m.testNamePattern || a.test_name_pattern || '';
-      const label = runner === 'pm' ? ((m.packageManager || 'npm') + ' test') : 'node --test';
-      return verb(label) + (pat ? rest(' (' + String(pat).slice(0, 35) + ')') : '');
-    }
-    case 'node_typecheck': {
-      const proj = m.project || a.project || '';
-      return verb('tsc --noEmit') + (proj ? rest(' (' + baseOf(proj) + ')') : '');
-    }
-    case 'python_test': {
-      const k = m.kExpr || a.k_expr || '';
-      const ps = Array.isArray(m.paths) && m.paths.length ? m.paths.map(baseOf).slice(0, 2).join(', ') : '';
-      const bits = [ps, k ? '-k ' + String(k).slice(0, 35) : ''].filter(Boolean).join(' · ');
-      return verb('pytest') + (bits ? rest(' (' + bits + ')') : '');
-    }
-    case 'python_lint': {
-      const act = m.action || a.action || 'check';
-      const fix = (m.fix ?? a.fix) ? ' --fix' : '';
-      return verb('ruff ' + act) + (fix ? rest(fix) : '');
-    }
-    case 'python_typecheck': {
-      const tc = m.tool || a.tool || 'pyright';
-      return verb(tc);
-    }
-    case 'available_paths': {
-      const cnt = m.count != null ? Number(m.count) : null;
-      return cnt != null ? verb('Listed CLI paths') + rest(' (' + cnt + ')') : verb('Listed CLI paths');
-    }
-    case 'execute': {
-      const id = m.identifier || a.identifier || '(unknown)';
-      const act = m.action || a.action || 'run';
-      if (act && act !== 'run') return verb('CLI ' + id) + rest(' · ' + act);
-      const preview = a.command
-        ? String(a.command).split(/\r?\n/)[0].slice(0, 60)
-        : (Array.isArray(a.args) && a.args.length ? a.args.join(' ').slice(0, 60) : '');
-      const modeTag = m.mode === 'repl' ? ' [REPL]' : '';
-      return verb('CLI ' + id) + rest(modeTag + (preview ? ': ' + preview : ''));
-    }
-    case 'batch_search':
-    case 'batch_read':
-    case 'batch': {
-      const toolsList = Array.isArray(m.tools)
-        ? m.tools
-        : (Array.isArray(a.calls) ? a.calls.map(x => x?.tool).filter(Boolean) : []);
-      const n = m.totalCount != null ? m.totalCount : toolsList.length;
-      const preview = toolsList.slice(0, 4).join(', ') + (toolsList.length > 4 ? ', +' + (toolsList.length - 4) + ' more' : '');
-      const adds = Number(m.addedLines || 0);
-      const dels = Number(m.removedLines || 0);
-      const statsHtml = (adds > 0 ? ' ' + addSpan('+' + adds) : '') + (dels > 0 ? ' ' + delSpan('-' + dels) : '');
-      const label = tool === 'batch_search' ? 'Batch Search' : (tool === 'batch_read' ? 'Batch Read' : 'Batch');
-      return verb(label) + rest(' (' + n + ' call' + (n === 1 ? '' : 's') + (preview ? ': ' + preview : '') + ')') + statsHtml;
-    }
-    default:
-      return esc(c.summary || tool || 'tool');
-  }
-  })();
-
-  if (m.detached && !isBatchToolName(tool)) {
-    const dest = m.jobId ? formatDetachedJobLabel(m.jobId) : 'background job';
-    return bodyHtml + rest(' · ') + '<span class="sum-detach">Dispatched to ' + esc(dest) + '</span>';
-  }
-  return bodyHtml;
+  const tokens = buildCallSummaryTokens(tool, a, m, c.summary);
+  return renderSummaryTokensHtml(tokens, cat);
 }
 
 function formatCallTime(iso){

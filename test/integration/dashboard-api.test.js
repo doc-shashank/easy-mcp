@@ -175,48 +175,56 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     // Auth & tunnel header gating
     assert.equal((await fetch(`${app.baseUrl}/api/presets/save`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope: 'project', name: 'x', command: 'node --version' })
+      body: JSON.stringify({ scope: 'workspace', name: 'x', command: 'node --version' })
     })).status, 401);
     assert.equal((await app.admin('/api/presets/suggestions', { headers: { 'cf-connecting-ip': '203.0.113.9' } })).status, 404);
+
+    // Legacy "project" preset scope is no longer accepted for writes
+    assert.equal((await app.admin('/api/presets/save', {
+      method: 'POST',
+      body: { scope: 'project', name: 'x', command: 'node --version' }
+    })).status, 400);
 
     const sugg = (await app.admin('/api/presets/suggestions')).data;
     assert.ok(sugg.suggestions.some(s => s.name === 'test' && s.argv[0] === 'npm'));
 
-    // Save global & project presets while shell is OFF
+    // Save global & workspace presets while shell is OFF
     await app.admin('/api/presets/save', {
       method: 'POST',
       body: { scope: 'global', name: 'envcheck', argv: [process.execPath, '-e', "console.log('GLOBAL:' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(','))"] }
     });
     await app.admin('/api/presets/save', {
       method: 'POST',
-      body: { scope: 'project', name: 'envcheck', argv: [process.execPath, '-e', "console.log('PROJECT:' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(','))"] }
+      body: { scope: 'workspace', name: 'envcheck', argv: [process.execPath, '-e', "console.log('WORKSPACE:' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(','))"] }
     });
     await app.admin('/api/presets/save', {
       method: 'POST',
       body: { scope: 'global', name: 'echo_secret', argv: [process.execPath, '-e', `console.log(${JSON.stringify(app.masterToken)})`] }
     });
 
-    // Project overrides global & scrubs EASY_MCP_*
+    // Workspace overrides global & scrubs EASY_MCP_*
     const pRun = await app.callTool('run_preset', { name: 'envcheck' });
-    assert.match(pRun.data.result, /PROJECT:$/m);
+    assert.match(pRun.data.result, /WORKSPACE:$/m);
 
     // Master token redacted in preset output
     const pRed = await app.callTool('run_preset', { name: 'echo_secret' });
     assertNoSecretLeak(pRed.data.result, [app.masterToken]);
     assert.match(pRed.data.result, /<redacted>/);
 
-    const pTest = (await app.admin('/api/presets/test', { method: 'POST', body: { scope: 'project', name: 'envcheck' } })).data;
+    const pTest = (await app.admin('/api/presets/test', { method: 'POST', body: { scope: 'workspace', name: 'envcheck' } })).data;
     assert.equal(pTest.exitCode, 0);
-    assert.match(pTest.output, /^PROJECT:$/);
+    assert.match(pTest.output, /^WORKSPACE:$/);
 
     if (process.platform === 'win32' && hasNpm().available) {
-      await app.admin('/api/presets/save', { method: 'POST', body: { scope: 'project', name: 'npmver', command: 'npm --version' } });
+      await app.admin('/api/presets/save', { method: 'POST', body: { scope: 'workspace', name: 'npmver', command: 'npm --version' } });
       assert.match((await app.callTool('run_preset', { name: 'npmver' })).data.result, /Exit code: 0/);
     }
 
-    // Switch project -> falls back to global preset
-    await app.admin('/api/set-project', { method: 'POST', body: { path: workB } });
-    assert.match((await app.callTool('run_preset', { name: 'envcheck' })).data.result, /GLOBAL:$/m);
+    // Separate workspace without its own override falls back to global preset
+    const ws2Res = await app.admin('/api/workspaces/create', { method: 'POST', body: { name: 'Secondary', path: workB } });
+    assert.equal(ws2Res.status, 200);
+    const ws2 = ws2Res.data.workspace;
+    assert.match((await app.callTool('run_preset', { name: 'envcheck' }, { workspaceId: ws2.id, bearer: ws2.workspaceToken })).data.result, /GLOBAL:$/m);
 
     // Enable shell -> execute_command & background_job also scrub EASY_MCP_* and redact master token
     await app.admin('/api/settings', { method: 'POST', body: { disableShell: false } });

@@ -5,6 +5,10 @@ const {
   scopeAllowsWrite,
   scopeAllowsShell
 } = require('../../oauth');
+const {
+  buildCallSummaryTokens,
+  summaryTokensToText
+} = require('../../../dashboard/js/core/summary-tokens');
 
 const TOOL_CATEGORIES = [
   'File Read', 'File Write', 'Git', 'Web', 'Shell',
@@ -71,14 +75,20 @@ function deriveToolMetadata(toolSpecs) {
     return 'mcp:write';
   }
 
-  function formatCallSummary(tool, toolArgs, meta) {
+  function formatCallSummaryTokens(tool, toolArgs, meta) {
     const a = (toolArgs && typeof toolArgs === 'object') ? toolArgs : {};
     const m = (meta && typeof meta === 'object') ? meta : {};
     const spec = specByName.get(tool);
-    if (spec && typeof spec.formatSummary === 'function') {
-      return spec.formatSummary(a, m, SUMMARY_HELPERS);
-    }
-    return String(tool || 'tool');
+    const fallback = (spec && typeof spec.formatSummary === 'function')
+      ? spec.formatSummary(a, m, SUMMARY_HELPERS)
+      : String(tool || 'tool');
+    return buildCallSummaryTokens(tool, a, m, fallback);
+  }
+
+  function formatCallSummary(tool, toolArgs, meta) {
+    const tokens = formatCallSummaryTokens(tool, toolArgs, meta);
+    const text = summaryTokensToText(tokens);
+    return text || String(tool || 'tool');
   }
 
   return {
@@ -94,7 +104,8 @@ function deriveToolMetadata(toolSpecs) {
     TOOL_SUMMARIES,
     isToolAllowedByScope,
     requiredScopeForTool,
-    formatCallSummary
+    formatCallSummary,
+    formatCallSummaryTokens
   };
 }
 

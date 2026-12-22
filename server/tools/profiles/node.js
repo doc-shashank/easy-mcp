@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
+const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
 
 function resolveNodeWorkspaceDir(deps, rawDir, profile) {
   const picked = (rawDir !== undefined && rawDir !== null && String(rawDir).trim())
@@ -92,10 +93,7 @@ const tools = [
           list_only: { type: 'boolean', description: 'Return the list of available package.json scripts without running anything.' },
           dir: { type: 'string', description: 'Optional relative workspace subdirectory containing package.json (defaults to profile defaultWorkspaceDir or project root).' },
           args: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 }, description: 'Optional extra CLI arguments passed to the script (up to 20 single-line strings).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ script, list_only, dir, args, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -161,10 +159,7 @@ const tools = [
           paths: { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 }, description: 'Optional relative test file or directory paths inside the workspace (for runner="node").' },
           test_name_pattern: { type: 'string', description: 'Optional regex passed to `--test-name-pattern` (for runner="node").' },
           dir: { type: 'string', description: 'Optional relative workspace subdirectory (defaults to profile defaultWorkspaceDir or project root).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ runner = 'node', paths, test_name_pattern, dir, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -216,9 +211,7 @@ const tools = [
         properties: {
           project: { type: 'string', description: 'Optional relative path to tsconfig.json inside the project folder (-p <tsconfig>).' },
           dir: { type: 'string', description: 'Optional relative workspace subdirectory (defaults to profile defaultWorkspaceDir or project root).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_NO_DETACH_PROPS
         }
       },
       async run({ project, dir, timeout_ms, max_output_chars, force }, ctx, deps) {

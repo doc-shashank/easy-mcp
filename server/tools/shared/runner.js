@@ -48,7 +48,9 @@ function sleepAbortable(ms, signal) {
 }
 
 function formatDurationMs(ms) {
-  const s = Math.max(0, Math.round(ms / 1000));
+  const n = Math.max(0, Number(ms) || 0);
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const s = Math.round(n / 1000);
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
@@ -95,11 +97,6 @@ function createProcessRunner({
 
   function normalizeShellCmd(cmd) {
     return String(cmd || '').trim().replace(/\s+/g, ' ');
-  }
-
-  function formatDurationMs(ms) {
-    const n = Math.max(0, Number(ms) || 0);
-    return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
   }
 
   function releaseShellRun(runId) {

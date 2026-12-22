@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
+const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
 
   async function resolveDotnetBinary(profile) {
     const raw = (profile && profile.csharpConfig && typeof profile.csharpConfig.dotnetPath === 'string')
@@ -122,10 +123,7 @@ const tools = [
           configuration: { type: 'string', enum: ['Debug', 'Release'], description: 'Build configuration: "Debug" or "Release" (defaults to profile defaultConfiguration).' },
           no_restore: { type: 'boolean', description: 'Skip implicit NuGet restore (--no-restore).' },
           verbosity: { type: 'string', enum: ['quiet', 'minimal', 'normal', 'detailed'], description: 'MSBuild verbosity level (default "minimal").' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ target, configuration, no_restore, verbosity, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -171,10 +169,7 @@ const tools = [
           no_build: { type: 'boolean', description: 'Skip building before running tests (--no-build).' },
           verbosity: { type: 'string', enum: ['quiet', 'minimal', 'normal', 'detailed'], description: 'Test runner verbosity level (default "minimal").' },
           blame_hang_timeout: { type: 'string', description: 'Optional per-test hang timeout such as "30s", "5000ms", or "2m" (--blame-hang-timeout).' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_TIMEOUT_PROPS
         }
       },
       async run({ target, filter, configuration, no_build, verbosity, blame_hang_timeout, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
@@ -241,9 +236,7 @@ const tools = [
             items: { type: 'string', minLength: 1 },
             description: 'Optional list of up to 25 relative file or directory paths to include (--include).'
           },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_NO_DETACH_PROPS
         }
       },
       async run({ target, verify_no_changes, severity, include, timeout_ms, max_output_chars, force }, ctx, deps) {
@@ -297,9 +290,7 @@ const tools = [
           action: { type: 'string', enum: ['restore', 'clean', 'list_packages', 'list_references', 'sln_list', 'info'], description: 'Project action to run: restore, clean, list_packages, list_references, sln_list, or info.' },
           target: { type: 'string', description: 'Optional relative path to a .sln, .slnx, or .csproj inside the project folder (ignored for action="info").' },
           outdated: { type: 'boolean', description: 'Show outdated NuGet packages (valid only for action="list_packages").' },
-          timeout_ms: { type: 'number', minimum: 1000, maximum: 600000, description: 'Hard timeout in milliseconds (1000–600000, default 120000).' },
-          max_output_chars: { type: 'integer', minimum: 2000, maximum: 60000, description: 'Maximum output characters returned before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...EXEC_NO_DETACH_PROPS
         },
         required: ['action']
       },

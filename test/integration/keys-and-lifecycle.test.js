@@ -22,6 +22,8 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     assert.ok(initialKeyId);
     const initialToken = dash0.masterToken;
     assert.ok(initialToken && initialToken.length >= 24);
+    assert.equal(dash0.savedKeys, undefined, '/api/dashboard must not expose plaintext savedKeys');
+    assert.equal(dash0.recentProjects, undefined, '/api/dashboard must not expose legacy recentProjects');
 
     // Custom master-key management endpoints have been removed
     assert.equal((await app.admin('/api/keys/add', { method: 'POST', body: { name: 'Custom', token: 'custom_secondary_key_abcdef123456' } })).status, 404);
@@ -64,7 +66,7 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     assert.equal((await app.mcp('ping', {}, { workspaceId: ws2.id, bearer: oauthWs2.token.access_token })).status, 200);
   });
 
-  it('supports /api/job-logs, /api/stop-job, /api/clear-*, /api/restart (soft), /api/remove-recent-project, and /api/set-tunnel', async (t) => {
+  it('supports /api/job-logs, /api/stop-job, /api/clear-*, /api/restart (soft), /api/set-tunnel, and rejects removed /api/remove-recent-project', async (t) => {
     const dirA = createTempDir(t, 'emcp-life-a-');
     const dirB = createTempDir(t, 'emcp-life-b-');
     const app = await startTestServer(t, { projectRoot: dirA, enableShell: true });
@@ -128,13 +130,9 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     assert.equal(afterSoft.sessions.length, 0);
     assert.equal(afterSoft.transportErrors.length, 0);
 
-    // /api/remove-recent-project: switch dirA -> dirB, refuse removing active dirB, remove inactive dirA
+    // Legacy /api/remove-recent-project endpoint has been removed
     assert.equal((await app.admin('/api/set-project', { method: 'POST', body: { path: dirB } })).status, 200);
-    assert.equal((await app.admin('/api/remove-recent-project', { method: 'POST', body: { path: '' } })).status, 400);
-    assert.equal((await app.admin('/api/remove-recent-project', { method: 'POST', body: { path: dirB } })).status, 400);
-    const remA = await app.admin('/api/remove-recent-project', { method: 'POST', body: { path: dirA } });
-    assert.equal(remA.status, 200);
-    assert.equal(remA.data.removed, true);
+    assert.equal((await app.admin('/api/remove-recent-project', { method: 'POST', body: { path: dirA } })).status, 404);
 
     // /api/set-tunnel: rejects unknown mode and switches cleanly to 'none'
     const badTun = await app.admin('/api/set-tunnel', { method: 'POST', body: { mode: 'wireguard' } });
