@@ -133,8 +133,8 @@ describe('CLI Sandbox access control and 3-mode execution engine', () => {
 
   it('repl mode handles promptPattern, persistent state, reset/close, crash recovery, idle-settle, and forced in-flight close', async (t) => {
     const { registry } = setupCliSandbox(t, ({ replScript, hangReplScript }) => [
-      { identifier: 'repl-prompt', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, noOutputSettleMs: 350, exitCommand: 'exit', enabled: true },
-      { identifier: 'repl-idle', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript, '--no-prompt'], promptPattern: '', idleTimeoutMs: 200, noOutputSettleMs: 350, exitCommand: 'exit', enabled: true },
+      { identifier: 'repl-prompt', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, noOutputSettleMs: 1500, exitCommand: 'exit', enabled: true },
+      { identifier: 'repl-idle', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript, '--no-prompt'], promptPattern: '', idleTimeoutMs: 200, noOutputSettleMs: 1500, exitCommand: 'exit', enabled: true },
       { identifier: 'hang-repl', executablePath: process.execPath, mode: 'repl', defaultArgs: [hangReplScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 10000, noOutputSettleMs: 15000, timeoutMs: 15000, exitCommand: 'exit', enabled: true }
     ]);
 

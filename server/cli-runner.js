@@ -463,8 +463,15 @@ function createCliRunner({
     const entry = session.entry;
     const promptRe = compilePromptRegex(entry.promptPattern);
     const quietMs = Math.min(Number(entry.idleTimeoutMs) || 500, 600);
-    const maxWaitMs = Math.min(Math.max(quietMs * 2, 1000), Number(entry.timeoutMs) || 60000);
-    const initialWaitMs = Math.min(Math.max(quietMs, 500), maxWaitMs);
+    const maxWaitMs = promptRe
+      ? Math.min(Math.max(quietMs * 4, 5000), Number(entry.timeoutMs) || 60000)
+      : Math.min(Math.max(quietMs * 4, 2000), Number(entry.timeoutMs) || 60000);
+    const initialWaitMs = promptRe
+      ? maxWaitMs
+      : Math.min(Math.max(quietMs * 3, 1200), maxWaitMs);
+    const postChunkQuietMs = promptRe
+      ? Math.min(Math.max(quietMs * 2, 1000), maxWaitMs)
+      : quietMs;
 
     return await new Promise((resolve) => {
       let out = '';
@@ -519,7 +526,7 @@ function createCliRunner({
             }
             return;
           }
-          armQuiet();
+          armQuiet(postChunkQuietMs);
         },
         onClose: (code, err) => {
           const extra = err ? `\n${err.message}` : '';

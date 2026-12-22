@@ -41,6 +41,22 @@ describe('dashboard pure UI helper functions', () => {
     });
     assert.match(sReadBatch, />Read Batch<\/span>.*2 calls/);
 
+    const sBatchSearch = ui.formatCallTableSummaryHtml({
+      tool: 'batch_search',
+      ok: true,
+      meta: { totalCount: 2, tools: ['search_files', 'find_files'] }
+    });
+    assert.match(sBatchSearch, />Batch Search<\/span>.*2 calls/);
+
+    const sDetached = ui.formatCallTableSummaryHtml({
+      tool: 'execute_command',
+      ok: true,
+      meta: { command: 'npm test', detached: true, jobId: 'job#4' }
+    });
+    assert.match(sDetached, /Ran Command.*npm test.*Dispatched to Job#4/);
+    assert.equal(ui.formatDetachedJobLabel('job#7'), 'Job#7');
+    assert.equal(ui.formatDetachedJobLabel('12'), 'Job#12');
+
     assert.match(ui.formatCallTableSummaryHtml({ tool: 'dotnet_build', ok: true, meta: { target: 'src/App.csproj', configuration: 'Release' } }), /dotnet build.*App\.csproj · Release/);
     assert.match(ui.formatCallTableSummaryHtml({ tool: 'cargo_check', ok: true, meta: { package: 'core', release: true } }), /cargo check.*core · release/);
     assert.match(ui.formatCallTableSummaryHtml({ tool: 'node_script', ok: true, meta: { packageManager: 'pnpm', script: 'build' } }), /pnpm run.*build/);
@@ -127,8 +143,17 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { exitCode: 0 } }), 'row-finish-ok');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'python_test', ok: false, meta: { exitCode: 2 } }), 'row-finish-err');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'execute', ok: true, meta: { action: 'session_status' } }), '');
-    assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { detached: true } }), '');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'execute_command', ok: true, meta: { detached: true, jobId: 'job#1' } }), 'row-finish-detach');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'status', id: 'job#1', status: 'exited', exitCode: 0 } }), '');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'list', count: 2 } }), '');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: true, meta: { action: 'stop', id: 'job#1' } }), 'row-finish-ok');
+    assert.equal(ui.getCommandFinishShimmer({ tool: 'background_job', ok: false, meta: { action: 'stop', id: 'job#9' } }), 'row-finish-err');
     assert.equal(ui.getCommandFinishShimmer({ tool: 'read_file', ok: true, meta: { path: 'a.js' } }), '');
+    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'running' }), '');
+    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'exited', exitCode: 0 }), 'row-finish-ok');
+    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'stopped' }), 'row-finish-ok');
+    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'exited', exitCode: 1 }), 'row-finish-err');
+    assert.equal(ui.getJobFinishShimmer({ id: 'job#1', status: 'timed_out' }), 'row-finish-err');
 
     // Disable shell lock state under profile
     const locked = ui.getDisableShellControlState({
@@ -252,6 +277,7 @@ describe('dashboard pure UI helper functions', () => {
       'mcpUrl', 'cfProtoRow', 'workspaceFoldersList', 'addFolderBtn', 'restartQuickBtn', 'restartFullBtn',
       'secMasterToken', 'secMasterTokenToggleBtn', 'secRotateTokenBtn', 'revokeOAuthBtn',
       'sessionsCard', 'sessionEventsCard', 'jobsCard', 'replCard',
+      'shellWarnCollapse', 'shellWarn',
       'toolDrawer', 'toolDrawerBody', 'toolSearchInput', 'toolHideLockedCb',
       'cliToolDrawer', 'cliToolDrawerOverlay', 'cliToolDrawerTitle', 'cliToolDrawerBody',
       'profilesScopeSwitch', 'profTabBuiltIn', 'profTabCustom', 'profilesAvailableCard', 'profilesListWrap', 'profilesSelectorFoot', 'newProfileBtn',

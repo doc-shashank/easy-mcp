@@ -1487,7 +1487,7 @@ function dashboardData(wsId = 'default') {
     serverLogs: serverLogs.slice(-250),
     recentCalls: ws.recentCalls.map(({ argsFull, errorFull, resultFull, ua, ...summary }) => {
       const snap = ws.snapshots.getSnapshotMeta(summary.id);
-      const compactMeta = ((summary.tool === 'batch' || summary.tool === 'read_batch') && summary.meta && typeof summary.meta === 'object')
+      const compactMeta = ((summary.tool === 'batch' || summary.tool === 'read_batch' || summary.tool === 'batch_search') && summary.meta && typeof summary.meta === 'object')
         ? { ...summary.meta, steps: undefined }
         : summary.meta;
       return {
@@ -1556,11 +1556,15 @@ async function handleRpc(ws, msg, sessionId, source, userAgent, authCtx, signal 
         }
       }
       const exposedTools = ws.toolRegistry.toolList(authCtx);
+      const hasBatchSearch = exposedTools.some(t => t.name === 'batch_search');
       const hasReadBatch = exposedTools.some(t => t.name === 'read_batch');
       const hasBatch = exposedTools.some(t => t.name === 'batch');
       const protocolRules = [
         'Always read files (read_file/read_files) before editing them',
         'For edit_file/edit_files, prefer old_text + new_text with 2–3 lines of surrounding context and never combine old_text with start_line/end_line/insert_after_line',
+        hasBatchSearch
+          ? 'Prefer batch_search instead of read_batch for parallel search_files/find_files queries'
+          : '',
         hasReadBatch
           ? 'Prefer read_batch for parallel read-only exploration; use batch only when combining mutations'
           : (hasBatch ? 'Prefer batch meta tool for read only tasks' : ''),

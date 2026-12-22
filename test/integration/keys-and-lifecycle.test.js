@@ -76,10 +76,15 @@ describe('master key rotation API and control-plane lifecycle endpoints (in-proc
     });
     const jobId = started.data.result.match(/Started (job#\d+)/)?.[1];
     assert.ok(jobId);
-    await new Promise(r => setTimeout(r, 250));
 
     assert.equal((await app.admin('/api/job-logs?id=job%23999')).status, 404);
-    const jLog = await app.admin(`/api/job-logs?id=${encodeURIComponent(jobId)}`);
+    let jLog = null;
+    const logDeadline = Date.now() + 5000;
+    while (Date.now() < logDeadline) {
+      jLog = await app.admin(`/api/job-logs?id=${encodeURIComponent(jobId)}`);
+      if (jLog.status === 200 && /JOB_LOG_MARKER_/.test(jLog.data.log || '')) break;
+      await new Promise(r => setTimeout(r, 80));
+    }
     assert.equal(jLog.status, 200);
     assert.match(jLog.data.log, /JOB_LOG_MARKER_/);
     assertNoSecretLeak(jLog.data.log, [app.masterToken]);

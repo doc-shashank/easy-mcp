@@ -229,12 +229,17 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
 
     const jobStart = await app.callTool('background_job', {
       action: 'start',
-      command: `"${process.execPath}" -e "console.log('JOB_KEYS=' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(',')); console.log('${app.masterToken}'); setTimeout(()=>{}, 800)"`
+      command: `"${process.execPath}" -e "console.log('JOB_KEYS=' + Object.keys(process.env).filter(k=>/^EASY_MCP_/i.test(k)).join(',')); console.log('${app.masterToken}'); setTimeout(()=>{}, 5000)"`
     });
     const jobId = jobStart.data.result.match(/Started (job#\d+)/)?.[1];
     assert.ok(jobId);
-    await new Promise(r => setTimeout(r, 250));
-    const jStat = (await app.callTool('background_job', { action: 'status', id: jobId })).data.result;
+    let jStat = '';
+    const jobDeadline = Date.now() + 5000;
+    while (Date.now() < jobDeadline) {
+      jStat = (await app.callTool('background_job', { action: 'status', id: jobId })).data.result;
+      if (/^JOB_KEYS=/m.test(jStat)) break;
+      await new Promise(r => setTimeout(r, 80));
+    }
     assert.match(jStat, /JOB_KEYS=$/m);
     assertNoSecretLeak(jStat, [app.masterToken]);
     await app.callTool('background_job', { action: 'stop', id: jobId });

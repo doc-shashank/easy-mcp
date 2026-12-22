@@ -124,9 +124,13 @@
       <div class="alert-text"><strong>⚠ CRITICAL SECURITY ALERT:</strong> Workspace jail is completely disabled (<kbd>--dangerously-skip-jail</kbd>). Connected AI clients have unrestrained read, write, and command execution access to the entire file system.</div>
       <button type="button" class="btn btn-danger-ghost alert-btn" onclick="saveSetting('skipJail', false)">Re-enable Workspace Jail</button>
     </div>
-    <div class="danger-alert warn-alert" id="shellWarn">
-      <div class="alert-text"><strong>⚠ SHELL EXECUTION IS ON:</strong> Connected AI clients can run arbitrary OS commands, bypassing Workspace Jail, Secret Guard, and Undo Snapshots. Turn Shell off when you are done running tests or builds.</div>
-      <button type="button" class="btn alert-btn" onclick="saveSetting('disableShell', true)">Turn Shell Off</button>
+    <div class="alert-collapse" id="shellWarnCollapse" aria-hidden="true">
+      <div class="alert-collapse-inner">
+        <div class="danger-alert warn-alert" id="shellWarn">
+          <div class="alert-text"><strong>⚠ SHELL EXECUTION IS ON:</strong> Connected AI clients can run arbitrary OS commands, bypassing Workspace Jail, Secret Guard, and Undo Snapshots. Turn Shell off when you are done running tests or builds.</div>
+          <button type="button" class="btn alert-btn" onclick="saveSetting('disableShell', true)">Turn Shell Off</button>
+        </div>
+      </div>
     </div>
     <div class="danger-alert warn-alert" id="secretsWarn">
       <div class="alert-text"><strong>⚠ SECRET GUARD IS OFF:</strong> AI clients can read, search, and modify <code>.env</code> files, private keys, certificates, and credentials inside your workspace.</div>

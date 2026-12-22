@@ -58,6 +58,25 @@ describe('batch and read_batch execution, snapshots, and pacing', () => {
       calls: [{ tool: 'write_file', arguments: { path: 'never2.txt', content: 'x' } }]
     }), 'BATCH_NON_READONLY');
 
+    // batch_search executes search_files + find_files in parallel and rejects non-search tools
+    const bsRes = await registry.callToolDetailed('batch_search', {
+      calls: [
+        { id: 's1', tool: 'search_files', arguments: { query: 'ok' } },
+        { id: 'f1', tool: 'find_files', arguments: { pattern: '*.txt' } }
+      ]
+    });
+    assert.equal(bsRes.isError, false);
+    assert.match(bsRes.text, /^batch_search: 2\/2 succeeded/);
+    assert.match(bsRes.text, /a\.txt/);
+
+    await assertRejectsCode(() => registry.callToolDetailed('batch_search', {
+      calls: [{ tool: 'read_file', arguments: { path: 'a.txt' } }]
+    }), 'VALIDATION_ERROR');
+
+    await assertRejectsCode(() => registry.callToolDetailed('batch', {
+      calls: [{ tool: 'batch_search', arguments: { calls: [{ tool: 'find_files', arguments: { pattern: '*' } }] } }]
+    }), 'NESTED_BATCH');
+
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
       calls: [
         { tool: 'write_file', arguments: { path: 'never3.txt', content: 'x' } },
@@ -205,7 +224,12 @@ describe('batch and read_batch execution, snapshots, and pacing', () => {
   });
 
   it('enforces natural command rate limiting and coalescing inside batch', async (t) => {
-    const { registry } = createTestRegistry(t, { disableShell: false });
+    const clock = createFakeClock(100_000);
+    const { registry } = createTestRegistry(t, {
+      disableShell: false,
+      now: clock.now,
+      sleep: clock.sleep
+    });
 
     // Different command within 500ms of active background job -> rate limited
     const cmdSlowA = `"${process.execPath}" -e "setTimeout(()=>{}, 4000)"`;

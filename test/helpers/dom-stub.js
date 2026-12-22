@@ -149,6 +149,9 @@ class FakeElement {
   get name() { return this._attrs.get('name') || ''; }
   set name(v) { this._attrs.set('name', String(v || '')); }
 
+  get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+
   get textContent() {
     if (this.children.length === 0) return this._textContent;
     return this._textContent + this.children.map(c => c.textContent).join('');
@@ -582,7 +585,7 @@ function loadDashboardApp({
     decodeURIComponent,
     requestAnimationFrame: (fn) => { fn(); return 0; },
     setTimeout: (fn, ms) => {
-      const id = setTimeout(() => { timers.delete(id); fn(); }, Math.min(ms || 0, 50));
+      const id = setTimeout(() => { timers.delete(id); fn(); }, Math.max(0, Number(ms) || 0));
       if (typeof id.unref === 'function') id.unref();
       timers.add(id);
       return id;

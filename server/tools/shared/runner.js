@@ -62,8 +62,10 @@ function createProcessRunner({
   onJobsChanged,
   onJobActivity = null,
   resolveActiveProfile,
-  getCliRunner = () => null
+  getCliRunner = () => null,
+  now = Date.now
 }) {
+  const nowFn = typeof now === 'function' ? now : Date.now;
   const jobs = new Map();
   let jobSeq = 0;
 
@@ -74,7 +76,7 @@ function createProcessRunner({
   let shellRunSeq = 0;
 
   function pruneCompletedShellRuns() {
-    const now = Date.now();
+    const now = nowFn();
     for (const [k, v] of recentCompletedShellRuns.entries()) {
       if (now - v.ts > SHELL_DEDUP_COOLDOWN_MS) recentCompletedShellRuns.delete(k);
     }
@@ -87,7 +89,7 @@ function createProcessRunner({
 
   function recordCompletedShellRun(cmdNorm, exitCode, output, errorCode = '') {
     if (!cmdNorm) return;
-    recentCompletedShellRuns.set(cmdNorm, { ts: Date.now(), exitCode, output, errorCode });
+    recentCompletedShellRuns.set(cmdNorm, { ts: nowFn(), exitCode, output, errorCode });
     pruneCompletedShellRuns();
   }
 
@@ -124,7 +126,7 @@ function createProcessRunner({
   }
 
   function checkAndRegisterShellRun(cmdNorm, rawCmd, { force = false, allowCompletedCache = true } = {}) {
-    const now = Date.now();
+    const now = nowFn();
     pruneCompletedShellRuns();
     let latestAny = null;
     let latestSame = null;
@@ -388,7 +390,7 @@ function createProcessRunner({
     if (hadJobs) notifyJobsChanged();
   }
 
-  function promoteChildToJob(child, label, initialOut, startedAtMs = Date.now()) {
+  function promoteChildToJob(child, label, initialOut, startedAtMs = nowFn()) {
     let running = 0;
     for (const j of jobs.values()) { if (j.status === 'running') running++; }
     if (running >= MAX_RUNNING_JOBS) return null;

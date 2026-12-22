@@ -88,7 +88,7 @@ Switchable live per workspace from the **MCP** tab (saved in `~/.easy-mcp/worksp
 ## Reference Documentation
 
 - [Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md) — `v3.0.0-alpha.1` pre-release notice, upcoming `v3.0.0` features, and latest stable `v2.7.1` highlights.
-- [Tools Reference (`docs/TOOLS.md`)](docs/TOOLS.md) — full 39-tool catalog, MCP annotations, batching, and editing capabilities.
+- [Tools Reference (`docs/TOOLS.md`)](docs/TOOLS.md) — full 40-tool catalog, MCP annotations, batching, and editing capabilities.
 - [Profiles, CLI Sandbox & Dashboard (`docs/PROFILES.md`)](docs/PROFILES.md) — ecosystem profiles, 3-mode CLI runner, and dashboard controls.
 - [Security Model (`docs/SECURITY.md`)](docs/SECURITY.md) — OAuth 2.1 scopes, Folder Jail, Secret Guard, and SSRF protection.
 - [CLI Options (`docs/CLI_OPTIONS.md`)](docs/CLI_OPTIONS.md) — command-line flags and configuration files.

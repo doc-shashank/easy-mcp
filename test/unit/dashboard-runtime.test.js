@@ -700,5 +700,56 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     // Default workspace cannot be reset or deleted
     app.eval("openDeleteOrResetWorkspaceModal('default')");
     assert.notEqual(app.document.getElementById('deleteWorkspaceOverlay').style.display, 'flex');
+
+    // Shell ON: no "SHELL ON" pill in workspace badge, and #shellWarnCollapse smoothly toggles is-open
+    currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default Workspace',
+      isDefaultWorkspace: true,
+      disableShell: false,
+      readOnly: false,
+      jobs: [{ id: 'job#1', command: 'npm test', status: 'running', startedAt: new Date().toISOString() }],
+      profilesState
+    });
+    app.eval("enterWorkspaceView('default', 'security', { force: true })");
+    await app.eval('tick()');
+    await app.flush();
+    assert.equal(app.document.getElementById('wsStatusFlags').innerHTML.includes('SHELL ON'), false, 'SHELL ON pill must be removed from workspace badge');
+    assert.equal(app.document.getElementById('shellWarnCollapse').classList.contains('is-open'), true, 'Shell warning banner should open when shell is enabled');
+    assert.equal(app.document.getElementById('shellWarnCollapse').getAttribute('aria-hidden'), 'false');
+
+    // Jobs table shimmer: transitioning job#1 from running -> exited(0) triggers green one-shot shimmer; job#2 running -> exited(1) triggers red
+    currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default Workspace',
+      isDefaultWorkspace: true,
+      disableShell: true,
+      jobs: [
+        { id: 'job#1', command: 'npm test', status: 'exited', exitCode: 0, startedAt: new Date().toISOString() },
+        { id: 'job#2', command: 'npm run fail', status: 'running', startedAt: new Date().toISOString() }
+      ],
+      profilesState
+    });
+    await app.eval('tick()');
+    await app.flush();
+    assert.equal(app.document.getElementById('shellWarnCollapse').classList.contains('is-open'), false, 'Shell warning banner should collapse when shell is disabled');
+    const job1Row = [...app.document.getElementById('jobsBody').children].find(el => el.dataset.jobRowId === 'job#1');
+    assert.ok(job1Row && job1Row.classList.contains('row-finish-ok'), 'Finished exit-0 job row should trigger green shimmer');
+
+    currentDash = sampleDashboardPayload({
+      workspaceId: 'default',
+      workspaceName: 'Default Workspace',
+      isDefaultWorkspace: true,
+      disableShell: true,
+      jobs: [
+        { id: 'job#1', command: 'npm test', status: 'exited', exitCode: 0, startedAt: new Date().toISOString() },
+        { id: 'job#2', command: 'npm run fail', status: 'exited', exitCode: 1, startedAt: new Date().toISOString() }
+      ],
+      profilesState
+    });
+    await app.eval('tick()');
+    await app.flush();
+    const job2Row = [...app.document.getElementById('jobsBody').children].find(el => el.dataset.jobRowId === 'job#2');
+    assert.ok(job2Row && job2Row.classList.contains('row-finish-err'), 'Finished non-zero exit job row should trigger red shimmer');
   });
 });

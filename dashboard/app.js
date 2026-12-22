@@ -17,7 +17,8 @@ const TOOL_ICON_CAT = {
   git: 'git',
   fetch_url: 'web',
   batch: 'workflow',
-  read_batch: 'workflow'
+  read_batch: 'workflow',
+  batch_search: 'workflow'
 };
 
 const TOOL_ICONS = {
@@ -59,12 +60,13 @@ const TOOL_ICONS = {
   available_paths: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="8 13 10.5 15.5 8 18"/><line x1="13" y1="18" x2="16.5" y2="18"/>',
   execute: '<rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="7 9 10 12 7 15"/><line x1="12" y1="15" x2="17" y2="15"/>',
   batch: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>',
-  read_batch: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>'
+  read_batch: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>',
+  batch_search: '<rect x="3" y="3" width="6.5" height="6.5" rx="1"/><rect x="3" y="13.5" width="6.5" height="6.5" rx="1"/><circle cx="16.5" cy="11.5" r="4"/><path d="m19.5 14.5 2.5 2.5"/>'
 };
 const FALLBACK_TOOL_ICON = '<circle cx="12" cy="12" r="4"/>';
 
 function isBatchToolName(tool){
-  return tool === 'batch' || tool === 'read_batch';
+  return tool === 'batch' || tool === 'read_batch' || tool === 'batch_search';
 }
 
 function toolIconSvg(name, extraClass){
@@ -213,6 +215,19 @@ function syncCfProtoFade(isCloudflare){
   if (cfHttp2) cfHttp2.disabled = !isCf;
 }
 
+function setShellWarnVisible(visible){
+  if (typeof document === 'undefined') return;
+  const show = !!visible;
+  const wrap = document.getElementById('shellWarnCollapse');
+  const el = document.getElementById('shellWarn');
+  if (wrap) {
+    wrap.classList.toggle('is-open', show);
+    wrap.setAttribute('aria-hidden', show ? 'false' : 'true');
+  } else if (el) {
+    el.style.display = show ? 'flex' : 'none';
+  }
+}
+
 function renderMcpDraftState(){
   if (typeof document === 'undefined') return;
   const draftBanner = document.getElementById('newWsDraftBanner');
@@ -229,11 +244,12 @@ function renderMcpDraftState(){
 
   if (isNewWorkspaceDraft) {
     if (typeof cancelInlineWorkspaceRename === 'function') cancelInlineWorkspaceRename();
-    const warnIds = ['missingRootWarn', 'jailWarn', 'shellWarn', 'secretsWarn'];
+    const warnIds = ['missingRootWarn', 'jailWarn', 'secretsWarn'];
     for (const wid of warnIds) {
       const el = document.getElementById(wid);
       if (el) el.style.display = 'none';
     }
+    setShellWarnVisible(false);
     const pill = document.getElementById('topbarWsBadge');
     if (pill) {
       pill.classList.remove('is-editable', 'is-editing');
@@ -584,6 +600,14 @@ function detailTextareaRow(k, v, opts){
     '<div class="v">' + textareaRowMarkup(v, opts) + '</div></div>';
 }
 
+function formatDetachedJobLabel(jobId){
+  const raw = String(jobId ?? '').trim();
+  if (!raw) return 'Job';
+  if (/^job#/i.test(raw)) return 'Job#' + raw.slice(4);
+  if (/^\d+$/.test(raw)) return 'Job#' + raw;
+  return raw;
+}
+
 function formatCallTableSummaryHtml(c){
   if (!c) return '';
   if (c.ok === false) {
@@ -614,6 +638,7 @@ function formatCallTableSummaryHtml(c){
     return parts.length ? parts.join('/') : '.';
   };
 
+  const bodyHtml = (() => {
   switch (tool) {
     case 'project_summary':
       return verb('Checked project summary');
@@ -868,6 +893,7 @@ function formatCallTableSummaryHtml(c){
       const modeTag = m.mode === 'repl' ? ' [REPL]' : '';
       return verb('CLI ' + id) + rest(modeTag + (preview ? ': ' + preview : ''));
     }
+    case 'batch_search':
     case 'read_batch':
     case 'batch': {
       const toolsList = Array.isArray(m.tools)
@@ -878,12 +904,19 @@ function formatCallTableSummaryHtml(c){
       const adds = Number(m.addedLines || 0);
       const dels = Number(m.removedLines || 0);
       const statsHtml = (adds > 0 ? ' ' + addSpan('+' + adds) : '') + (dels > 0 ? ' ' + delSpan('-' + dels) : '');
-      const label = tool === 'read_batch' ? 'Read Batch' : 'Batch';
+      const label = tool === 'batch_search' ? 'Batch Search' : (tool === 'read_batch' ? 'Read Batch' : 'Batch');
       return verb(label) + rest(' (' + n + ' call' + (n === 1 ? '' : 's') + (preview ? ': ' + preview : '') + ')') + statsHtml;
     }
     default:
       return esc(c.summary || tool || 'tool');
   }
+  })();
+
+  if (m.detached && !isBatchToolName(tool)) {
+    const dest = m.jobId ? formatDetachedJobLabel(m.jobId) : 'background job';
+    return bodyHtml + rest(' · ') + '<span class="sum-detach">Dispatched to ' + esc(dest) + '</span>';
+  }
+  return bodyHtml;
 }
 
 function formatCallTime(iso){
@@ -5252,6 +5285,8 @@ function resetTransientWorkspaceState(){
   callsTableHydrated = false;
   maxSeenDoneCallId = 0;
   seenDoneCallIds.clear();
+  jobsTableHydrated = false;
+  prevJobStatuses.clear();
   liveCallStartMs.clear();
   isMasterTokenRevealed = false;
   syncMasterTokenInputDisplay();
@@ -6405,7 +6440,7 @@ function formatBatchStepSublineHtml(step, animate){
 
 function formatBatchRowHeadHtml(c, isLive){
   const m = (c && c.meta && typeof c.meta === 'object') ? c.meta : {};
-  const label = c && c.tool === 'read_batch' ? 'Read Batch' : 'Batch';
+  const label = c && c.tool === 'batch_search' ? 'Batch Search' : (c && c.tool === 'read_batch' ? 'Read Batch' : 'Batch');
   const steps = isLive
     ? (Array.isArray(c.liveSteps) ? c.liveSteps : [])
     : (Array.isArray(m.stepSummaries) ? m.stepSummaries : []);
@@ -6626,20 +6661,38 @@ function getCommandFinishShimmer(c){
   if (!c || typeof c !== 'object') return '';
   const m = (c.meta && typeof c.meta === 'object') ? c.meta : null;
   if (c.tool === 'execute' && m && (m.action === 'session_status' || m.action === 'close_session')) return '';
+  if (c.tool === 'background_job') {
+    let act = m && m.action ? m.action : '';
+    if (!act && c.argsObj && c.argsObj.action) act = c.argsObj.action;
+    else if (!act && typeof c.args === 'string' && c.args.trim()) {
+      try { const parsed = JSON.parse(c.args); if (parsed && parsed.action) act = parsed.action; } catch {}
+    }
+    if (act === 'status' || act === 'list') return '';
+    if (act === 'stop' || act === 'start') return c.ok === false ? 'row-finish-err' : 'row-finish-ok';
+    return '';
+  }
   const isCmd = COMMAND_EXEC_TOOLS.has(c.tool)
-    || (c.tool === 'background_job' && m && m.action === 'start')
     || (m && typeof m.exitCode === 'number');
   if (!isCmd) return '';
-  if (m && m.detached) return '';
+  if (m && m.detached) return 'row-finish-detach';
   if (m && m.exitCode !== undefined && m.exitCode !== null) {
     return Number(m.exitCode) === 0 ? 'row-finish-ok' : 'row-finish-err';
   }
   return c.ok === false ? 'row-finish-err' : 'row-finish-ok';
 }
 
+function getJobFinishShimmer(j){
+  if (!j || typeof j !== 'object' || j.status === 'running') return '';
+  if (j.status === 'stopped') return 'row-finish-ok';
+  if (j.status === 'exited') {
+    return (j.exitCode === 0 || j.exitCode == null) ? 'row-finish-ok' : 'row-finish-err';
+  }
+  return 'row-finish-err';
+}
+
 function triggerCallFinishShimmer(tr, shimmerCls){
   if (!tr || !shimmerCls) return;
-  tr.classList.remove('call-row-enter', 'row-finish-ok', 'row-finish-err');
+  tr.classList.remove('call-row-enter', 'row-finish-ok', 'row-finish-err', 'row-finish-detach');
   if (tr._enterTimer) {
     clearTimeout(tr._enterTimer);
     tr._enterTimer = null;
@@ -6651,7 +6704,7 @@ function triggerCallFinishShimmer(tr, shimmerCls){
   void tr.offsetWidth;
   tr.classList.add(shimmerCls);
   const cleanup = () => {
-    tr.classList.remove('row-finish-ok', 'row-finish-err');
+    tr.classList.remove('row-finish-ok', 'row-finish-err', 'row-finish-detach');
     if (tr._finishShimmerTimer) {
       clearTimeout(tr._finishShimmerTimer);
       tr._finishShimmerTimer = null;
@@ -6660,6 +6713,9 @@ function triggerCallFinishShimmer(tr, shimmerCls){
   tr.addEventListener('animationend', cleanup, { once: true });
   tr._finishShimmerTimer = setTimeout(cleanup, 1200);
 }
+
+let jobsTableHydrated = false;
+const prevJobStatuses = new Map();
 
 let prevCallsFilterState = '';
 let callsTableHydrated = false;
@@ -6911,7 +6967,6 @@ async function tick(){
     if (flagsEl) {
       const flagPills = [];
       if (effReadOnly) flagPills.push('<span class="ws-flag-pill">READ-ONLY</span>');
-      if (!effDisableShell) flagPills.push('<span class="ws-flag-pill">SHELL ON</span>');
       if (d.protectSecrets === false) flagPills.push('<span class="ws-flag-pill">SECRETS OFF</span>');
       if (d.skipJail) flagPills.push('<span class="ws-flag-pill is-danger">NO JAIL</span>');
       flagsEl.innerHTML = flagPills.join('');
@@ -6925,8 +6980,7 @@ async function tick(){
     if (secDot) secDot.style.display = (d.skipJail || !effDisableShell || d.protectSecrets === false) ? 'inline-block' : 'none';
 
     document.getElementById('jailWarn').style.display = d.skipJail ? 'flex' : 'none';
-    const shellWarnEl = document.getElementById('shellWarn');
-    if (shellWarnEl) shellWarnEl.style.display = !effDisableShell ? 'flex' : 'none';
+    setShellWarnVisible(!effDisableShell);
     const secretsWarnEl = document.getElementById('secretsWarn');
     if (secretsWarnEl) secretsWarnEl.style.display = d.protectSecrets === false ? 'flex' : 'none';
     document.getElementById('togReadOnly').checked = d.readOnly;
@@ -7075,6 +7129,30 @@ async function tick(){
     const jobsKey = JSON.stringify(jobsList);
     if (jobsKey !== prevJobsKey) {
       prevJobsKey = jobsKey;
+      const newlyFinishedJobShimmers = [];
+      if (!jobsTableHydrated) {
+        jobsTableHydrated = true;
+        prevJobStatuses.clear();
+        for (const j of jobsList) {
+          if (j && j.id != null) prevJobStatuses.set(String(j.id), j.status);
+        }
+      } else {
+        const currentIds = new Set();
+        for (const j of jobsList) {
+          if (!j || j.id == null) continue;
+          const jid = String(j.id);
+          currentIds.add(jid);
+          const prevStatus = prevJobStatuses.get(jid);
+          if (j.status !== 'running' && (!prevStatus || prevStatus === 'running')) {
+            const cls = getJobFinishShimmer(j);
+            if (cls) newlyFinishedJobShimmers.push({ id: jid, cls });
+          }
+          prevJobStatuses.set(jid, j.status);
+        }
+        for (const oldId of [...prevJobStatuses.keys()]) {
+          if (!currentIds.has(oldId)) prevJobStatuses.delete(oldId);
+        }
+      }
       const jb = document.getElementById('jobsBody');
       const jTbl = jb.closest('table');
       if (jTbl) jTbl.classList.toggle('is-empty', jobsList.length === 0);
@@ -7107,6 +7185,20 @@ async function tick(){
         tr => tr.dataset.jobRowId ? 'job:' + tr.dataset.jobRowId : '',
         ''
       );
+      const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reducedMotion && newlyFinishedJobShimmers.length) {
+        const rowsByJobId = new Map();
+        for (const child of [...jb.children]) {
+          if (child && child.dataset && child.dataset.jobRowId) {
+            rowsByJobId.set(child.dataset.jobRowId, child);
+          }
+        }
+        for (const item of newlyFinishedJobShimmers) {
+          const tr = rowsByJobId.get(item.id);
+          if (tr) triggerCallFinishShimmer(tr, item.cls);
+        }
+      }
     }
 
     // Active CLI REPL Sessions card
@@ -7294,10 +7386,12 @@ if (typeof module !== 'undefined' && module.exports) {
     formatDurationShort,
     formatCallMetaChipHtml,
     formatCallTableSummaryHtml,
+    formatDetachedJobLabel,
     formatBatchRowHeadHtml,
     formatBatchStepSublineHtml,
     renderBatchCallCellHtml,
     getCommandFinishShimmer,
+    getJobFinishShimmer,
     getDisableShellControlState,
     filterToolsList,
     isToolLockedOff,
