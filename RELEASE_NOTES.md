@@ -18,6 +18,7 @@
 - **Renamed `read_batch` to `batch_read`:** Renamed the read-only batch workflow tool from `read_batch` to `batch_read` across the server registry, MCP `initialize` protocol instructions, tool descriptions/error messages, dashboard icons/labels (`Batch Read`), docs, and tests for consistent `batch` / `batch_read` / `batch_search` naming.
 - **Jobs Table Shimmer & Detached Call Indicators:** Added green/red one-shot completion shimmer animations to the **Active Background Jobs** table (green on exit 0 or stop, red on non-zero exit/error/timeout). Detached command calls now display `Dispatched to Job#<number>` in the Tool Calls table with a white one-shot shimmer; checking jobs (`status`/`list`) no longer triggers a shimmer, while stopping a job (`stop`) triggers a green shimmer on success.
 - **Smooth Shell Warning Banner & Cleaner Workspace Pill:** Enabling Shell now smoothly fades in the **SHELL EXECUTION IS ON** banner while sliding Security Page content down (and collapses smoothly when turned off), and removed the redundant `SHELL ON` pill from the topbar workspace badge.
+- **Modular Dashboard Decomposition:** Split the monolithic `dashboard/app.js` into manifest-ordered modules under `dashboard/js/` (`core/` and `views/`), keeping `dashboard/app.js` as a lightweight facade while updating `server/index.js`, `AGENTS.md`, and test harness loading.
 
 ## Upcoming Features (v3.0.0 — Alpha 1)
 
