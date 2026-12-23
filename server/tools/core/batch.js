@@ -4,6 +4,7 @@ const path = require('path');
 const { ScopeError, codedError } = require('../../security');
 const { sleepAbortable } = require('../shared/runner');
 const { safePrefix, redactProjectRoot, allocateWaterFillingBudget } = require('../shared/output');
+const { canonPathKey } = require('../shared/fs-helpers');
 
 const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
 const BATCH_TOOL_NAMES = new Set(['batch', 'batch_read', 'batch_search']);
@@ -68,7 +69,7 @@ const PIPE_TARGET_TOOLS = new Set(['read_files', 'file_outline']);
     let unavailableReason = '';
     let hadMutation = false;
 
-    const canonOf = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+    const canonOf = canonPathKey;
 
     function markPriorEntriesTouched(targetCanon, { touchMoveSrc = false, touchMoveDst = false, touchFile = false, includeSubtree = false }) {
       const prefix = targetCanon.endsWith(path.sep) ? targetCanon : (targetCanon + path.sep);

@@ -1,43 +1,9 @@
 'use strict';
 
 const { codedError } = require('../../security');
+const { countLineDiff } = require('../../../shared/line-diff');
 
 const MAX_EDIT_DIFF_CHARS = 16000;
-
-function countLineDiff(oldStr, newStr) {
-  const normOld = oldStr == null ? '' : String(oldStr).replace(/\r\n/g, '\n');
-  const normNew = newStr == null ? '' : String(newStr).replace(/\r\n/g, '\n');
-  const a = normOld === '' ? [] : normOld.split('\n');
-  const b = normNew === '' ? [] : normNew.split('\n');
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < (a.length - prefix) && suffix < (b.length - prefix) && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
-    suffix++;
-  }
-  const midA = a.slice(prefix, a.length - suffix);
-  const midB = b.slice(prefix, b.length - suffix);
-  if (midA.length === 0) return { addedLines: midB.length, removedLines: 0 };
-  if (midB.length === 0) return { addedLines: 0, removedLines: midA.length };
-  if (midA.length * midB.length <= 160000) {
-    const m = midA.length;
-    const n = midB.length;
-    let prev = new Int32Array(n + 1);
-    let curr = new Int32Array(n + 1);
-    for (let i = m - 1; i >= 0; i--) {
-      curr.fill(0);
-      for (let j = n - 1; j >= 0; j--) {
-        curr[j] = midA[i] === midB[j] ? prev[j + 1] + 1 : (prev[j] >= curr[j + 1] ? prev[j] : curr[j + 1]);
-      }
-      const tmp = prev;
-      prev = curr;
-      curr = tmp;
-    }
-    const lcs = prev[0];
-    return { addedLines: n - lcs, removedLines: m - lcs };
-  }
-  return { addedLines: midB.length, removedLines: midA.length };
-}
 
 function lineSpanAt(text, index, length) {
   const startLine = text.slice(0, index).split('\n').length;

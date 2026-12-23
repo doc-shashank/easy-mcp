@@ -4,40 +4,45 @@ const fs = require('fs');
 const path = require('path');
 const { sha256Buf, codedError } = require('../../security');
 const { buildDiffTextMeta, MAX_EDIT_DIFF_CHARS } = require('../shared/edit-engine');
-const { movePathCrossDevice } = require('../shared/fs-helpers');
+const { canonPathKey, isBinaryBuffer, movePathCrossDevice } = require('../shared/fs-helpers');
 
-function isBinaryBuffer(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
-  const sample = buf.subarray(0, Math.min(buf.length, 8192));
-  return sample.includes(0);
-}
-
-function buildWriteDiffMeta(existed, prevBuf, finalContent) {
-  if (!existed) {
-    return buildDiffTextMeta('', finalContent, 1);
-  }
-  if (!Buffer.isBuffer(prevBuf)) {
-    return {
-      prevUnavailable: true,
-      insertedText: finalContent.slice(0, MAX_EDIT_DIFF_CHARS),
-      insertedTruncated: finalContent.length > MAX_EDIT_DIFF_CHARS
-    };
-  }
-  if (isBinaryBuffer(prevBuf)) {
-    return {
-      binaryPrev: true,
-      insertedText: finalContent.slice(0, MAX_EDIT_DIFF_CHARS),
-      insertedTruncated: finalContent.length > MAX_EDIT_DIFF_CHARS
-    };
-  }
-  return buildDiffTextMeta(prevBuf.toString('utf8'), finalContent, 1);
+function buildFileDiffMeta(existed, prevBuf, finalContent, { isDelete = false } = {}) {
+  if (!existed) return buildDiffTextMeta('', finalContent, 1);
+  const tail = isDelete
+    ? {}
+    : {
+        insertedText: finalContent.slice(0, MAX_EDIT_DIFF_CHARS),
+        insertedTruncated: finalContent.length > MAX_EDIT_DIFF_CHARS
+      };
+  if (!Buffer.isBuffer(prevBuf)) return { prevUnavailable: true, ...tail };
+  if (isBinaryBuffer(prevBuf)) return { [isDelete ? 'binary' : 'binaryPrev']: true, ...tail };
+  const prevText = prevBuf.toString('utf8');
+  const diff = buildDiffTextMeta(prevText, isDelete ? '' : finalContent, 1);
+  return isDelete
+    ? { lines: prevText.length === 0 ? 0 : prevText.split('\n').length, ...diff }
+    : diff;
 }
 
 function isSubPath(parentDir, candidate) {
-  const rel = process.platform === 'win32'
-    ? path.relative(parentDir.toLowerCase(), candidate.toLowerCase())
-    : path.relative(parentDir, candidate);
+  const rel = path.relative(canonPathKey(parentDir), canonPathKey(candidate));
   return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+function resolveMoveTarget(src, srcRel, dst, dstRelInit, rawTo) {
+  if (canonPathKey(src) !== canonPathKey(dst)) {
+    return { unchanged: false, isCaseOnlyWin32Rename: false, dstActual: dst, dstRel: dstRelInit };
+  }
+  const targetBase = path.basename(rawTo.trim());
+  if (process.platform === 'win32' && path.basename(src) !== targetBase) {
+    const srcPosixDir = path.posix.dirname(String(srcRel).replace(/\\/g, '/'));
+    return {
+      unchanged: false,
+      isCaseOnlyWin32Rename: true,
+      dstActual: path.join(path.dirname(dst), targetBase),
+      dstRel: srcPosixDir === '.' ? targetBase : `${srcPosixDir}/${targetBase}`
+    };
+  }
+  return { unchanged: true, isCaseOnlyWin32Rename: false, dstActual: dst, dstRel: dstRelInit };
 }
 
 const tools = [
@@ -79,11 +84,8 @@ const tools = [
       const preChecked = [];
       const seenAbs = new Set();
       for (const f of files) {
-        if (!f.path.trim()) {
-          throw codedError('VALIDATION_ERROR', 'Each entry in files must have a non-empty string path and string content');
-        }
         const { abs, rel } = deps.fs.resolveWritePath(f.path, ctx.allowShellScope);
-        const normKey = process.platform === 'win32' ? abs.toLowerCase() : abs;
+        const normKey = canonPathKey(abs);
         if (seenAbs.has(normKey)) {
           throw codedError('VALIDATION_ERROR', `Duplicate path in write_files: "${rel}"`);
         }
@@ -120,7 +122,7 @@ const tools = [
         for (const { rel, content, newBuf, existed, prevBuf } of validated) {
           const bytes = newBuf.length;
           const lines = content.length === 0 ? 0 : content.split('\n').length;
-          const diffMeta = buildWriteDiffMeta(existed, prevBuf, content);
+          const diffMeta = buildFileDiffMeta(existed, prevBuf, content);
           metaFiles.push({ path: rel, bytes, lines, created: !existed, ...diffMeta });
           linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
         }
@@ -148,7 +150,6 @@ const tools = [
     },
     write: true,
     async run({ path: p }, ctx, deps) {
-      if (!p.trim()) throw codedError('VALIDATION_ERROR', 'path must be a non-empty string');
       const { abs, rel } = deps.fs.resolveWritePath(p, ctx.allowShellScope);
       return await deps.fs.withFileLock(abs, async () => {
         let snap;
@@ -174,16 +175,7 @@ const tools = [
             snapReason
           );
         }
-        let delMeta = { path: rel, bytes: st.size };
-        if (!Buffer.isBuffer(prevBuf)) {
-          delMeta.prevUnavailable = true;
-        } else if (isBinaryBuffer(prevBuf)) {
-          delMeta.binary = true;
-        } else {
-          const prevText = prevBuf.toString('utf8');
-          const lines = prevText.length === 0 ? 0 : prevText.split('\n').length;
-          delMeta = { ...delMeta, lines, ...buildDiffTextMeta(prevText, '', 1) };
-        }
+        const delMeta = { path: rel, bytes: st.size, ...buildFileDiffMeta(true, prevBuf, '', { isDelete: true }) };
         return { text: `Deleted ${rel}`, meta: delMeta };
       });
     }
@@ -205,11 +197,8 @@ const tools = [
     },
     write: true,
     async run({ from, to }, ctx, deps) {
-      if (!from.trim() || !to.trim()) {
-        throw codedError('VALIDATION_ERROR', 'Both from and to must be non-empty paths');
-      }
-      const { abs: src, rel: srcRel } = deps.fs.resolveWritePath(from, ctx.allowShellScope);
-      const { abs: dst, rel: dstRelInit } = deps.fs.resolveWritePath(to, ctx.allowShellScope);
+      const { abs: src, rel: srcRel } = deps.fs.resolveWritePath(from, ctx.allowShellScope, 'from');
+      const { abs: dst, rel: dstRelInit } = deps.fs.resolveWritePath(to, ctx.allowShellScope, 'to');
       return await deps.fs.withFileLock([src, dst], async () => {
         let srcStat;
         try {
@@ -231,45 +220,29 @@ const tools = [
           await deps.pathGuard.assertDirHasNoSensitiveFiles(src);
           await deps.pathGuard.assertDirHasNoGitInternal(src, { forceBlock: !ctx.allowShellScope });
         }
-        const targetBase = path.basename(to.trim());
-        const sameCanonicalPath = process.platform === 'win32'
-          ? src.toLowerCase() === dst.toLowerCase()
-          : src === dst;
-        let dstActual = dst;
-        let isCaseOnlyWin32Rename = false;
-        if (sameCanonicalPath) {
-          if (process.platform === 'win32' && path.basename(src) !== targetBase) {
-            dstActual = path.join(path.dirname(dst), targetBase);
-            isCaseOnlyWin32Rename = true;
-          } else {
-            return {
-              text: `Unchanged ${srcRel} (source and destination are identical)`,
-              meta: { from: srcRel, to: dstRelInit, renamed: false, unchanged: true }
-            };
-          }
+        const { unchanged, isCaseOnlyWin32Rename, dstActual, dstRel } = resolveMoveTarget(src, srcRel, dst, dstRelInit, to);
+        if (unchanged) {
+          return {
+            text: `Unchanged ${srcRel} (source and destination are identical)`,
+            meta: { from: srcRel, to: dstRel, renamed: false, unchanged: true }
+          };
         }
         if (!isCaseOnlyWin32Rename) {
           let dstStat = null;
           try { dstStat = await fs.promises.stat(dstActual); } catch (err) {
-            if (err && err.code !== 'ENOENT') throw deps.fs.wrapFsErr(err, dstRelInit);
+            if (err && err.code !== 'ENOENT') throw deps.fs.wrapFsErr(err, dstRel);
           }
           if (dstStat) {
             if (dstStat.isDirectory()) {
-              throw codedError('EISDIR', `Cannot overwrite existing directory: ${dstRelInit}`);
+              throw codedError('EISDIR', `Cannot overwrite existing directory: ${dstRel}`);
             }
-            throw codedError('EEXIST', `Destination already exists: ${dstRelInit}`);
+            throw codedError('EEXIST', `Destination already exists: ${dstRel}`);
           }
         }
         let postHash = null;
         if (srcStat.isFile() && srcStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
           try { postHash = sha256Buf(await fs.promises.readFile(src)); } catch {}
         }
-        const dstRel = isCaseOnlyWin32Rename
-          ? (() => {
-              const srcPosixDir = path.posix.dirname(String(srcRel).replace(/\\/g, '/'));
-              return srcPosixDir === '.' ? targetBase : `${srcPosixDir}/${targetBase}`;
-            })()
-          : dstRelInit;
         try {
           await fs.promises.mkdir(path.dirname(dstActual), { recursive: true });
           await movePathCrossDevice(src, dstActual);
@@ -284,8 +257,7 @@ const tools = [
             srcRel,
             dstAbs: dstActual,
             dstRel,
-            postHash,
-            caseOnlyRename: isCaseOnlyWin32Rename
+            postHash
           }], '');
         }
         return { text: `${renamed ? 'Renamed' : 'Moved'} ${srcRel} -> ${dstRel}`, meta: { from: srcRel, to: dstRel, renamed } };
