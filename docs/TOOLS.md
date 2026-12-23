@@ -1,4 +1,4 @@
-# Easy MCP — Tools Reference (35 Tools Across 11 Categories)
+# Easy MCP — Tools Reference (34 Tools Across 11 Categories)
 
 `tools/list` is **profile-aware** and **policy-aware**: it dynamically exposes tools permitted by the active Tool Call Profile, hides write tools in Read-Only mode, hides arbitrary shell tools when Shell is off, and keeps `background_job` visible whenever detachable tools (`run_preset`, ecosystem tools, or CLI `execute`) are active.
 
@@ -16,11 +16,11 @@
 | **Node.js / TS (3)** | `node_script`, `node_test`, `node_typecheck` *(active in `Node.js / TS` profile)* |
 | **Python (3)** | `python_test`, `python_lint`, `python_typecheck` *(active in `Python` profile)* |
 | **CLI (2)** | `available_paths`, `execute` *(active in `CLI Sandbox` profile)* |
-| **Workflow (4)** | `batch_search` *(1–15 parallel `search_files`/`find_files` calls)*, `batch_read` *(1–15 read-only calls with optional `run_if` and `from_step` path piping)*, `batch` *(1–15 mixed/mutating calls with `run_if` conditionals and `from_step` path piping)*, `set_project` *(switch active project folder; only when jail is off)* |
+| **Workflow (3)** | `batch_read` *(1–15 parallel read-only calls, including `search_files`/`find_files`)*, `batch` *(1–15 mixed/mutating calls with parallel read waves and unified Undo)*, `set_project` *(switch active project folder; only when jail is off)* |
 
 ## MCP Annotations (`v2.7.0`)
 
-- **Read-only tools** (including `batch_search`, `batch_read`): `{ readOnlyHint: true, destructiveHint: false, idempotentHint: true }`
+- **Read-only tools** (including `batch_read`): `{ readOnlyHint: true, destructiveHint: false, idempotentHint: true }`
 - **Reversible writes & structured check/test/lint tools** (`edit_files`, `write_files`, `background_job`, `dotnet_*`, `cargo_*`, `node_*`, `python_*`): `destructiveHint: false`
 - **High-risk / destructive tools** (`delete_file`, `move_file`, `execute_command`, `run_preset`, `execute`, `batch`): `destructiveHint: true`
 

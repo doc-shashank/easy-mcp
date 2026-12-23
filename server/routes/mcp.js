@@ -266,20 +266,16 @@ function createMcpRouter({
           }
         }
         const exposedTools = ws.toolRegistry.toolList(authCtx);
-        const hasBatchSearch = exposedTools.some(t => t.name === 'batch_search');
         const hasBatchRead = exposedTools.some(t => t.name === 'batch_read');
         const hasBatch = exposedTools.some(t => t.name === 'batch');
         const protocolRules = [
           'Always read files (read_files) before editing them; pass path + symbol or ranges to jump directly to known functions or classes',
           'For edit_files, use old_text + new_text with 2–3 lines of surrounding context (optionally scoped with symbol)',
-          hasBatchSearch
-            ? 'Prefer batch_search instead of batch_read for parallel search_files/find_files queries'
-            : '',
           hasBatchRead
-            ? 'Prefer batch_read for parallel read-only exploration (with optional from_step piping from search_files/find_files into read_files); use batch only when combining mutations'
+            ? 'Prefer batch_read for parallel read-only exploration (including multiple search_files/find_files or read_files calls); use batch only when combining mutations'
             : (hasBatch ? 'Prefer batch meta tool for read only tasks' : ''),
           (hasBatch && !effReadOnly)
-            ? 'Combine edit_files + build/test in a single batch call (optionally with run_if: "on_error" diagnostic steps) to save turns'
+            ? 'Combine edit_files + build/test in a single batch call to save turns'
             : '',
           'Long-running commands automatically detach to background_job (default 20s, max 25s, cannot be disabled); never re-run a detached command — poll background_job(action: "status", id, wait_ms: 25000) until finished, and use background_job(action: "start") directly for dev servers or watchers',
           'On Windows, pass shell: "powershell" to execute_command when using pipes, regexes, or complex quoting'

@@ -73,7 +73,6 @@ describe('tool registry metadata invariants', () => {
     // Derived sets
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('read_files'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('batch_read'), true);
-    assert.equal(toolsMod.READ_ONLY_TOOLS.has('batch_search'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('write_files'), false);
     assert.equal(toolsMod.SHELL_EXEC_TOOLS.has('execute_command'), true);
     assert.equal(toolsMod.SHELL_EXEC_TOOLS.has('run_preset'), true);
@@ -87,12 +86,9 @@ describe('tool registry metadata invariants', () => {
     assert.equal(byName.batch_read.annotations.readOnlyHint, true);
     assert.equal(byName.batch_read.annotations.destructiveHint, false);
     assert.equal(byName.batch_read.annotations.idempotentHint, true);
-    assert.equal(byName.batch_search.annotations.readOnlyHint, true);
-    assert.equal(byName.batch_search.annotations.destructiveHint, false);
-    assert.equal(byName.batch_search.annotations.idempotentHint, true);
-    assert.match(byName.batch_search.description, /instead of batch_read/i);
+    assert.equal(byName.batch_search, undefined);
     assert.equal(RESULT_PREVIEW_TOOLS.has('batch_read'), true);
-    assert.equal(RESULT_PREVIEW_TOOLS.has('batch_search'), true);
+    assert.equal(RESULT_PREVIEW_TOOLS.has('batch_search'), false);
     assert.equal(byName.edit_files.annotations.destructiveHint, false);
     assert.equal(byName.delete_file.annotations.destructiveHint, true);
     assert.equal(byName.execute_command.annotations.destructiveHint, true);

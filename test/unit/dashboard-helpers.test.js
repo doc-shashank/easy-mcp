@@ -41,13 +41,6 @@ describe('dashboard pure UI helper functions', () => {
     });
     assert.match(sBatchRead, />Batch Read<\/span>.*2 calls/);
 
-    const sBatchSearch = ui.formatCallTableSummaryHtml({
-      tool: 'batch_search',
-      ok: true,
-      meta: { totalCount: 2, tools: ['search_files', 'find_files'] }
-    });
-    assert.match(sBatchSearch, />Batch Search<\/span>.*2 calls/);
-
     const sDetached = ui.formatCallTableSummaryHtml({
       tool: 'execute_command',
       ok: true,

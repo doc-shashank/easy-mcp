@@ -77,7 +77,7 @@ Every tool spec **must** define all required fields below (enforced by `test/uni
 
 ### Design Rules for Schemas & Descriptions
 - Keep descriptions concise (**~100–300 chars**): state what the tool does, its key defaults/caps, and when to prefer a sibling tool. Never leak internal `deps.*` names.
-- Do **not** add internal batching (`paths: [...]`) to a tool unless it genuinely needs **all-or-nothing atomicity** (like `write_files` / `edit_files`) or **shared file caching / `from_step` piping** (like `read_files`). Otherwise, let `batch_read` / `batch` handle multi-call parallelism.
+- Do **not** add internal batching (`paths: [...]`) to a tool unless it genuinely needs **all-or-nothing atomicity** (like `write_files` / `edit_files`) or **shared file caching** (like `read_files`). Otherwise, let `batch_read` / `batch` handle multi-call parallelism.
 - Keep `readOnlyHint: true` tools strictly separated from mutating or destructive tools so MCP clients and OAuth scopes (`mcp:read`, `mcp:write`, `mcp:shell`) stay crisp.
 
 ---

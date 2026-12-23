@@ -272,81 +272,25 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.equal(fs.readFileSync(path.join(rootDir, 'bad.js'), 'utf8'), 'const b = 2;\n');
   });
 
-  it('batch and batch_read support run_if conditionals and typed from_step piping', async (t) => {
+  it('batch and batch_read reject removed run_if and from_step step properties via strict schema', async (t) => {
     const { registry } = createTestRegistry(t, {
-      files: {
-        'src/one.js': 'function alphaPipe() { return "PIPE_TOKEN"; }\n',
-        'src/two.js': 'function betaPipe() { return "PIPE_TOKEN"; }\n'
-      }
+      files: { 'src/one.js': 'function alphaPipe() { return "PIPE_TOKEN"; }\n' }
     });
 
-    // Typed from_step piping in batch_read: search_files -> read_files
-    const piped = await registry.callToolDetailed('batch_read', {
-      calls: [
-        { id: 's1', tool: 'search_files', arguments: { query: 'PIPE_TOKEN', files_only: true } },
-        { id: 'r1', tool: 'read_files', from_step: 's1', max_paths: 5 }
-      ]
-    });
-    assert.equal(piped.isError, false);
-    assert.equal(piped.meta.okCount, 2);
-    assert.match(piped.text, /alphaPipe/);
-    assert.match(piped.text, /betaPipe/);
-
-    // Piping into file_outline is rejected (only read_files is supported)
     await assertRejectsCode(
       () => registry.callTool('batch_read', {
         calls: [
-          { id: 'f1', tool: 'find_files', arguments: { pattern: '*.js', path: 'src' } },
-          { id: 'o1', tool: 'file_outline', from_step: 'f1' }
+          { id: 's1', tool: 'search_files', arguments: { query: 'PIPE_TOKEN', files_only: true } },
+          { id: 'r1', tool: 'read_files', from_step: 's1', max_paths: 5 }
         ]
       }),
       'VALIDATION_ERROR'
     );
 
-    // Empty-match from_step skips cleanly instead of erroring
-    const emptyPipe = await registry.callToolDetailed('batch_read', {
-      calls: [
-        { id: 's0', tool: 'search_files', arguments: { query: 'NO_SUCH_TOKEN_XYZ' } },
-        { id: 'r0', tool: 'read_files', from_step: 's0' }
-      ]
-    });
-    assert.equal(emptyPipe.isError, false);
-    assert.equal(emptyPipe.meta.okCount, 1);
-    assert.equal(emptyPipe.meta.skippedCount, 1);
-    assert.match(emptyPipe.text, /no paths from step "s0"/);
-
-    // run_if: "on_error" runs even after stop_on_error is triggered; "on_success" skips; "always" runs
-    const condBatch = await registry.callToolDetailed('batch', {
-      stop_on_error: true,
-      calls: [
-        { id: 'fail', tool: 'read_files', arguments: { path: 'missing_file.js' } },
-        { id: 'skip_ok', tool: 'read_files', arguments: { path: 'src/one.js' }, run_if: 'on_success' },
-        { id: 'diag', tool: 'find_files', arguments: { pattern: '*.js' }, run_if: 'on_error' },
-        { id: 'cleanup', tool: 'list_directory', arguments: { path: 'src/one.js' }, run_if: 'always' }
-      ]
-    });
-    assert.equal(condBatch.meta.failedCount, 1);
-    assert.equal(condBatch.meta.skippedCount, 1);
-    assert.equal(condBatch.meta.okCount, 2);
-    assert.equal(condBatch.meta.steps[1].skipped, true);
-    assert.equal(condBatch.meta.steps[2].ok, true);
-    assert.equal(condBatch.meta.steps[3].ok, true);
-
-    // Pass-2 static rejections for invalid from_step
     await assertRejectsCode(
-      () => registry.callTool('batch_read', {
+      () => registry.callTool('batch', {
         calls: [
-          { id: 'r', tool: 'read_files', from_step: 'later' },
-          { id: 'later', tool: 'find_files', arguments: { pattern: '*.js' } }
-        ]
-      }),
-      'VALIDATION_ERROR'
-    );
-    await assertRejectsCode(
-      () => registry.callTool('batch_read', {
-        calls: [
-          { id: 's', tool: 'search_files', arguments: { query: 'PIPE_TOKEN' } },
-          { id: 'r', tool: 'read_files', from_step: 's', arguments: { paths: ['src/one.js'] } }
+          { id: 'diag', tool: 'find_files', arguments: { pattern: '*.js' }, run_if: 'on_error' }
         ]
       }),
       'VALIDATION_ERROR'
@@ -363,6 +307,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     const instr = init.data?.result?.instructions || '';
     assert.match(instr, /default 20s, max 25s/);
     assert.match(instr, /wait_ms: 25000/);
-    assert.match(instr, /run_if: "on_error"/);
+    assert.doesNotMatch(instr, /batch_search/);
+    assert.doesNotMatch(instr, /run_if|from_step/);
   });
 });

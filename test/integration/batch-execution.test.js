@@ -58,23 +58,19 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
       calls: [{ tool: 'write_files', arguments: { files: [{ path: 'never2.txt', content: 'x' }] } }]
     }), 'BATCH_NON_READONLY');
 
-    // batch_search executes search_files + find_files in parallel and rejects non-search tools
-    const bsRes = await registry.callToolDetailed('batch_search', {
+    // batch_read executes parallel search_files + find_files cleanly
+    const brSearchRes = await registry.callToolDetailed('batch_read', {
       calls: [
         { id: 's1', tool: 'search_files', arguments: { query: 'ok' } },
         { id: 'f1', tool: 'find_files', arguments: { pattern: '*.txt' } }
       ]
     });
-    assert.equal(bsRes.isError, false);
-    assert.match(bsRes.text, /^batch_search: 2\/2 succeeded/);
-    assert.match(bsRes.text, /a\.txt/);
-
-    await assertRejectsCode(() => registry.callToolDetailed('batch_search', {
-      calls: [{ tool: 'read_files', arguments: { path: 'a.txt' } }]
-    }), 'VALIDATION_ERROR');
+    assert.equal(brSearchRes.isError, false);
+    assert.match(brSearchRes.text, /^batch_read: 2\/2 succeeded/);
+    assert.match(brSearchRes.text, /a\.txt/);
 
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
-      calls: [{ tool: 'batch_search', arguments: { calls: [{ tool: 'find_files', arguments: { pattern: '*' } }] } }]
+      calls: [{ tool: 'batch_read', arguments: { calls: [{ tool: 'find_files', arguments: { pattern: '*' } }] } }]
     }), 'NESTED_BATCH');
 
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
@@ -198,7 +194,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     assert.equal(singleRes.isError, false);
     assert.deepEqual(clock.sleeps, []);
 
-    // Parallel local read-only waves (batch_read / batch_search) skip 100ms pacing
+    // Parallel local read-only waves (batch_read) skip 100ms pacing
     clock.sleeps.length = 0;
     const fastReadBatch = await registry.callToolDetailed('batch_read', {
       calls: [

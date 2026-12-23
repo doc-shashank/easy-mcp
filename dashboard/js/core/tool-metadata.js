@@ -13,8 +13,7 @@ const TOOL_ICON_CAT = {
   git: 'git',
   fetch_url: 'web',
   batch: 'workflow',
-  batch_read: 'workflow',
-  batch_search: 'workflow'
+  batch_read: 'workflow'
 };
 
 const TOOL_ICONS = {
@@ -51,13 +50,12 @@ const TOOL_ICONS = {
   available_paths: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="8 13 10.5 15.5 8 18"/><line x1="13" y1="18" x2="16.5" y2="18"/>',
   execute: '<rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="7 9 10 12 7 15"/><line x1="12" y1="15" x2="17" y2="15"/>',
   batch: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>',
-  batch_read: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>',
-  batch_search: '<rect x="3" y="3" width="6.5" height="6.5" rx="1"/><rect x="3" y="13.5" width="6.5" height="6.5" rx="1"/><circle cx="16.5" cy="11.5" r="4"/><path d="m19.5 14.5 2.5 2.5"/>'
+  batch_read: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4"/><path d="M17.5 10v4"/><path d="M6.5 10v7.5H14"/>'
 };
 const FALLBACK_TOOL_ICON = '<circle cx="12" cy="12" r="4"/>';
 
 function isBatchToolName(tool){
-  return tool === 'batch' || tool === 'batch_read' || tool === 'batch_search';
+  return tool === 'batch' || tool === 'batch_read';
 }
 
 function toolIconSvg(name, extraClass){
