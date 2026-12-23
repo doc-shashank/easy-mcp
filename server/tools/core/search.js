@@ -4,19 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { isSensitiveRelPath, buildSafeChildEnv, codedError } = require('../../security');
-const { normalizePresetSpec } = require('../../presets');
 const {
   SKIP_DIRS,
   MAX_WALK_FILES,
   MAX_WALK_DEPTH,
   NOISY_SEARCH_BASENAMES,
-  LOCKFILE_EXCLUDES,
+  canonPathKey,
   isNoisySearchFile,
   globToRegExp,
-  readTextFileAsync,
-  pathExists,
-  extractFileOutline,
-  findEnclosingOutlineSymbol
+  readTextFileAsync
 } = require('../shared/fs-helpers');
 const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/output');
 
@@ -75,76 +71,6 @@ function execSearchProcess(bin, args, cwd, env, timeoutMs = 10000, killJob = nul
   });
 }
 
-async function findGitRepoRootAsync(pathGuard, startAbs, projectRoot) {
-  const rootCanon = pathGuard.realpathOrAncestor(projectRoot);
-  let cur = pathGuard.realpathOrAncestor(startAbs);
-  for (;;) {
-    if (await pathExists(path.join(cur, '.git'))) return cur;
-    const isRoot = process.platform === 'win32'
-      ? cur.toLowerCase() === rootCanon.toLowerCase()
-      : cur === rootCanon;
-    if (isRoot) break;
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  return '';
-}
-
-async function discoverSubmoduleRootsAsync(pathGuard, projectRoot, targetAbs, gitBin, env, killJob = null) {
-  const subs = [];
-  if (!(await pathExists(path.join(projectRoot, '.gitmodules')))) return subs;
-  const res = await execSearchProcess(
-    gitBin,
-    ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', 'submodule', 'status', '--recursive'],
-    projectRoot,
-    env,
-    5000,
-    killJob
-  );
-  if (res.spawnErr || res.exitCode !== 0 || !res.stdout) return subs;
-  const targetNorm = process.platform === 'win32' ? path.resolve(targetAbs).toLowerCase() : path.resolve(targetAbs);
-  const seen = new Set();
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    const m = rawLine.match(/^\s*[-+U ]?[0-9a-f]{40,}\s+(.+?)(?:\s+\([^)]*\))?$/i);
-    if (!m) continue;
-    const subRel = m[1].trim();
-    if (!subRel) continue;
-    let subAbs;
-    try {
-      subAbs = pathGuard.resolveInProject(subRel);
-    } catch {
-      continue;
-    }
-    if (!(await pathExists(path.join(subAbs, '.git')))) continue;
-    const subNorm = process.platform === 'win32' ? subAbs.toLowerCase() : subAbs;
-    const prefix = targetNorm.endsWith(path.sep) ? targetNorm : targetNorm + path.sep;
-    if (subNorm === targetNorm || subNorm.startsWith(prefix)) {
-      if (!seen.has(subNorm)) {
-        seen.add(subNorm);
-        subs.push(subAbs);
-      }
-    }
-  }
-  return subs;
-}
-
-async function resolveSubmoduleRepoRootsAsync(pathGuard, searchRoot, targetAbs, nearestGitRoot, isPrimaryRoot, gitBin, env, killJob) {
-  const repoRoots = [nearestGitRoot];
-  const isSuperRoot = process.platform === 'win32'
-    ? nearestGitRoot.toLowerCase() === searchRoot.toLowerCase()
-    : nearestGitRoot === searchRoot;
-  if (isSuperRoot && isPrimaryRoot) {
-    const subs = await discoverSubmoduleRootsAsync(pathGuard, searchRoot, targetAbs || searchRoot, gitBin, env, killJob);
-    const nNorm = process.platform === 'win32' ? nearestGitRoot.toLowerCase() : nearestGitRoot;
-    for (const s of subs) {
-      const sNorm = process.platform === 'win32' ? s.toLowerCase() : s;
-      if (sNorm !== nNorm) repoRoots.push(s);
-    }
-  }
-  return repoRoots;
-}
-
 function getMountedExtraRoots(deps) {
   return typeof deps.getExtraRoots === 'function' ? (deps.getExtraRoots() || []) : [];
 }
@@ -157,16 +83,11 @@ function formatExtraRootsNotSearchedHint(extraRoots) {
   return `extra roots not searched (${extraRoots.map(r => '@' + r.alias).join(', ')}); pass path: "@alias" or all_roots: true`;
 }
 
-async function resolveRootTargetsAsync(deps, baseAbs, includeExtraRoots, { skipReadOnlyExtraRoots = false } = {}) {
+async function resolveRootTargetsAsync(deps, baseAbs, includeExtraRoots) {
   const rootTargets = [{ targetAbs: baseAbs, targetRel: deps.pathGuard.relOf(baseAbs) }];
-  const skippedReadOnlyRoots = [];
-  if (!includeExtraRoots) return { rootTargets, skippedReadOnlyRoots };
+  if (!includeExtraRoots) return rootTargets;
   for (const er of getMountedExtraRoots(deps)) {
     if (!er || !er.alias || !er.path) continue;
-    if (skipReadOnlyExtraRoots && er.readOnly) {
-      skippedReadOnlyRoots.push('@' + er.alias);
-      continue;
-    }
     try {
       const rawStat = await fs.promises.stat(er.path);
       if (!rawStat.isDirectory()) continue;
@@ -176,7 +97,7 @@ async function resolveRootTargetsAsync(deps, baseAbs, includeExtraRoots, { skipR
       rootTargets.push({ targetAbs: erAbs, targetRel: deps.pathGuard.relOf(erAbs) });
     } catch {}
   }
-  return { rootTargets, skippedReadOnlyRoots };
+  return rootTargets;
 }
 
 function createSkippedDirChecker(targetRel) {
@@ -233,21 +154,44 @@ function matchesExcludePatterns(rel, excludeMatchers) {
   return false;
 }
 
-async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ctx, files_only, include_symbol = false, maxMatches, maxMatchesPerFile, offset, maxOutputChars, skippedSecretCount, timedOut, cappedBuf, truncated = false, backendName, extraNote = '', allRoots = false }) {
+function prepareRgContext(deps, targetAbs, targetRel) {
+  const { pathGuard } = deps;
+  const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(targetAbs) : null);
+  const searchRoot = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(deps.getProjectRoot());
+  const env = buildSafeChildEnv();
+  if (!deps.isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(searchRoot);
+  const { targetSegments, hasSkippedDirSegment } = createSkippedDirChecker(targetRel);
+  const relFromSearchRoot = targetAbs ? path.relative(searchRoot, targetAbs).split(path.sep).join('/') : '.';
+  const rgTarget = (!relFromSearchRoot || relFromSearchRoot === '.' || relFromSearchRoot.startsWith('..')) ? '.' : relFromSearchRoot;
+  return { owning, searchRoot, env, targetSegments, hasSkippedDirSegment, rgTarget };
+}
+
+function appendCommonRgExcludes(rgArgs, targetSegments, excludeMatchers) {
+  rgArgs.push('--glob', '!**/.git/**');
+  for (const d of SKIP_DIRS) {
+    if (d !== '.git' && !targetSegments.has(d)) rgArgs.push('--glob', `!**/${d}/**`);
+  }
+  for (const ex of excludeMatchers) {
+    if (ex.re && !ex.raw.startsWith('@') && !ex.raw.startsWith('!')) {
+      rgArgs.push('--iglob', `!${ex.raw}`);
+    }
+  }
+}
+
+function formatSearchFileGroups(fileMap, { query, targetRel, ctx, files_only, maxMatches, maxMatchesPerFile, maxOutputChars, skippedSecretCount, timedOut, cappedBuf, truncated = false, backendName, extraNote = '', allRoots = false }) {
   const entriesWithMatches = [...fileMap.entries()].filter(([, e]) => e && e.matchCount > 0);
   const totalMatchingFiles = entriesWithMatches.length;
-  const matchedPaths = entriesWithMatches.slice(offset, offset + 200).map(([rel]) => rel);
+  const matchedPaths = entriesWithMatches.slice(0, 200).map(([rel]) => rel);
   let matchCount = 0;
   let charCapped = false;
   let displayedFiles = 0;
   const sep = files_only ? '\n' : '\n\n';
   const buildNote = (isCharCapped, dispFiles) => {
-    const starved = Math.max(0, totalMatchingFiles - offset - dispFiles);
+    const starved = Math.max(0, totalMatchingFiles - dispFiles);
     const notes = [];
-    if (offset > 0) notes.push(`skipped first ${offset} matching file(s) via offset`);
     if (matchCount >= maxMatches) notes.push(`results capped at ${maxMatches} matches`);
     if (isCharCapped) notes.push(`output capped at ${maxOutputChars.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
-    if (starved > 0) notes.push(`${starved} more matching file${starved === 1 ? '' : 's'} omitted — pass offset=${offset + dispFiles} to continue`);
+    if (starved > 0) notes.push(`${starved} more matching file${starved === 1 ? '' : 's'} omitted — narrow path or file_pattern`);
     if (skippedSecretCount > 0) notes.push(`skipped ${skippedSecretCount} protected secret file${skippedSecretCount === 1 ? '' : 's'}`);
     if (cappedBuf) notes.push('search output buffer capped — pass path or file_pattern to narrow');
     if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
@@ -256,30 +200,17 @@ async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ct
     return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
   };
 
-  const loadOutlineForEntry = async (rel, entry) => {
-    let rawText = typeof entry.rawText === 'string' ? entry.rawText : null;
-    const absPath = entry.abs || (() => {
-      try { return deps.pathGuard.resolveInProject(rel); } catch { return ''; }
-    })();
-    if (rawText === null && absPath) {
-      try { rawText = await readTextFileAsync(absPath, 2 * 1024 * 1024); } catch { rawText = null; }
-    }
-    if (rawText === null) return null;
-    const outline = extractFileOutline(rawText, absPath || rel, Infinity);
-    return { rawText, entries: outline.entries, absPath: absPath || rel };
-  };
-
   const blocks = [];
   let totalChars = 0;
   const reservedNoteLen = buildNote(true, 0).length;
   const bodyBudget = Math.max(0, maxOutputChars - reservedNoteLen);
-  for (let idx = offset; idx < entriesWithMatches.length; idx++) {
-    const [rel, entry] = entriesWithMatches[idx];
+  for (const [rel, entry] of entriesWithMatches) {
     if (matchCount >= maxMatches || charCapped) break;
     const remainingMatches = maxMatches - matchCount;
     const fileCap = Math.min(maxMatchesPerFile, remainingMatches);
     const takeMatches = Math.min(entry.matchCount, fileCap);
     const perFileTruncated = entry.matchCount > takeMatches && takeMatches === maxMatchesPerFile && maxMatchesPerFile < remainingMatches;
+
     if (files_only) {
       const shownCnt = perFileTruncated ? entry.matchCount : takeMatches;
       const line = `${rel} (${shownCnt} match${shownCnt === 1 ? '' : 'es'})`;
@@ -300,7 +231,7 @@ async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ct
       displayedFiles++;
       continue;
     }
-    const loadedOutline = include_symbol ? await loadOutlineForEntry(rel, entry) : null;
+
     const outLines = [`=== ${rel} ===`];
     const shownMatchLines = entry.rows.filter(r => r.isMatch).slice(0, takeMatches).map(r => r.lineNum);
     const shownMatchSet = new Set(shownMatchLines);
@@ -315,17 +246,12 @@ async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ct
       const isMatchRow = shownMatchSet.has(row.lineNum);
       const sepChar = ctx > 0 ? (isMatchRow ? ':' : '-') : ':';
       const text = ctx > 0 ? row.text.trimEnd().slice(0, 200) : row.text.trim().slice(0, 200);
-      let symTag = '';
-      if (include_symbol && isMatchRow && loadedOutline) {
-        const enc = findEnclosingOutlineSymbol(loadedOutline.rawText, loadedOutline.absPath, row.lineNum, loadedOutline.entries);
-        if (enc) symTag = `  [in ${enc.name} (L${enc.startLine}-L${enc.endLine})]`;
-      }
-      outLines.push(`${row.lineNum}${sepChar} ${text}${symTag}`);
+      outLines.push(`${row.lineNum}${sepChar} ${text}`);
       prevLineNum = row.lineNum;
     }
     if (perFileTruncated) {
       const extra = entry.matchCount - takeMatches;
-      outLines.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or increase max_matches_per_file)`);
+      outLines.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or query)`);
     }
     const block = outLines.join('\n');
     const addLen = (blocks.length ? 2 : 0) + block.length;
@@ -358,11 +284,9 @@ async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ct
     totalChars += addLen;
     displayedFiles++;
   }
+
   const note = buildNote(charCapped, displayedFiles);
-  const emptyMsg = offset > 0 && totalMatchingFiles > 0
-    ? `No matches at offset ${offset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
-    : 'No matches.';
-  const bodyText = blocks.length ? blocks.join(sep) : emptyMsg;
+  const bodyText = blocks.length ? blocks.join(sep) : 'No matches.';
   const finalText = (bodyText.length + note.length > maxOutputChars)
     ? safePrefix(bodyText, Math.max(0, maxOutputChars - note.length)) + note
     : bodyText + note;
@@ -374,22 +298,18 @@ async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ct
       matchCount,
       totalMatchingFiles,
       matchedPaths,
-      offset,
       backend: backendName,
       filesOnly: !!files_only,
-      ...(include_symbol ? { includeSymbol: true } : {}),
       ...(allRoots ? { allRoots: true } : {})
     }
   };
 }
 
-async function collectFastSearchRootAsync(deps, { projectRoot, targetAbs, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, excludeMatchers = [], searchRe, needle, protectSecrets }) {
+async function collectRgSearchRootAsync(deps, { targetAbs, targetRel, query, case_insensitive, regex, ctx, files_only, filePattern, fileRe, fileNeedle, excludeMatchers = [], protectSecrets }) {
   const { pathGuard } = deps;
-  const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(targetAbs) : null);
-  const isPrimaryRoot = !owning || owning.isPrimary;
-  const searchRoot = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(projectRoot);
-  const env = buildSafeChildEnv();
-  if (!deps.isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(searchRoot);
+  const { owning, searchRoot, env, targetSegments, hasSkippedDirSegment, rgTarget } = prepareRgContext(deps, targetAbs, targetRel);
+  const rgBin = await deps.runner.findSystemBinaryAsync('rg', searchRoot);
+  if (!rgBin) return null;
 
   const matchesFileFilter = (rel) => {
     if (matchesExcludePatterns(rel, excludeMatchers)) return false;
@@ -398,151 +318,56 @@ async function collectFastSearchRootAsync(deps, { projectRoot, targetAbs, target
     return fileRe ? (fileRe.test(rel) || fileRe.test(name)) : rel.toLowerCase().includes(fileNeedle);
   };
 
-  const { targetSegments, hasSkippedDirSegment } = createSkippedDirChecker(targetRel);
+  const rgArgs = ['--json', '--hidden', '--no-messages', '--max-filesize', '2M', '--max-depth', String(MAX_WALK_DEPTH)];
+  appendCommonRgExcludes(rgArgs, targetSegments, excludeMatchers);
+  for (const noisy of NOISY_SEARCH_BASENAMES) rgArgs.push('--glob', `!${noisy}`);
+  rgArgs.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map', '--glob', '!*.bundle.js');
+  if (filePattern && /[*?]/.test(filePattern)) {
+    const rgGlob = (owning && !owning.isPrimary && owning.alias)
+      ? filePattern.replace(new RegExp(`^@${escapeRegExpStr(owning.alias)}/`, 'i'), '')
+      : filePattern;
+    if (rgGlob) rgArgs.push('--iglob', rgGlob);
+  }
+  if (case_insensitive) rgArgs.push('-i');
+  if (!regex) rgArgs.push('-F');
+  if (ctx > 0 && !files_only) rgArgs.push('-C', String(ctx));
+  rgArgs.push('--', query, rgTarget);
 
-  // Tier 1: ripgrep (`rg`) on system PATH
-  const rgBin = await deps.runner.findSystemBinaryAsync('rg', searchRoot);
-  if (rgBin) {
-    const rgArgs = [
-      '--json', '--hidden', '--no-messages',
-      '--max-filesize', '2M',
-      '--max-depth', String(MAX_WALK_DEPTH),
-      '--glob', '!**/.git/**'
-    ];
-    for (const d of SKIP_DIRS) {
-      if (d !== '.git' && !targetSegments.has(d)) rgArgs.push('--glob', `!**/${d}/**`);
-    }
-    for (const noisy of NOISY_SEARCH_BASENAMES) rgArgs.push('--glob', `!${noisy}`);
-    rgArgs.push('--glob', '!*.min.js', '--glob', '!*.min.css', '--glob', '!*.map', '--glob', '!*.bundle.js');
-    for (const ex of excludeMatchers) {
-      if (ex.re && !ex.raw.startsWith('@') && !ex.raw.startsWith('!')) {
-        rgArgs.push('--iglob', `!${ex.raw}`);
-      }
-    }
-    if (filePattern && /[*?]/.test(filePattern)) {
-      const rgGlob = (owning && !owning.isPrimary && owning.alias)
-        ? filePattern.replace(new RegExp(`^@${escapeRegExpStr(owning.alias)}/`, 'i'), '')
-        : filePattern;
-      if (rgGlob) rgArgs.push('--iglob', rgGlob);
-    }
-    if (case_insensitive) rgArgs.push('-i');
-    if (!regex) rgArgs.push('-F');
-    if (ctx > 0 && !files_only) rgArgs.push('-C', String(ctx));
-    const relFromSearchRoot = targetAbs ? path.relative(searchRoot, targetAbs).split(path.sep).join('/') : '.';
-    const rgTarget = (!relFromSearchRoot || relFromSearchRoot === '.' || relFromSearchRoot.startsWith('..')) ? '.' : relFromSearchRoot;
-    rgArgs.push('--', query, rgTarget);
-
-    const res = await execSearchProcess(rgBin, rgArgs, searchRoot, env, 10000, deps.runner.killJob);
-    if (!res.spawnErr && (res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
-      const fileMap = new Map();
-      const skippedSecretFiles = new Set();
-      for (const rawLine of res.stdout.split('\n')) {
-        if (!rawLine || rawLine[0] !== '{') continue;
-        let ev;
-        try { ev = JSON.parse(rawLine); } catch { continue; }
-        if (ev.type !== 'match' && ev.type !== 'context') continue;
-        const rawPath = ev.data?.path?.text;
-        const lineNum = ev.data?.line_number;
-        const lineText = String(ev.data?.lines?.text ?? '').replace(/\r?\n$/, '');
-        if (!rawPath || !Number.isInteger(lineNum)) continue;
-        const absHit = path.resolve(searchRoot, rawPath);
-        const rel = pathGuard.relOf(absHit);
-        if (hasSkippedDirSegment(rel)) continue;
-        if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
-          skippedSecretFiles.add(rel);
-          continue;
-        }
-        if (isNoisySearchFile(rel) || !matchesFileFilter(rel)) continue;
-        let entry = fileMap.get(rel);
-        if (!entry) {
-          entry = { abs: absHit, matchCount: 0, rows: [] };
-          fileMap.set(rel, entry);
-        }
-        const isMatch = ev.type === 'match';
-        if (isMatch) entry.matchCount++;
-        entry.rows.push({ lineNum, text: lineText, isMatch });
-      }
-      if (!(res.cappedBuf && fileMap.size === 0)) {
-        return { fileMap, skippedSecretCount: skippedSecretFiles.size, timedOut: res.timedOut, cappedBuf: res.cappedBuf, truncated: false, backend: 'rg' };
-      }
-    }
+  const res = await execSearchProcess(rgBin, rgArgs, searchRoot, env, 10000, deps.runner.killJob);
+  if (res.spawnErr || !(res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
+    return null;
   }
 
-  // Tier 2: `git grep --untracked` across nearest git repo and any submodules inside targetAbs
-  const hasNonPosixRegex = regex && /\\(?:[dDwWsSbBxu0-9])|\(\?[=:!<]|[*+?}]\?/.test(query);
-  const nearestGitRoot = !hasNonPosixRegex ? await findGitRepoRootAsync(pathGuard, targetAbs || searchRoot, searchRoot) : '';
-  if (!hasNonPosixRegex && nearestGitRoot) {
-    const gitBin = await deps.runner.findSystemBinaryAsync('git', searchRoot);
-    if (gitBin) {
-      const repoRoots = await resolveSubmoduleRepoRootsAsync(pathGuard, searchRoot, targetAbs, nearestGitRoot, isPrimaryRoot, gitBin, env, deps.runner.killJob);
-      const fileMap = new Map();
-      const skippedSecretFiles = new Set();
-      let anyTimedOut = false;
-      let anyCappedBuf = false;
-      let anySucceeded = false;
-
-      for (const repoRoot of repoRoots) {
-        const relFromRepo = path.relative(repoRoot, targetAbs || searchRoot).split(path.sep).join('/');
-        const subTarget = (!relFromRepo || relFromRepo === '.' || relFromRepo.startsWith('..')) ? '.' : relFromRepo;
-        const gArgs = [
-          '--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false',
-          'grep', '-n', '-z', '-I', '--no-color', '--untracked'
-        ];
-        if (case_insensitive) gArgs.push('-i');
-        gArgs.push(regex ? '-E' : '-F');
-        if (ctx > 0 && !files_only) gArgs.push('-C', String(ctx));
-        gArgs.push('-e', query, '--', subTarget);
-        for (const d of SKIP_DIRS) {
-          if (d !== '.git' && !targetSegments.has(d)) gArgs.push(`:(glob,exclude)**/${d}/**`);
-        }
-        gArgs.push(...LOCKFILE_EXCLUDES);
-
-        const res = await execSearchProcess(gitBin, gArgs, repoRoot, env, 10000, deps.runner.killJob);
-        if (res.spawnErr || !(res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
-          continue;
-        }
-        anySucceeded = true;
-        if (res.timedOut) anyTimedOut = true;
-        if (res.cappedBuf) anyCappedBuf = true;
-        for (const rawLine of res.stdout.split('\n')) {
-          if (!rawLine || rawLine === '--') continue;
-          const z1 = rawLine.indexOf('\0');
-          if (z1 < 0) continue;
-          const z2 = rawLine.indexOf('\0', z1 + 1);
-          if (z2 < 0) continue;
-          const rawPath = rawLine.slice(0, z1);
-          const lineNum = Number(rawLine.slice(z1 + 1, z2));
-          const lineText = rawLine.slice(z2 + 1).replace(/\r$/, '');
-          if (!rawPath || !Number.isInteger(lineNum)) continue;
-          const absHit = path.resolve(repoRoot, rawPath);
-          const rel = pathGuard.relOf(absHit);
-          if (hasSkippedDirSegment(rel)) continue;
-          if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
-            skippedSecretFiles.add(rel);
-            continue;
-          }
-          if (isNoisySearchFile(rel) || !matchesFileFilter(rel)) continue;
-          const isMatch = ctx === 0
-            ? true
-            : (searchRe
-              ? searchRe.test(lineText)
-              : (case_insensitive ? lineText.toLowerCase().includes(needle) : lineText.includes(needle)));
-          let entry = fileMap.get(rel);
-          if (!entry) {
-            entry = { abs: absHit, matchCount: 0, rows: [] };
-            fileMap.set(rel, entry);
-          }
-          if (isMatch) entry.matchCount++;
-          entry.rows.push({ lineNum, text: lineText, isMatch });
-        }
-      }
-      if (anySucceeded && !(anyCappedBuf && fileMap.size === 0)) {
-        return { fileMap, skippedSecretCount: skippedSecretFiles.size, timedOut: anyTimedOut, cappedBuf: anyCappedBuf, truncated: false, backend: 'git-grep' };
-      }
+  const fileMap = new Map();
+  const skippedSecretFiles = new Set();
+  for (const rawLine of res.stdout.split('\n')) {
+    if (!rawLine || rawLine[0] !== '{') continue;
+    let ev;
+    try { ev = JSON.parse(rawLine); } catch { continue; }
+    if (ev.type !== 'match' && ev.type !== 'context') continue;
+    const rawPath = ev.data?.path?.text;
+    const lineNum = ev.data?.line_number;
+    const lineText = String(ev.data?.lines?.text ?? '').replace(/\r?\n$/, '');
+    if (!rawPath || !Number.isInteger(lineNum)) continue;
+    const absHit = path.resolve(searchRoot, rawPath);
+    const rel = pathGuard.relOf(absHit);
+    if (hasSkippedDirSegment(rel)) continue;
+    if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
+      skippedSecretFiles.add(rel);
+      continue;
     }
+    if (isNoisySearchFile(rel) || !matchesFileFilter(rel)) continue;
+    let entry = fileMap.get(rel);
+    if (!entry) {
+      entry = { abs: absHit, matchCount: 0, rows: [] };
+      fileMap.set(rel, entry);
+    }
+    const isMatch = ev.type === 'match';
+    if (isMatch) entry.matchCount++;
+    entry.rows.push({ lineNum, text: lineText, isMatch });
   }
-
-  return null;
+  if (res.cappedBuf && fileMap.size === 0) return null;
+  return { fileMap, skippedSecretCount: skippedSecretFiles.size, timedOut: res.timedOut, cappedBuf: res.cappedBuf, truncated: false, backend: 'rg' };
 }
 
 async function collectJsSearchRootAsync(deps, { targetAbs, isDir, case_insensitive, ctx, fileRe, fileNeedle, excludeMatchers = [], searchRe, needle, protectSecrets, deadline }) {
@@ -594,215 +419,48 @@ async function collectJsSearchRootAsync(deps, { targetAbs, isDir, case_insensiti
         rows.push({ lineNum: i + 1, text: lines[i], isMatch: matchSet.has(i) });
       }
     }
-    fileMap.set(rel, { abs: f, rawText: text, matchCount: matchedIdx.length, rows });
+    fileMap.set(rel, { abs: f, matchCount: matchedIdx.length, rows });
   }
 
   return { fileMap, skippedSecretCount, timedOut, cappedBuf: false, truncated: !!walkRes.truncated, backend: 'js' };
 }
 
-async function tryFastSearchAsync(deps, opts) {
-  const collected = await collectFastSearchRootAsync(deps, opts);
-  if (!collected) return null;
-  return await formatSearchFileGroupsAsync(deps, collected.fileMap, {
-    query: opts.query,
-    targetRel: opts.targetRel,
-    ctx: opts.ctx,
-    files_only: opts.files_only,
-    include_symbol: !!opts.include_symbol,
-    maxMatches: opts.maxMatches,
-    maxMatchesPerFile: opts.maxMatchesPerFile,
-    offset: opts.offset,
-    maxOutputChars: opts.maxOutputChars,
-    skippedSecretCount: collected.skippedSecretCount,
-    timedOut: collected.timedOut,
-    cappedBuf: collected.cappedBuf,
-    backendName: collected.backend,
-    extraNote: opts.extraNote || ''
-  });
-}
+async function collectRgFindFilesRootAsync(deps, { targetAbs, targetRel, re, needle, excludeMatchers = [], protectSecrets }) {
+  const { pathGuard } = deps;
+  const { searchRoot, env, targetSegments, hasSkippedDirSegment, rgTarget } = prepareRgContext(deps, targetAbs, targetRel);
+  const rgBin = await deps.runner.findSystemBinaryAsync('rg', searchRoot);
+  if (!rgBin) return null;
 
-async function discoverMatchingFilesAsync(deps, { targetAbs, targetRel, isDir, query, case_insensitive = false, regex = false, filePattern = '', excludeMatchers = [], searchRe = null, needle = '', protectSecrets = true, allRoots = false, skipReadOnlyExtraRoots = false }) {
-  let fileRe = null;
-  let fileNeedle = '';
-  if (filePattern) {
-    const fp = String(filePattern);
-    if (/[*?]/.test(fp)) fileRe = globToRegExp(fp);
-    else fileNeedle = fp.toLowerCase();
-  }
-  const { rootTargets, skippedReadOnlyRoots } = isDir
-    ? await resolveRootTargetsAsync(deps, targetAbs, allRoots, { skipReadOnlyExtraRoots })
-    : { rootTargets: [{ targetAbs, targetRel }], skippedReadOnlyRoots: [] };
+  const rgArgs = ['--files', '--hidden', '--no-messages', '--null'];
+  appendCommonRgExcludes(rgArgs, targetSegments, excludeMatchers);
+  rgArgs.push(rgTarget);
 
-  const matched = [];
-  const seenAbs = new Set();
-  let skippedSecretCount = 0;
-  const addMatch = (abs, rel) => {
-    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
-    if (seenAbs.has(key)) return;
-    seenAbs.add(key);
-    matched.push({ abs, rel });
-  };
-
-  if (!isDir) {
-    const rel = targetRel;
-    if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(targetAbs))) {
-      skippedSecretCount++;
-    } else {
-      try {
-        const text = await readTextFileAsync(targetAbs, 2 * 1024 * 1024);
-        const hit = searchRe
-          ? searchRe.test(text)
-          : (case_insensitive ? text.toLowerCase().includes(needle) : text.includes(needle));
-        if (hit) addMatch(targetAbs, rel);
-      } catch {}
-    }
-    return { files: matched, skippedSecretCount, skippedReadOnlyRoots };
+  const res = await execSearchProcess(rgBin, rgArgs, searchRoot, env, 10000, deps.runner.killJob);
+  if (res.spawnErr || !(res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
+    return null;
   }
 
-  const deadline = Date.now() + 10000;
-  for (const rt of rootTargets) {
-    const fast = await collectFastSearchRootAsync(deps, {
-      projectRoot: deps.getProjectRoot(),
-      targetAbs: rt.targetAbs,
-      targetRel: rt.targetRel,
-      query,
-      case_insensitive,
-      regex,
-      ctx: 0,
-      files_only: true,
-      filePattern,
-      fileRe,
-      fileNeedle,
-      excludeMatchers,
-      searchRe,
-      needle,
-      protectSecrets
-    });
-    if (fast) {
-      skippedSecretCount += fast.skippedSecretCount;
-      for (const [rel, entry] of fast.fileMap.entries()) {
-        if (entry && entry.matchCount > 0 && entry.abs) addMatch(entry.abs, rel);
-      }
+  const hits = [];
+  let skippedSecrets = 0;
+  const seen = new Set();
+  for (const rawPath of res.stdout.split('\0')) {
+    if (!rawPath) continue;
+    const absHit = path.resolve(searchRoot, rawPath);
+    const key = canonPathKey(absHit);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const rel = pathGuard.relOf(absHit);
+    if (hasSkippedDirSegment(rel)) continue;
+    if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
+      skippedSecrets++;
       continue;
     }
-    const walk = await deps.fs.walkFiles(rt.targetAbs);
-    for (const f of walk.files) {
-      if (Date.now() > deadline) break;
-      const rel = deps.pathGuard.relOf(f);
-      if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(f))) {
-        skippedSecretCount++;
-        continue;
-      }
-      if (isNoisySearchFile(rel) || matchesExcludePatterns(rel, excludeMatchers)) continue;
-      if (fileRe || fileNeedle) {
-        const name = path.basename(f);
-        const ok = fileRe ? (fileRe.test(rel) || fileRe.test(name)) : rel.toLowerCase().includes(fileNeedle);
-        if (!ok) continue;
-      }
-      let text;
-      try { text = await readTextFileAsync(f, 2 * 1024 * 1024); } catch { continue; }
-      const hit = searchRe
-        ? searchRe.test(text)
-        : (case_insensitive ? text.toLowerCase().includes(needle) : text.includes(needle));
-      if (hit) addMatch(f, rel);
-    }
+    if (matchesExcludePatterns(rel, excludeMatchers)) continue;
+    const name = path.posix.basename(rel.replace(/\\/g, '/'));
+    const matched = re ? (re.test(rel) || re.test(name)) : rel.toLowerCase().includes(needle);
+    if (matched) hits.push(rel);
   }
-  return { files: matched, skippedSecretCount, skippedReadOnlyRoots };
-}
-
-async function collectFastFindFilesRootAsync(deps, { projectRoot, targetAbs, targetRel, re, needle, excludeMatchers = [], protectSecrets }) {
-  const { pathGuard } = deps;
-  const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(targetAbs) : null);
-  const isPrimaryRoot = !owning || owning.isPrimary;
-  const searchRoot = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(projectRoot);
-  const env = buildSafeChildEnv();
-  if (!deps.isSkipJail()) env.GIT_CEILING_DIRECTORIES = path.dirname(searchRoot);
-
-  const { targetSegments, hasSkippedDirSegment } = createSkippedDirChecker(targetRel);
-
-  const filterEntries = (rawPaths, baseDir) => {
-    const hits = [];
-    let skippedSecrets = 0;
-    const seen = new Set();
-    for (const rawPath of rawPaths) {
-      if (!rawPath) continue;
-      const absHit = path.resolve(baseDir, rawPath);
-      const key = process.platform === 'win32' ? absHit.toLowerCase() : absHit;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const rel = pathGuard.relOf(absHit);
-      if (hasSkippedDirSegment(rel)) continue;
-      if (protectSecrets && (isSensitiveRelPath(rel) || isSensitiveRelPath(rawPath) || pathGuard.isSensitivePath(absHit))) {
-        skippedSecrets++;
-        continue;
-      }
-      if (matchesExcludePatterns(rel, excludeMatchers)) continue;
-      const name = path.posix.basename(rel.replace(/\\/g, '/'));
-      const matched = re ? (re.test(rel) || re.test(name)) : rel.toLowerCase().includes(needle);
-      if (matched) hits.push(rel);
-    }
-    return { hits, skippedSecrets };
-  };
-
-  // Tier 1: ripgrep (`rg --files`)
-  const rgBin = await deps.runner.findSystemBinaryAsync('rg', searchRoot);
-  if (rgBin) {
-    const rgArgs = ['--files', '--hidden', '--no-messages', '--null', '--glob', '!**/.git/**'];
-    for (const d of SKIP_DIRS) {
-      if (d !== '.git' && !targetSegments.has(d)) rgArgs.push('--glob', `!**/${d}/**`);
-    }
-    for (const ex of excludeMatchers) {
-      if (ex.re && !ex.raw.startsWith('@') && !ex.raw.startsWith('!')) {
-        rgArgs.push('--iglob', `!${ex.raw}`);
-      }
-    }
-    const relFromSearchRoot = targetAbs ? path.relative(searchRoot, targetAbs).split(path.sep).join('/') : '.';
-    const rgTarget = (!relFromSearchRoot || relFromSearchRoot === '.' || relFromSearchRoot.startsWith('..')) ? '.' : relFromSearchRoot;
-    rgArgs.push(rgTarget);
-
-    const res = await execSearchProcess(rgBin, rgArgs, searchRoot, env, 10000, deps.runner.killJob);
-    if (!res.spawnErr && (res.exitCode === 0 || res.exitCode === 1 || res.cappedBuf || res.timedOut)) {
-      const rawPaths = res.stdout.split('\0').filter(Boolean);
-      const { hits, skippedSecrets } = filterEntries(rawPaths, searchRoot);
-      return { hits, skippedSecrets, truncated: false, timedOut: res.timedOut, cappedBuf: res.cappedBuf, backend: 'rg' };
-    }
-  }
-
-  // Tier 2: `git ls-files --cached --others --exclude-standard -z`
-  const nearestGitRoot = await findGitRepoRootAsync(pathGuard, targetAbs || searchRoot, searchRoot);
-  if (nearestGitRoot) {
-    const gitBin = await deps.runner.findSystemBinaryAsync('git', searchRoot);
-    if (gitBin) {
-      const repoRoots = await resolveSubmoduleRepoRootsAsync(pathGuard, searchRoot, targetAbs, nearestGitRoot, isPrimaryRoot, gitBin, env, deps.runner.killJob);
-      const allHits = [];
-      let totalSkippedSecrets = 0;
-      let anyTimedOut = false;
-      let anyCappedBuf = false;
-      let anySucceeded = false;
-      for (const repoRoot of repoRoots) {
-        const relFromRepo = path.relative(repoRoot, targetAbs || searchRoot).split(path.sep).join('/');
-        const subTarget = (!relFromRepo || relFromRepo === '.' || relFromRepo.startsWith('..')) ? '.' : relFromRepo;
-        const gArgs = [
-          '--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false',
-          'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', subTarget
-        ];
-        const res = await execSearchProcess(gitBin, gArgs, repoRoot, env, 10000, deps.runner.killJob);
-        if (res.spawnErr || !(res.exitCode === 0 || res.cappedBuf || res.timedOut)) continue;
-        anySucceeded = true;
-        if (res.timedOut) anyTimedOut = true;
-        if (res.cappedBuf) anyCappedBuf = true;
-        const rawPaths = res.stdout.split('\0').filter(Boolean);
-        const { hits, skippedSecrets } = filterEntries(rawPaths, repoRoot);
-        allHits.push(...hits);
-        totalSkippedSecrets += skippedSecrets;
-      }
-      if (anySucceeded) {
-        return { hits: allHits, skippedSecrets: totalSkippedSecrets, truncated: false, timedOut: anyTimedOut, cappedBuf: anyCappedBuf, backend: 'git-ls-files' };
-      }
-    }
-  }
-
-  return null;
+  return { hits, skippedSecrets, truncated: false, timedOut: res.timedOut, cappedBuf: res.cappedBuf, backend: 'rg' };
 }
 
 const tools = [
@@ -852,46 +510,13 @@ const tools = [
         ? `\n\nMounted extra folders (use path "@<alias>" to inspect):\n` + extraRoots.map(r => `- @${r.alias} -> ${r.path} [${r.readOnly ? 'read-only' : 'read-write'}]`).join('\n')
         : '';
       const protectSecrets = deps.isProtectSecrets();
-      if (d === 1) {
-        let entries;
-        try {
-          entries = (await fs.promises.readdir(abs, { withFileTypes: true })).sort((a, b) => {
-            const ad = a.isDirectory() ? 0 : 1;
-            const bd = b.isDirectory() ? 0 : 1;
-            return ad - bd || a.name.localeCompare(b.name);
-          });
-        } catch (err) {
-          throw deps.fs.wrapFsErr(err, rel);
-        }
-        let skippedSecrets = 0;
-        const visibleEntries = [];
-        for (const e of entries) {
-          const full = path.join(abs, e.name);
-          if (protectSecrets && (isSensitiveRelPath(e.name) || deps.pathGuard.isSensitivePath(full))) {
-            skippedSecrets++;
-            continue;
-          }
-          visibleEntries.push(e);
-        }
-        const lines = await Promise.all(visibleEntries.map(async e => {
-          if (e.isDirectory()) return `${e.name}/`;
-          let size = 0;
-          try { size = (await fs.promises.stat(path.join(abs, e.name))).size; } catch {}
-          return `${e.name} (${formatBytesShort(size)})`;
-        }));
-        const secretNote = skippedSecrets > 0
-          ? `\n\n[note: skipped ${skippedSecrets} protected secret ${skippedSecrets === 1 ? 'entry' : 'entries'}]`
-          : '';
-        return {
-          text: `Directory: ${rel}\n\n${lines.join('\n') || '(empty)'}${secretNote}${extraSection}`,
-          meta: { path: rel, depth: 1, count: visibleEntries.length }
-        };
-      }
-      const lines = await deps.fs.listDirectoryTreeAsync(abs, d, undefined, {
-        isSensitive: protectSecrets ? (full) => deps.pathGuard.isSensitivePath(full) : null
+      const lines = await deps.fs.listDirectoryTreeAsync(abs, d, d === 1 ? Infinity : undefined, {
+        isSensitive: protectSecrets ? (full, name) => isSensitiveRelPath(name) || deps.pathGuard.isSensitivePath(full) : null,
+        skipIgnored: d > 1
       });
+      const header = d === 1 ? `Directory: ${rel}` : `Directory: ${rel} (depth ${d})`;
       return {
-        text: `Directory: ${rel} (depth ${d})\n\n${lines.join('\n') || '(empty)'}${extraSection}`,
+        text: `${header}\n\n${lines.join('\n') || '(empty)'}${extraSection}`,
         meta: { path: rel, depth: d, count: lines.length }
       };
     }
@@ -909,7 +534,7 @@ const tools = [
       return `Searched "${q}"${scopePart}${cnt}`;
     },
     category: 'File Read',
-    description: 'Search file contents across the project (uses ripgrep or git grep when available, including git submodules, with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file with per-file caps, pagination (offset), up to 15 context_lines, and optional include_symbol enrichment.',
+    description: 'Search file contents across the project (uses ripgrep when available with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file with up to 15 context_lines.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -919,33 +544,23 @@ const tools = [
         regex: { type: 'boolean', description: 'Treat query as a regular expression (max 200 chars; unsafe backtracking patterns rejected).' },
         file_pattern: { type: 'string', description: 'Optional filename glob (e.g. "*.cs") or path substring filter.' },
         exclude_pattern: {
-          oneOf: [
-            { type: 'string', minLength: 1 },
-            { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 } }
-          ],
-          description: 'Optional glob or path substring (or array of up to 25) to exclude from results (e.g. "*.test.js", "fixtures/**").'
+          type: 'array',
+          maxItems: 25,
+          items: { type: 'string', minLength: 1 },
+          description: 'Optional list of globs or path substrings (up to 25) to exclude from results (e.g. ["*.test.js", "fixtures/**"]).'
         },
         context_lines: { type: 'number', description: 'Optional surrounding context lines (integer 0–15, default 0).' },
         files_only: { type: 'boolean', description: 'Return only matching file paths and match counts.' },
-        include_symbol: { type: 'boolean', description: 'Optional: annotate each displayed match line with its enclosing symbol name and line span via file_outline (default false).' },
-        max_matches_per_file: { type: 'number', description: 'Optional max matches shown per file (integer 1–200; defaults to 20 when searching a directory).' },
-        offset: { type: 'number', description: 'Optional number of matching files to skip for pagination (integer >= 0, default 0).' },
         all_roots: { type: 'boolean', description: 'When true and path is omitted or ".", search primary project root AND all mounted extra folders (default false).' }
       },
       required: ['query']
     },
-    async run({ query, path: p, case_insensitive, regex, file_pattern, exclude_pattern, context_lines, files_only, include_symbol, max_matches_per_file, offset, all_roots }, _ctx, deps) {
+    async run({ query, path: p, case_insensitive, regex, file_pattern, exclude_pattern, context_lines, files_only, all_roots }, _ctx, deps) {
       if (typeof query !== 'string' || !query.length) {
         throw codedError('VALIDATION_ERROR', 'query must be a non-empty string');
       }
       if (context_lines !== undefined && (!Number.isInteger(context_lines) || context_lines < 0 || context_lines > 15)) {
         throw codedError('VALIDATION_ERROR', 'context_lines must be an integer between 0 and 15');
-      }
-      if (max_matches_per_file !== undefined && (!Number.isInteger(max_matches_per_file) || max_matches_per_file < 1 || max_matches_per_file > 200)) {
-        throw codedError('VALIDATION_ERROR', 'max_matches_per_file must be an integer between 1 and 200');
-      }
-      if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
-        throw codedError('VALIDATION_ERROR', 'offset must be a non-negative integer');
       }
       let searchRe = null;
       if (regex) {
@@ -983,18 +598,16 @@ const tools = [
       const excludeMatchers = compileExcludePatterns(exclude_pattern);
       const MAX_MATCHES = 200;
       const MAX_SEARCH_OUTPUT_CHARS = 25000;
-      const effPerFileCap = max_matches_per_file !== undefined ? max_matches_per_file : (isDir ? 20 : MAX_MATCHES);
-      const effOffset = offset !== undefined ? offset : 0;
+      const effPerFileCap = isDir ? 20 : MAX_MATCHES;
       const deadline = Date.now() + 10000;
 
-      const { rootTargets } = isDir
+      const rootTargets = isDir
         ? await resolveRootTargetsAsync(deps, base, searchingAllRoots)
-        : { rootTargets: [{ targetAbs: base, targetRel: deps.pathGuard.relOf(base) }] };
+        : [{ targetAbs: base, targetRel: deps.pathGuard.relOf(base) }];
 
       const rootResults = await Promise.all(rootTargets.map(async (rt) => {
         if (isDir) {
-          const fast = await collectFastSearchRootAsync(deps, {
-            projectRoot: deps.getProjectRoot(),
+          const fast = await collectRgSearchRootAsync(deps, {
             targetAbs: rt.targetAbs,
             targetRel: rt.targetRel,
             query,
@@ -1006,8 +619,6 @@ const tools = [
             fileRe,
             fileNeedle,
             excludeMatchers,
-            searchRe,
-            needle,
             protectSecrets
           });
           if (fast) return fast;
@@ -1044,15 +655,13 @@ const tools = [
         }
       }
       const backendName = backendsUsed.size === 1 ? [...backendsUsed][0] : 'mixed';
-      return await formatSearchFileGroupsAsync(deps, mergedMap, {
+      return formatSearchFileGroups(mergedMap, {
         query,
         targetRel: deps.pathGuard.relOf(base),
         ctx,
         files_only: !!files_only,
-        include_symbol: !!include_symbol,
         maxMatches: MAX_MATCHES,
         maxMatchesPerFile: effPerFileCap,
-        offset: effOffset,
         maxOutputChars: MAX_SEARCH_OUTPUT_CHARS,
         skippedSecretCount: totalSkippedSecrets,
         timedOut: anyTimedOut,
@@ -1075,18 +684,17 @@ const tools = [
       return pat ? `Found Files: ${pat}${cnt}` : `Found Files${cnt}`;
     },
     category: 'File Read',
-    description: 'Find files by name or path (unlike search_files, which searches contents; uses ripgrep or git ls-files when available with JS fallback). Supports * and ? wildcards (case-insensitive) and exclude_pattern.',
+    description: 'Find files by name or path (unlike search_files, which searches contents; uses ripgrep when available with JS fallback). Supports * and ? wildcards (case-insensitive) and exclude_pattern.',
     inputSchema: {
       type: 'object',
       properties: {
         pattern: { type: 'string', minLength: 1, description: 'Filename glob (e.g. "*.test.js") or case-insensitive path substring.' },
         path: { type: 'string', description: 'Optional relative subdirectory to search within (defaults to ".").' },
         exclude_pattern: {
-          oneOf: [
-            { type: 'string', minLength: 1 },
-            { type: 'array', maxItems: 25, items: { type: 'string', minLength: 1 } }
-          ],
-          description: 'Optional glob or path substring (or array of up to 25) to exclude from results (e.g. "*.test.js", "fixtures/**").'
+          type: 'array',
+          maxItems: 25,
+          items: { type: 'string', minLength: 1 },
+          description: 'Optional list of globs or path substrings (up to 25) to exclude from results (e.g. ["*.test.js", "fixtures/**"]).'
         },
         limit: { type: 'number', description: 'Optional max results to return (integer 1–500, default 200).' },
         all_roots: { type: 'boolean', description: 'When true and path is omitted or ".", search primary project root AND all mounted extra folders (default false).' }
@@ -1119,11 +727,13 @@ const tools = [
       const excludeMatchers = compileExcludePatterns(exclude_pattern);
       const protectSecrets = deps.isProtectSecrets();
 
-      if (isDir) {
-        const { rootTargets } = await resolveRootTargetsAsync(deps, base, searchingAllRoots);
-        const rootResults = await Promise.all(rootTargets.map(async (rt) => {
-          const fast = await collectFastFindFilesRootAsync(deps, {
-            projectRoot: deps.getProjectRoot(),
+      const rootTargets = isDir
+        ? await resolveRootTargetsAsync(deps, base, searchingAllRoots)
+        : [{ targetAbs: base, targetRel: deps.pathGuard.relOf(base) }];
+
+      const rootResults = await Promise.all(rootTargets.map(async (rt) => {
+        if (isDir) {
+          const fast = await collectRgFindFilesRootAsync(deps, {
             targetAbs: rt.targetAbs,
             targetRel: rt.targetRel,
             re,
@@ -1132,89 +742,72 @@ const tools = [
             protectSecrets
           });
           if (fast) return fast;
-          const walk = await deps.fs.walkFiles(rt.targetAbs);
-          const hits = [];
-          let skippedSecrets = 0;
-          for (const f of walk.files) {
-            const rel = deps.pathGuard.relOf(f);
-            if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(f))) {
-              skippedSecrets++;
-              continue;
-            }
-            if (matchesExcludePatterns(rel, excludeMatchers)) continue;
-            const name = path.basename(f);
-            const matched = re ? re.test(rel) || re.test(name) : rel.toLowerCase().includes(needle);
-            if (matched) hits.push(rel);
-          }
-          return { hits, skippedSecrets, truncated: walk.truncated, timedOut: false, cappedBuf: false, backend: 'js' };
-        }));
+        }
+        const walk = isDir ? await deps.fs.walkFiles(rt.targetAbs) : { files: [rt.targetAbs], truncated: false };
         const hits = [];
-        const seenHits = new Set();
         let skippedSecrets = 0;
-        let truncated = false;
-        let timedOut = false;
-        let cappedBuf = false;
-        const backends = new Set();
-        for (const rr of rootResults) {
-          backends.add(rr.backend);
-          skippedSecrets += rr.skippedSecrets;
-          if (rr.truncated) truncated = true;
-          if (rr.timedOut) timedOut = true;
-          if (rr.cappedBuf) cappedBuf = true;
-          for (const h of rr.hits) {
-            if (hits.length >= cap) break;
-            const key = process.platform === 'win32' ? h.toLowerCase() : h;
-            if (!seenHits.has(key)) {
-              seenHits.add(key);
-              hits.push(h);
-            }
+        for (const f of walk.files) {
+          const rel = deps.pathGuard.relOf(f);
+          if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(f))) {
+            skippedSecrets++;
+            continue;
+          }
+          if (matchesExcludePatterns(rel, excludeMatchers)) continue;
+          const name = path.basename(f);
+          const matched = re ? re.test(rel) || re.test(name) : rel.toLowerCase().includes(needle);
+          if (matched) hits.push(rel);
+        }
+        return { hits, skippedSecrets, truncated: walk.truncated, timedOut: false, cappedBuf: false, backend: 'js' };
+      }));
+
+      const hits = [];
+      const seenHits = new Set();
+      let skippedSecrets = 0;
+      let truncated = false;
+      let timedOut = false;
+      let cappedBuf = false;
+      const backends = new Set();
+      for (const rr of rootResults) {
+        backends.add(rr.backend);
+        skippedSecrets += rr.skippedSecrets;
+        if (rr.truncated) truncated = true;
+        if (rr.timedOut) timedOut = true;
+        if (rr.cappedBuf) cappedBuf = true;
+        for (const h of rr.hits) {
+          if (hits.length >= cap) break;
+          const key = canonPathKey(h);
+          if (!seenHits.has(key)) {
+            seenHits.add(key);
+            hits.push(h);
           }
         }
-        const backendName = backends.size === 1 ? [...backends][0] : 'mixed';
-        const notes = [];
-        if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
-        if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
-        if (cappedBuf) notes.push('file list output buffer capped — pass path or a narrower pattern');
-        if (timedOut) notes.push('file search timed out; results may be incomplete');
-        if (extraRootsHint) notes.push(extraRootsHint);
-        const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
-        return {
-          text: (hits.length ? `${hits.length} match(es):\n` + hits.join('\n') : 'No matches.') + note,
-          meta: { pattern, path: deps.pathGuard.relOf(base), matchCount: hits.length, matches: hits.slice(0, 200), truncated: !!truncated, backend: backendName, ...(searchingAllRoots ? { allRoots: true } : {}) }
-        };
       }
 
-      const rel = deps.pathGuard.relOf(base);
-      let skippedSecrets = 0;
-      const hits = [];
-      if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(base))) {
-        skippedSecrets++;
-      } else if (!matchesExcludePatterns(rel, excludeMatchers)) {
-        const name = path.basename(base);
-        const matched = re ? re.test(rel) || re.test(name) : rel.toLowerCase().includes(needle);
-        if (matched) hits.push(rel);
-      }
+      const backendName = backends.size === 1 ? [...backends][0] : 'mixed';
       const notes = [];
       if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
+      if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
+      if (cappedBuf) notes.push('file list output buffer capped — pass path or a narrower pattern');
+      if (timedOut) notes.push('file search timed out; results may be incomplete');
       if (extraRootsHint) notes.push(extraRootsHint);
       const note = notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
       return {
         text: (hits.length ? `${hits.length} match(es):\n` + hits.join('\n') : 'No matches.') + note,
-        meta: { pattern, path: rel, matchCount: hits.length, matches: hits.slice(0, 200), truncated: false, backend: 'js', ...(searchingAllRoots ? { allRoots: true } : {}) }
+        meta: { pattern, path: deps.pathGuard.relOf(base), matchCount: hits.length, matches: hits.slice(0, 200), truncated: !!truncated, backend: backendName, ...(searchingAllRoots ? { allRoots: true } : {}) }
       };
     }
   },
   {
     name: 'project_summary',
     friendlyName: 'Project Summary',
-    summary: 'Get a one-shot overview: project path, file counts, manifests, tree, and git status.',
+    summary: 'Get a one-shot overview: project path, manifests, scripts, tree, and git status.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     formatSummary(a, m, { isDot }) {
       const p = m.path || a.path || '.';
       return isDot(p) ? 'Checked project summary' : `Checked project summary: ${p}`;
     },
     category: 'File Read',
-    description: 'Get a one-shot overview of the project (or a specific subdirectory / @alias root): workspace path, file count, detected manifests, package.json script commands, configured allowlisted presets, 2-level directory tree, common file types, and git status.',
+    description: 'Get a one-shot overview of the project (or a specific subdirectory / @alias root): workspace path, detected manifests, package.json script commands, 2-level directory tree, and git status.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1235,20 +828,9 @@ const tools = [
       if (!targetStat.isDirectory()) {
         throw codedError('VALIDATION_ERROR', `Not a directory: ${rel}`);
       }
-      const { files: rawFiles, truncated } = await deps.fs.walkFiles(targetAbs);
       const protectSecrets = deps.isProtectSecrets();
-      const files = protectSecrets
-        ? rawFiles.filter(f => !(isSensitiveRelPath(deps.pathGuard.relOf(f)) || deps.pathGuard.isSensitivePath(f)))
-        : rawFiles;
-      const extCounts = {};
-      for (const f of files) {
-        const ext = path.extname(f).toLowerCase() || '(none)';
-        extCounts[ext] = (extCounts[ext] || 0) + 1;
-      }
-      const exts = Object.entries(extCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)
-        .map(([e, n]) => `${e}: ${n}`).join(', ') || '(none)';
       const treeLines = await deps.fs.listDirectoryTreeAsync(targetAbs, 2, 80, {
-        isSensitive: protectSecrets ? (full) => deps.pathGuard.isSensitivePath(full) : null
+        isSensitive: protectSecrets ? (full, name) => isSensitiveRelPath(name) || deps.pathGuard.isSensitivePath(full) : null
       });
       const { notes: manifests, pkgScripts } = await deps.fs.detectProjectManifestsAsync(targetAbs);
       const git = await deps.runner.runGit(['status', '--short', '--branch'], 30000, targetAbs);
@@ -1259,8 +841,6 @@ const tools = [
       if (isRootPathArg(p) && extraRoots.length > 0) {
         sections.push(`Mounted extra folders:\n${extraRoots.map(r => `- @${r.alias}: ${r.path} (${r.readOnly ? 'read-only' : 'read-write'})`).join('\n')}`);
       }
-      sections.push(`Files (recursive; respects .gitignore & skips build/vendor dirs): ${files.length}${truncated ? ' (capped)' : ''}`);
-      sections.push(`Common file types: ${exts}`);
       if (manifests.length) sections.push(`Detected stack / manifests:\n${manifests.map(m => '- ' + m).join('\n')}`);
 
       if (pkgScripts) {
@@ -1275,31 +855,11 @@ const tools = [
         }
       }
 
-      try {
-        const rawPresets = typeof deps.loadPresets === 'function' ? (deps.loadPresets() || {}) : {};
-        const effReadOnly = typeof deps.getEffectivePolicy === 'function' ? deps.getEffectivePolicy().effReadOnly : !!deps.isReadOnly();
-        const presetLines = [];
-        for (const [name, raw] of Object.entries(rawPresets)) {
-          const spec = normalizePresetSpec(raw);
-          if (!spec.argv.length) continue;
-          if (effReadOnly && !spec.readOnly) continue;
-          const tags = [];
-          if (spec.readOnly) tags.push('read-only');
-          if (spec.cwd) tags.push(`cwd: ${spec.cwd}`);
-          const tagStr = tags.length ? ` [${tags.join(', ')}]` : '';
-          const descStr = spec.description ? ` — ${spec.description.slice(0, 80)}` : '';
-          presetLines.push(`- ${name}${tagStr}${descStr}`);
-        }
-        if (presetLines.length > 0) {
-          sections.push(`Allowlisted presets (run_preset):\n${presetLines.slice(0, 20).join('\n')}${presetLines.length > 20 ? `\n- (+${presetLines.length - 20} more)` : ''}`);
-        }
-      } catch {}
-
       sections.push(`Git:\n${git.output.split('\n').slice(0, 20).join('\n') || '(not a git repo / clean)'}`);
       sections.push(`Tree (depth 2, max 80 entries):\n${treeLines.join('\n') || '(empty)'}`);
       return {
         text: sections.join('\n\n'),
-        meta: { path: rel, fileCount: files.length, truncated, extraRoots: extraRoots.length }
+        meta: { path: rel, extraRoots: extraRoots.length }
       };
     }
   }
@@ -1308,9 +868,5 @@ const tools = [
 module.exports = {
   tools,
   execSearchProcess,
-  findGitRepoRootAsync,
-  discoverSubmoduleRootsAsync,
-  tryFastSearchAsync,
-  compileExcludePatterns,
-  discoverMatchingFilesAsync
+  compileExcludePatterns
 };

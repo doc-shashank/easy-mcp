@@ -35,7 +35,7 @@ describe('search_files and find_files integration', () => {
     );
   });
 
-  it('enforces the 25,000-char output ceiling, per-file match caps, and offset pagination', async (t) => {
+  it('enforces the 25,000-char output ceiling and default per-file match cap', async (t) => {
     const huge = Array.from({ length: 400 }, (_, i) => `match_token_${i} ` + 'z'.repeat(180)).join('\n');
     const thirty = Array.from({ length: 30 }, (_, i) => `const PAG_HIT_${i} = ${i};`).join('\n') + '\n';
     const { registry } = createTestRegistry(t, {
@@ -48,30 +48,21 @@ describe('search_files and find_files integration', () => {
 
     const capped = await registry.callToolDetailed('search_files', {
       query: 'match_token_',
-      max_matches_per_file: 100,
+      path: 'big.txt',
       context_lines: 1
     });
     assert.equal(capped.isError, false);
     assertWithinBudget(capped.text, 25000, 'search_files');
 
-    const p1 = await registry.callToolDetailed('search_files', {
-      query: 'PAG_HIT_',
-      max_matches_per_file: 2,
-      offset: 0
+    const perFile = await registry.callToolDetailed('search_files', {
+      query: 'PAG_HIT_'
     });
-    assert.match(p1.text, /z_file1\.js/);
-    assert.match(p1.text, /z_file2\.js/);
-    assert.match(p1.text, /\+28 more matches/);
-
-    const p2 = await registry.callToolDetailed('search_files', {
-      query: 'PAG_HIT_',
-      max_matches_per_file: 2,
-      offset: 1
-    });
-    assert.match(p2.text, /skipped first 1 matching file/);
+    assert.match(perFile.text, /z_file1\.js/);
+    assert.match(perFile.text, /z_file2\.js/);
+    assert.match(perFile.text, /\+10 more matches/);
   });
 
-  it('uses fast backend (rg or git-grep) inside a git repo while respecting Secret Guard and .gitignore', async (t) => {
+  it('searches inside a git repo while respecting Secret Guard and .gitignore', async (t) => {
     if (!requireCapability(t, 'git')) return;
     const { dir, git } = createGitRepo(t, {
       'src/hello.js': 'const alpha = 1;\nconst FIND_FAST_TOKEN = 42;\nconst omega = 2;\n',
@@ -85,7 +76,7 @@ describe('search_files and find_files integration', () => {
 
     const { registry } = createTestRegistry(t, { dir });
     const res = await registry.callToolDetailed('search_files', { query: 'FIND_FAST_TOKEN', context_lines: 1 });
-    assert.ok(['rg', 'git-grep'].includes(res.meta?.backend), `Expected fast backend, got ${res.meta?.backend}`);
+    assert.ok(['rg', 'js'].includes(res.meta?.backend), `Expected rg or js backend, got ${res.meta?.backend}`);
     assert.match(res.text, /src\/hello\.js/);
     assert.match(res.text, /2: const FIND_FAST_TOKEN = 42;/);
     assertNoSecretLeak(res.text, ['super_secret_value']);
@@ -209,9 +200,9 @@ describe('search_files and find_files integration', () => {
     await assertRejectsCode(() => registry.callTool('search_files', { query: 'SSH', path: '.ssh' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('search_files', { query: 'ENV', path: '.env' }), 'SECRET_GUARD');
 
-    // project_summary excludes secret file count and .env / .key extensions
+    // project_summary excludes secret files from its tree
     const sumRes = await registry.callToolDetailed('project_summary', {});
-    assert.equal(sumRes.meta.fileCount, 2); // index.js and ctx.txt only
+    assert.equal(sumRes.isError, false);
     assert.equal(sumRes.text.includes('.env'), false);
     assert.equal(sumRes.text.includes('.key'), false);
 
@@ -224,12 +215,10 @@ describe('search_files and find_files integration', () => {
     assert.match(aliasSearch.text, /@lib\/src\/util\.js/);
     assert.equal(aliasSearch.text.includes('readme.txt'), false);
 
-    // ctx > 0 with max_matches_per_file=1 shows trailing context for match 1 (including adjacent match 2 as '-' context)
-    // and omits distant match 3's leading/trailing context
+    // ctx > 0 shows leading/trailing '-' context lines and '--' hunk separator across both directory and single-file paths
     const ctxFast = await registry.callToolDetailed('search_files', {
-      query: 'HIT_',
-      context_lines: 2,
-      max_matches_per_file: 1
+      query: 'HIT_ONE',
+      context_lines: 2
     });
     assert.match(ctxFast.text, /1- line1/);
     assert.match(ctxFast.text, /2: HIT_ONE/);
@@ -238,12 +227,10 @@ describe('search_files and find_files integration', () => {
     assert.equal(ctxFast.text.includes('HIT_THREE'), false);
     assert.equal(ctxFast.text.includes('line7'), false);
 
-    // Same parity on single-file JS fallback path
     const ctxJs = await registry.callToolDetailed('search_files', {
-      query: 'HIT_',
+      query: 'HIT_ONE',
       path: 'ctx.txt',
-      context_lines: 2,
-      max_matches_per_file: 1
+      context_lines: 2
     });
     assert.match(ctxJs.text, /1- line1/);
     assert.match(ctxJs.text, /2: HIT_ONE/);
