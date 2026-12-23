@@ -63,7 +63,7 @@ npm run test:coverage     # Full suite with --experimental-test-coverage
 2. **No synchronous `fs.*Sync` in async runtime modules**: `server/tools/**` and `server/snapshots.js` must use `fs.promises` exclusively (`test/unit/code-hygiene.test.js`).
 3. **Syntax check**: All runtime JS files (`easy-mcp.js`, `server.js`, `shared/**/*.js`, `dashboard/**/*.js`, `server/**/*.js`) must pass `node --check`.
 4. **Coded errors**: Throw structured errors via `codedError(code, msg, extra)`, `HttpError`, or `ScopeError` from `server/security/` (e.g., `VALIDATION_ERROR`, `READ_ONLY`, `SHELL_DISABLED`, `PROFILE_BLOCKED`, `NO_ACTIVE_FOLDER`, `SSRF_BLOCKED`, `INVALID_ALIAS`). Do not replace coded errors with plain uncoded `Error`s.
-5. **Adding or changing a tool requires full parity** (`test/unit/tools-metadata.test.js`):
+5. **Adding or changing a tool requires full parity** (`test/unit/tools-metadata.test.js`) — **read `docs/TOOL_AUTHORING.md` before adding or modifying any tool**:
    - Spec must define `name`, `friendlyName`, `summary`, valid `category` (from `TOOL_CATEGORIES`), `description`, `inputSchema` (every property must have a non-empty `description`; never leak `deps.*` strings), `annotations`, `formatSummary(args, meta, helpers)`, and `async run(args, ctx, deps)`.
    - Register the tool name in `ORDERED_TOOL_NAMES` in `server/tools/index.js`.
    - Add matching entries to `TOOL_ICONS` and `TOOL_ICON_CAT` in `dashboard/js/core/tool-metadata.js`.

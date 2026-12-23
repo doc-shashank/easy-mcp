@@ -55,7 +55,7 @@ function isBinaryBuffer(buf) {
 }
 
 function bufferToUtf8Text(buf) {
-  if (isBinaryBuffer(buf)) throw new Error('Binary file, cannot read as text');
+  if (isBinaryBuffer(buf)) throw codedError('BINARY_FILE', 'Binary file, cannot read as text. Use list_directory on this path to inspect its size and timestamps.');
   const text = buf.toString('utf8');
   return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
@@ -68,10 +68,10 @@ async function readTextFileWithMetaAsync(abs, maxBytes = MAX_READ_BYTES) {
     throw err;
   }
   if (st.size > maxBytes) {
-    throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB)`);
+    throw codedError('FILE_TOO_LARGE', `File too large to read as text (${(st.size / 1048576).toFixed(1)} MB, limit ${(maxBytes / 1048576).toFixed(0)} MB). Use search_files to locate specific lines.`);
   }
   const rawBuf = await fs.promises.readFile(abs);
-  if (isBinaryBuffer(rawBuf)) throw new Error('Binary file, cannot read as text');
+  if (isBinaryBuffer(rawBuf)) throw codedError('BINARY_FILE', 'Binary file, cannot read as text. Use list_directory on this path to inspect its size and timestamps.');
   const hasBom = rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
   const rawText = rawBuf.toString('utf8');
   const text = rawText.charCodeAt(0) === 0xFEFF ? rawText.slice(1) : rawText;
@@ -108,147 +108,6 @@ async function movePathCrossDevice(src, dst) {
   }
 }
 
-function findJsonPropEnd(lines, startIdx) {
-  const first = lines[startIdx] || '';
-  const colonIdx = first.indexOf(':');
-  if (colonIdx < 0) return startIdx + 1;
-  const afterColon = first.slice(colonIdx + 1).trim();
-  if (!afterColon.startsWith('{') && !afterColon.startsWith('[')) {
-    return startIdx + 1;
-  }
-  const openChar = afterColon[0];
-  const closeChar = openChar === '{' ? '}' : ']';
-  let depth = 0;
-  let opened = false;
-  let inStr = false;
-  let esc = false;
-  for (let i = startIdx; i < lines.length; i++) {
-    const line = lines[i];
-    const startCol = i === startIdx ? colonIdx + 1 : 0;
-    for (let j = startCol; j < line.length; j++) {
-      const ch = line[j];
-      if (inStr) {
-        if (esc) { esc = false; continue; }
-        if (ch === '\\') { esc = true; continue; }
-        if (ch === '"') inStr = false;
-        continue;
-      }
-      if (ch === '"') { inStr = true; continue; }
-      if (ch === openChar) { depth++; opened = true; }
-      else if (ch === closeChar && opened) {
-        depth--;
-        if (depth <= 0) return i + 1;
-      }
-    }
-  }
-  return opened ? lines.length : startIdx + 1;
-}
-
-function findBraceBlockEnd(lines, startIdx) {
-  let depth = 0;
-  let opened = false;
-  let inTemplate = false;
-  let inBlockComment = false;
-  for (let i = startIdx; i < lines.length; i++) {
-    const line = lines[i];
-    let inSingle = false;
-    let inDouble = false;
-    let esc = false;
-    for (let j = 0; j < line.length; j++) {
-      const ch = line[j];
-      const next = line[j + 1];
-      if (inBlockComment) {
-        if (ch === '*' && next === '/') { inBlockComment = false; j++; }
-        continue;
-      }
-      if (inSingle || inDouble || inTemplate) {
-        if (esc) { esc = false; continue; }
-        if (ch === '\\') { esc = true; continue; }
-        if (inSingle && ch === "'") inSingle = false;
-        else if (inDouble && ch === '"') inDouble = false;
-        else if (inTemplate && ch === '`') inTemplate = false;
-        continue;
-      }
-      if (ch === '/' && next === '/') break;
-      if (ch === '/' && next === '*') { inBlockComment = true; j++; continue; }
-      if (ch === "'") {
-        // Ignore Rust lifetime tokens (e.g. 'a, 'static, '_) when not a char literal like 'a'
-        if (/[A-Za-z_]/.test(next || '')) {
-          let k = j + 1;
-          while (k < line.length && /[A-Za-z0-9_]/.test(line[k])) k++;
-          if (line[k] !== "'") {
-            j = k - 1;
-            continue;
-          }
-        }
-        inSingle = true;
-        continue;
-      }
-      if (ch === '"') { inDouble = true; continue; }
-      if (ch === '`') { inTemplate = true; continue; }
-      if (ch === '{') {
-        depth++;
-        opened = true;
-      } else if (ch === '}') {
-        if (opened) {
-          depth--;
-          if (depth <= 0) return i + 1;
-        }
-      } else if (!opened && ch === ';') {
-        return i + 1;
-      }
-    }
-    if (!opened && i - startIdx >= 8) {
-      return startIdx + 1;
-    }
-  }
-  return opened ? lines.length : startIdx + 1;
-}
-
-function findIndentBlockEnd(lines, startIdx, commentPrefix = '#') {
-  const indentOf = (s) => {
-    let n = 0;
-    for (let i = 0; i < s.length; i++) {
-      if (s[i] === ' ') n++;
-      else if (s[i] === '\t') n += 4;
-      else break;
-    }
-    return n;
-  };
-  const baseIndent = indentOf(lines[startIdx]);
-  let lastContentIdx = startIdx;
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    const raw = lines[i];
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const ind = indentOf(raw);
-    if (trimmed.startsWith(commentPrefix)) {
-      if (ind > baseIndent) lastContentIdx = i;
-      continue;
-    }
-    if (ind <= baseIndent) break;
-    lastContentIdx = i;
-  }
-  return lastContentIdx + 1;
-}
-
-function findMarkdownSectionEnd(lines, startIdx) {
-  const m = lines[startIdx].match(/^(#{1,6})\s+/);
-  const level = m ? m[1].length : 1;
-  let inFence = false;
-  let lastContentIdx = startIdx;
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    const l = lines[i];
-    if (/^\s*```/.test(l)) { inFence = !inFence; lastContentIdx = i; continue; }
-    if (!inFence) {
-      const hm = l.match(/^(#{1,6})\s+\S/);
-      if (hm && hm[1].length <= level) break;
-    }
-    if (l.trim()) lastContentIdx = i;
-  }
-  return lastContentIdx + 1;
-}
-
 function extractSymbolName(label, ext) {
   const s = String(label || '').trim();
   if (ext === '.md' || ext === '.mdx') {
@@ -282,7 +141,7 @@ const JS_SKIP = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'retur
 const OUTLINE_LANG_SPECS = [
   {
     exts: ['.py'],
-    rules: [{ re: /^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/, raw: true, kind: 'indent', clean: (s) => s.replace(/:\s*$/, '') }]
+    rules: [{ re: /^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/, raw: true, clean: (s) => s.replace(/:\s*$/, '') }]
   },
   {
     exts: ['.go'],
@@ -298,18 +157,18 @@ const OUTLINE_LANG_SPECS = [
     rules: [
       { re: /^namespace\s+[A-Za-z_][\w.]*\s*[;{]?/, stripBrace: true },
       { re: /^(?:(?:public|internal|private|protected|file|static|abstract|sealed|partial|readonly|ref|unsafe|new)\s+)*(?:record\s+(?:class|struct)|class|struct|interface|enum|delegate)\s+[A-Za-z_][\w<>,\s]*/, stripBrace: true },
-      { re: /^\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route|Fact|Theory|Test|TestMethod)\b/, kind: 'single' },
+      { re: /^\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route|Fact|Theory|Test|TestMethod)\b/ },
       { re: /^(?:(?:public|internal|private|protected|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial)\s+)+(?:[\w<>?[\],.]+\s+)+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:where\b[^{;]*)?(?:\{|=>|$)/, stripBrace: true, skipSet: CS_SKIP, skipRe: /([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(/ },
       { re: /^(?:(?:public|internal|private|protected|static|virtual|override|abstract|required|new)\s+)+[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\{\s*(?:get|set|init)\b/ }
     ]
   },
   {
     exts: ['.csproj', '.fsproj', '.vbproj'],
-    rules: [{ re: /^<(?:TargetFrameworks?|PackageReference|ProjectReference)\b/, kind: 'single' }]
+    rules: [{ re: /^<(?:TargetFrameworks?|PackageReference|ProjectReference)\b/ }]
   },
   {
     exts: ['.sln'],
-    rules: [{ re: /^Project\s*\(/, kind: 'single' }]
+    rules: [{ re: /^Project\s*\(/ }]
   },
   {
     exts: ['.java'],
@@ -320,18 +179,18 @@ const OUTLINE_LANG_SPECS = [
     exts: ['.c', '.h', '.cpp', '.hpp', '.cc', '.cxx', '.hh'],
     skipComments: true,
     rules: [
-      { re: /^#define\s+[A-Za-z_]\w*/, kind: 'single' },
+      { re: /^#define\s+[A-Za-z_]\w*/ },
       { re: /^(?:namespace\s+[A-Za-z_]\w*|(?:template\s*<[^>]+>\s*)?(?:class|struct|enum(?:\s+class)?|union)\s+[A-Za-z_]\w*)/, stripBrace: true },
       { re: /^(?:(?:static|inline|virtual|extern|constexpr|const|unsigned|signed|struct)\s+)*[\w:*&<>]+\s+[A-Za-z_~][\w:~]*\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{/, stripBrace: true, skipSet: C_SKIP, skipRe: /([A-Za-z_~]\w*)\s*\(/ }
     ]
   },
   {
     exts: ['.sql'],
-    rules: [{ re: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|TYPE)\b/i, kind: 'single' }]
+    rules: [{ re: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|TYPE)\b/i }]
   },
   {
     exts: ['.yml', '.yaml'],
-    rules: [{ re: /^[A-Za-z0-9_.-]+\s*:/, raw: true, kind: 'indent' }]
+    rules: [{ re: /^[A-Za-z0-9_.-]+\s*:/, raw: true }]
   },
   {
     exts: ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'],
@@ -367,25 +226,16 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       : 15000);
   let chars = 0;
   let truncated = false;
-  const computeEndLine = (idx, kind = 'brace') => {
-    if (kind === 'json') return findJsonPropEnd(lines, idx);
-    if (kind === 'indent') return findIndentBlockEnd(lines, idx);
-    if (kind === 'md') return findMarkdownSectionEnd(lines, idx);
-    if (kind === 'single') return idx + 1;
-    return findBraceBlockEnd(lines, idx);
-  };
-  const push = (lineNum, label, kind = 'brace') => {
+  const push = (lineNum, label) => {
     const clean = label.trim().replace(/\s+/g, ' ').slice(0, 140);
-    const endLine = Math.max(lineNum, computeEndLine(lineNum - 1, kind));
-    const span = endLine > lineNum ? `${lineNum}-${endLine}` : `${lineNum}`;
-    const entry = `${span}: ${clean}`;
+    const entry = `${lineNum}: ${clean}`;
     const nextChars = chars + (symbols.length ? 1 : 0) + entry.length;
     if (symbols.length >= MAX_SYMBOLS || nextChars > MAX_OUTLINE_CHARS) {
       truncated = true;
       return false;
     }
     symbols.push(entry);
-    entries.push({ startLine: lineNum, endLine, label: clean, name: extractSymbolName(clean, ext) });
+    entries.push({ startLine: lineNum, label: clean, name: extractSymbolName(clean, ext) });
     chars = nextChars;
     return true;
   };
@@ -398,7 +248,7 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const line = lines[i];
       if (depth === 1) {
         const m = line.match(/^\s*"([^"]+)"\s*:/);
-        if (m && !push(i + 1, `"${m[1]}"`, 'json')) break;
+        if (m && !push(i + 1, `"${m[1]}"`)) break;
       }
       for (let j = 0; j < line.length; j++) {
         const ch = line[j];
@@ -417,7 +267,7 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
       const l = lines[i];
       if (/^\s*```/.test(l)) { inFence = !inFence; continue; }
       if (!inFence && /^#{1,4}\s+\S/.test(l)) {
-        if (!push(i + 1, l, 'md')) break;
+        if (!push(i + 1, l)) break;
       }
     }
   } else {
@@ -437,7 +287,7 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
         let label = trimmed;
         if (rule.clean) label = rule.clean(label);
         if (rule.stripBrace) label = label.replace(/\s*\{\s*$/, '');
-        if (!push(i + 1, label, rule.kind || 'brace')) return { symbols, entries, truncated, totalLines: lines.length };
+        if (!push(i + 1, label)) return { symbols, entries, truncated, totalLines: lines.length };
         break;
       }
     }
@@ -445,19 +295,36 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
   return { symbols, entries, truncated, totalLines: lines.length };
 }
 
+const MAX_SYMBOL_READ_LINES = 150;
+
 function findOutlineSymbol(text, absPath, symbolQuery) {
   const q = String(symbolQuery || '').trim();
   if (!q) return { match: null, candidates: [] };
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
   const { entries } = extractFileOutline(text, absPath, Infinity);
   const qLow = q.toLowerCase();
-  const match =
-    entries.find(e => e.name === q) ||
-    entries.find(e => e.name.toLowerCase() === qLow) ||
-    entries.find(e => e.label.includes(q)) ||
-    entries.find(e => e.label.toLowerCase().includes(qLow)) ||
-    null;
+  const idx = (() => {
+    for (const pred of [
+      e => e.name === q,
+      e => e.name.toLowerCase() === qLow,
+      e => e.label.includes(q),
+      e => e.label.toLowerCase().includes(qLow)
+    ]) {
+      const found = entries.findIndex(pred);
+      if (found >= 0) return found;
+    }
+    return -1;
+  })();
   const candidates = entries.slice(0, 12).map(e => e.name);
-  return { match, candidates };
+  if (idx < 0) return { match: null, candidates };
+
+  const entry = entries[idx];
+  const next = entries[idx + 1];
+  let endLine = next
+    ? Math.max(entry.startLine, next.startLine - 1)
+    : Math.min(lines.length, entry.startLine + MAX_SYMBOL_READ_LINES - 1);
+  while (endLine > entry.startLine && !lines[endLine - 1].trim()) endLine--;
+  return { match: { ...entry, endLine }, candidates };
 }
 
 function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], isProtectSecrets, snapshots }) {
@@ -549,16 +416,21 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     };
   }
 
-  async function walkFiles(dir, state = null, depth = 0, useGitignore = true) {
+  async function walkFiles(dir, state = null, depth = 0, useGitignore = true, signal = null) {
     if (!state) {
       const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(dir) : null);
       const root = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(getProjectRoot());
       state = {
         files: [],
         truncated: false,
+        aborted: false,
         root,
         ignore: useGitignore ? await loadGitignoreMatcherAsync(root) : null
       };
+    }
+    if (signal?.aborted) {
+      state.aborted = true;
+      return state;
     }
     if (depth > MAX_WALK_DEPTH || state.files.length >= MAX_WALK_FILES) {
       state.truncated = true;
@@ -567,6 +439,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     let entries;
     try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return state; }
     for (const e of entries) {
+      if (signal?.aborted) { state.aborted = true; break; }
       if (state.files.length >= MAX_WALK_FILES) { state.truncated = true; break; }
       if (e.isDirectory() && SKIP_DIRS.has(e.name)) continue;
       const full = path.join(dir, e.name);
@@ -575,7 +448,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
         const relPosix = path.relative(state.root, full).split(path.sep).join('/');
         if (relPosix && !relPosix.startsWith('..') && state.ignore(relPosix, isDir)) continue;
       }
-      if (isDir) await walkFiles(full, state, depth + 1, useGitignore);
+      if (isDir) await walkFiles(full, state, depth + 1, useGitignore, signal);
       else if (e.isFile()) state.files.push(full);
     }
     return state;
@@ -635,38 +508,23 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
       notes.push(`Node.js (package.json): ${pkg.name || '(unnamed)'}${pkg.version ? '@' + pkg.version : ''}${scripts.length ? ' · Scripts: ' + scripts.join(', ') : ''}`);
     } catch {}
     try {
-      const txt = (await fs.promises.readFile(path.join(rootDir, 'pyproject.toml'), 'utf8')).slice(0, 8192);
-      const m = txt.match(/^\s*name\s*=\s*["']([^"']+)["']/m);
-      notes.push(`Python (pyproject.toml)${m ? ': ' + m[1] : ''}`);
-    } catch {}
-    try {
-      const txt = (await fs.promises.readFile(path.join(rootDir, 'Cargo.toml'), 'utf8')).slice(0, 8192);
-      const m = txt.match(/^\s*name\s*=\s*["']([^"']+)["']/m);
-      notes.push(`Rust (Cargo.toml)${m ? ': ' + m[1] : ''}`);
-    } catch {}
-    try {
-      const txt = (await fs.promises.readFile(path.join(rootDir, 'go.mod'), 'utf8')).slice(0, 2048);
-      const m = txt.match(/^\s*module\s+(\S+)/m);
-      notes.push(`Go (go.mod)${m ? ': ' + m[1] : ''}`);
-    } catch {}
-    try {
-      const txt = (await fs.promises.readFile(path.join(rootDir, 'Makefile'), 'utf8')).slice(0, 16384);
-      const targets = [...txt.matchAll(/^([A-Za-z0-9_.-]+)\s*:/gm)].map(m => m[1]).filter(t => !t.startsWith('.')).slice(0, 12);
-      notes.push(`Makefile${targets.length ? ' · Targets: ' + targets.join(', ') : ''}`);
-    } catch {}
-    try {
       const entries = await fs.promises.readdir(rootDir, { withFileTypes: true });
-      const names = entries.filter(e => e.isFile()).map(e => e.name);
-      const slns = names.filter(n => n.toLowerCase().endsWith('.sln'));
-      const csprojs = names.filter(n => /\.(csproj|fsproj)$/i.test(n));
-      if (slns.length || csprojs.length) {
-        notes.push(`.NET (${[...slns, ...csprojs].slice(0, 4).join(', ')})`);
+      const names = new Set(entries.filter(e => e.isFile()).map(e => e.name));
+      const known = [
+        ['pyproject.toml', 'Python (pyproject.toml)'],
+        ['Cargo.toml', 'Rust (Cargo.toml)'],
+        ['go.mod', 'Go (go.mod)'],
+        ['Makefile', 'Makefile'],
+        ['pom.xml', 'Java / Maven (pom.xml)'],
+        ['build.gradle.kts', 'Gradle (build.gradle.kts)'],
+        ['build.gradle', 'Gradle (build.gradle)'],
+        ['CMakeLists.txt', 'C/C++ (CMakeLists.txt)']
+      ];
+      for (const [file, label] of known) {
+        if (names.has(file)) notes.push(label);
       }
-      if (names.includes('pom.xml')) notes.push('Java / Maven (pom.xml)');
-      if (names.includes('build.gradle') || names.includes('build.gradle.kts')) {
-        notes.push(`Gradle (${names.includes('build.gradle.kts') ? 'build.gradle.kts' : 'build.gradle'})`);
-      }
-      if (names.includes('CMakeLists.txt')) notes.push('C/C++ (CMakeLists.txt)');
+      const dotnetFiles = [...names].filter(n => /\.(sln|csproj|fsproj)$/i.test(n));
+      if (dotnetFiles.length) notes.push(`.NET (${dotnetFiles.slice(0, 4).join(', ')})`);
     } catch {}
     return { notes, pkgScripts };
   }
@@ -773,7 +631,9 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
   function wrapFsErr(err, relLabel) {
     const projectRoot = getProjectRoot();
     const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
-    return new Error(sanitizeFsError(err, relLabel, projectRoot, canonicalRoot, getExtraRootsForRedaction()));
+    const wrapped = new Error(sanitizeFsError(err, relLabel, projectRoot, canonicalRoot, getExtraRootsForRedaction()));
+    if (err && err.code) wrapped.code = err.code;
+    return wrapped;
   }
 
   return {

@@ -89,7 +89,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Give a concise technical tour of "${rootLabel}". Call project_summary first, then use batch_read with file_outline(paths) and targeted read_files(ranges) / read_files(path, symbol) slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
+              text: `Give a concise technical tour of "${rootLabel}". Call project_summary first, then use batch_read with file_outline and targeted read_files(ranges) / read_files(path, symbol) slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
             }
           }
         ]

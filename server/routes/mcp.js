@@ -276,7 +276,7 @@ function createMcpRouter({
             ? 'Prefer batch_search instead of batch_read for parallel search_files/find_files queries'
             : '',
           hasBatchRead
-            ? 'Prefer batch_read for parallel read-only exploration (with optional from_step piping from search_files/find_files into read_files/file_outline); use batch only when combining mutations'
+            ? 'Prefer batch_read for parallel read-only exploration (with optional from_step piping from search_files/find_files into read_files); use batch only when combining mutations'
             : (hasBatch ? 'Prefer batch meta tool for read only tasks' : ''),
           (hasBatch && !effReadOnly)
             ? 'Combine edit_files + build/test in a single batch call (optionally with run_if: "on_error" diagnostic steps) to save turns'

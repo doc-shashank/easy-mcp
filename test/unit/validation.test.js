@@ -44,6 +44,7 @@ describe('validateSchemaValue', () => {
   it('rejects missing required fields, unexpected keys, invalid enums, and invalid array items', () => {
     assertThrowsCode(() => validateSchemaValue({}, schema), 'VALIDATION_ERROR', { field: 'path' });
     assertThrowsCode(() => validateSchemaValue({ path: 'ok', extra: 1 }, schema), 'VALIDATION_ERROR', { field: 'extra' });
+    assert.throws(() => validateSchemaValue({ path: 'ok', extra: 1 }, schema), /allowed: path, count, ratio, flag, mode, tags/);
     assertThrowsCode(() => validateSchemaValue({ path: 'ok', mode: 'bogus' }, schema), 'VALIDATION_ERROR', { field: 'mode' });
     assertThrowsCode(() => validateSchemaValue({ path: 'ok', mode: 123 }, schema), 'VALIDATION_ERROR', { field: 'mode' });
     assertThrowsCode(() => validateSchemaValue({ path: 'ok', tags: [] }, schema), 'VALIDATION_ERROR', { field: 'tags' });

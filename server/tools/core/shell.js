@@ -1,7 +1,9 @@
 'use strict';
 
 const fs = require('fs');
-const { codedError } = require('../../security');
+const { ScopeError, codedError } = require('../../security');
+const { scopeAllowsShell } = require('../../auth/scopes');
+const { normalizePresetSpec } = require('../../presets');
 const { stripAnsi, sliceCommandOutput, formatWrappedCommandOutput } = require('../shared/output');
 const { MIN_DETACH_AFTER_MS, MAX_DETACH_AFTER_MS, DEFAULT_DETACH_AFTER_MS, clampDetachAfterMs, formatDurationMs } = require('../shared/runner');
 
@@ -31,6 +33,8 @@ const tools = [
       friendlyName: "Execute Command",
 
       summary: "Run a shell command inside the project folder (requires Shell ON).",
+
+      suggestProfileExecAlternatives: true,
 
       annotations: {"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},
 
@@ -126,6 +130,33 @@ const tools = [
       summary: "Start, inspect, list, or stop long-running background shell jobs.",
 
       shellRead: true,
+
+      isPolicyHidden({ effReadOnly, effDisableShell, activeJobsCount, hasDetachable }) {
+        return effReadOnly
+          ? (activeJobsCount === 0 && !hasDetachable)
+          : (effDisableShell && activeJobsCount === 0 && !hasDetachable);
+      },
+
+      checkPolicy(args, { effReadOnly, effDisableShell, profile, authCtx, buildReadOnlyErr, permittedProfileExecTools }) {
+        const act = args.action;
+        if ((act === 'start' || act === 'stop') && authCtx && authCtx.scopes && !scopeAllowsShell(authCtx.scopes)) {
+          throw new ScopeError(
+            'mcp:shell',
+            `Insufficient OAuth scope for tool "background_job" action "${act}" (requires "mcp:shell", token has "${authCtx.scope || 'none'}")`
+          );
+        }
+        if ((act === 'start' || act === 'stop') && effReadOnly) {
+          throw buildReadOnlyErr();
+        }
+        if (act === 'start' && effDisableShell) {
+          if (profile.shellPolicy === 'disabled') {
+            const execAlt = permittedProfileExecTools(profile);
+            const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
+            throw codedError('PROFILE_BLOCKED', `Tool "background_job" action "start" is disabled by the active profile "${profile.name}".${hint}`);
+          }
+          throw codedError('SHELL_DISABLED', 'Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+        }
+      },
 
       annotations: {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},
 
@@ -303,6 +334,18 @@ const tools = [
         required: ['name']
       },
       preset: true,
+      isReadOnlyCall(args, { loadPresets }) {
+        if (!args || typeof args !== 'object' || typeof args.name !== 'string') return false;
+        const rawMap = loadPresets() || {};
+        const rawEntry = rawMap[args.name.trim()];
+        return !!(rawEntry && normalizePresetSpec(rawEntry).readOnly);
+      },
+      isPolicyHidden({ visiblePresets }) {
+        return visiblePresets.length === 0;
+      },
+      formatDescription(baseDesc, { visiblePresets, formatPresetsListForDescription }) {
+        return `${baseDesc} Available presets: ${formatPresetsListForDescription(visiblePresets)}.`;
+      },
       async run({ name, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         if (!String(name).trim()) throw new Error('name must be a non-empty string');
         if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
@@ -368,6 +411,17 @@ const tools = [
       friendlyName: "Set Project",
 
       summary: "Switch the active project folder (available only when jail is off).",
+
+      keepProjectRoot: true,
+      clearDedupOnRun: true,
+      isPolicyHidden({ skipJail }) {
+        return !skipJail;
+      },
+      checkPreSchemaPolicy({ skipJail }) {
+        if (!skipJail) {
+          throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+        }
+      },
 
       annotations: {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
