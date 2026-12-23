@@ -2,8 +2,9 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isSensitiveRelPath, sha256Buf } = require('../../security');
+const { isSensitiveRelPath, sha256Buf, codedError } = require('../../security');
 const { formatBytesShort, sanitizeFsError } = require('./output');
+const { detectMajorityCrlf } = require('./edit-engine');
 
 const SKIP_DIRS = new Set([
   'node_modules', '.git', '.next', '.nuxt', 'dist', 'build', 'out',
@@ -44,8 +45,17 @@ function globToRegExp(pattern) {
   return new RegExp('^' + escaped + '$', 'i');
 }
 
+function canonPathKey(p) {
+  return process.platform === 'win32' ? String(p).toLowerCase() : String(p);
+}
+
+function isBinaryBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  return buf.subarray(0, Math.min(buf.length, 8192)).includes(0);
+}
+
 function bufferToUtf8Text(buf) {
-  if (buf.subarray(0, 8192).includes(0)) throw new Error('Binary file, cannot read as text');
+  if (isBinaryBuffer(buf)) throw new Error('Binary file, cannot read as text');
   const text = buf.toString('utf8');
   return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
@@ -61,7 +71,7 @@ async function readTextFileWithMetaAsync(abs, maxBytes = MAX_READ_BYTES) {
     throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB)`);
   }
   const rawBuf = await fs.promises.readFile(abs);
-  if (rawBuf.subarray(0, 8192).includes(0)) throw new Error('Binary file, cannot read as text');
+  if (isBinaryBuffer(rawBuf)) throw new Error('Binary file, cannot read as text');
   const hasBom = rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
   const rawText = rawBuf.toString('utf8');
   const text = rawText.charCodeAt(0) === 0xFEFF ? rawText.slice(1) : rawText;
@@ -496,7 +506,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
   const fileLockChains = new Map();
   async function withFileLock(absPaths, fn) {
     const list = Array.isArray(absPaths) ? absPaths : [absPaths];
-    const keys = [...new Set(list.filter(Boolean).map(p => (process.platform === 'win32' ? p.toLowerCase() : p)))].sort();
+    const keys = [...new Set(list.filter(Boolean).map(canonPathKey))].sort();
     if (!keys.length) return await fn();
     const prevPromises = keys.map(k => fileLockChains.get(k) || Promise.resolve());
     let release;
@@ -518,10 +528,8 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
   function detectPreferredEol(prevBuf) {
     if (!Buffer.isBuffer(prevBuf) || prevBuf.length === 0) return null;
     const s = prevBuf.toString('utf8');
-    const totalLf = (s.match(/\n/g) || []).length;
-    if (totalLf === 0) return null;
-    const crlfCount = (s.match(/\r\n/g) || []).length;
-    return crlfCount >= (totalLf - crlfCount) ? '\r\n' : '\n';
+    if (!s.includes('\n')) return null;
+    return detectMajorityCrlf(s) ? '\r\n' : '\n';
   }
 
   function normalizeEol(content, targetEol) {
@@ -747,7 +755,10 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     }).filter(Boolean);
   }
 
-  function resolveWritePath(rawPath, allowShellScope) {
+  function resolveWritePath(rawPath, allowShellScope, label = 'path') {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) {
+      throw codedError('VALIDATION_ERROR', `${label} must be a non-empty string`);
+    }
     return pathGuard.resolveForWrite(rawPath, { allowShellScope });
   }
 
@@ -909,6 +920,8 @@ module.exports = {
   LOCKFILE_EXCLUDES,
   isNoisySearchFile,
   globToRegExp,
+  canonPathKey,
+  isBinaryBuffer,
   bufferToUtf8Text,
   readTextFileWithMetaAsync,
   readTextFileAsync,

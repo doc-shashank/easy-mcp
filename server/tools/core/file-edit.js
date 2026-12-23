@@ -2,7 +2,7 @@
 
 const { codedError } = require('../../security');
 const { applyFileEditBatch } = require('../shared/edit-engine');
-const { readTextFileWithMetaAsync } = require('../shared/fs-helpers');
+const { canonPathKey, readTextFileWithMetaAsync } = require('../shared/fs-helpers');
 
 const tools = [
   {
@@ -55,11 +55,8 @@ const tools = [
       for (let i = 0; i < edits.length; i++) {
         const it = edits[i];
         const rawItemPath = it.path !== undefined ? it.path : defaultPath;
-        if (typeof rawItemPath !== 'string' || !rawItemPath.trim()) {
-          throw codedError('VALIDATION_ERROR', `Edit #${i + 1}: path must be a non-empty string (set on the edit item or at top-level path)`);
-        }
-        const { abs, rel } = deps.fs.resolveWritePath(rawItemPath, ctx.allowShellScope);
-        const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+        const { abs, rel } = deps.fs.resolveWritePath(rawItemPath, ctx.allowShellScope, `Edit #${i + 1} path`);
+        const key = canonPathKey(abs);
         let grp = fileGroups.get(key);
         if (!grp) {
           if (fileGroups.size >= 25) {

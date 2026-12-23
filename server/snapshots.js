@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { HttpError, sha256Buf } = require('./security');
 const { formatBytesShort } = require('./tools/shared/output');
-const { pathExists, movePathCrossDevice } = require('./tools/shared/fs-helpers');
+const { canonPathKey, pathExists, movePathCrossDevice } = require('./tools/shared/fs-helpers');
 
 const MAX_SNAPSHOTS = 30;
 const MAX_SNAPSHOT_TOTAL_BYTES = 20 * 1024 * 1024;
@@ -217,10 +217,8 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
           const checkSrc = !e.supersededSrcInBatch;
           const checkDst = !e.supersededDstInBatch;
           if (!checkSrc && !checkDst) continue;
-          const isCaseOnlyWin32 = process.platform === 'win32' && (
-            e.caseOnlyRename ||
-            (e.srcAbs && e.dstAbs && e.srcAbs.toLowerCase() === e.dstAbs.toLowerCase())
-          );
+          const isCaseOnlyWin32 = process.platform === 'win32' &&
+            !!(e.srcAbs && e.dstAbs && canonPathKey(e.srcAbs) === canonPathKey(e.dstAbs));
           const dstExists = checkDst ? await pathExists(e.dstAbs) : true;
           const srcExists = (checkSrc && !isCaseOnlyWin32) ? await pathExists(e.srcAbs) : false;
           if ((checkDst && !dstExists) || (checkSrc && srcExists)) {

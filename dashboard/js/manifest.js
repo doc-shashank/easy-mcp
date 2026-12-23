@@ -4,7 +4,8 @@ const path = require('path');
 
 // Shared pure-JS modules consumed by both the server and browser dashboard.
 const SHARED_SCRIPTS = [
-  'summary-tokens.js'
+  'summary-tokens.js',
+  'line-diff.js'
 ];
 
 // Single source of truth for ordered classic browser scripts in dashboard/js/.
