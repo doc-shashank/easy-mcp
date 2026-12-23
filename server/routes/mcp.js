@@ -270,7 +270,7 @@ function createMcpRouter({
         const hasBatchRead = exposedTools.some(t => t.name === 'batch_read');
         const hasBatch = exposedTools.some(t => t.name === 'batch');
         const protocolRules = [
-          'Always read files (read_file/read_files) before editing them; pass symbol (or ranges/symbols) to read_file/read_files to jump directly to known functions or classes',
+          'Always read files (read_files) before editing them; pass path + symbol or ranges to jump directly to known functions or classes',
           'For edit_files, use old_text + new_text with 2–3 lines of surrounding context (optionally scoped with symbol)',
           hasBatchSearch
             ? 'Prefer batch_search instead of batch_read for parallel search_files/find_files queries'

@@ -10,7 +10,7 @@ const { parseDashboardHtml } = require('../helpers/dom-stub');
 
 describe('dashboard pure UI helper functions', () => {
   it('formats per-tool call table summaries with basenames and diff counts', () => {
-    const sRead = ui.formatCallTableSummaryHtml({ tool: 'read_file', ok: true, meta: { path: 'src/nested/a.js', startLine: 1, endLine: 4, ranged: true } });
+    const sRead = ui.formatCallTableSummaryHtml({ tool: 'read_files', ok: true, meta: { path: 'src/nested/a.js', files: [{ path: 'src/nested/a.js', startLine: 1, endLine: 4, ranged: true }], startLine: 1, endLine: 4, ranged: true } });
     assert.match(sRead, />Read<\/span>.*a\.js.*#1 - #4/);
     assert.equal(sRead.includes('src/nested'), false);
 
@@ -30,14 +30,14 @@ describe('dashboard pure UI helper functions', () => {
     const sBatch = ui.formatCallTableSummaryHtml({
       tool: 'batch',
       ok: true,
-      meta: { totalCount: 3, tools: ['read_file', 'edit_files', 'write_files'], addedLines: 5, removedLines: 2, hasWrites: true }
+      meta: { totalCount: 3, tools: ['read_files', 'edit_files', 'write_files'], addedLines: 5, removedLines: 2, hasWrites: true }
     });
     assert.match(sBatch, />Batch<\/span>.*3 calls.*\+5.*-2/);
 
     const sBatchRead = ui.formatCallTableSummaryHtml({
       tool: 'batch_read',
       ok: true,
-      meta: { totalCount: 2, tools: ['read_file', 'search_files'] }
+      meta: { totalCount: 2, tools: ['read_files', 'search_files'] }
     });
     assert.match(sBatchRead, />Batch Read<\/span>.*2 calls/);
 
@@ -100,7 +100,7 @@ describe('dashboard pure UI helper functions', () => {
       elapsedMs: 420,
       totalSteps: 3,
       liveSteps: [
-        { index: 1, tool: 'read_file', status: 'ok', running: false, ok: true, meta: { path: 'src/a.js' } },
+        { index: 1, tool: 'read_files', status: 'ok', running: false, ok: true, meta: { path: 'src/a.js', files: [{ path: 'src/a.js' }] } },
         { index: 2, tool: 'execute_command', status: 'running', running: true, ok: true, argsObj: { command: 'npm test' } }
       ]
     }, true);
@@ -121,12 +121,12 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(ui.computeLineDiff('line 1\nline 2', '').dels, 2);
 
     assert.equal(ui.renderToolResult({ ok: false, tool: 'execute_command', result: 'hidden' }), '');
-    const infoRes = ui.renderToolResult({
+    const listRes = ui.renderToolResult({
       ok: true,
-      tool: 'get_file_info',
-      result: JSON.stringify({ path: 'a.js', type: 'file', size: 2048 })
+      tool: 'list_directory',
+      result: 'File: a.js\nType: file\nSize: 2.0 KB (2048 bytes)'
     });
-    assert.match(infoRes, /2\.0 KB \(2,048 bytes\)/);
+    assert.match(listRes, /2\.0 KB \(2048 bytes\)/);
   });
 
   it('hides raw JSON for trivial default args and keeps it for meaningful parameters', () => {
@@ -724,13 +724,13 @@ describe('dashboard pure UI helper functions', () => {
     const merged = ui.mergeLiveBatchSteps(
       {
         calls: [
-          { id: 'r1', tool: 'read_file', arguments: { path: 'src/a.js' } },
+          { id: 'r1', tool: 'read_files', arguments: { path: 'src/a.js' } },
           { id: 's1', tool: 'search_files', arguments: { query: 'hello' } },
           { id: 'e1', tool: 'edit_files', arguments: { path: 'src/b.js', edits: [{ old_text: 'x', new_text: 'y' }] } }
         ]
       },
       [
-        { index: 1, id: 'r1', tool: 'read_file', status: 'ok', running: false, ok: true, ms: 8, offsetMs: 0, meta: { path: 'src/a.js' } },
+        { index: 1, id: 'r1', tool: 'read_files', status: 'ok', running: false, ok: true, ms: 8, offsetMs: 0, meta: { path: 'src/a.js', files: [{ path: 'src/a.js' }] } },
         { index: 2, id: 's1', tool: 'search_files', status: 'running', running: true, ok: true, ms: null, offsetMs: 2 }
       ],
       3
@@ -751,7 +751,7 @@ describe('dashboard pure UI helper functions', () => {
     assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/a.js' }] } }, entries, false), 'all');
     assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/b.js' }] } }, entries, false), '');
     assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/a.js' }, { path: 'src/b.js' }] } }, entries, false), 'partial');
-    assert.equal(ui.getBatchStepRevertState({ tool: 'read_file', ok: true, meta: { path: 'src/a.js' } }, entries, true), '');
+    assert.equal(ui.getBatchStepRevertState({ tool: 'read_files', ok: true, meta: { path: 'src/a.js', files: [{ path: 'src/a.js' }] } }, entries, true), '');
 
     // Smart auto-open: 3+ write steps stay collapsed while errors stay open; per-step outputs, git diffs, chevrons, tokenized summaries, waterfall, and revert badges render
     const richBatchHtml = ui.renderStructuredArgs('batch', { mode: 'parallel_reads' }, {
@@ -762,8 +762,8 @@ describe('dashboard pure UI helper functions', () => {
       skippedCount: 0,
       steps: [
         {
-          index: 1, id: 'r1', tool: 'read_file', ok: true, skipped: false, ms: 15, offsetMs: 0,
-          args: { path: 'src/a.js' }, meta: { path: 'src/a.js' },
+          index: 1, id: 'r1', tool: 'read_files', ok: true, skipped: false, ms: 15, offsetMs: 0,
+          args: { path: 'src/a.js' }, meta: { path: 'src/a.js', files: [{ path: 'src/a.js' }] },
           output: 'File: src/a.js (1 lines)\n1|export const ok = true;'
         },
         {

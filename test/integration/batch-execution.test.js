@@ -20,10 +20,10 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
 
     const res = await registry.callToolDetailed('batch', {
       calls: [
-        { id: 'r1', tool: 'read_file', arguments: { path: 'alpha.txt' } },
+        { id: 'r1', tool: 'read_files', arguments: { path: 'alpha.txt' } },
         { id: 's1', tool: 'search_files', arguments: { query: 'version=1' } },
         { id: 'e1', tool: 'edit_files', arguments: { path: 'alpha.txt', edits: [{ old_text: 'version=1', new_text: 'version=2\nextra=true' }] } },
-        { id: 'r2', tool: 'read_file', arguments: { path: 'alpha.txt' } }
+        { id: 'r2', tool: 'read_files', arguments: { path: 'alpha.txt' } }
       ]
     });
 
@@ -49,7 +49,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
       calls: [
         { tool: 'write_files', arguments: { files: [{ path: 'never1.txt', content: 'x' }] } },
-        { tool: 'batch', arguments: { calls: [{ tool: 'read_file', arguments: { path: 'a.txt' } }] } }
+        { tool: 'batch', arguments: { calls: [{ tool: 'read_files', arguments: { path: 'a.txt' } }] } }
       ]
     }), 'NESTED_BATCH');
     assert.equal(fs.existsSync(path.join(dir, 'never1.txt')), false);
@@ -70,7 +70,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     assert.match(bsRes.text, /a\.txt/);
 
     await assertRejectsCode(() => registry.callToolDetailed('batch_search', {
-      calls: [{ tool: 'read_file', arguments: { path: 'a.txt' } }]
+      calls: [{ tool: 'read_files', arguments: { path: 'a.txt' } }]
     }), 'VALIDATION_ERROR');
 
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
@@ -80,7 +80,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
       calls: [
         { tool: 'write_files', arguments: { files: [{ path: 'never3.txt', content: 'x' }] } },
-        { tool: 'read_file', arguments: {} }
+        { tool: 'read_files', arguments: { path: '' } }
       ]
     }), 'VALIDATION_ERROR');
     assert.equal(fs.existsSync(path.join(dir, 'never3.txt')), false);
@@ -157,7 +157,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
       stop_on_error: true,
       calls: [
         { tool: 'edit_files', arguments: { path: 'partial.txt', edits: [{ old_text: 'orig', new_text: 'changed' }] } },
-        { tool: 'read_file', arguments: { path: 'missing_999.txt' } },
+        { tool: 'read_files', arguments: { path: 'missing_999.txt' } },
         { tool: 'write_files', arguments: { files: [{ path: 'never_reached.txt', content: 'x' }] } }
       ]
     });
@@ -181,9 +181,9 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     const seqRes = await registry.callToolDetailed('batch', {
       mode: 'sequential',
       calls: [
-        { tool: 'read_file', arguments: { path: 'p1.txt' } },
-        { tool: 'read_file', arguments: { path: 'p2.txt' } },
-        { tool: 'read_file', arguments: { path: 'p3.txt' } }
+        { tool: 'read_files', arguments: { path: 'p1.txt' } },
+        { tool: 'read_files', arguments: { path: 'p2.txt' } },
+        { tool: 'read_files', arguments: { path: 'p3.txt' } }
       ]
     });
     assert.equal(seqRes.isError, false);
@@ -193,7 +193,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     // Single-step batch incurs zero pacing sleep
     clock.sleeps.length = 0;
     const singleRes = await registry.callToolDetailed('batch', {
-      calls: [{ tool: 'read_file', arguments: { path: 'p1.txt' } }]
+      calls: [{ tool: 'read_files', arguments: { path: 'p1.txt' } }]
     });
     assert.equal(singleRes.isError, false);
     assert.deepEqual(clock.sleeps, []);
@@ -202,9 +202,9 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     clock.sleeps.length = 0;
     const fastReadBatch = await registry.callToolDetailed('batch_read', {
       calls: [
-        { tool: 'read_file', arguments: { path: 'p1.txt' } },
-        { tool: 'read_file', arguments: { path: 'p2.txt' } },
-        { tool: 'read_file', arguments: { path: 'p3.txt' } }
+        { tool: 'read_files', arguments: { path: 'p1.txt' } },
+        { tool: 'read_files', arguments: { path: 'p2.txt' } },
+        { tool: 'read_files', arguments: { path: 'p3.txt' } }
       ]
     });
     assert.equal(fastReadBatch.isError, false);
@@ -226,9 +226,9 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     const aborted = await abortReg.callToolDetailed('batch', {
       mode: 'sequential',
       calls: [
-        { tool: 'read_file', arguments: { path: 'p1.txt' } },
-        { tool: 'read_file', arguments: { path: 'p2.txt' } },
-        { tool: 'read_file', arguments: { path: 'p3.txt' } }
+        { tool: 'read_files', arguments: { path: 'p1.txt' } },
+        { tool: 'read_files', arguments: { path: 'p2.txt' } },
+        { tool: 'read_files', arguments: { path: 'p3.txt' } }
       ]
     }, '', 'TEST', '', null, { signal: ac.signal });
     assert.equal(aborted.meta.okCount, 1);

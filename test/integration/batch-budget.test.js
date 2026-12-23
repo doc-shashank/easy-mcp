@@ -8,7 +8,7 @@ const { createFakeClock } = require('../helpers/clock');
 const { assertNoUnpairedSurrogates, assertWithinBudget } = require('../helpers/assertions');
 
 const MARKER = '\n[... truncated for batch budget]';
-const readStep = (p, id) => ({ tool: 'read_file', id, arguments: { path: p, start_line: 1 } });
+const readStep = (p, id) => ({ tool: 'read_files', id, arguments: { path: p, start_line: 1 } });
 const splitSections = (text) => text.split(/\n\n=== \[\d+\/\d+\] [^\n]+ ===\n/).slice(1);
 
 function makeBudgetRegistry(t, files, redactSecrets) {

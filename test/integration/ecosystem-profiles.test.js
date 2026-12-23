@@ -56,7 +56,7 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
       kind: 'custom',
       shellPolicy: 'inherit',
       readOnlyOverride: 'force_read_only',
-      toolPolicy: { mode: 'allowlist', tools: ['read_file', 'write_files'] }
+      toolPolicy: { mode: 'allowlist', tools: ['read_files', 'write_files'] }
     });
     profileManager.activateProfile('strict-ro');
     await assertRejectsCode(() => registry.callToolDetailed('write_files', { files: [{ path: 'x.txt', content: 'no' }] }), 'READ_ONLY');

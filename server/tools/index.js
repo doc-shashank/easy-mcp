@@ -49,9 +49,9 @@ for (const mod of [
 }
 
 const ORDERED_TOOL_NAMES = [
-  'read_file', 'read_files', 'file_outline',
+  'read_files', 'file_outline',
   'write_files', 'edit_files',
-  'list_directory', 'search_files', 'get_file_info',
+  'list_directory', 'search_files',
   'delete_file', 'move_file', 'find_files',
   'execute_command', 'background_job', 'git', 'project_summary',
   'fetch_url', 'run_preset', 'set_project',

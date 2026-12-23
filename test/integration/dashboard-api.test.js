@@ -25,12 +25,11 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     await app.callTool('project_summary', {});
     await app.callTool('list_directory', { path: '.' });
     await app.callTool('find_files', { pattern: '*.txt' });
-    await app.callTool('get_file_info', { path: 'sample.txt' });
     await app.callTool('background_job', { action: 'stop', id: 'missing-job' });
     await app.callTool('edit_files', { path: 'big.js', edits: [{ old_text: bigInitial, new_text: bigUpdated }] });
     await app.callTool('batch', {
       calls: [
-        { id: 'r1', tool: 'read_file', arguments: { path: 'sample.txt' } },
+        { id: 'r1', tool: 'read_files', arguments: { path: 'sample.txt' } },
         { id: 'e1', tool: 'edit_files', arguments: { path: 'sample.txt', edits: [{ old_text: 'hello ui', new_text: 'hello batch ui' }] } }
       ]
     });
@@ -44,7 +43,7 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     assert.ok('pid' in dash.jobs[0] && 'exitCode' in dash.jobs[0] && 'finishedAt' in dash.jobs[0]);
 
     const byTool = new Map(dash.recentCalls.map(c => [`${c.tool}:${c.ok}`, c]));
-    for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'get_file_info', 'batch']) {
+    for (const toolName of ['execute_command', 'project_summary', 'list_directory', 'find_files', 'batch']) {
       const rec = byTool.get(`${toolName}:true`);
       assert.ok(rec, `Missing recentCall for ${toolName}`);
       if (toolName === 'batch') {
@@ -98,7 +97,7 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const ready = await sse.nextEvent('ready');
     assert.equal(typeof ready.json.seq, 'number');
 
-    await app.callTool('read_file', { path: 'g1.txt' });
+    await app.callTool('read_files', { path: 'g1.txt' });
     const dirty = await sse.nextEvent('dirty');
     assert.ok(Array.isArray(dirty.json.reasons));
     sse.close();
@@ -408,8 +407,8 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     // Bug #32 & #44: allTools includes friendlyName, and dashboard exposes serverStartedAt
     const dash0 = (await app.admin('/api/dashboard')).data;
     assert.ok(typeof dash0.serverStartedAt === 'string' && dash0.serverStartedAt.length > 0);
-    const readFileTool = dash0.allTools.find(x => x.name === 'read_file');
-    assert.ok(readFileTool && readFileTool.friendlyName === dash0.toolLabels.read_file);
+    const readFileTool = dash0.allTools.find(x => x.name === 'read_files');
+    assert.ok(readFileTool && readFileTool.friendlyName === dash0.toolLabels.read_files);
 
     // Decoupled workspace creation allows setting tunnelMode without mutating global tunnels; global /api/tunnels/set enforces Tailscale availability
     const createdFunnelWs = await app.admin('/api/workspaces/create', {
@@ -441,7 +440,7 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const initRes = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dedup-test', version: '1.0' } });
     const sessionId = initRes.headers.get('mcp-session-id');
     assert.ok(sessionId);
-    await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'edit-me.txt' } }, { sessionId });
+    await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'edit-me.txt' } }, { sessionId });
 
     const sseOpened = new Promise((resolve, reject) => {
       const req = http.request({

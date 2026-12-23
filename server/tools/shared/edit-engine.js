@@ -144,13 +144,13 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
       'EDIT_NOT_FOUND',
       `${prefix}old_text not found in ${relPath} (${fileLines.length} lines). Closest region on disk (lines ${closest.startLine}–${closest.endLine}):\n` +
       `${closest.snippet}${newAlreadyNote}\n` +
-      `Hint: The file may have changed or never been written. Call read_file to inspect the current content, or retry edit_files using the exact lines above.`
+      `Hint: The file may have changed or never been written. Call read_files to inspect the current content, or retry edit_files using the exact lines above.`
     );
   }
   throw codedError(
     'EDIT_NOT_FOUND',
     `${prefix}old_text not found in ${relPath} (${fileLines.length} lines).${newAlreadyNote}\n` +
-    `Hint: The file may have changed or never been written. Call read_file to inspect the current content before retrying edit_files.`
+    `Hint: The file may have changed or never been written. Call read_files to inspect the current content before retrying edit_files.`
   );
 }
 

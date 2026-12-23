@@ -71,7 +71,7 @@ describe('tool registry metadata invariants', () => {
     const byName = Object.fromEntries(registry.toolList().map(x => [x.name, x]));
 
     // Derived sets
-    assert.equal(toolsMod.READ_ONLY_TOOLS.has('read_file'), true);
+    assert.equal(toolsMod.READ_ONLY_TOOLS.has('read_files'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('batch_read'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('batch_search'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('write_files'), false);

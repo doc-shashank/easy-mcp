@@ -158,17 +158,18 @@ describe('file tools integration', () => {
     await assertRejectsCode(() => registry.callTool('delete_file', { path: '.env' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('move_file', { from: 'vendor_repo', to: 'vendor_renamed' }), 'GIT_INTERNALS');
 
-    // Secret Guard also blocks get_file_info on sensitive paths
+    // Secret Guard also blocks list_directory on sensitive file paths
     fs.mkdirSync(path.join(dir, '.ssh'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.ssh', 'id_rsa'), 'PRIVATE_KEY_DATA\n', 'utf8');
-    await assertRejectsCode(() => registry.callTool('get_file_info', { path: '.env' }), 'SECRET_GUARD');
-    await assertRejectsCode(() => registry.callTool('get_file_info', { path: '.ssh/id_rsa' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('list_directory', { path: '.env' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('list_directory', { path: '.ssh/id_rsa' }), 'SECRET_GUARD');
 
     // Disabling Protect Secrets lifts Secret Guard
     state.protectSecrets = false;
-    const envInfo = await registry.callToolDetailed('get_file_info', { path: '.env' });
+    const envInfo = await registry.callToolDetailed('list_directory', { path: '.env' });
     assert.equal(envInfo.isError, false);
-    assert.match(envInfo.text, /"\.env"/);
+    assert.match(envInfo.text, /File: \.env/);
+    assert.match(envInfo.text, /Type: file/);
     await registry.callTool('write_files', { files: [{ path: '.env', content: 'UPDATED=1\n' }] });
     assert.equal(fs.readFileSync(path.join(dir, '.env'), 'utf8'), 'UPDATED=1\n');
     await registry.callTool('move_file', { from: '.env', to: 'env_tmp.txt' });
@@ -233,9 +234,9 @@ describe('file tools integration', () => {
     assert.equal(pairRes.text.includes('[truncated at'), false);
 
     // Single-line minified UTF-16 surrogates never split
-    const rfMin = await registry.callToolDetailed('read_file', { path: 'min.js' });
+    const rfMin = await registry.callToolDetailed('read_files', { path: 'min.js' });
     assertWithinBudget(rfMin.text, 25000);
-    assertNoUnpairedSurrogates(rfMin.text, 'read_file');
+    assertNoUnpairedSurrogates(rfMin.text, 'read_files');
 
     const rfsMin = await registry.callToolDetailed('read_files', { paths: ['min.js', 'short.txt'] });
     assertWithinBudget(rfsMin.text, 60000);
@@ -368,7 +369,7 @@ describe('file tools integration', () => {
     ]);
     fs.writeFileSync(path.join(dir, 'bom.js'), origBomBuf);
 
-    const readBom = await registry.callTool('read_file', { path: 'bom.js' });
+    const readBom = await registry.callTool('read_files', { path: 'bom.js' });
     assert.equal(readBom.includes('\uFEFF'), false);
     assert.match(readBom, /1\|function greet\(\) \{/);
 
@@ -406,8 +407,8 @@ describe('file tools integration', () => {
       }
     });
 
-    // Past-EOF read_file and read_files keep endLine >= startLine
-    const rfPast = await registry.callToolDetailed('read_file', { path: 'short.txt', start_line: 50, end_line: 60 });
+    // Past-EOF read_files and read_files keep endLine >= startLine
+    const rfPast = await registry.callToolDetailed('read_files', { path: 'short.txt', start_line: 50, end_line: 60 });
     assert.equal(rfPast.isError, false);
     assert.equal(rfPast.meta.startLine, 50);
     assert.equal(rfPast.meta.endLine, 50);
