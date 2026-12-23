@@ -31,7 +31,7 @@ function _sumDetachedLabel(jobId) {
 }
 
 function _sumIsBatchTool(tool) {
-  return tool === 'batch' || tool === 'batch_read' || tool === 'batch_search';
+  return tool === 'batch' || tool === 'batch_read';
 }
 
 function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
@@ -403,7 +403,6 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       r(modeTag + (preview ? ': ' + preview : ''));
       break;
     }
-    case 'batch_search':
     case 'batch_read':
     case 'batch': {
       const toolsList = Array.isArray(m.tools)
@@ -413,7 +412,7 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       const preview = toolsList.slice(0, 4).join(', ') + (toolsList.length > 4 ? ', +' + (toolsList.length - 4) + ' more' : '');
       const adds = Number(m.addedLines || 0);
       const dels = Number(m.removedLines || 0);
-      const label = name === 'batch_search' ? 'Batch Search' : (name === 'batch_read' ? 'Batch Read' : 'Batch');
+      const label = name === 'batch_read' ? 'Batch Read' : 'Batch';
       v(label);
       r(' (' + n + ' call' + (n === 1 ? '' : 's') + (preview ? ': ' + preview : '') + ')');
       if (adds > 0) { sp(); add('+' + adds); }

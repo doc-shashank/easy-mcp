@@ -50,13 +50,6 @@ describe('batch and batch_read output budgeting', () => {
     assertWithinBudget(brText, 8000);
     assert.match(brText, /^batch_read: 1\/1 succeeded/);
     assert.ok(brText.endsWith(MARKER));
-
-    const bsText = await registry.callTool('batch_search', {
-      calls: [{ tool: 'search_files', arguments: { query: 'x' } }],
-      max_output_chars: 8000
-    });
-    assertWithinBudget(bsText, 8000);
-    assert.match(bsText, /^batch_search: 1\/1 succeeded/);
   });
 
   it('allocates spare room fairly to long reads while keeping small reads intact', async (t) => {

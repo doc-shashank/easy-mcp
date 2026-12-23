@@ -59,7 +59,7 @@ const ORDERED_TOOL_NAMES = [
   'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
   'node_script', 'node_test', 'node_typecheck',
   'python_test', 'python_lint', 'python_typecheck',
-  'batch', 'batch_read', 'batch_search', 'available_paths', 'execute'
+  'batch', 'batch_read', 'available_paths', 'execute'
 ];
 
 const ALL_TOOL_SPECS = ORDERED_TOOL_NAMES.map(name => {

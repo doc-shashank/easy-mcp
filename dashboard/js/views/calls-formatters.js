@@ -1429,7 +1429,7 @@ function formatBatchStepSublineHtml(step, animate){
 
 function formatBatchRowHeadHtml(c, isLive){
   const m = (c && c.meta && typeof c.meta === 'object') ? c.meta : {};
-  const label = c && c.tool === 'batch_search' ? 'Batch Search' : (c && c.tool === 'batch_read' ? 'Batch Read' : 'Batch');
+  const label = c && c.tool === 'batch_read' ? 'Batch Read' : 'Batch';
   const steps = isLive
     ? (Array.isArray(c.liveSteps) ? c.liveSteps : [])
     : (Array.isArray(m.stepSummaries) ? m.stepSummaries : []);
