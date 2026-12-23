@@ -4,8 +4,13 @@ const fs = require('fs');
 const { ScopeError, codedError } = require('../../security');
 const { scopeAllowsShell } = require('../../auth/scopes');
 const { normalizePresetSpec } = require('../../presets');
-const { stripAnsi, sliceCommandOutput, formatWrappedCommandOutput } = require('../shared/output');
-const { MIN_DETACH_AFTER_MS, MAX_DETACH_AFTER_MS, DEFAULT_DETACH_AFTER_MS, clampDetachAfterMs, formatDurationMs } = require('../shared/runner');
+const { formatWrappedCommandOutput } = require('../shared/output');
+const {
+  formatDurationMs,
+  buildExecSchemaProps,
+  parseExecOptions,
+  formatCommandRunResult
+} = require('../shared/runner');
 
 async function resolveShellCwdAsync(deps, rawCwd) {
   if (rawCwd === undefined || rawCwd === null || !String(rawCwd).trim()) {
@@ -50,32 +55,23 @@ const tools = [
         properties: {
           command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root (or cwd if specified).' },
           cwd: { type: 'string', description: 'Optional working directory relative to the project root or a mounted @alias root (jail-checked).' },
-          timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 20000; cannot be disabled).' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes (uses Windows PowerShell 5.1 if pwsh is absent — chain statements with ";" instead of "&&", or use "cmd").' },
-          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...buildExecSchemaProps({ minTimeoutMs: 1, includeDetach: true, subject: 'command' })
         },
         required: ['command']
       },
       shell: true,
       async run({ command, cwd, timeout_ms, detach_after_ms, shell, max_output_chars, force }, ctx, deps) {
-        if (!String(command).trim()) throw new Error('command must be a non-empty string');
-        if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
-          throw new Error('timeout_ms must be a number between 1 and 600000');
-        }
-        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < MIN_DETACH_AFTER_MS || detach_after_ms > MAX_DETACH_AFTER_MS)) {
-          throw new Error(`detach_after_ms must be a number between ${MIN_DETACH_AFTER_MS} and ${MAX_DETACH_AFTER_MS} (cannot be disabled)`);
-        }
-        if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
-          throw new Error('max_output_chars must be an integer between 2000 and 60000');
-        }
+        if (!String(command).trim()) throw codedError('VALIDATION_ERROR', 'command must be a non-empty string');
+        const {
+          timeoutMs: effTimeout,
+          detachAfterMs: effDetach,
+          maxOutputChars: effMaxOut,
+          hasExplicitTimeout
+        } = parseExecOptions({ timeout_ms, detach_after_ms, max_output_chars }, { minTimeoutMs: 1 });
         const { cwdAbs, cwdRel } = await resolveShellCwdAsync(deps, cwd);
         const cwdMeta = cwdRel && cwdRel !== '.' ? { cwd: cwdRel } : {};
-        const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
-        const effDetach = clampDetachAfterMs(detach_after_ms);
-        const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
-        const r = await deps.runner.runCommand(command, effTimeout, effDetach, timeout_ms !== undefined, {
+        const r = await deps.runner.runCommand(command, effTimeout, effDetach, hasExplicitTimeout, {
           signal: ctx?.signal || null,
           shell: shell || 'auto',
           appendLiveOutput: ctx?.appendLiveOutput || null,
@@ -84,42 +80,18 @@ const tools = [
           cwd: cwdAbs,
           cwdRel
         });
-        const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
-        if (r.coalesced && r.running) {
-          const prefix = r.jobId
-            ? `[Coalesced: exact same command is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
-            : `[Coalesced: exact same command is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
-          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
-          return { text, meta: { command, ...cwdMeta, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' } };
-        }
-        if (r.coalesced && r.cached) {
-          const prefix = `[Deduplicated: exact same command finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
-          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output)', deps.redactSecrets);
-          return {
-            text,
-            meta: { command, ...cwdMeta, coalesced: true, cached: true, exitCode: r.exitCode, shell: shell || 'auto' },
-            isError: r.exitCode !== 0,
-            error: r.exitCode !== 0 ? text : ''
-          };
-        }
-        if (r.detached) {
-          const prefix = `${warnPrefix}Command is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
-          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
-          return {
-            text,
-            meta: { command, ...cwdMeta, detached: true, jobId: r.jobId, pid: r.pid, shell: shell || 'auto' }
-          };
-        }
         const ps51Hint = /not a valid statement separator in this version/i.test(r.output || '')
           ? '\n\n[Hint: Windows PowerShell 5.1 does not support "&&". Use ";" between statements (or "if ($?) { ... }"), or run with shell: "cmd".]'
           : '';
-        const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, (r.output || '') + ps51Hint, effMaxOut, '(no output)', deps.redactSecrets);
-        return {
-          text,
-          meta: { command, ...cwdMeta, exitCode: r.exitCode, shell: shell || 'auto' },
-          isError: r.exitCode !== 0,
-          error: r.exitCode !== 0 ? text : ''
-        };
+        return formatCommandRunResult(r, {
+          subject: 'exact same command',
+          detachSubject: 'Command',
+          detachAfterMs: effDetach,
+          maxOutputChars: effMaxOut,
+          metaBase: { command, ...cwdMeta, shell: shell || 'auto' },
+          outputSuffix: ps51Hint,
+          redactSecrets: deps.redactSecrets
+        });
       }
     },
     {
@@ -268,18 +240,13 @@ const tools = [
         }
         if (action === 'stop') {
           if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="stop"');
-          const job = deps.runner.jobs.get(id);
-          if (!job) throw new Error(`Unknown job: ${id}`);
-          if (job.status !== 'running') {
+          const res = deps.runner.stopJob(id);
+          if (res.alreadyFinished) {
             return {
-              text: `Job ${id} already ${job.status}${job.exitCode != null ? ` (exit ${job.exitCode})` : ''}`,
-              meta: { action: 'stop', id, status: job.status, exitCode: job.exitCode ?? null, alreadyFinished: true }
+              text: `Job ${id} already ${res.status}${res.exitCode != null ? ` (exit ${res.exitCode})` : ''}`,
+              meta: { action: 'stop', id, status: res.status, exitCode: res.exitCode, alreadyFinished: true }
             };
           }
-          job.status = 'stopped';
-          job.finishedAt = new Date().toISOString();
-          deps.runner.killJob(job);
-          deps.runner.pruneFinishedJobs();
           return { text: `Stopped ${id}`, meta: { action: 'stop', id } };
         }
         if (action === 'list') {
@@ -326,10 +293,7 @@ const tools = [
         type: 'object',
         properties: {
           name: { type: 'string', minLength: 1, description: 'Name of the allowlisted preset to run.' },
-          timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow preset to background_job (100–25000, default 20000; cannot be disabled).' },
-          max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
-          force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
+          ...buildExecSchemaProps({ minTimeoutMs: 1, includeDetach: true, subject: 'preset' })
         },
         required: ['name']
       },
@@ -347,99 +311,31 @@ const tools = [
         return `${baseDesc} Available presets: ${formatPresetsListForDescription(visiblePresets)}.`;
       },
       async run({ name, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
-        if (!String(name).trim()) throw new Error('name must be a non-empty string');
-        if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < 1 || timeout_ms > 600000)) {
-          throw new Error('timeout_ms must be a number between 1 and 600000');
-        }
-        if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < MIN_DETACH_AFTER_MS || detach_after_ms > MAX_DETACH_AFTER_MS)) {
-          throw new Error(`detach_after_ms must be a number between ${MIN_DETACH_AFTER_MS} and ${MAX_DETACH_AFTER_MS} (cannot be disabled)`);
-        }
-        if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
-          throw new Error('max_output_chars must be an integer between 2000 and 60000');
-        }
-        const effTimeout = timeout_ms !== undefined ? timeout_ms : 120000;
-        const effDetach = clampDetachAfterMs(detach_after_ms);
-        const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
-        const r = await deps.runner.runPreset(String(name), effTimeout, effDetach, timeout_ms !== undefined, {
+        if (!String(name).trim()) throw codedError('VALIDATION_ERROR', 'name must be a non-empty string');
+        const {
+          timeoutMs: effTimeout,
+          detachAfterMs: effDetach,
+          maxOutputChars: effMaxOut,
+          hasExplicitTimeout
+        } = parseExecOptions({ timeout_ms, detach_after_ms, max_output_chars }, { minTimeoutMs: 1 });
+        const r = await deps.runner.runPreset(String(name), effTimeout, effDetach, hasExplicitTimeout, {
           signal: ctx?.signal || null,
           appendLiveOutput: ctx?.appendLiveOutput || null,
           onDetachedJob: ctx?.onDetachedJob || null,
           force: !!force
         });
-        const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
         const extraMeta = {
           ...(r.presetCwd ? { cwd: r.presetCwd } : {}),
           ...(r.presetReadOnly ? { readOnly: true } : {})
         };
-        if (r.coalesced && r.running) {
-          const prefix = r.jobId
-            ? `[Coalesced: preset "${name}" is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
-            : `[Coalesced: preset "${name}" is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
-          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
-          return { text, meta: { name, ...extraMeta, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
-        }
-        if (r.coalesced && r.cached) {
-          const prefix = `[Deduplicated: preset "${name}" finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
-          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output)', deps.redactSecrets);
-          return {
-            text,
-            meta: { name, ...extraMeta, coalesced: true, cached: true, exitCode: r.exitCode },
-            isError: r.exitCode !== 0,
-            error: r.exitCode !== 0 ? text : ''
-          };
-        }
-        if (r.detached) {
-          const prefix = `${warnPrefix}Preset "${name}" is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
-          const text = formatWrappedCommandOutput(prefix, r.output, effMaxOut, '(no output yet)', deps.redactSecrets);
-          return {
-            text,
-            meta: { name, ...extraMeta, detached: true, jobId: r.jobId, pid: r.pid }
-          };
-        }
-        const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, effMaxOut, '(no output)', deps.redactSecrets);
-        return {
-          text,
-          meta: { name, ...extraMeta, exitCode: r.exitCode },
-          isError: r.exitCode !== 0,
-          error: r.exitCode !== 0 ? text : ''
-        };
-      }
-    },
-    {
-      name: 'set_project',
-
-      friendlyName: "Set Project",
-
-      summary: "Switch the active project folder (available only when jail is off).",
-
-      keepProjectRoot: true,
-      clearDedupOnRun: true,
-      isPolicyHidden({ skipJail }) {
-        return !skipJail;
-      },
-      checkPreSchemaPolicy({ skipJail }) {
-        if (!skipJail) {
-          throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
-        }
-      },
-
-      annotations: {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
-
-      formatSummary(a, m, { isDot, fileNameOf }) {
-      return `Switched project: ${m.project || a.path || ''}`;
-
-      },
-      category: 'Workflow',
-      description: 'Switch the project folder all tools operate on.',
-      inputSchema: {
-        type: 'object',
-        properties: { path: { type: 'string', minLength: 1, description: 'Absolute or relative path to the new project folder.' } },
-        required: ['path']
-      },
-      async run({ path: p }, _ctx, deps) {
-        if (!String(p).trim()) throw new Error('path must be a non-empty string');
-        const nextRoot = await deps.setProjectAsync(p);
-        return { text: `Project folder: ${nextRoot}`, meta: { project: nextRoot } };
+        return formatCommandRunResult(r, {
+          subject: `preset "${name}"`,
+          detachSubject: `Preset "${name}"`,
+          detachAfterMs: effDetach,
+          maxOutputChars: effMaxOut,
+          metaBase: { name, ...extraMeta },
+          redactSecrets: deps.redactSecrets
+        });
       }
     },
 ];

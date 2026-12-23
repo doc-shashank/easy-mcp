@@ -2,9 +2,31 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isSensitiveRelPath, codedError } = require('../../security');
+const { execFile } = require('child_process');
+const { isSensitiveRelPath, buildSafeChildEnv, codedError } = require('../../security');
 const { LOCKFILE_EXCLUDES } = require('../shared/fs-helpers');
 const { safePrefix } = require('../shared/output');
+
+function runGit(deps, gitArgs, timeoutMs = 30000, cwd = deps.getProjectRoot()) {
+  const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
+  const env = buildSafeChildEnv();
+  const projectRoot = deps.getProjectRoot();
+  if (!deps.isSkipJail()) {
+    const owning = typeof deps.pathGuard.rootOf === 'function' ? deps.pathGuard.rootOf(cwd) : null;
+    const ceilingRoot = owning ? owning.canonicalPath : deps.pathGuard.realpathOrAncestor(projectRoot);
+    env.GIT_CEILING_DIRECTORIES = path.dirname(ceilingRoot);
+  }
+  return new Promise((resolve) => {
+    execFile('git', safeArgs, { cwd, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
+      if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine', stdout: '' });
+      resolve({
+        exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0,
+        output: ((stdout || '') + (stderr || '')).trim(),
+        stdout: stdout || ''
+      });
+    });
+  });
+}
 
 /**
  * Parses `git ... --name-status -z` output and returns any unique touched
@@ -181,12 +203,12 @@ const tools = [
         };
 
         if (action === 'status') {
-          const res = await deps.runner.runGit(['status', '--short', '--branch'], 30000, repoAbs);
+          const res = await runGit(deps, ['status', '--short', '--branch'], 30000, repoAbs);
           if (res.exitCode !== 0) throw new Error(res.output || 'git status failed');
           return { text: res.output || '(clean)', meta: { action: 'status', repoPath: repoRel } };
         }
         if (action === 'branches') {
-          const res = await deps.runner.runGit(['branch', '-a', '--no-color'], 30000, repoAbs);
+          const res = await runGit(deps, ['branch', '-a', '--no-color'], 30000, repoAbs);
           if (res.exitCode !== 0) throw new Error(res.output || 'git branch failed');
           return { text: res.output || '(no branches)', meta: { action: 'branches', repoPath: repoRel } };
         }
@@ -219,7 +241,7 @@ const tools = [
             const scanArgs = ['diff', '--name-status', '-z'];
             if (staged) scanArgs.push('--cached');
             scanArgs.push(...diffRefArgs, '--', '.');
-            const scanRes = await deps.runner.runGit(scanArgs, 30000, repoAbs);
+            const scanRes = await runGit(deps, scanArgs, 30000, repoAbs);
             if (scanRes.exitCode === 0) {
               sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
             }
@@ -232,7 +254,7 @@ const tools = [
             gargs.push('--', '.', ...LOCKFILE_EXCLUDES, ...secretExcludes);
           }
 
-          const diffRes = await deps.runner.runGit(gargs, 30000, repoAbs);
+          const diffRes = await runGit(deps, gargs, 30000, repoAbs);
           if (diffRes.exitCode !== 0) throw new Error(diffRes.output || 'git diff failed');
           let out = diffRes.output;
           if (deps.isProtectSecrets()) {
@@ -290,7 +312,7 @@ const tools = [
             }
           }
           if (rel) gargs.push('--', rel);
-          const logRes = await deps.runner.runGit(gargs, 30000, repoAbs);
+          const logRes = await runGit(deps, gargs, 30000, repoAbs);
           if (logRes.exitCode !== 0) throw new Error(logRes.output || 'git log failed');
           return {
             text: logRes.output || '(no commits yet)',
@@ -337,7 +359,7 @@ const tools = [
           }
           if (cleanRef) gargs.push(cleanRef);
           gargs.push('--', resolvedP.relRepo);
-          const blameRes = await deps.runner.runGit(gargs, 30000, repoAbs);
+          const blameRes = await runGit(deps, gargs, 30000, repoAbs);
           if (blameRes.exitCode !== 0) throw new Error(blameRes.output || `git blame failed for "${resolvedP.relRepo}"`);
           let out = blameRes.output || '(empty)';
           const truncNote = '\n\n[output truncated at 25,000 chars — pass start_line/end_line to narrow down]';
@@ -363,7 +385,7 @@ const tools = [
           let sensitivePaths = [];
           if (deps.isProtectSecrets()) {
             const { hasExplicitPath, rawPath } = extractRevPathSpec(rev);
-            const typeRes = await deps.runner.runGit(['cat-file', '-t', rev], 30000, repoAbs);
+            const typeRes = await runGit(deps, ['cat-file', '-t', rev], 30000, repoAbs);
             const objType = typeRes.exitCode === 0 ? typeRes.stdout.trim() : '';
             if (hasExplicitPath && objType !== 'commit' && objType !== 'tag') {
               const normPath = rawPath.replace(/^(\.\/|\/)+/, '');
@@ -376,7 +398,7 @@ const tools = [
               throw codedError('SECRET_GUARD', `Viewing raw git ${objType} object "${rev}" without a path is blocked by Secret Guard.`);
             }
             if (objType === 'tree') {
-              const treeRes = await deps.runner.runGit(['ls-tree', '-r', '--name-only', '-z', rev], 30000, repoAbs);
+              const treeRes = await runGit(deps, ['ls-tree', '-r', '--name-only', '-z', rev], 30000, repoAbs);
               if (treeRes.exitCode === 0) {
                 const entries = treeRes.stdout.split('\0').filter(Boolean);
                 const basePrefix = hasExplicitPath ? rawPath.replace(/^(\.\/|\/)+/, '').replace(/\/+$/, '') : '';
@@ -391,7 +413,7 @@ const tools = [
             }
             // Always scan commits/tags regardless of hasExplicitPath (e.g. HEAD@{2026-01-01 00:00:00} or HEAD^{/fix:})
             if (!objType || objType === 'commit' || objType === 'tag') {
-              const scanRes = await deps.runner.runGit(['show', '--format=', '--name-status', '-m', '-z', rev], 30000, repoAbs);
+              const scanRes = await runGit(deps, ['show', '--format=', '--name-status', '-m', '-z', rev], 30000, repoAbs);
               if (scanRes.exitCode === 0) {
                 sensitivePaths = findSensitiveGitPaths(scanRes.stdout);
               }
@@ -404,7 +426,7 @@ const tools = [
           if (sensitivePaths.length > 0) {
             gargs.push('--', '.', ...sensitivePaths.map(sp => `:(literal,exclude)${sp}`));
           }
-          const showRes = await deps.runner.runGit(gargs, 30000, repoAbs);
+          const showRes = await runGit(deps, gargs, 30000, repoAbs);
           if (showRes.exitCode !== 0) {
             throw new Error(showRes.output || `git show failed for ref "${rev}"`);
           }
@@ -436,6 +458,7 @@ const tools = [
 
 module.exports = {
   tools,
+  runGit,
   findSensitiveGitPaths,
   unquoteGitPath,
   parseDiffGitPaths,
