@@ -10,17 +10,6 @@ const tools = [
     friendlyName: 'Edit Files',
     summary: 'Apply search/replace edits across one or more files.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    formatSummary(a, m, { fileNameOf }) {
-      const list = (Array.isArray(m.files)
-        ? m.files.map(x => x.path)
-        : (Array.isArray(a.edits) ? [...new Set(a.edits.map(x => x?.path || a.path).filter(Boolean))] : (a.path ? [a.path] : []))).map(fileNameOf);
-      const adds = Number(m.addedLines || 0);
-      const dels = Number(m.removedLines || 0);
-      const stats = [adds > 0 ? `+${adds}` : '', dels > 0 ? `-${dels}` : ''].filter(Boolean).join(' ');
-      if (list.length === 1) return `Edited ${list[0]}${stats ? ' ' + stats : ''}`;
-      const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
-      return `Edited ${list.length} files${preview ? ': ' + preview : ''}${stats ? ' (' + stats + ')' : ''}`;
-    },
     compactMeta(meta) {
       if (!Array.isArray(meta.files)) return meta;
       return {
@@ -59,31 +48,24 @@ const tools = [
     },
     write: true,
     async run({ path: defaultPath, edits }, ctx, deps) {
-      if (!Array.isArray(edits) || edits.length === 0) {
-        throw codedError('VALIDATION_ERROR', 'edits must be a non-empty array of edit objects');
-      }
-      if (edits.length > 100) {
-        throw codedError('VALIDATION_ERROR', 'Too many edits in edit_files (limit 100)');
-      }
-      if (defaultPath !== undefined && (typeof defaultPath !== 'string' || !defaultPath.trim())) {
+      if (defaultPath !== undefined && !defaultPath.trim()) {
         throw codedError('VALIDATION_ERROR', 'path must be a non-empty string');
       }
       const fileGroups = new Map();
       for (let i = 0; i < edits.length; i++) {
-        const it = edits[i] || {};
-        const prefix = `Edit #${i + 1}: `;
+        const it = edits[i];
         const rawItemPath = it.path !== undefined ? it.path : defaultPath;
         if (typeof rawItemPath !== 'string' || !rawItemPath.trim()) {
-          throw codedError('VALIDATION_ERROR', `${prefix}path must be a non-empty string (set on the edit item or at top-level path)`);
+          throw codedError('VALIDATION_ERROR', `Edit #${i + 1}: path must be a non-empty string (set on the edit item or at top-level path)`);
         }
-        const { abs, rel, root } = deps.fs.resolveWritePath(rawItemPath, ctx.allowShellScope);
+        const { abs, rel } = deps.fs.resolveWritePath(rawItemPath, ctx.allowShellScope);
         const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
         let grp = fileGroups.get(key);
         if (!grp) {
           if (fileGroups.size >= 25) {
             throw codedError('VALIDATION_ERROR', 'Too many unique files in edit_files (limit 25)');
           }
-          grp = { abs, rel, root, items: [] };
+          grp = { abs, rel, items: [] };
           fileGroups.set(key, grp);
         }
         grp.items.push({ globalIdx: i, item: it });
@@ -102,26 +84,18 @@ const tools = [
 
         const prepared = [];
         for (const { grp, loaded, readErr } of loadedFiles) {
-          const { abs, rel, root, items } = grp;
+          const { abs, rel, items } = grp;
           if (readErr) {
-            if (readErr && readErr.code === 'ENOENT') {
+            if (readErr.code === 'ENOENT') {
               throw codedError('ENOENT', `File "${rel}" does not exist yet. Use write_files to create it.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
             }
             throw deps.fs.wrapFsErr(readErr, rel);
           }
 
           const { text: origText, rawBuf, hasBom } = loaded;
-          const batchRes = applyFileEditBatch(origText, items.map(e => e.item), rel, {
-            defaultReplaceAll: false,
+          const { text, applied } = applyFileEditBatch(origText, items.map(e => e.item), rel, {
             prefixOf: (idx) => `Edit #${items[idx].globalIdx + 1} (${rel}): `
           });
-
-          let text = batchRes.text;
-          const applied = batchRes.applied;
-          if (!/\n/.test(origText) && /\n/.test(text)) {
-            const attrEol = await deps.fs.getRepoGitattributesEolAsync(root);
-            if (attrEol) text = deps.fs.normalizeEol(text, attrEol);
-          }
 
           const finalWithBom = hasBom ? ('\uFEFF' + text) : text;
           const newBuf = Buffer.from(finalWithBom, 'utf8');

@@ -38,7 +38,6 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
     let bytes = 0;
     for (const e of list) {
       if (e && Buffer.isBuffer(e.prevBuf)) bytes += e.prevBuf.length;
-      if (e && Buffer.isBuffer(e.dstPrevBuf)) bytes += e.dstPrevBuf.length;
     }
     if (!unavailableReason && bytes > MAX_SNAPSHOT_TOTAL_BYTES) {
       unavailableReason = `Snapshot skipped (${formatBytesShort(bytes)} exceeds ${formatBytesShort(MAX_SNAPSHOT_TOTAL_BYTES)} ring buffer limit)`;
@@ -266,10 +265,6 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
         if (await pathExists(e.dstAbs)) {
           await fs.promises.mkdir(path.dirname(e.srcAbs), { recursive: true });
           await movePathCrossDevice(e.dstAbs, e.srcAbs);
-        }
-        if (e.dstExisted && Buffer.isBuffer(e.dstPrevBuf)) {
-          await fs.promises.mkdir(path.dirname(e.dstAbs), { recursive: true });
-          await fs.promises.writeFile(e.dstAbs, e.dstPrevBuf);
         }
         revertedPaths.push(`moved back ${e.dstRel} → ${e.srcRel}`);
       }

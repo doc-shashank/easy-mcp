@@ -55,7 +55,7 @@ function findAllOccurrences(haystack, needle) {
   return positions;
 }
 
-function findClosestRegion(normText, normOld, lineOffset = 0) {
+function findClosestRegion(normText, normOld) {
   const fileLines = normText.split('\n');
   const totalLines = fileLines.length;
   if (!totalLines || (totalLines === 1 && fileLines[0] === '')) return null;
@@ -75,10 +75,10 @@ function findClosestRegion(normText, normOld, lineOffset = 0) {
 
   const winSize = Math.min(totalLines, Math.max(Math.min(oldLines.length + 4, 14), 6));
   const bestStart = Math.max(0, Math.min(totalLines - winSize, matchIdx - 2));
-  const startLine = bestStart + 1 + lineOffset;
-  const endLine = Math.min(totalLines, bestStart + winSize) + lineOffset;
+  const startLine = bestStart + 1;
+  const endLine = Math.min(totalLines, bestStart + winSize);
   const snippet = fileLines
-    .slice(bestStart, Math.min(totalLines, bestStart + winSize))
+    .slice(bestStart, endLine)
     .map((l, idx) => `  ${String(startLine + idx).padStart(4)} | ${l.length > 160 ? l.slice(0, 157) + '...' : l}`)
     .join('\n');
   return { startLine, endLine, snippet };
@@ -106,8 +106,7 @@ function detectMajorityCrlf(text) {
   return crlfCount >= (totalLf - crlfCount);
 }
 
-function formatMultiMatchError(prefix, relPath, fileLines, matchStartLines, lineOffset = 0) {
-  const shiftedLines = matchStartLines.map(ln => ln + lineOffset);
+function formatMultiMatchError(prefix, relPath, fileLines, matchStartLines) {
   const maxSnippets = Math.min(matchStartLines.length, 5);
   const blocks = [];
   for (let i = 0; i < maxSnippets; i++) {
@@ -119,74 +118,43 @@ function formatMultiMatchError(prefix, relPath, fileLines, matchStartLines, line
       const raw = fileLines[cur - 1] ?? '';
       const clipped = raw.length > 140 ? raw.slice(0, 137) + '...' : raw;
       const marker = cur === ln ? '>' : ' ';
-      ctxLines.push(`  ${marker} ${String(cur + lineOffset).padStart(4)}|${clipped}`);
+      ctxLines.push(`  ${marker} ${String(cur).padStart(4)}|${clipped}`);
     }
-    blocks.push(`Match ${i + 1} (line ${ln + lineOffset}):\n${ctxLines.join('\n')}`);
+    blocks.push(`Match ${i + 1} (line ${ln}):\n${ctxLines.join('\n')}`);
   }
   const moreNote = matchStartLines.length > maxSnippets
     ? `\n... (+${matchStartLines.length - maxSnippets} more matches)`
     : '';
-  return `${prefix}old_text matched ${matchStartLines.length} times in ${relPath} (lines ${shiftedLines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.\n\n${blocks.join('\n\n')}${moreNote}`;
+  return `${prefix}old_text matched ${matchStartLines.length} times in ${relPath} (lines ${matchStartLines.join(', ')}). Include 2–3 surrounding lines so the match is unique, or pass replace_all: true.\n\n${blocks.join('\n\n')}${moreNote}`;
 }
 
-function applySingleEdit(text, o, n, replaceAll, prefix, relPath, lineOffset = 0) {
+function applySingleEdit(text, o, n, replaceAll, prefix, relPath) {
   const hadCrlf = detectMajorityCrlf(text);
-
-  // Pass 1: Exact match
-  const exactPos = findAllOccurrences(text, o);
-  if (exactPos.length > 0) {
-    if (!replaceAll && exactPos.length > 1) {
-      const lines = exactPos.map(pos => text.slice(0, pos).split('\n').length);
-      const rawLines = text.replace(/\r\n/g, '\n').split('\n');
-      throw codedError('EDIT_AMBIGUOUS', formatMultiMatchError(prefix, relPath, rawLines, lines, lineOffset));
-    }
-    const normOld1 = o.replace(/\r\n/g, '\n');
-    const normNew1 = n.replace(/\r\n/g, '\n');
-    const { startLine, endLine } = lineSpanAt(text, exactPos[0], o.length);
-    const effNew = hadCrlf ? n.replace(/\r?\n/g, '\r\n') : n.replace(/\r\n/g, '\n');
-    const updated = replaceAll
-      ? text.split(o).join(effNew)
-      : (text.slice(0, exactPos[0]) + effNew + text.slice(exactPos[0] + o.length));
-    return {
-      text: updated,
-      info: {
-        startLine: startLine + lineOffset,
-        endLine: endLine + lineOffset,
-        oldLines: normOld1.split('\n').length,
-        newLines: normNew1.split('\n').length,
-        occurrences: exactPos.length,
-        mode: 'exact',
-        ...buildDiffTextMeta(o, n, exactPos.length)
-      }
-    };
-  }
-
-  // Pass 2: Line-ending normalization (\r\n vs \n)
   const normText = text.replace(/\r\n/g, '\n');
   const normOld = o.replace(/\r\n/g, '\n');
   const normNew = n.replace(/\r\n/g, '\n');
   const fileLines = normText.split('\n');
-  const normPos = findAllOccurrences(normText, normOld);
-  if (normPos.length > 0) {
-    if (!replaceAll && normPos.length > 1) {
-      const lines = normPos.map(pos => normText.slice(0, pos).split('\n').length);
-      throw codedError('EDIT_AMBIGUOUS', formatMultiMatchError(prefix, relPath, fileLines, lines, lineOffset));
+  const positions = findAllOccurrences(normText, normOld);
+
+  if (positions.length > 0) {
+    if (!replaceAll && positions.length > 1) {
+      const lines = positions.map(pos => normText.slice(0, pos).split('\n').length);
+      throw codedError('EDIT_AMBIGUOUS', formatMultiMatchError(prefix, relPath, fileLines, lines));
     }
-    const { startLine, endLine } = lineSpanAt(normText, normPos[0], normOld.length);
+    const { startLine, endLine } = lineSpanAt(normText, positions[0], normOld.length);
     let updated = replaceAll
       ? normText.split(normOld).join(normNew)
-      : (normText.slice(0, normPos[0]) + normNew + normText.slice(normPos[0] + normOld.length));
+      : (normText.slice(0, positions[0]) + normNew + normText.slice(positions[0] + normOld.length));
     if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
     return {
       text: updated,
       info: {
-        startLine: startLine + lineOffset,
-        endLine: endLine + lineOffset,
+        startLine,
+        endLine,
         oldLines: normOld.split('\n').length,
         newLines: normNew.split('\n').length,
-        occurrences: normPos.length,
-        mode: 'eol-normalized',
-        ...buildDiffTextMeta(normOld, normNew, normPos.length)
+        occurrences: positions.length,
+        ...buildDiffTextMeta(normOld, normNew, positions.length)
       }
     };
   }
@@ -198,15 +166,13 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath, lineOffset = 0
     const newPos = findAllOccurrences(normText, normNew);
     if (!newPos.length) return '';
     const spans = newPos.slice(0, 3).map(pos => {
-      const sp = lineSpanAt(normText, pos, normNew.length);
-      const s = sp.startLine + lineOffset;
-      const e = sp.endLine + lineOffset;
+      const { startLine: s, endLine: e } = lineSpanAt(normText, pos, normNew.length);
       return s === e ? `line ${s}` : `lines ${s}–${e}`;
     });
     return `\nNote: new_text already appears on disk at ${spans.join(', ')} — this edit may already be applied.`;
   })();
 
-  const closest = findClosestRegion(normText, normOld, lineOffset);
+  const closest = findClosestRegion(normText, normOld);
   if (closest) {
     throw codedError(
       'EDIT_NOT_FOUND',
@@ -223,38 +189,28 @@ function applySingleEdit(text, o, n, replaceAll, prefix, relPath, lineOffset = 0
 }
 
 function applyFileEditBatch(origText, items, relPath, {
-  defaultReplaceAll = false,
   prefixOf = (idx) => (items.length > 1 ? `Edit #${idx + 1}: ` : '')
 } = {}) {
   let text = origText;
   const applied = [];
-  let netDelta = 0;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i] || {};
     const prefix = prefixOf(i);
     const o = item.old_text;
     const n = item.new_text;
-    const repAll = !!(item.replace_all ?? defaultReplaceAll);
     if (typeof o !== 'string' || o.length === 0) {
       throw codedError('VALIDATION_ERROR', `${prefix}old_text must be a non-empty string`);
     }
     if (typeof n !== 'string') {
       throw codedError('VALIDATION_ERROR', `${prefix}new_text must be a string`);
     }
-    const res = applySingleEdit(text, o, n, repAll, prefix, relPath, 0);
+    const res = applySingleEdit(text, o, n, !!item.replace_all, prefix, relPath);
     text = res.text;
-    const delta = (res.info.newLines - res.info.oldLines) * res.info.occurrences;
-    netDelta += delta;
-    res.info.origStartLine = res.info.startLine;
-    res.info.origEndLine = res.info.endLine;
-    res.info.finalStartLine = res.info.startLine;
-    res.info.finalEndLine = res.info.startLine + Math.max(0, res.info.newLines - 1);
-    res.info.delta = delta;
     applied.push(res.info);
   }
 
-  return { text, applied, netDelta };
+  return { text, applied };
 }
 
 module.exports = {

@@ -113,7 +113,7 @@ describe('snapshot store unit behavior', () => {
     await assert.rejects(() => store.revertCallSnapshotAsync(20, false), /already reverted/i);
   });
 
-  it('reverts move snapshots including overwritten destination backup and detects move conflicts', async (t) => {
+  it('reverts move snapshots and detects move conflicts', async (t) => {
     const { dir, store } = makeStore(t, { 'dst.txt': 'moved-payload\n' });
     const srcAbs = path.join(dir, 'src.txt');
     const dstAbs = path.join(dir, 'dst.txt');
@@ -124,8 +124,6 @@ describe('snapshot store unit behavior', () => {
       dstAbs,
       srcRel: 'src.txt',
       dstRel: 'dst.txt',
-      dstExisted: true,
-      dstPrevBuf: Buffer.from('original-dst\n'),
       postHash: sha256Buf(Buffer.from('moved-payload\n'))
     }]);
 
@@ -133,11 +131,11 @@ describe('snapshot store unit behavior', () => {
     fs.writeFileSync(dstAbs, 'tampered\n');
     await assertRejectsCode(() => store.revertCallSnapshotAsync(30, false), 'SNAPSHOT_CONFLICT', { statusCode: 409, conflict: true });
 
-    // Restore expected post-move content -> clean revert moves file back & restores original destination
+    // Restore expected post-move content -> clean revert moves file back
     fs.writeFileSync(dstAbs, 'moved-payload\n');
     const res = await store.revertCallSnapshotAsync(30, false);
     assert.equal(res.partial, false);
     assert.equal(fs.readFileSync(srcAbs, 'utf8'), 'moved-payload\n');
-    assert.equal(fs.readFileSync(dstAbs, 'utf8'), 'original-dst\n');
+    assert.equal(fs.existsSync(dstAbs), false);
   });
 });
