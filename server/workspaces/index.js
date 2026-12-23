@@ -7,6 +7,7 @@ const { HttpError, createPathGuard } = require('../security');
 const { createSnapshotStore } = require('../snapshots');
 const { createToolRegistry } = require('../tools');
 const { createSessionStore } = require('../mcp/session-store');
+const { writePrivateJsonAtomic, readJsonFileSafe } = require('../storage/atomic-file');
 const { RESULT_PREVIEW_TOOLS, createCallHistory } = require('../telemetry/call-history');
 const {
   WORKSPACES_SCHEMA_VERSION,
@@ -58,8 +59,57 @@ function createWorkspaceManager({
   nextCallId
 } = {}) {
   const workspacesFile = path.join(easyMcpHome, 'workspaces.json');
+  const mcpSessionsFile = path.join(easyMcpHome, 'mcp-sessions.json');
   const workspaces = new Map();
   let localCallSeq = 0;
+  let mcpSessionsSaveTimer = null;
+
+  function savePersistedMcpSessionsSync() {
+    if (mcpSessionsSaveTimer) {
+      clearTimeout(mcpSessionsSaveTimer);
+      mcpSessionsSaveTimer = null;
+    }
+    try {
+      const byWorkspace = {};
+      for (const [wsId, ws] of workspaces) {
+        const entries = ws.sessions && typeof ws.sessions.exportMcpSessions === 'function'
+          ? ws.sessions.exportMcpSessions()
+          : {};
+        if (Object.keys(entries).length > 0) {
+          byWorkspace[wsId] = entries;
+        }
+      }
+      writePrivateJsonAtomic(mcpSessionsFile, { version: 1, workspaces: byWorkspace });
+    } catch {}
+  }
+
+  function scheduleSaveMcpSessions() {
+    if (mcpSessionsSaveTimer) return;
+    mcpSessionsSaveTimer = setTimeout(() => {
+      mcpSessionsSaveTimer = null;
+      savePersistedMcpSessionsSync();
+    }, 1500);
+    if (typeof mcpSessionsSaveTimer.unref === 'function') mcpSessionsSaveTimer.unref();
+  }
+
+  function handleSessionPersist({ immediate = false } = {}) {
+    if (immediate) savePersistedMcpSessionsSync();
+    else scheduleSaveMcpSessions();
+  }
+
+  function loadPersistedMcpSessions() {
+    const parsed = readJsonFileSafe(mcpSessionsFile, null);
+    const byWorkspace = parsed && typeof parsed === 'object' && parsed.workspaces && typeof parsed.workspaces === 'object'
+      ? parsed.workspaces
+      : null;
+    if (!byWorkspace) return;
+    for (const [wsId, sessionsObj] of Object.entries(byWorkspace)) {
+      const ws = workspaces.get(wsId);
+      if (ws && ws.sessions && typeof ws.sessions.importMcpSessions === 'function') {
+        ws.sessions.importMcpSessions(sessionsObj);
+      }
+    }
+  }
 
   function allocateCallId() {
     if (typeof nextCallId === 'function') return nextCallId();
@@ -120,7 +170,7 @@ function createWorkspaceManager({
     const rawPrimary = typeof cfg.primaryRoot === 'string' ? cfg.primaryRoot.trim() : '';
     const resolvedRoot = rawPrimary ? path.resolve(rawPrimary) : '';
 
-    const sessions = createSessionStore({ scheduleDashboardPush });
+    const sessions = createSessionStore({ scheduleDashboardPush, onPersist: handleSessionPersist });
     const telemetry = createCallHistory({
       workspaceId: cfg.id,
       allocateCallId,
@@ -458,7 +508,7 @@ function createWorkspaceManager({
       scheduleDashboardPush('restart');
     };
 
-    ws.dispose = () => {
+    ws.dispose = ({ keepPersisted = false } = {}) => {
       if (ws.toolRegistry && ws.toolRegistry.cliRunner && typeof ws.toolRegistry.cliRunner.dispose === 'function') {
         ws.toolRegistry.cliRunner.dispose();
       } else {
@@ -467,7 +517,7 @@ function createWorkspaceManager({
       if (ws.toolRegistry && typeof ws.toolRegistry.stopAllJobs === 'function') {
         ws.toolRegistry.stopAllJobs();
       }
-      sessions.clear();
+      sessions.clear({ keepPersisted });
       telemetry.clearInFlight();
     };
 
@@ -1071,12 +1121,14 @@ function createWorkspaceManager({
   }
 
   function stopAll() {
+    savePersistedMcpSessionsSync();
     for (const ws of workspaces.values()) {
-      try { ws.dispose(); } catch {}
+      try { ws.dispose({ keepPersisted: true }); } catch {}
     }
   }
 
   loadAll();
+  loadPersistedMcpSessions();
 
   return {
     workspacesFile,

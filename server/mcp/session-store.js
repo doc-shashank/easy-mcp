@@ -6,7 +6,7 @@ const MAX_SSE_SESSIONS = 50;
 const SESSION_IDLE_MS = 8 * 60 * 60 * 1000;
 const SESSION_PROBE_IDLE_MS = 15 * 60 * 1000;
 
-function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
+function createSessionStore({ scheduleDashboardPush = () => {}, onPersist = () => {} } = {}) {
   const mcpSessions = new Map();
   const sseSessions = new Map();
   const sseSessionTokens = new Map();
@@ -35,6 +35,7 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
       mcpM.lastActivity = now;
       mcpM.calls = (mcpM.calls || 0) + 1;
       if (sseM) sseM.lastActivity = now;
+      onPersist({ immediate: false });
     } else if (sseM) {
       sseM.lastActivity = now;
       sseM.calls = (sseM.calls || 0) + 1;
@@ -45,7 +46,10 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
     if (!sessionId) return;
     const now = Date.now();
     const mcpM = mcpSessions.get(sessionId);
-    if (mcpM) mcpM.lastActivity = now;
+    if (mcpM) {
+      mcpM.lastActivity = now;
+      onPersist({ immediate: false });
+    }
     const sseM = sseSessionMeta.get(sessionId);
     if (sseM) sseM.lastActivity = now;
   }
@@ -53,7 +57,10 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
   function touchMcpSession(sessionId) {
     if (!sessionId) return;
     const mcpM = mcpSessions.get(sessionId);
-    if (mcpM) mcpM.lastActivity = Date.now();
+    if (mcpM) {
+      mcpM.lastActivity = Date.now();
+      onPersist({ immediate: false });
+    }
   }
 
   function hasSession(sessionId) {
@@ -83,6 +90,7 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
       authKind,
       clientId
     });
+    onPersist({ immediate: true });
     logEvent('streamable-http', 'opened', sessionId);
   }
 
@@ -135,12 +143,14 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
 
   function pruneIdleSessions() {
     const now = Date.now();
+    let changed = false;
     for (const [id, m] of mcpSessions) {
       if (sseSessions.has(id)) continue;
       const idleLimit = (m.calls || 0) > 0 ? SESSION_IDLE_MS : SESSION_PROBE_IDLE_MS;
       if (now - (m.lastActivity || m.createdAt) > idleLimit) {
         mcpSessions.delete(id);
         logEvent('streamable-http', 'expired', id);
+        changed = true;
       }
     }
     if (mcpSessions.size > MAX_MCP_SESSIONS) {
@@ -150,12 +160,15 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
       for (const [id] of oldest.slice(0, mcpSessions.size - MAX_MCP_SESSIONS)) {
         mcpSessions.delete(id);
         logEvent('streamable-http', 'evicted', id);
+        changed = true;
       }
     }
+    if (changed) onPersist({ immediate: false });
   }
 
   function deleteSession(sessionId) {
     const hadMcp = mcpSessions.delete(sessionId);
+    if (hadMcp) onPersist({ immediate: true });
     const hadSse = closeSseSession(sessionId, 'closed');
     if (hadMcp && !hadSse) logEvent('streamable-http', 'closed', sessionId);
     return hadMcp || hadSse;
@@ -163,6 +176,7 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
 
   function revokeOAuthSessions(clientId = null) {
     let closed = 0;
+    let mcpChanged = false;
     for (const [sid, entry] of [...sseSessionTokens.entries()]) {
       if (entry && entry.kind === 'oauth' && (!clientId || entry.clientId === clientId)) {
         if (closeSseSession(sid, 'revoked')) closed++;
@@ -171,6 +185,7 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
     for (const [sid, meta] of [...mcpSessions.entries()]) {
       if (meta && meta.authKind === 'oauth' && (!clientId || meta.clientId === clientId)) {
         mcpSessions.delete(sid);
+        mcpChanged = true;
         logEvent('streamable-http', 'revoked', sid);
         if (sseSessions.has(sid) || sseSessionTokens.has(sid) || sseSessionMeta.has(sid)) {
           closeSseSession(sid, 'revoked');
@@ -178,11 +193,13 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
         closed++;
       }
     }
+    if (mcpChanged) onPersist({ immediate: true });
     return closed;
   }
 
-  function clear() {
+  function clear({ keepPersisted = false } = {}) {
     const count = new Set([...mcpSessions.keys(), ...sseSessions.keys()]).size;
+    const hadMcp = mcpSessions.size > 0;
     for (const res of sseSessions.values()) {
       try { if (!res.writableEnded && !res.destroyed) res.end(); } catch {}
     }
@@ -191,7 +208,54 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
     mcpSessions.clear();
     sseSessionMeta.clear();
     sessionEvents.length = 0;
+    if (!keepPersisted && hadMcp) onPersist({ immediate: true });
     return count;
+  }
+
+  function exportMcpSessions() {
+    const entries = {};
+    for (const [id, m] of mcpSessions.entries()) {
+      entries[id] = {
+        createdAt: Number(m.createdAt) || Date.now(),
+        lastActivity: Number(m.lastActivity) || Date.now(),
+        calls: Math.max(0, Math.floor(Number(m.calls) || 0)),
+        authKind: typeof m.authKind === 'string' ? m.authKind : '',
+        clientId: typeof m.clientId === 'string' && m.clientId ? m.clientId : null
+      };
+    }
+    return entries;
+  }
+
+  function importMcpSessions(entries) {
+    if (!entries || typeof entries !== 'object') return 0;
+    const now = Date.now();
+    let loaded = 0;
+    for (const [id, m] of Object.entries(entries)) {
+      if (typeof id !== 'string' || !/^[a-f0-9]{16,64}$/i.test(id)) continue;
+      if (!m || typeof m !== 'object') continue;
+      const createdAt = Number(m.createdAt) || now;
+      const lastActivity = Number(m.lastActivity) || createdAt;
+      const calls = Math.max(0, Math.floor(Number(m.calls) || 0));
+      const idleLimit = calls > 0 ? SESSION_IDLE_MS : SESSION_PROBE_IDLE_MS;
+      if (now - lastActivity > idleLimit) continue;
+      mcpSessions.set(id, {
+        createdAt,
+        lastActivity,
+        calls,
+        authKind: typeof m.authKind === 'string' ? m.authKind : '',
+        clientId: typeof m.clientId === 'string' && m.clientId ? m.clientId : null
+      });
+      loaded++;
+    }
+    if (mcpSessions.size > MAX_MCP_SESSIONS) {
+      const oldest = [...mcpSessions.entries()]
+        .sort((a, b) => (a[1].lastActivity || a[1].createdAt) - (b[1].lastActivity || b[1].createdAt));
+      for (const [id] of oldest.slice(0, mcpSessions.size - MAX_MCP_SESSIONS)) {
+        mcpSessions.delete(id);
+        loaded = Math.max(0, loaded - 1);
+      }
+    }
+    return loaded;
   }
 
   function broadcastToolsListChanged() {
@@ -280,6 +344,8 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
     deleteSession,
     revokeOAuthSessions,
     clear,
+    exportMcpSessions,
+    importMcpSessions,
     broadcastToolsListChanged,
     broadcastResourcesListChanged,
     getActiveCount,
