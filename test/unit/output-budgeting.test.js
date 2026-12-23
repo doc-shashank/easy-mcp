@@ -40,7 +40,7 @@ describe('output budgeting and redaction helpers', () => {
   });
 
   it('clampDetachAfterMs enforces default, minimum, and maximum bounds', () => {
-    assert.equal(DEFAULT_DETACH_AFTER_MS, 10000);
+    assert.equal(DEFAULT_DETACH_AFTER_MS, 20000);
     assert.equal(clampDetachAfterMs(undefined), DEFAULT_DETACH_AFTER_MS);
     assert.equal(clampDetachAfterMs(0), DEFAULT_DETACH_AFTER_MS);
     assert.equal(clampDetachAfterMs(-5), DEFAULT_DETACH_AFTER_MS);

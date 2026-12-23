@@ -4,7 +4,7 @@ const { execFile } = require('child_process');
 
 const MIN_DETACH_AFTER_MS = 100;
 const MAX_DETACH_AFTER_MS = 25000;
-const DEFAULT_DETACH_AFTER_MS = 10000;
+const DEFAULT_DETACH_AFTER_MS = 20000;
 
 function clampDetachAfterMs(val) {
   if (val === undefined || val === null) return DEFAULT_DETACH_AFTER_MS;

@@ -71,7 +71,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Review the current uncommitted changes in "${rootLabel}". Start by calling git(action: "status") and git(action: "diff") (and git(action: "diff", staged: true) if staged changes exist). Read surrounding context with read_file where needed, then list concrete bugs, security issues, edge cases, and missing tests.${focus}`
+              text: `Review the current uncommitted changes in "${rootLabel}". Start with a single batch_read call combining git(action: "status"), git(action: "diff"), and git(action: "diff", staged: true). Read surrounding context with read_files(ranges) or read_file(symbol) where needed, then list concrete bugs, security issues, edge cases, and missing tests.${focus}`
             }
           }
         ]
@@ -89,7 +89,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Give a concise technical tour of "${rootLabel}". Call project_summary first, then use file_outline and targeted read_file slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
+              text: `Give a concise technical tour of "${rootLabel}". Call project_summary first, then use batch_read with file_outline(paths) and targeted read_file(symbol) / read_files(ranges) slices on the main entry points and manifests to explain the architecture, data flow, and how to build/test the project.${extraHint}`
             }
           }
         ]
@@ -127,7 +127,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `${runnerHint} Inspect any failing tests, read the relevant source files with read_file, apply minimal fixes with edit_file, and re-run until the test suite passes.`
+              text: `${runnerHint} Inspect any failing tests, read the relevant source files in parallel with batch_read / read_files(ranges) or read_file(symbol), and combine minimal fixes (edit_file / edit_files) with re-running the tests in a single batch call until the test suite passes.`
             }
           }
         ]
@@ -143,7 +143,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `Audit "${target}" in the active workspace for correctness bugs, security issues, race conditions, and unhandled edge cases. Start with file_outline or list_directory on "${target}", read the implementation in slices, and report concrete findings with exact line numbers and proposed fixes.`
+              text: `Audit "${target}" in the active workspace for correctness bugs, security issues, race conditions, and unhandled edge cases. Start with batch_read combining file_outline (or list_directory) and targeted read_file(ranges/symbol) or read_files(ranges) slices on "${target}", and report concrete findings with exact line numbers and proposed fixes.`
             }
           }
         ]

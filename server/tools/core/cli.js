@@ -121,7 +121,7 @@ const tools = [
       category: 'CLI',
       profileKinds: ['cli_restricted'],
       profileExec: true,
-      description: 'Execute an allowlisted local CLI tool in the active CLI Sandbox profile (oneshot, persistent REPL, or auto mode). Call available_paths first to see configured identifiers. Slow oneshot runs automatically detach to background_job (default 10s, max 25s) — poll background_job(action: "status", id) instead of re-running.',
+      description: 'Execute an allowlisted local CLI tool in the active CLI Sandbox profile (oneshot, persistent REPL, or auto mode). Call available_paths first to see configured identifiers. Slow oneshot runs automatically detach to background_job (default 20s, max 25s) — poll background_job(action: "status", id) instead of re-running.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -162,7 +162,7 @@ const tools = [
             type: 'number',
             minimum: 100,
             maximum: 25000,
-            description: 'Milliseconds before auto-detaching a slow oneshot run to background_job (1000–25000, default 10000; cannot be disabled; ignored in repl mode).'
+            description: 'Milliseconds before auto-detaching a slow oneshot run to background_job (100–25000, default 20000; cannot be disabled; ignored in repl mode).'
           },
           max_output_chars: {
             type: 'integer',

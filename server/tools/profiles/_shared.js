@@ -25,7 +25,7 @@ const EXEC_TIMEOUT_PROPS = {
     type: 'number',
     minimum: 100,
     maximum: 25000,
-    description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).'
+    description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 20000; cannot be disabled).'
   },
   max_output_chars: EXEC_NO_DETACH_PROPS.max_output_chars,
   force: EXEC_NO_DETACH_PROPS.force

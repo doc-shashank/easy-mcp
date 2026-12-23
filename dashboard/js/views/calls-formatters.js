@@ -731,7 +731,7 @@ function renderGitDiffResult(resultStr, meta){
   return out;
 }
 
-const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_file', 'edit_files', 'write_file', 'write_files', 'delete_file']);
+const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_file', 'edit_files', 'replace_in_files', 'write_file', 'write_files', 'delete_file']);
 
 function parseBatchStepOutputs(resultStr){
   const out = {};
@@ -1420,13 +1420,28 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
     ]);
   } else if (tool === 'read_files' && (Array.isArray(a.paths) || Array.isArray(a.ranges))) {
     const list = Array.isArray(a.ranges)
-      ? a.ranges.map(r => (r?.path || '?') + (r?.start_line != null || r?.end_line != null ? ' (lines ' + (r?.start_line ?? 1) + '–' + (r?.end_line ?? 'end') + ')' : ''))
+      ? a.ranges.map(r => (r?.path || '?') + (r?.symbol ? ' (symbol ' + r.symbol + ')' : (r?.start_line != null || r?.end_line != null ? ' (lines ' + (r?.start_line ?? 1) + '–' + (r?.end_line ?? 'end') + ')' : '')))
       : a.paths;
     html += detailTextareaRow('Files (' + list.length + ')', list.join('\n'), { wrap: false });
   } else if (tool === 'file_outline') {
+    const outlinePaths = Array.isArray(m.paths) && m.paths.length ? m.paths : (Array.isArray(a.paths) && a.paths.length ? a.paths : null);
     html += detailMetaGrid([
       a.path ? { k: 'File', v: a.path, title: a.path, copyValue: a.path } : null,
+      a.query ? { k: 'Query', v: a.query } : null,
       m.symbolCount != null ? { k: 'Symbols', v: String(m.symbolCount) + (m.totalLines != null ? ' (' + m.totalLines + ' lines)' : '') } : null
+    ]);
+    if (outlinePaths) {
+      html += detailTextareaRow('Files (' + outlinePaths.length + ')', outlinePaths.join('\n'), { wrap: false });
+    }
+  } else if (tool === 'replace_in_files') {
+    html += detailMetaGrid([
+      a.query != null ? { k: 'Query', v: String(a.query) } : null,
+      a.replacement != null ? { k: 'Replacement', v: String(a.replacement) } : null,
+      (a.path && a.path !== '.' && a.path !== './') ? { k: 'Scope', v: a.path } : null,
+      a.file_pattern ? { k: 'File Pattern', v: a.file_pattern } : null,
+      a.regex ? { k: 'Mode', v: 'regex' + (a.case_insensitive ? ' (case-insensitive)' : '') } : (a.case_insensitive ? { k: 'Mode', v: 'case-insensitive' } : null),
+      (m.dryRun ?? a.dry_run) ? { k: 'Dry Run', v: 'preview only' } : null,
+      m.fileCount != null ? { k: 'Files', v: String(m.fileCount) + (m.replacements != null ? ' (' + m.replacements + ' replacements)' : '') } : null
     ]);
   } else if (tool === 'search_files') {
     html += detailMetaGrid([
@@ -1637,7 +1652,7 @@ function renderToolResult(d){
   return '';
 }
 
-const WRITE_TOOL_NAMES = new Set(['write_file', 'write_files', 'edit_file', 'edit_files', 'delete_file', 'move_file', 'create_directory', 'set_project']);
+const WRITE_TOOL_NAMES = new Set(['write_file', 'write_files', 'edit_file', 'edit_files', 'replace_in_files', 'delete_file', 'move_file', 'create_directory', 'set_project']);
 
 function filterRecentCalls(calls, mode, query){
   const list = Array.isArray(calls) ? calls : [];

@@ -56,7 +56,8 @@ const tools = [
 
       formatSummary(a, m, { isDot, fileNameOf }) {
       const p = fileNameOf(m.path || a.path || '(unknown)');
-      return m.lines > 0 ? `Created ${p} +${m.lines}` : `Created ${p}`;
+      const verb = m.created === false ? 'Wrote' : 'Created';
+      return m.lines > 0 ? `${verb} ${p} +${m.lines}` : `${verb} ${p}`;
 
       },
       compactMeta(meta) {

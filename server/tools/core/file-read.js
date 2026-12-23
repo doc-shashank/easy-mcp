@@ -33,6 +33,12 @@ const tools = [
 
       formatSummary(a, m, { isDot, fileNameOf }) {
       const p = fileNameOf(m.path || a.path || '(unknown)');
+      const sliceCount = m.sliceCount != null
+        ? Number(m.sliceCount)
+        : (Array.isArray(a.ranges) ? a.ranges.length : (Array.isArray(a.symbols) ? a.symbols.length : 0));
+      if (sliceCount > 0) {
+        return `Read ${p} (${sliceCount} slice${sliceCount === 1 ? '' : 's'})`;
+      }
       const hasRange = (m.startLine != null && m.endLine != null && (m.ranged || a.start_line != null || a.end_line != null))
         || (a.start_line != null || a.end_line != null);
       if (hasRange) {
@@ -44,22 +50,52 @@ const tools = [
 
       },
       category: 'File Read',
-      description: 'Read a UTF-8 text file from the project folder. Returns compact line-numbered content (N|line). Full reads soft-cap at 350 lines / 25 KB; pass start_line/end_line (1-based inclusive) or symbol (resolved via file_outline) to read specific slices (capped at 1,000 lines / 60 KB per call).',
+      description: 'Read a UTF-8 text file from the project folder. Returns compact line-numbered content (N|line). Full reads soft-cap at 350 lines / 25 KB; pass start_line/end_line (1-based inclusive), symbol (resolved via file_outline), ranges: [{ start_line?, end_line?, symbol? }] (up to 10 slices), or symbols: [string] (up to 10 symbols) to read targeted slices in one call (capped at 1,000 lines / 60 KB per call).',
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', minLength: 1, description: 'Relative path to the file inside the project folder.' },
           start_line: { type: 'number', description: 'Optional 1-based starting line number (inclusive).' },
           end_line: { type: 'number', description: 'Optional 1-based ending line number (inclusive; must be >= start_line).' },
-          symbol: { type: 'string', minLength: 1, description: 'Optional symbol name (function, class, method, heading) resolved via file_outline to read that symbol\'s line span directly. Cannot be combined with start_line/end_line.' }
+          symbol: { type: 'string', minLength: 1, description: 'Optional symbol name (function, class, method, heading) resolved via file_outline to read that symbol\'s line span directly. Cannot be combined with start_line/end_line/ranges/symbols.' },
+          ranges: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 10,
+            description: 'Optional list of up to 10 line/symbol slices to read from this file in a single call. Cannot be combined with start_line, end_line, symbol, or symbols.',
+            items: {
+              type: 'object',
+              properties: {
+                start_line: { type: 'number', description: 'Optional 1-based starting line number (inclusive).' },
+                end_line: { type: 'number', description: 'Optional 1-based ending line number (inclusive; must be >= start_line).' },
+                symbol: { type: 'string', minLength: 1, description: 'Optional symbol name resolved via file_outline (cannot be combined with start_line/end_line).' }
+              }
+            }
+          },
+          symbols: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 10,
+            items: { type: 'string', minLength: 1 },
+            description: 'Optional list of up to 10 symbol names resolved via file_outline to read from this file in a single call. Cannot be combined with start_line, end_line, symbol, or ranges.'
+          }
         },
         required: ['path']
       },
-      async run({ path: p, start_line, end_line, symbol }, _ctx, deps) {
+      async run({ path: p, start_line, end_line, symbol, ranges, symbols }, _ctx, deps) {
         if (!String(p).trim()) throw new Error('path must be a non-empty string');
         const hasSymbol = symbol !== undefined && String(symbol).trim() !== '';
-        if (hasSymbol && (start_line !== undefined || end_line !== undefined)) {
+        const hasSingleRange = start_line !== undefined || end_line !== undefined;
+        const hasRanges = ranges !== undefined;
+        const hasSymbols = symbols !== undefined;
+        if (hasSymbol && hasSingleRange) {
           throw codedError('VALIDATION_ERROR', 'symbol cannot be combined with start_line or end_line');
+        }
+        if ((hasRanges || hasSymbols) && (hasSingleRange || hasSymbol)) {
+          throw codedError('VALIDATION_ERROR', 'ranges and symbols cannot be combined with start_line, end_line, or symbol');
+        }
+        if (hasRanges && hasSymbols) {
+          throw codedError('VALIDATION_ERROR', 'Provide either ranges or symbols, not both');
         }
         const abs = deps.pathGuard.resolveInProject(p);
         deps.pathGuard.assertNotSensitive(abs);
@@ -75,6 +111,157 @@ const tools = [
         }
         const lines = rawText.replace(/\r\n/g, '\n').split('\n');
         const total = lines.length;
+
+        if (hasRanges || hasSymbols) {
+          const sliceRequests = hasSymbols
+            ? symbols.map(s => ({ symbol: s }))
+            : ranges;
+          if (!Array.isArray(sliceRequests) || sliceRequests.length === 0 || sliceRequests.length > 10) {
+            throw codedError('VALIDATION_ERROR', 'ranges/symbols must contain 1 to 10 items');
+          }
+          const MULTI_MAX_CHARS = 60000;
+          const fileHeader = `File: ${rel} (${total} lines, ${sliceRequests.length} slice${sliceRequests.length === 1 ? '' : 's'})`;
+          const sliceEntries = [];
+          const sliceMetas = [];
+          let okSlices = 0;
+          let failSlices = 0;
+          let firstErr = '';
+
+          for (let idx = 0; idx < sliceRequests.length; idx++) {
+            const req = sliceRequests[idx] || {};
+            const reqSym = req.symbol !== undefined && String(req.symbol).trim() !== '' ? String(req.symbol).trim() : '';
+            const reqHasLines = req.start_line !== undefined || req.end_line !== undefined;
+            if (reqSym && reqHasLines) {
+              throw codedError('VALIDATION_ERROR', `Slice #${idx + 1}: symbol cannot be combined with start_line or end_line`);
+            }
+            if (!reqSym && !reqHasLines) {
+              throw codedError('VALIDATION_ERROR', `Slice #${idx + 1}: provide start_line/end_line or symbol`);
+            }
+            let effStart = req.start_line;
+            let effEnd = req.end_line;
+            let matchedSym = '';
+            if (reqSym) {
+              const { match, candidates } = findOutlineSymbol(rawText, abs, reqSym);
+              if (!match) {
+                failSlices++;
+                const hint = candidates.length ? ` Available symbols: ${candidates.join(', ')}` : '';
+                const msg = `Symbol "${reqSym}" not found in ${rel}.${hint}`;
+                if (!firstErr) firstErr = msg;
+                const block = `--- symbol ${reqSym} ---\n[error] ${msg}`;
+                sliceEntries.push({ kind: 'fixed', block, fullLen: block.length });
+                sliceMetas.push({ symbol: reqSym, error: msg });
+                continue;
+              }
+              matchedSym = match.name;
+              effStart = match.startLine;
+              effEnd = match.endLine;
+            }
+            const start = parsePositiveLineNum(effStart, 1);
+            const rawEnd = parsePositiveLineNum(effEnd, total);
+            if (rawEnd < start) throw codedError('VALIDATION_ERROR', `Slice #${idx + 1}: end_line must be >= start_line`);
+            if (start > total) {
+              okSlices++;
+              const symPart = matchedSym ? ` (symbol ${matchedSym})` : '';
+              const block = `--- lines ${start}-${start}${symPart} ---\n[requested start_line ${start} is past end of file (${total} lines)]`;
+              sliceEntries.push({ kind: 'fixed', block, fullLen: block.length });
+              sliceMetas.push({ startLine: start, endLine: start, ...(matchedSym ? { symbol: matchedSym } : {}) });
+              continue;
+            }
+            const end = Math.min(total, rawEnd);
+            okSlices++;
+            const symPart = matchedSym ? ` (symbol ${matchedSym})` : '';
+            const sliceHeader = `--- lines ${start}-${end}${symPart} ---`;
+            let bodyLen = 0;
+            for (let ln = start; ln <= end; ln++) {
+              bodyLen += (ln > start ? 1 : 0) + String(ln).length + 1 + lines[ln - 1].length;
+            }
+            const metaObj = { startLine: start, endLine: end, ...(matchedSym ? { symbol: matchedSym } : {}) };
+            sliceMetas.push(metaObj);
+            sliceEntries.push({
+              kind: 'slice',
+              start,
+              end,
+              matchedSym,
+              sliceHeader,
+              metaObj,
+              fullLen: sliceHeader.length + 1 + bodyLen,
+              block: ''
+            });
+          }
+
+          if (okSlices === 0 && failSlices > 0) {
+            throw codedError('SYMBOL_NOT_FOUND', firstErr);
+          }
+
+          const sepLen = sliceEntries.length > 1 ? (sliceEntries.length - 1) * 2 : 0;
+          const budget = Math.max(0, MULTI_MAX_CHARS - fileHeader.length - 2 - sepLen);
+          allocateWaterFillingBudget(sliceEntries, budget, (e) => e.fullLen, (entry, share) => {
+            if (entry.kind === 'fixed') {
+              if (entry.block.length > share) entry.block = safePrefix(entry.block, share);
+              return entry.block.length;
+            }
+            const { start, end, matchedSym, sliceHeader, metaObj } = entry;
+            if (entry.fullLen <= share) {
+              const out = [];
+              for (let ln = start; ln <= end; ln++) out.push(`${ln}|${lines[ln - 1]}`);
+              entry.block = `${sliceHeader}\n${out.join('\n')}`;
+              return entry.block.length;
+            }
+            const symPart = matchedSym ? ` (symbol ${matchedSym})` : '';
+            const buildSlice = (outLines, actualEnd) => {
+              const h = `--- lines ${start}-${actualEnd}${symPart} ---`;
+              const note = `\n[truncated — pass start_line=${actualEnd + 1} to continue]`;
+              return `${h}\n${outLines.join('\n')}${note}`;
+            };
+            const probeOverhead = buildSlice([], end).length;
+            const lineBudget = Math.max(0, share - probeOverhead);
+            const outLines = [];
+            let chars = 0;
+            let actualEnd = start - 1;
+            for (let ln = start; ln <= end; ln++) {
+              const s = `${ln}|${lines[ln - 1]}`;
+              const next = chars + (outLines.length ? 1 : 0) + s.length;
+              if (next > lineBudget) {
+                if (outLines.length === 0 && lineBudget > 0) {
+                  const clipped = lineBudget > 1 ? safePrefix(s, lineBudget - 1) + '…' : safePrefix(s, lineBudget);
+                  outLines.push(clipped);
+                  chars = clipped.length;
+                  actualEnd = ln;
+                }
+                break;
+              }
+              outLines.push(s);
+              chars = next;
+              actualEnd = ln;
+            }
+            let block = outLines.length > 0
+              ? buildSlice(outLines, actualEnd)
+              : `--- lines ${start}-${start}${symPart} ---\n[truncated — pass start_line=${start}]`;
+            while (block.length > share && outLines.length > 1) {
+              const popped = outLines.pop();
+              chars -= popped.length + 1;
+              actualEnd--;
+              block = buildSlice(outLines, actualEnd);
+            }
+            if (block.length > share) block = safePrefix(block, share);
+            metaObj.endLine = Math.max(start, actualEnd);
+            entry.block = block;
+            return entry.block.length;
+          });
+
+          const text = `${fileHeader}\n\n${sliceEntries.map(e => e.block).join('\n\n')}`;
+          return {
+            text,
+            meta: {
+              path: rel,
+              totalLines: total,
+              ranged: true,
+              sliceCount: sliceRequests.length,
+              slices: sliceMetas,
+              ...(failSlices > 0 ? { partialErrors: failSlices } : {})
+            }
+          };
+        }
         let matchedSymbol = '';
         let effStartLine = start_line;
         let effEndLine = end_line;
@@ -184,7 +371,7 @@ const tools = [
 
       },
       category: 'File Read',
-      description: 'Read several text files at once (up to 20 files). Pass paths: [string] for whole files or ranges: [{ path, start_line?, end_line? }] for targeted slices. Compact N| line numbers; fairly budgeted up to 60 KB total.',
+      description: 'Read several text files at once (up to 20 files). Pass paths: [string] for whole files or ranges: [{ path, start_line?, end_line?, symbol? }] for targeted slices or symbols. Compact N| line numbers; fairly budgeted up to 60 KB total.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -437,40 +624,171 @@ const tools = [
       annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
       formatSummary(a, m, { isDot, fileNameOf }) {
+      const list = Array.isArray(m.paths) && m.paths.length
+        ? m.paths
+        : (Array.isArray(a.paths) && a.paths.length ? a.paths : null);
+      if (list) {
+        const shown = list.slice(0, 3).map(fileNameOf).join(', ');
+        const more = list.length > 3 ? `, +${list.length - 3} more` : '';
+        return `Checked outline of ${list.length} file${list.length === 1 ? '' : 's'}: ${shown}${more}`;
+      }
       const p = fileNameOf(m.path || a.path || '(unknown)');
       return `Checked outline of ${p}`;
 
       },
       category: 'File Read',
-      description: 'Extract structural symbols (functions, classes, methods, exports, headings, or top-level JSON/YAML keys) with 1-based line numbers without reading the entire body. Supports JS/TS, C#/.csproj/.sln, Python, Go, Rust, Java, C/C++, SQL, Markdown, JSON, YAML, and generic source files.',
+      description: 'Extract structural symbols (functions, classes, methods, exports, headings, or top-level JSON/YAML keys) with 1-based line numbers without reading the entire body. Pass path for a single file or paths (1–20 files) for a batch outline, plus optional query to filter symbols by case-insensitive substring.',
       inputSchema: {
         type: 'object',
-        properties: { path: { type: 'string', minLength: 1, description: 'Relative path to the source or config file to outline.' } },
-        required: ['path']
-      },
-      async run({ path: p }, _ctx, deps) {
-        if (!String(p).trim()) throw new Error('path must be a non-empty string');
-        const abs = deps.pathGuard.resolveInProject(p);
-        deps.pathGuard.assertNotSensitive(abs);
-        const rel = deps.pathGuard.relOf(abs);
-        let rawText;
-        try {
-          rawText = await readTextFileAsync(abs);
-        } catch (err) {
-          if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
-          throw deps.fs.wrapFsErr(err, rel);
+        properties: {
+          path: { type: 'string', minLength: 1, description: 'Relative path to a single source or config file to outline (mutually exclusive with paths).' },
+          paths: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 20,
+            items: { type: 'string', minLength: 1 },
+            description: 'Optional list of 1–20 relative file paths to outline in a single call (mutually exclusive with path).'
+          },
+          query: { type: 'string', minLength: 1, description: 'Optional case-insensitive substring filter applied to extracted symbols before output budgeting.' }
         }
-        const noteStr = '\n\n[note: outline capped at 200 symbols / 15 KB]';
-        const totalLinesEst = rawText.replace(/\r\n/g, '\n').split('\n').length;
-        const headerEstLen = `Outline: ${rel} (200 symbols, ${totalLinesEst} lines)`.length;
-        const bodyBudget = Math.max(0, 15000 - headerEstLen - 2 - noteStr.length);
-        const { symbols, truncated, totalLines } = extractFileOutline(rawText, abs, bodyBudget);
-        const header = `Outline: ${rel} (${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, ${totalLines} lines)`;
-        const body = symbols.length ? symbols.join('\n') : '(no top-level symbols detected)';
-        const note = truncated ? noteStr : '';
+      },
+      async run({ path: p, paths, query }, _ctx, deps) {
+        const hasPath = p !== undefined && String(p).trim() !== '';
+        const hasPaths = Array.isArray(paths) && paths.length > 0;
+        if (hasPath && hasPaths) {
+          throw codedError('VALIDATION_ERROR', 'Provide either path or paths, not both');
+        }
+        if (!hasPath && !hasPaths) {
+          throw codedError('VALIDATION_ERROR', 'Provide either path or a non-empty paths array');
+        }
+        const qNorm = query !== undefined && String(query).trim() !== '' ? String(query).trim().toLowerCase() : '';
+
+        const buildFilteredOutline = (rawText, abs, maxChars) => {
+          if (!qNorm) {
+            return extractFileOutline(rawText, abs, maxChars);
+          }
+          const full = extractFileOutline(rawText, abs, Infinity);
+          const matched = full.symbols.filter(s => s.toLowerCase().includes(qNorm));
+          const kept = [];
+          let chars = 0;
+          let truncated = false;
+          for (const s of matched) {
+            const next = chars + (kept.length ? 1 : 0) + s.length;
+            if (kept.length >= 200 || next > maxChars) {
+              truncated = true;
+              break;
+            }
+            kept.push(s);
+            chars = next;
+          }
+          return { symbols: kept, truncated, totalLines: full.totalLines, matchedTotal: matched.length };
+        };
+
+        if (hasPath) {
+          const abs = deps.pathGuard.resolveInProject(p);
+          deps.pathGuard.assertNotSensitive(abs);
+          const rel = deps.pathGuard.relOf(abs);
+          let rawText;
+          try {
+            rawText = await readTextFileAsync(abs);
+          } catch (err) {
+            if (err && err.code === 'ENOENT') throw new Error(`Not found: ${p}.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
+            throw deps.fs.wrapFsErr(err, rel);
+          }
+          const noteStr = '\n\n[note: outline capped at 200 symbols / 15 KB]';
+          const totalLinesEst = rawText.replace(/\r\n/g, '\n').split('\n').length;
+          const qSuffix = qNorm ? `, filter "${String(query).trim()}"` : '';
+          const headerEstLen = `Outline: ${rel} (200 symbols, ${totalLinesEst} lines${qSuffix})`.length;
+          const bodyBudget = Math.max(0, 15000 - headerEstLen - 2 - noteStr.length);
+          const { symbols, truncated, totalLines } = buildFilteredOutline(rawText, abs, bodyBudget);
+          const header = `Outline: ${rel} (${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, ${totalLines} lines${qSuffix})`;
+          const body = symbols.length ? symbols.join('\n') : (qNorm ? `(no symbols matching "${String(query).trim()}")` : '(no top-level symbols detected)');
+          const note = truncated ? noteStr : '';
+          return {
+            text: `${header}\n\n${body}${note}`,
+            meta: { path: rel, symbolCount: symbols.length, totalLines, ...(qNorm ? { query: String(query).trim() } : {}) }
+          };
+        }
+
+        const BATCH_OUTLINE_MAX_CHARS = 30000;
+        const projectRoot = deps.getProjectRoot();
+        const canonicalRoot = deps.pathGuard.realpathOrAncestor(projectRoot);
+        const entries = [];
+        const resolvedPaths = [];
+        const fileMetas = [];
+        let okCount = 0;
+        let failCount = 0;
+        let firstError = '';
+
+        for (const rawP of paths) {
+          if (typeof rawP !== 'string' || !rawP.trim()) {
+            throw codedError('VALIDATION_ERROR', 'Each entry in paths must be a non-empty string');
+          }
+          try {
+            const abs = deps.pathGuard.resolveInProject(rawP);
+            deps.pathGuard.assertNotSensitive(abs);
+            const rel = deps.pathGuard.relOf(abs);
+            const rawText = await readTextFileAsync(abs);
+            const { symbols, totalLines } = buildFilteredOutline(rawText, abs, Infinity);
+            okCount++;
+            resolvedPaths.push(rel);
+            const metaObj = { path: rel, symbolCount: symbols.length, totalLines };
+            fileMetas.push(metaObj);
+            const header = `===== ${rel} (${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, ${totalLines} lines) =====`;
+            const body = symbols.length ? symbols.join('\n') : (qNorm ? `(no symbols matching "${String(query).trim()}")` : '(no top-level symbols detected)');
+            const fullText = `${header}\n${body}`;
+            entries.push({ kind: 'outline', header, symbols, body, fullLen: fullText.length, block: '' });
+          } catch (e) {
+            failCount++;
+            const cleanErr = sanitizeFsError(e, rawP, projectRoot, canonicalRoot, deps.fs.getExtraRootsForRedaction());
+            if (!firstError) firstError = cleanErr;
+            const block = `===== ${rawP} =====\n[error] ${cleanErr}`;
+            entries.push({ kind: 'fixed', block, fullLen: block.length });
+          }
+        }
+
+        const allFailed = failCount > 0 && okCount === 0;
+        const prefix = (failCount > 0 && okCount > 0)
+          ? `file_outline: ${okCount} succeeded, ${failCount} failed (see [error] entries below)\n\n`
+          : '';
+        const sepLen = entries.length > 1 ? (entries.length - 1) * 2 : 0;
+        const budget = Math.max(0, BATCH_OUTLINE_MAX_CHARS - prefix.length - sepLen);
+        allocateWaterFillingBudget(entries, budget, (e) => e.fullLen, (entry, share) => {
+          if (entry.kind === 'fixed') {
+            if (entry.block.length > share) entry.block = safePrefix(entry.block, share);
+            return entry.block.length;
+          }
+          if (entry.fullLen <= share) {
+            entry.block = `${entry.header}\n${entry.body}`;
+            return entry.block.length;
+          }
+          const truncNote = '\n[truncated — pass query or outline this file individually]';
+          const lineBudget = Math.max(0, share - entry.header.length - 1 - truncNote.length);
+          const kept = [];
+          let chars = 0;
+          for (const s of entry.symbols) {
+            const next = chars + (kept.length ? 1 : 0) + s.length;
+            if (next > lineBudget) break;
+            kept.push(s);
+            chars = next;
+          }
+          let block = `${entry.header}\n${kept.join('\n')}${truncNote}`;
+          if (block.length > share) block = safePrefix(block, share);
+          entry.block = block;
+          return entry.block.length;
+        });
+
         return {
-          text: `${header}\n\n${body}${note}`,
-          meta: { path: rel, symbolCount: symbols.length, totalLines }
+          text: prefix + entries.map(e => e.block).join('\n\n'),
+          meta: {
+            paths: resolvedPaths.length ? resolvedPaths : paths.map(String),
+            files: fileMetas,
+            symbolCount: fileMetas.reduce((s, f) => s + f.symbolCount, 0),
+            ...(qNorm ? { query: String(query).trim() } : {}),
+            ...(failCount > 0 && okCount > 0 ? { partialErrors: failCount } : {})
+          },
+          isError: allFailed,
+          error: allFailed ? firstError : ''
         };
       }
     },

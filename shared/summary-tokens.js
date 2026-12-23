@@ -50,9 +50,12 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
   const del = (s) => push('del', s);
 
   switch (name) {
-    case 'project_summary':
+    case 'project_summary': {
+      const p = m.path || a.path || '.';
       v('Checked project summary');
+      if (!_sumIsDot(p)) r(': ' + p);
       break;
+    }
     case 'list_directory': {
       const p = m.path || a.path || '.';
       v('Listed Folders');
@@ -119,16 +122,23 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
     }
     case 'read_file': {
       const p = _sumBaseOf(m.path || a.path || '(unknown)');
-      const hasRange = (m.startLine != null && m.endLine != null && (m.ranged || a.start_line != null || a.end_line != null))
-        || (a.start_line != null || a.end_line != null);
+      const sliceCount = m.sliceCount != null
+        ? Number(m.sliceCount)
+        : (Array.isArray(a.ranges) ? a.ranges.length : (Array.isArray(a.symbols) ? a.symbols.length : 0));
       v('Read');
       sp();
       r(p);
-      if (hasRange) {
-        const s = m.startLine ?? a.start_line ?? 1;
-        const e = m.endLine ?? a.end_line ?? m.totalLines ?? 'end';
-        sp();
-        range('#' + s + ' - #' + e);
+      if (sliceCount > 0) {
+        r(' (' + sliceCount + ' slice' + (sliceCount === 1 ? '' : 's') + ')');
+      } else {
+        const hasRange = (m.startLine != null && m.endLine != null && (m.ranged || a.start_line != null || a.end_line != null))
+          || (a.start_line != null || a.end_line != null);
+        if (hasRange) {
+          const s = m.startLine ?? a.start_line ?? 1;
+          const e = m.endLine ?? a.end_line ?? m.totalLines ?? 'end';
+          sp();
+          range('#' + s + ' - #' + e);
+        }
       }
       break;
     }
@@ -158,10 +168,20 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       }
       break;
     }
-    case 'file_outline':
+    case 'file_outline': {
+      const list = Array.isArray(m.paths) && m.paths.length
+        ? m.paths
+        : (Array.isArray(a.paths) && a.paths.length ? a.paths : null);
       v('Checked outline');
-      r(' of ' + _sumBaseOf(m.path || a.path || '(unknown)'));
+      if (list) {
+        const shown = list.slice(0, 3).map(_sumBaseOf).join(', ');
+        const more = list.length > 3 ? ', +' + (list.length - 3) + ' more' : '';
+        r(' of ' + list.length + ' file' + (list.length === 1 ? '' : 's') + ': ' + shown + more);
+      } else {
+        r(' of ' + _sumBaseOf(m.path || a.path || '(unknown)'));
+      }
       break;
+    }
     case 'get_file_info':
       v('Checked file info');
       r(' of ' + _sumBaseOf(m.path || a.path || '(unknown)'));
@@ -214,7 +234,7 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       const p = _sumBaseOf(m.path || a.path || '(unknown)');
       const adds = Number(m.addedLines || 0);
       const dels = Number(m.removedLines || 0);
-      v('Edited');
+      v((m.dryRun ?? a.dry_run) ? 'Dry-run edit' : 'Edited');
       r(' ' + p);
       if (adds > 0) { sp(); add('+' + adds); }
       if (dels > 0) { sp(); del('-' + dels); }
@@ -229,8 +249,25 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       const label = list.length === 1
         ? list[0]
         : (list.length + ' files' + (list.length ? ': ' + list.slice(0, 3).join(', ') + (list.length > 3 ? ' +' + (list.length - 3) + ' more' : '') : ''));
-      v('Edited');
+      v((m.dryRun ?? a.dry_run) ? 'Dry-run edit' : 'Edited');
       r(' ' + label);
+      if (adds > 0) { sp(); add('+' + adds); }
+      if (dels > 0) { sp(); del('-' + dels); }
+      break;
+    }
+    case 'replace_in_files': {
+      const n = Array.isArray(m.files) ? m.files.length : (m.fileCount != null ? Number(m.fileCount) : 0);
+      const reps = m.replacements != null ? Number(m.replacements) : null;
+      const adds = Number(m.addedLines || 0);
+      const dels = Number(m.removedLines || 0);
+      v((m.dryRun ?? a.dry_run) ? 'Dry-run replace' : 'Replaced');
+      if (n > 0) {
+        const repPart = reps != null ? ' (' + reps + ' replacement' + (reps === 1 ? '' : 's') + ')' : '';
+        r(' in ' + n + ' file' + (n === 1 ? '' : 's') + repPart);
+      } else {
+        const q = String(m.query ?? a.query ?? '').slice(0, 40);
+        if (q) r(' "' + q + '"');
+      }
       if (adds > 0) { sp(); add('+' + adds); }
       if (dels > 0) { sp(); del('-' + dels); }
       break;
