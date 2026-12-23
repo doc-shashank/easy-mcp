@@ -270,15 +270,18 @@ function createMcpRouter({
         const hasBatchRead = exposedTools.some(t => t.name === 'batch_read');
         const hasBatch = exposedTools.some(t => t.name === 'batch');
         const protocolRules = [
-          'Always read files (read_file/read_files) before editing them',
-          'For edit_file/edit_files, prefer old_text + new_text with 2–3 lines of surrounding context and never combine old_text with start_line/end_line/insert_after_line',
+          'Always read files (read_file/read_files) before editing them; pass symbol (or ranges/symbols) to read_file/read_files to jump directly to known functions or classes',
+          'For edit_file/edit_files, prefer old_text + new_text with 2–3 lines of surrounding context (optionally scoped with symbol) and never combine old_text with start_line/end_line/insert_after_line',
           hasBatchSearch
             ? 'Prefer batch_search instead of batch_read for parallel search_files/find_files queries'
             : '',
           hasBatchRead
-            ? 'Prefer batch_read for parallel read-only exploration; use batch only when combining mutations'
+            ? 'Prefer batch_read for parallel read-only exploration (with optional from_step piping from search_files/find_files into read_files/file_outline); use batch only when combining mutations'
             : (hasBatch ? 'Prefer batch meta tool for read only tasks' : ''),
-          'Long-running commands automatically detach to background_job (default 10s, max 25s, cannot be disabled); never re-run a detached command — poll background_job(action: "status", id) until finished, and use background_job(action: "start") directly for dev servers or watchers',
+          (hasBatch && !effReadOnly)
+            ? 'Combine edit_files + build/test in a single batch call (optionally with run_if: "on_error" diagnostic steps) to save turns'
+            : '',
+          'Long-running commands automatically detach to background_job (default 20s, max 25s, cannot be disabled); never re-run a detached command — poll background_job(action: "status", id, wait_ms: 25000) until finished, and use background_job(action: "start") directly for dev servers or watchers',
           'On Windows, pass shell: "powershell" to execute_command when using pipes, regexes, or complex quoting'
         ].filter(Boolean);
         const liveExtraRoots = ws.getExtraRootsWithStatus().filter(r => !r.missing);

@@ -8,6 +8,50 @@ const { safePrefix, redactProjectRoot, allocateWaterFillingBudget } = require('.
 const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
 const BATCH_TOOL_NAMES = new Set(['batch', 'batch_read', 'batch_search']);
 const SEARCH_BATCH_TOOLS = new Set(['search_files', 'find_files']);
+const PIPE_SOURCE_TOOLS = new Set(['search_files', 'find_files']);
+const PIPE_TARGET_TOOLS = new Set(['read_files', 'file_outline']);
+
+  function validateBatchStepPiping(calls) {
+    const idToIndices = new Map();
+    const pipeSources = new Map();
+    for (let i = 0; i < calls.length; i++) {
+      const rawStep = calls[i] || {};
+      const stepToolName = String(rawStep.tool || '').trim();
+      const rawId = rawStep.id != null ? String(rawStep.id).trim() : '';
+      if (rawStep.from_step !== undefined) {
+        const refId = String(rawStep.from_step || '').trim();
+        if (!refId) {
+          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step: must be a non-empty string`);
+        }
+        const prior = idToIndices.get(refId) || [];
+        if (prior.length === 0) {
+          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step "${refId}": must reference the id of an earlier step`);
+        }
+        if (prior.length > 1) {
+          throw codedError('VALIDATION_ERROR', `Ambiguous calls[${i}].from_step "${refId}": multiple earlier steps share that id`);
+        }
+        const srcIdx = prior[0];
+        const srcTool = String((calls[srcIdx] && calls[srcIdx].tool) || '').trim();
+        if (!PIPE_SOURCE_TOOLS.has(srcTool)) {
+          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step "${refId}": source tool "${srcTool}" is not pipeable (only search_files and find_files are supported)`);
+        }
+        if (!PIPE_TARGET_TOOLS.has(stepToolName)) {
+          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step "${refId}": target tool "${stepToolName}" does not support from_step piping (only read_files and file_outline are supported)`);
+        }
+        const rawArgs = (rawStep.arguments && typeof rawStep.arguments === 'object') ? rawStep.arguments : {};
+        if (rawArgs.paths !== undefined || rawArgs.ranges !== undefined || rawArgs.path !== undefined) {
+          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}]: cannot combine from_step with arguments.paths, arguments.ranges, or arguments.path`);
+        }
+        pipeSources.set(i, { srcIdx, refId });
+      }
+      if (rawId) {
+        let arr = idToIndices.get(rawId);
+        if (!arr) { arr = []; idToIndices.set(rawId, arr); }
+        arr.push(i);
+      }
+    }
+    return pipeSources;
+  }
 
   function isStepReadOnly(deps, toolName, stepArgs) {
     if (deps.READ_ONLY_TOOLS.has(toolName)) return true;
@@ -121,7 +165,7 @@ const tools = [
         return { ...meta, steps: undefined };
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, and unified 1-click Undo. For purely search-only exploration (search_files / find_files), prefer batch_search; for mixed read-only exploration, prefer batch_read instead (readOnlyHint: true). Do not put long-running commands that need intermediate inspection inside batch.',
+      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, optional per-step run_if ("always" | "on_success" | "on_error") conditionals, typed from_step path piping (search_files/find_files -> read_files/file_outline), and unified 1-click Undo. For purely search-only exploration, prefer batch_search; for mixed read-only exploration, prefer batch_read instead (readOnlyHint: true).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -133,9 +177,12 @@ const tools = [
             items: {
               type: 'object',
               properties: {
-                id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
+                id: { type: 'string', description: 'Optional caller-assigned label for this step (can be referenced by a later step\'s from_step).' },
                 tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch", "batch_read", or "batch_search").' },
-                arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
+                arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' },
+                run_if: { type: 'string', enum: ['always', 'on_success', 'on_error'], description: 'Optional execution condition: "on_error" runs only if an earlier step failed (even when stop_on_error is true), "always" runs regardless of prior errors, "on_success" runs only if all prior steps succeeded.' },
+                from_step: { type: 'string', minLength: 1, description: 'Optional earlier search_files/find_files step id whose matched paths are injected into arguments.paths for read_files or file_outline.' },
+                max_paths: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional maximum number of paths piped from from_step (1–20, default 15).' }
               },
               required: ['tool']
             }
@@ -187,12 +234,16 @@ const tools = [
           }
         }
 
-        // Pass 2: Full pre-validation (policies, disabledTools, schema, background_job actions)
+        // Pass 2: Static piping validation + full pre-validation (policies, disabledTools, schema, background_job actions)
+        const pipeSources = validateBatchStepPiping(calls);
         const validatedSteps = [];
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i];
           const stepToolName = String(rawStep.tool).trim();
           const stepId = rawStep.id != null ? safePrefix(String(rawStep.id), 80) : '';
+          const runIf = rawStep.run_if || '';
+          const pipeInfo = pipeSources.get(i) || null;
+          const maxPaths = rawStep.max_paths !== undefined ? rawStep.max_paths : 15;
           const { tool: targetTool, normalizedArgs } = deps.validateToolInvocation(
             stepToolName,
             rawStep.arguments,
@@ -205,7 +256,11 @@ const tools = [
             toolName: stepToolName,
             toolObj: targetTool,
             args: normalizedArgs,
-            readOnly: isStepReadOnly(deps, stepToolName, normalizedArgs)
+            readOnly: isStepReadOnly(deps, stepToolName, normalizedArgs),
+            runIf,
+            fromStep: pipeInfo ? pipeInfo.refId : '',
+            fromStepIndex: pipeInfo ? pipeInfo.srcIdx : -1,
+            maxPaths
           });
         }
 
@@ -213,14 +268,16 @@ const tools = [
         const allReadOnly = validatedSteps.every(s => s.readOnly);
         const stopOnError = stop_on_error !== undefined ? !!stop_on_error : !allReadOnly;
 
-        // Partition into waves
+        // Partition into waves (force wave boundary before conditional or piped steps)
         const waves = [];
         if (effMode === 'sequential') {
           for (const st of validatedSteps) waves.push({ parallel: false, steps: [st] });
         } else {
           let curReadWave = null;
           for (const st of validatedSteps) {
-            if (st.readOnly) {
+            const needsBoundary = !!st.fromStep || st.runIf === 'on_error' || st.runIf === 'on_success';
+            if (needsBoundary) curReadWave = null;
+            if (st.readOnly && !needsBoundary) {
               if (!curReadWave) {
                 curReadWave = { parallel: true, steps: [] };
                 waves.push(curReadWave);
@@ -237,6 +294,7 @@ const tools = [
         const stepResults = new Array(totalCount);
         const liveStepsMap = new Map();
         let stoppedByError = false;
+        let anyPriorError = false;
         let hasWrites = false;
         let totalAddedLines = 0;
         let totalRemovedLines = 0;
@@ -246,11 +304,12 @@ const tools = [
         const extractLightBatchArgs = (a) => {
           if (!a || typeof a !== 'object') return null;
           const lightArgs = {};
-          for (const k of ['path', 'start_line', 'end_line', 'query', 'pattern', 'action', 'staged', 'stat_only', 'limit', 'id', 'command', 'url', 'from', 'to', 'name', 'target', 'configuration', 'filter', 'verify_no_changes', 'identifier']) {
+          for (const k of ['path', 'start_line', 'end_line', 'symbol', 'query', 'replacement', 'pattern', 'action', 'staged', 'stat_only', 'limit', 'id', 'command', 'url', 'from', 'to', 'name', 'target', 'configuration', 'filter', 'verify_no_changes', 'identifier', 'dry_run', 'continue_on_error', 'run_if', 'from_step']) {
             if (a[k] !== undefined) lightArgs[k] = typeof a[k] === 'string' ? a[k].slice(0, 120) : a[k];
           }
           if (Array.isArray(a.paths)) lightArgs.paths = a.paths.slice(0, 6);
-          if (Array.isArray(a.ranges)) lightArgs.ranges = a.ranges.slice(0, 6).map(x => ({ path: x?.path, start_line: x?.start_line, end_line: x?.end_line }));
+          if (Array.isArray(a.ranges)) lightArgs.ranges = a.ranges.slice(0, 6).map(x => ({ path: x?.path, start_line: x?.start_line, end_line: x?.end_line, symbol: x?.symbol }));
+          if (Array.isArray(a.symbols)) lightArgs.symbols = a.symbols.slice(0, 6);
           if (Array.isArray(a.files)) lightArgs.files = a.files.slice(0, 6).map(x => ({ path: x?.path }));
           if (Array.isArray(a.args)) lightArgs.args = a.args.slice(0, 6);
           return lightArgs;
@@ -263,7 +322,7 @@ const tools = [
           let lightMeta = null;
           if (m) {
             lightMeta = {};
-            for (const k of ['path', 'startLine', 'endLine', 'totalLines', 'ranged', 'query', 'pattern', 'matchCount', 'action', 'staged', 'stat_only', 'limit', 'commitCount', 'id', 'command', 'count', 'url', 'lines', 'addedLines', 'removedLines', 'created', 'from', 'to', 'renamed', 'name', 'project', 'target', 'configuration', 'filter', 'verifyNoChanges', 'identifier', 'mode', 'detached', 'jobId']) {
+            for (const k of ['path', 'startLine', 'endLine', 'totalLines', 'ranged', 'query', 'pattern', 'matchCount', 'action', 'staged', 'stat_only', 'limit', 'commitCount', 'id', 'command', 'count', 'url', 'lines', 'addedLines', 'removedLines', 'created', 'from', 'to', 'renamed', 'name', 'project', 'target', 'configuration', 'filter', 'verifyNoChanges', 'identifier', 'mode', 'detached', 'jobId', 'dryRun', 'partialErrors', 'replacements', 'fileCount']) {
               if (m[k] !== undefined) lightMeta[k] = m[k];
             }
             if (Array.isArray(m.files)) {
@@ -279,6 +338,8 @@ const tools = [
             running: false,
             ok: !!r.ok,
             skipped: !!r.skipped,
+            ...(r.runIf ? { runIf: r.runIf } : {}),
+            ...(r.fromStep ? { fromStep: r.fromStep } : {}),
             ms: r.ms ?? null,
             offsetMs: r.offsetMs ?? null,
             summary: r.summary || '',
@@ -381,7 +442,7 @@ const tools = [
               out.new_text = trunc ? e.new_text.slice(0, 4000) + '…' : e.new_text;
               if (trunc) out.newTextTruncated = true;
             }
-            for (const k of ['start_line', 'end_line', 'insert_after_line', 'expected_start', 'expected_end', 'replace_all']) {
+            for (const k of ['symbol', 'start_line', 'end_line', 'insert_after_line', 'expected_start', 'expected_end', 'replace_all']) {
               if (e[k] !== undefined) out[k] = typeof e[k] === 'string' && e[k].length > 500 ? e[k].slice(0, 500) + '…' : e[k];
             }
             return out;
@@ -389,13 +450,23 @@ const tools = [
           if (toolName === 'edit_file') {
             const out = compactEditEntry(src, true);
             if (src.line_coords !== undefined) out.line_coords = src.line_coords;
+            if (src.dry_run !== undefined) out.dry_run = src.dry_run;
             if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 20).map(e => compactEditEntry(e, false));
             return out;
           }
           if (toolName === 'edit_files') {
             const out = {};
             if (src.line_coords !== undefined) out.line_coords = src.line_coords;
+            if (src.dry_run !== undefined) out.dry_run = src.dry_run;
+            if (src.continue_on_error !== undefined) out.continue_on_error = src.continue_on_error;
             if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 25).map(e => compactEditEntry(e, true));
+            return out;
+          }
+          if (toolName === 'replace_in_files') {
+            const out = {};
+            for (const k of ['query', 'replacement', 'path', 'file_pattern', 'exclude_pattern', 'case_insensitive', 'regex', 'dry_run', 'max_files', 'all_roots']) {
+              if (src[k] !== undefined) out[k] = typeof src[k] === 'string' && src[k].length > 2000 ? src[k].slice(0, 2000) + '…' : src[k];
+            }
             return out;
           }
           const out = {};
@@ -411,6 +482,8 @@ const tools = [
             index: st.index + 1,
             id: st.id,
             tool: st.toolName,
+            runIf: st.runIf || '',
+            fromStep: st.fromStep || '',
             ok: false,
             skipped: true,
             skipReason: reason,
@@ -425,8 +498,58 @@ const tools = [
           recordLiveBatchStep(stepResults[st.index]);
         };
 
+        const getSkipReasonForStep = (st) => {
+          if (ctx?.signal?.aborted) return 'aborted';
+          if (st.runIf === 'on_error') {
+            return anyPriorError ? '' : 'run_if: on_error (no prior error)';
+          }
+          if (st.runIf === 'always') {
+            return '';
+          }
+          if (st.runIf === 'on_success') {
+            return (anyPriorError || stoppedByError) ? 'run_if: on_success (prior error)' : '';
+          }
+          return stoppedByError ? 'stopped on prior error' : '';
+        };
+
         const runStep = async (st) => {
           const stepNum = st.index + 1;
+          let effArgs = st.args;
+          if (st.fromStep) {
+            const srcRes = stepResults[st.fromStepIndex];
+            if (!srcRes || !srcRes.ok || srcRes.skipped) {
+              markSkipped(st, `source step "${st.fromStep}" did not succeed`);
+              return;
+            }
+            const srcMeta = srcRes.stepMeta || {};
+            const rawList = Array.isArray(srcMeta.matchedPaths)
+              ? srcMeta.matchedPaths
+              : (Array.isArray(srcMeta.matches) ? srcMeta.matches : []);
+            const deduped = [];
+            const seenP = new Set();
+            for (const pItem of rawList) {
+              if (typeof pItem !== 'string' || !pItem.trim()) continue;
+              const k = process.platform === 'win32' ? pItem.toLowerCase() : pItem;
+              if (!seenP.has(k)) {
+                seenP.add(k);
+                deduped.push(pItem);
+                if (deduped.length >= st.maxPaths) break;
+              }
+            }
+            if (deduped.length === 0) {
+              markSkipped(st, `no paths from step "${st.fromStep}"`);
+              return;
+            }
+            const injected = { ...st.args, paths: deduped };
+            const validated = deps.validateToolInvocation(
+              st.toolName,
+              injected,
+              ctx?.authCtx || null,
+              { argFieldPrefix: `calls[${st.index}].arguments`, disallowBatch: true }
+            );
+            effArgs = validated.normalizedArgs;
+            st.args = effArgs;
+          }
           const label = st.id ? `${st.toolName} (${st.id})` : st.toolName;
           const stT0 = nowFn();
           const offsetMs = stT0 - batchT0;
@@ -460,13 +583,13 @@ const tools = [
           try {
             const curRoot = deps.getProjectRoot();
             const curCanonRoot = deps.pathGuard.realpathOrAncestor(curRoot);
-            const res = await deps.runSingleToolCore(st.toolObj, st.args, subCtx, curRoot, curCanonRoot);
+            const res = await deps.runSingleToolCore(st.toolObj, effArgs, subCtx, curRoot, curCanonRoot);
             const ms = nowFn() - stT0;
             const ok = !res.isError;
             const stepMeta = res.meta || null;
-            if (st.toolObj.write || snapCollector.hasData()) hasWrites = true;
-            if (ok && stepMeta) {
-              if (st.toolName === 'edit_file' || st.toolName === 'edit_files') {
+            if ((st.toolObj.write && !effArgs?.dry_run) || snapCollector.hasData()) hasWrites = true;
+            if (ok && stepMeta && !stepMeta.dryRun) {
+              if (st.toolName === 'edit_file' || st.toolName === 'edit_files' || st.toolName === 'replace_in_files') {
                 totalAddedLines += Number(stepMeta.addedLines || 0);
                 totalRemovedLines += Number(stepMeta.removedLines || 0);
               } else if (st.toolName === 'write_file') {
@@ -487,11 +610,13 @@ const tools = [
                 totalRemovedLines += Number(stepMeta.removedLines || 0);
               }
             }
-            const summary = deps.formatCallSummary(st.toolName, st.args, stepMeta);
+            const summary = deps.formatCallSummary(st.toolName, effArgs, stepMeta);
             stepResults[st.index] = {
               index: stepNum,
               id: st.id,
               tool: st.toolName,
+              runIf: st.runIf || '',
+              fromStep: st.fromStep || '',
               ok,
               skipped: false,
               ms,
@@ -499,14 +624,17 @@ const tools = [
               text: res.text,
               error: ok ? '' : (res.error || res.text),
               summary: detachedJobId ? `${summary} (detached: ${detachedJobId})` : summary,
-              compactArgs: compactStepArgs(st.toolName, st.args),
+              compactArgs: compactStepArgs(st.toolName, effArgs),
               stepMeta
             };
             if (ctx?.appendLiveOutput) {
               ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} ${ok ? 'done' : 'ERROR'} (${ms}ms)\n`);
             }
             recordLiveBatchStep(stepResults[st.index]);
-            if (!ok && stopOnError) stoppedByError = true;
+            if (!ok) {
+              anyPriorError = true;
+              if (stopOnError) stoppedByError = true;
+            }
           } catch (err) {
             if (err instanceof ScopeError) throw err;
             const ms = nowFn() - stT0;
@@ -517,6 +645,8 @@ const tools = [
               index: stepNum,
               id: st.id,
               tool: st.toolName,
+              runIf: st.runIf || '',
+              fromStep: st.fromStep || '',
               ok: false,
               skipped: false,
               ms,
@@ -524,13 +654,14 @@ const tools = [
               text: `Error: ${safeMsg}`,
               error: safeMsg,
               summary: `Error: ${safeMsg.slice(0, 120)}`,
-              compactArgs: compactStepArgs(st.toolName, st.args),
+              compactArgs: compactStepArgs(st.toolName, effArgs),
               stepMeta: null
             };
             if (ctx?.appendLiveOutput) {
               ctx.appendLiveOutput(`[${stepNum}/${totalCount}] ${label} ERROR (${ms}ms): ${safeMsg.split(/\r?\n/)[0].slice(0, 160)}\n`);
             }
             recordLiveBatchStep(stepResults[st.index]);
+            anyPriorError = true;
             if (stopOnError) stoppedByError = true;
           }
         };
@@ -541,18 +672,11 @@ const tools = [
               for (const st of wave.steps) markSkipped(st, 'aborted');
               continue;
             }
-            if (stoppedByError) {
-              for (const st of wave.steps) markSkipped(st, 'stopped on prior error');
-              continue;
-            }
             if (!wave.parallel || wave.steps.length <= 1) {
               for (const st of wave.steps) {
-                if (ctx?.signal?.aborted) {
-                  markSkipped(st, 'aborted');
-                  continue;
-                }
-                if (stoppedByError) {
-                  markSkipped(st, 'stopped on prior error');
+                const skipReason = getSkipReasonForStep(st);
+                if (skipReason) {
+                  markSkipped(st, skipReason);
                   continue;
                 }
                 const proceed = await waitForBatchSubcallSlot();
@@ -560,8 +684,9 @@ const tools = [
                   markSkipped(st, 'aborted');
                   continue;
                 }
-                if (stoppedByError) {
-                  markSkipped(st, 'stopped on prior error');
+                const skipReasonAfter = getSkipReasonForStep(st);
+                if (skipReasonAfter) {
+                  markSkipped(st, skipReasonAfter);
                   continue;
                 }
                 await runStep(st);
@@ -578,12 +703,9 @@ const tools = [
                   const pos = cursor++;
                   if (pos >= wave.steps.length) break;
                   const st = wave.steps[pos];
-                  if (ctx?.signal?.aborted) {
-                    markSkipped(st, 'aborted');
-                    continue;
-                  }
-                  if (stoppedByError) {
-                    markSkipped(st, 'stopped on prior error');
+                  const skipReason = getSkipReasonForStep(st);
+                  if (skipReason) {
+                    markSkipped(st, skipReason);
                     continue;
                   }
                   if (!waveIsLocalReadOnly) {
@@ -592,8 +714,9 @@ const tools = [
                       markSkipped(st, 'aborted');
                       continue;
                     }
-                    if (stoppedByError) {
-                      markSkipped(st, 'stopped on prior error');
+                    const skipReasonAfter = getSkipReasonForStep(st);
+                    if (skipReasonAfter) {
+                      markSkipped(st, skipReasonAfter);
                       continue;
                     }
                   }
@@ -729,7 +852,7 @@ const tools = [
         return { ...meta, steps: undefined };
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn. For search-only batches (search_files / find_files), prefer batch_search instead. Prefer batch_read over batch for mixed read-only exploration (reading files, git status/diff, outlines, background_job status/list). Rejects any mutating or command-executing sub-call before execution.',
+      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn, with optional run_if conditionals and typed from_step path piping (search_files/find_files -> read_files/file_outline). For search-only batches (search_files / find_files), prefer batch_search instead. Rejects any mutating or command-executing sub-call before execution.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -741,9 +864,12 @@ const tools = [
             items: {
               type: 'object',
               properties: {
-                id: { type: 'string', description: 'Optional caller-assigned label for this step.' },
+                id: { type: 'string', description: 'Optional caller-assigned label for this step (can be referenced by a later step\'s from_step).' },
                 tool: { type: 'string', minLength: 1, description: 'Name of a read-only tool to invoke (cannot be "batch", "batch_read", or "batch_search").' },
-                arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' }
+                arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' },
+                run_if: { type: 'string', enum: ['always', 'on_success', 'on_error'], description: 'Optional execution condition: "always", "on_success", or "on_error".' },
+                from_step: { type: 'string', minLength: 1, description: 'Optional earlier search_files/find_files step id whose matched paths are injected into arguments.paths for read_files or file_outline.' },
+                max_paths: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional maximum number of paths piped from from_step (1–20, default 15).' }
               },
               required: ['tool']
             }
@@ -762,6 +888,7 @@ const tools = [
         required: ['calls']
       },
       async run({ calls, stop_on_error, max_output_chars }, ctx, deps) {
+        validateBatchStepPiping(calls);
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i] || {};
           const stepToolName = String(rawStep.tool || '').trim();
@@ -843,6 +970,7 @@ const tools = [
         required: ['calls']
       },
       async run({ calls, stop_on_error, max_output_chars }, ctx, deps) {
+        validateBatchStepPiping(calls);
         for (let i = 0; i < calls.length; i++) {
           const rawStep = calls[i] || {};
           const stepToolName = String(rawStep.tool || '').trim();

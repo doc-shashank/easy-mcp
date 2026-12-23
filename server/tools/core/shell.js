@@ -40,14 +40,14 @@ const tools = [
 
       },
       category: 'Shell',
-      description: 'Run a shell command in the project folder (pass shell: "powershell" on Windows for pipes/regexes/quoting; note that it falls back to Windows PowerShell 5.1 when pwsh is unavailable, where "&&" is invalid — use ";" or shell: "cmd"). Mandatory auto-detach: commands running past detach_after_ms (default 10s, max 25s, cannot be disabled) detach to background_job — poll background_job(action: "status", id) instead of re-running. For dev servers/watchers, call background_job(action: "start") directly. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
+      description: 'Run a shell command in the project folder (pass shell: "powershell" on Windows for pipes/regexes/quoting; note that it falls back to Windows PowerShell 5.1 when pwsh is unavailable, where "&&" is invalid — use ";" or shell: "cmd"). Mandatory auto-detach: commands running past detach_after_ms (default 20s, max 25s, cannot be disabled) detach to background_job — poll background_job(action: "status", id) instead of re-running. For dev servers/watchers, call background_job(action: "start") directly. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
       inputSchema: {
         type: 'object',
         properties: {
           command: { type: 'string', minLength: 1, description: 'Shell command string to execute in the project root (or cwd if specified).' },
           cwd: { type: 'string', description: 'Optional working directory relative to the project root or a mounted @alias root (jail-checked).' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 10000; cannot be disabled).' },
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow command to background_job (100–25000, default 20000; cannot be disabled).' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override ("auto", "powershell", "cmd", "sh", "bash"). Use "powershell" on Windows for quoted regexes/pipes (uses Windows PowerShell 5.1 if pwsh is absent — chain statements with ";" instead of "&&", or use "cmd").' },
           max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
           force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
@@ -146,7 +146,7 @@ const tools = [
 
       },
       category: 'Shell',
-      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers (optional cwd); use action: "status" (with id, optional wait_ms up to 25s, incremental offset, and max_output_chars) to wait for or tail detached commands; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
+      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers (optional cwd); use action: "status" (with id, optional wait_ms up to 25s — defaults to 10000ms when the job is still running, pass wait_ms: 0 for an instant non-blocking check — plus incremental offset and max_output_chars) to wait for or tail detached commands; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -155,7 +155,7 @@ const tools = [
           cwd: { type: 'string', description: 'Optional working directory relative to the project root or a mounted @alias root when action="start" (jail-checked).' },
           id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override when action="start".' },
-          wait_ms: { type: 'number', minimum: 0, maximum: 25000, description: 'When action="status", optional milliseconds to wait for the job to exit before returning (0–25000, default 0).' },
+          wait_ms: { type: 'number', minimum: 0, maximum: 25000, description: 'When action="status", optional milliseconds to wait for a running job to exit before returning (0–25000; defaults to 10000 when running, 0 when finished; pass 0 for an instant non-blocking check).' },
           offset: { type: 'number', minimum: 0, description: 'When action="status", optional character offset from a previous log_offset to read only newly appended output.' },
           max_output_chars: { type: 'number', minimum: 2000, maximum: 60000, description: 'When action="status", optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
           active_only: { type: 'boolean', description: 'When action="list", return only currently running jobs.' },
@@ -194,11 +194,12 @@ const tools = [
           }
           const job = deps.runner.jobs.get(id);
           if (!job) throw new Error(`Unknown job: ${id}`);
+          const effWaitMs = wait_ms !== undefined ? wait_ms : (job.status === 'running' ? 10000 : 0);
           const waitStart = Date.now();
-          if (wait_ms && wait_ms > 0 && job.status === 'running' && typeof deps.runner.waitForJob === 'function') {
-            await deps.runner.waitForJob(id, wait_ms, ctx?.signal || null);
+          if (effWaitMs > 0 && job.status === 'running' && typeof deps.runner.waitForJob === 'function') {
+            await deps.runner.waitForJob(id, effWaitMs, ctx?.signal || null);
           }
-          const waitedMs = wait_ms ? (Date.now() - waitStart) : 0;
+          const waitedMs = effWaitMs > 0 ? (Date.now() - waitStart) : 0;
           const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
           const logOffsetBase = Number(job.logOffsetBase) || 0;
           const logEndOffset = logOffsetBase + job.log.length;
@@ -230,7 +231,7 @@ const tools = [
               finishedAt: job.finishedAt ?? null,
               log_offset: logEndOffset,
               ...(offset !== undefined ? { offset } : {}),
-              ...(wait_ms ? { waitedMs } : {})
+              ...(effWaitMs > 0 ? { waitedMs } : {})
             }
           };
         }
@@ -289,13 +290,13 @@ const tools = [
 
       },
       category: 'Shell',
-      description: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json (shell: false). Mandatory auto-detach: presets running past detach_after_ms (default 10s, max 25s) detach to background_job — poll background_job(action: "status", id) instead of re-running. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
+      description: 'Run a human-allowlisted preset command from ~/.easy-mcp/config.json (shell: false). Mandatory auto-detach: presets running past detach_after_ms (default 20s, max 25s) detach to background_job — poll background_job(action: "status", id) instead of re-running. Identical duplicate calls coalesce automatically (pass force: true to bypass).',
       inputSchema: {
         type: 'object',
         properties: {
           name: { type: 'string', minLength: 1, description: 'Name of the allowlisted preset to run.' },
           timeout_ms: { type: 'number', description: 'Optional hard timeout in milliseconds (1–600000, default 120000).' },
-          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow preset to background_job (100–25000, default 10000; cannot be disabled).' },
+          detach_after_ms: { type: 'number', minimum: 100, maximum: 25000, description: 'Milliseconds before auto-detaching a slow preset to background_job (100–25000, default 20000; cannot be disabled).' },
           max_output_chars: { type: 'number', description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
           force: { type: 'boolean', description: 'Bypass duplicate-command coalescing and force a fresh run.' }
         },

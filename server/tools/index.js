@@ -50,7 +50,7 @@ for (const mod of [
 
 const ORDERED_TOOL_NAMES = [
   'read_file', 'read_files', 'file_outline',
-  'write_file', 'write_files', 'edit_file', 'edit_files',
+  'write_file', 'write_files', 'edit_file', 'edit_files', 'replace_in_files',
   'list_directory', 'search_files', 'get_file_info',
   'delete_file', 'move_file', 'create_directory', 'find_files',
   'execute_command', 'background_job', 'git', 'project_summary',
@@ -320,7 +320,7 @@ function createToolRegistry({
 
   async function runSingleToolCore(tool, normalizedArgs, subCtx, projectRoot, canonicalRoot) {
     const raw = await tool.run(normalizedArgs, subCtx);
-    if (tool.write || tool.name === 'set_project') {
+    if ((tool.write && !normalizedArgs?.dry_run) || tool.name === 'set_project') {
       runner.clearCommandDedupCache();
     }
     const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';

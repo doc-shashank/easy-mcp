@@ -127,12 +127,12 @@ function findJsonPropEnd(lines, startIdx) {
 function findBraceBlockEnd(lines, startIdx) {
   let depth = 0;
   let opened = false;
-  let inSingle = false;
-  let inDouble = false;
   let inTemplate = false;
   let inBlockComment = false;
   for (let i = startIdx; i < lines.length; i++) {
     const line = lines[i];
+    let inSingle = false;
+    let inDouble = false;
     let esc = false;
     for (let j = 0; j < line.length; j++) {
       const ch = line[j];
@@ -151,7 +151,19 @@ function findBraceBlockEnd(lines, startIdx) {
       }
       if (ch === '/' && next === '/') break;
       if (ch === '/' && next === '*') { inBlockComment = true; j++; continue; }
-      if (ch === "'") { inSingle = true; continue; }
+      if (ch === "'") {
+        // Ignore Rust lifetime tokens (e.g. 'a, 'static, '_) when not a char literal like 'a'
+        if (/[A-Za-z_]/.test(next || '')) {
+          let k = j + 1;
+          while (k < line.length && /[A-Za-z0-9_]/.test(line[k])) k++;
+          if (line[k] !== "'") {
+            j = k - 1;
+            continue;
+          }
+        }
+        inSingle = true;
+        continue;
+      }
       if (ch === '"') { inDouble = true; continue; }
       if (ch === '`') { inTemplate = true; continue; }
       if (ch === '{') {
@@ -441,6 +453,31 @@ function findOutlineSymbol(text, absPath, symbolQuery) {
     null;
   const candidates = entries.slice(0, 12).map(e => e.name);
   return { match, candidates };
+}
+
+function findEnclosingOutlineSymbol(rawText, absPath, lineNum, preParsedEntries = null) {
+  const ln = Math.floor(Number(lineNum));
+  if (!Number.isFinite(ln) || ln < 1) return null;
+  const entries = Array.isArray(preParsedEntries)
+    ? preParsedEntries
+    : extractFileOutline(rawText, absPath, Infinity).entries;
+  let best = null;
+  let bestSpan = Infinity;
+  for (const e of entries) {
+    if (!e || ln < e.startLine || ln > e.endLine) continue;
+    const span = e.endLine - e.startLine;
+    if (span < bestSpan || (span === bestSpan && (!best || e.startLine > best.startLine))) {
+      best = e;
+      bestSpan = span;
+    }
+  }
+  if (!best) return null;
+  return {
+    name: best.name,
+    label: best.label,
+    startLine: best.startLine,
+    endLine: best.endLine
+  };
 }
 
 function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], isProtectSecrets, snapshots }) {
@@ -884,6 +921,7 @@ module.exports = {
   movePathCrossDevice,
   extractFileOutline,
   findOutlineSymbol,
+  findEnclosingOutlineSymbol,
   resolveSafeRelPathArg,
   resolveToolPathArg,
   createFsHelpers

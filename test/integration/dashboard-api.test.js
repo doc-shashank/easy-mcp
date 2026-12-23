@@ -244,7 +244,7 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     let jStat = '';
     const jobDeadline = Date.now() + 5000;
     while (Date.now() < jobDeadline) {
-      jStat = (await app.callTool('background_job', { action: 'status', id: jobId })).data.result;
+      jStat = (await app.callTool('background_job', { action: 'status', id: jobId, wait_ms: 0 })).data.result;
       if (/^JOB_KEYS=/m.test(jStat)) break;
       await new Promise(r => setTimeout(r, 80));
     }

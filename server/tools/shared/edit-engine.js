@@ -1,6 +1,8 @@
 'use strict';
 
 const { codedError } = require('../../security');
+const { findOutlineSymbol } = require('./fs-helpers');
+const { safePrefix } = require('./output');
 
 function countLineDiff(oldStr, newStr) {
   const normOld = oldStr == null ? '' : String(oldStr).replace(/\r\n/g, '\n');
@@ -859,12 +861,132 @@ function recordCurrentBufferHunk(appliedHunks, span, editLabel) {
   return { origStart, origEnd, isInsertOnly: false };
 }
 
+function shiftErrorLineNumbers(msg, offset) {
+  if (!offset) return msg;
+  return String(msg)
+    .replace(/(\b(?:lines?|Match \d+ \(line)\s+)(\d+)(?:–(\d+))?/g, (_m, pfx, n1, n2) => {
+      const a = Number(n1) + offset;
+      return n2 !== undefined ? `${pfx}${a}–${Number(n2) + offset}` : `${pfx}${a}`;
+    })
+    .replace(/(\(lines )([\d, ]+)(\))/g, (_m, pfx, list, sfx) => {
+      const shifted = list.split(',').map(s => {
+        const n = Number(s.trim());
+        return Number.isFinite(n) ? String(n + offset) : s.trim();
+      }).join(', ');
+      return `${pfx}${shifted}${sfx}`;
+    })
+    .replace(/^(\s{2}(?:[> ] )?)(\s*\d+)(\s*[|])/gm, (_m, pfx, numStr, bar) => {
+      const n = Number(numStr.trim());
+      if (!Number.isFinite(n)) return _m;
+      return `${pfx}${String(n + offset).padStart(numStr.length)}${bar}`;
+    });
+}
+
+function applySymbolScopedEdit(text, item, repAll, prefix, relPath, filePath) {
+  const symQuery = String(item.symbol || '').trim();
+  const { match, candidates } = findOutlineSymbol(text, filePath || relPath, symQuery);
+  if (!match) {
+    const hint = candidates.length ? ` Available symbols: ${candidates.join(', ')}` : '';
+    throw codedError('SYMBOL_NOT_FOUND', `${prefix}Symbol "${symQuery}" not found in ${relPath}.${hint}`);
+  }
+  const hadCrlf = detectMajorityCrlf(text);
+  const normText = text.replace(/\r\n/g, '\n');
+  const normLines = normText.split('\n');
+  const startIdx = Math.max(0, match.startLine - 1);
+  const endIdx = Math.min(normLines.length - 1, Math.max(startIdx, match.endLine - 1));
+  const beforeLines = normLines.slice(0, startIdx);
+  const sliceLines = normLines.slice(startIdx, endIdx + 1);
+  const afterLines = normLines.slice(endIdx + 1);
+  const sliceText = sliceLines.join('\n');
+  const spanOffset = startIdx;
+
+  let res;
+  try {
+    res = applySingleEdit(sliceText, item.old_text, item.new_text, repAll, `${prefix}[symbol ${match.name}] `, relPath);
+  } catch (err) {
+    const shiftedMsg = shiftErrorLineNumbers(err && err.message ? err.message : String(err), spanOffset);
+    if (err && err.code) throw codedError(err.code, shiftedMsg);
+    throw new Error(shiftedMsg);
+  }
+
+  const parts = [];
+  if (beforeLines.length) parts.push(beforeLines.join('\n'));
+  parts.push(res.text.replace(/\r\n/g, '\n'));
+  if (afterLines.length) parts.push(afterLines.join('\n'));
+  let updated = parts.join('\n');
+  if (hadCrlf) updated = updated.replace(/\n/g, '\r\n');
+
+  const shiftedSpans = res.spans.map(sp => ({
+    ...sp,
+    startLine: sp.startLine + spanOffset,
+    endLine: sp.endLine + spanOffset,
+    rawStartLine: sp.rawStartLine + spanOffset,
+    rawEndLine: sp.rawEndLine + spanOffset
+  }));
+  const shiftedInfo = {
+    ...res.info,
+    startLine: res.info.startLine + spanOffset,
+    endLine: res.info.endLine + spanOffset,
+    symbol: match.name
+  };
+  return { text: updated, spans: shiftedSpans, info: shiftedInfo };
+}
+
+function formatUnifiedDiffPreview(relPath, origText, newText, maxChars = 6000) {
+  const a = String(origText ?? '').replace(/\r\n/g, '\n').split('\n');
+  const b = String(newText ?? '').replace(/\r\n/g, '\n').split('\n');
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < (a.length - prefix) && suffix < (b.length - prefix) && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
+    suffix++;
+  }
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  if (midA.length === 0 && midB.length === 0) {
+    return `--- a/${relPath}\n+++ b/${relPath}\n(no changes)`;
+  }
+  const ctxBeforeStart = Math.max(0, prefix - 2);
+  const ctxAfterEndA = Math.min(a.length, a.length - suffix + 2);
+  const oldStart = ctxBeforeStart + 1;
+  const oldCount = ctxAfterEndA - ctxBeforeStart;
+  const newStart = ctxBeforeStart + 1;
+  const newCount = (prefix - ctxBeforeStart) + midB.length + (ctxAfterEndA - (a.length - suffix));
+  const out = [
+    `--- a/${relPath}`,
+    `+++ b/${relPath}`,
+    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`
+  ];
+  for (let i = ctxBeforeStart; i < prefix; i++) out.push(` ${a[i]}`);
+  for (const l of midA) out.push(`-${l}`);
+  for (const l of midB) out.push(`+${l}`);
+  for (let i = a.length - suffix; i < ctxAfterEndA; i++) out.push(` ${a[i]}`);
+  const joined = out.join('\n');
+  if (joined.length <= maxChars) return joined;
+  const marker = '\n[... diff preview truncated]';
+  return safePrefix(joined, Math.max(0, maxChars - marker.length)) + marker;
+}
+
 function applyFileEditBatch(origText, items, relPath, {
   defaultReplaceAll = false,
   prefixOf = (idx) => (items.length > 1 ? `Edit #${idx + 1}: ` : ''),
   labelOf = (idx) => `Edit #${idx + 1}`,
-  lineCoordsMode = 'original'
+  lineCoordsMode = 'original',
+  filePath = ''
 } = {}) {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i] || {};
+    const prefix = prefixOf(i);
+    const hasSym = it.symbol !== undefined && String(it.symbol).trim() !== '';
+    if (hasSym) {
+      if (it.old_text === undefined) {
+        throw codedError('VALIDATION_ERROR', `${prefix}symbol requires old_text + new_text`);
+      }
+      if (it.start_line !== undefined || it.end_line !== undefined || it.insert_after_line !== undefined) {
+        throw codedError('VALIDATION_ERROR', `${prefix}symbol cannot be combined with start_line, end_line, or insert_after_line`);
+      }
+    }
+  }
   const isLineItem = (it) => it && it.old_text === undefined && (it.start_line !== undefined || it.insert_after_line !== undefined);
   const allLineMode = items.length > 0 && items.every(isLineItem);
 
@@ -886,7 +1008,9 @@ function applyFileEditBatch(origText, items, relPath, {
         if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
         let res;
         try {
-          res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+          res = (item.symbol !== undefined && String(item.symbol).trim() !== '')
+            ? applySymbolScopedEdit(text, item, repAll, prefix, relPath, filePath)
+            : applySingleEdit(text, o, n, repAll, prefix, relPath);
         } catch (err) {
           if (items.length > 1 && err && err.code === 'EDIT_NOT_FOUND') {
             totalNotFound++;
@@ -1049,7 +1173,9 @@ function applyFileEditBatch(origText, items, relPath, {
       if (typeof n !== 'string') throw new Error(`${prefix}new_text must be a string`);
       let res;
       try {
-        res = applySingleEdit(text, o, n, repAll, prefix, relPath);
+        res = (item.symbol !== undefined && String(item.symbol).trim() !== '')
+          ? applySymbolScopedEdit(text, item, repAll, prefix, relPath, filePath)
+          : applySingleEdit(text, o, n, repAll, prefix, relPath);
       } catch (err) {
         if (items.length > 1 && err && err.code === 'EDIT_NOT_FOUND') {
           totalNotFound++;
@@ -1277,5 +1403,7 @@ module.exports = {
   formatHunkOrigSpan,
   recordCurrentBufferHunk,
   applyFileEditBatch,
-  formatEditShiftBullets
+  formatEditShiftBullets,
+  formatUnifiedDiffPreview,
+  detectMajorityCrlf
 };

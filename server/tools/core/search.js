@@ -3,7 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { isSensitiveRelPath, buildSafeChildEnv } = require('../../security');
+const { isSensitiveRelPath, buildSafeChildEnv, codedError } = require('../../security');
+const { normalizePresetSpec } = require('../../presets');
 const {
   SKIP_DIRS,
   MAX_WALK_FILES,
@@ -13,9 +14,11 @@ const {
   isNoisySearchFile,
   globToRegExp,
   readTextFileAsync,
-  pathExists
+  pathExists,
+  extractFileOutline,
+  findEnclosingOutlineSymbol
 } = require('../shared/fs-helpers');
-const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/output');
+const { formatBytesShort, safePrefix, escapeRegExpStr, allocateWaterFillingBudget } = require('../shared/output');
 
   function execSearchProcess(bin, args, cwd, env, timeoutMs = 10000, killJob = null) {
     const terminateChild = (child) => {
@@ -170,13 +173,12 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
     return false;
   }
 
-  function formatSearchFileGroups(fileMap, { query, targetRel, ctx, files_only, maxMatches, maxMatchesPerFile, offset, maxOutputChars, skippedSecretCount, timedOut, cappedBuf, truncated = false, backendName, extraNote = '', allRoots = false }) {
-    const blocks = [];
-    let totalChars = 0;
-    let matchCount = 0;
-    let charCapped = false;
+  async function formatSearchFileGroupsAsync(deps, fileMap, { query, targetRel, ctx, files_only, include_symbol = false, expand_symbol = false, maxMatches, maxMatchesPerFile, offset, maxOutputChars, skippedSecretCount, timedOut, cappedBuf, truncated = false, backendName, extraNote = '', allRoots = false }) {
     const entriesWithMatches = [...fileMap.entries()].filter(([, e]) => e && e.matchCount > 0);
     const totalMatchingFiles = entriesWithMatches.length;
+    const matchedPaths = entriesWithMatches.slice(offset, offset + 200).map(([rel]) => rel);
+    let matchCount = 0;
+    let charCapped = false;
     let displayedFiles = 0;
     const sep = files_only ? '\n' : '\n\n';
     const buildNote = (isCharCapped, dispFiles) => {
@@ -193,6 +195,126 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
       if (extraNote) notes.push(extraNote);
       return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
     };
+
+    const loadOutlineForEntry = async (rel, entry) => {
+      let rawText = typeof entry.rawText === 'string' ? entry.rawText : null;
+      const absPath = entry.abs || (() => {
+        try { return deps.pathGuard.resolveInProject(rel); } catch { return ''; }
+      })();
+      if (rawText === null && absPath) {
+        try { rawText = await readTextFileAsync(absPath, 2 * 1024 * 1024); } catch { rawText = null; }
+      }
+      if (rawText === null) return null;
+      const normLines = rawText.replace(/\r\n/g, '\n').split('\n');
+      const outline = extractFileOutline(rawText, absPath || rel, Infinity);
+      return { rawText, normLines, entries: outline.entries, absPath: absPath || rel };
+    };
+
+    if (expand_symbol && !files_only) {
+      const reservedNoteLen = buildNote(true, 0).length;
+      const bodyBudget = Math.max(0, maxOutputChars - reservedNoteLen);
+      const fileItems = [];
+      for (let idx = offset; idx < entriesWithMatches.length; idx++) {
+        if (matchCount >= maxMatches) break;
+        const [rel, entry] = entriesWithMatches[idx];
+        const remainingMatches = maxMatches - matchCount;
+        const fileCap = Math.min(maxMatchesPerFile, remainingMatches);
+        const takeMatches = Math.min(entry.matchCount, fileCap);
+        const shownMatchLines = entry.rows.filter(r => r.isMatch).slice(0, takeMatches).map(r => r.lineNum);
+        const loaded = await loadOutlineForEntry(rel, entry);
+        const symSpans = [];
+        const seenSpanKeys = new Set();
+        const fallbackLines = [];
+        if (loaded) {
+          for (const ln of shownMatchLines) {
+            const enc = findEnclosingOutlineSymbol(loaded.rawText, loaded.absPath, ln, loaded.entries);
+            if (enc) {
+              const key = `${enc.startLine}:${enc.endLine}`;
+              if (!seenSpanKeys.has(key)) {
+                seenSpanKeys.add(key);
+                symSpans.push(enc);
+              }
+            } else {
+              fallbackLines.push(ln);
+            }
+          }
+        } else {
+          fallbackLines.push(...shownMatchLines);
+        }
+        const outLines = [`=== ${rel} ===`];
+        if (loaded && symSpans.length > 0) {
+          symSpans.sort((a, b) => a.startLine - b.startLine);
+          for (const sp of symSpans) {
+            outLines.push(`--- ${sp.name} (L${sp.startLine}-L${sp.endLine}) ---`);
+            const endLn = Math.min(loaded.normLines.length, sp.endLine);
+            for (let ln = sp.startLine; ln <= endLn; ln++) {
+              outLines.push(`${ln}|${loaded.normLines[ln - 1]}`);
+            }
+          }
+        }
+        if (fallbackLines.length > 0) {
+          if (symSpans.length > 0) outLines.push('--- top-level matches ---');
+          const fbSet = new Set(fallbackLines);
+          const visibleRows = ctx > 0
+            ? entry.rows.filter(r => fallbackLines.some(m => r.lineNum >= m - ctx && r.lineNum <= m + ctx))
+            : entry.rows.filter(r => fbSet.has(r.lineNum));
+          let prevLineNum = -1;
+          for (const row of visibleRows) {
+            if (ctx > 0 && prevLineNum >= 0 && row.lineNum > prevLineNum + 1) outLines.push('--');
+            const sepChar = ctx > 0 ? (fbSet.has(row.lineNum) ? ':' : '-') : ':';
+            const text = ctx > 0 ? row.text.trimEnd().slice(0, 200) : row.text.trim().slice(0, 200);
+            outLines.push(`${row.lineNum}${sepChar} ${text}`);
+            prevLineNum = row.lineNum;
+          }
+        }
+        const fullBlock = outLines.join('\n');
+        matchCount += takeMatches;
+        displayedFiles++;
+        fileItems.push({ outLines, fullBlock, fullLen: fullBlock.length, block: '' });
+      }
+      const sepLen = fileItems.length > 1 ? (fileItems.length - 1) * 2 : 0;
+      const allocBudget = Math.max(0, bodyBudget - sepLen);
+      allocateWaterFillingBudget(fileItems, allocBudget, (it) => it.fullLen, (item, share) => {
+        if (item.fullLen <= share) {
+          item.block = item.fullBlock;
+          return item.block.length;
+        }
+        charCapped = true;
+        const truncMarker = '\n[... truncated for search budget]';
+        const lineBudget = Math.max(0, share - truncMarker.length);
+        const kept = [];
+        let len = 0;
+        for (const l of item.outLines) {
+          const add = (kept.length ? 1 : 0) + l.length;
+          if (len + add > lineBudget) {
+            if (kept.length === 0 && lineBudget > 0) kept.push(safePrefix(l, lineBudget));
+            break;
+          }
+          kept.push(l);
+          len += add;
+        }
+        let block = kept.join('\n') + truncMarker;
+        if (block.length > share) block = safePrefix(block, share);
+        item.block = block;
+        return item.block.length;
+      });
+      const blocks = fileItems.map(it => it.block).filter(Boolean);
+      const note = buildNote(charCapped, displayedFiles);
+      const emptyMsg = offset > 0 && totalMatchingFiles > 0
+        ? `No matches at offset ${offset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
+        : 'No matches.';
+      const bodyText = blocks.length ? blocks.join(sep) : emptyMsg;
+      const finalText = (bodyText.length + note.length > maxOutputChars)
+        ? safePrefix(bodyText, Math.max(0, maxOutputChars - note.length)) + note
+        : bodyText + note;
+      return {
+        text: finalText,
+        meta: { query, path: targetRel, matchCount, totalMatchingFiles, matchedPaths, offset, backend: backendName, filesOnly: false, expandSymbol: true, ...(allRoots ? { allRoots: true } : {}) }
+      };
+    }
+
+    const blocks = [];
+    let totalChars = 0;
     const reservedNoteLen = buildNote(true, 0).length;
     const bodyBudget = Math.max(0, maxOutputChars - reservedNoteLen);
     for (let idx = offset; idx < entriesWithMatches.length; idx++) {
@@ -222,6 +344,7 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
         displayedFiles++;
         continue;
       }
+      const loadedOutline = include_symbol ? await loadOutlineForEntry(rel, entry) : null;
       const outLines = [`=== ${rel} ===`];
       const shownMatchLines = entry.rows.filter(r => r.isMatch).slice(0, takeMatches).map(r => r.lineNum);
       const shownMatchSet = new Set(shownMatchLines);
@@ -233,9 +356,15 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
         if (ctx > 0 && prevLineNum >= 0 && row.lineNum > prevLineNum + 1) {
           outLines.push('--');
         }
-        const sepChar = ctx > 0 ? (shownMatchSet.has(row.lineNum) ? ':' : '-') : ':';
+        const isMatchRow = shownMatchSet.has(row.lineNum);
+        const sepChar = ctx > 0 ? (isMatchRow ? ':' : '-') : ':';
         const text = ctx > 0 ? row.text.trimEnd().slice(0, 200) : row.text.trim().slice(0, 200);
-        outLines.push(`${row.lineNum}${sepChar} ${text}`);
+        let symTag = '';
+        if (include_symbol && isMatchRow && loadedOutline) {
+          const enc = findEnclosingOutlineSymbol(loadedOutline.rawText, loadedOutline.absPath, row.lineNum, loadedOutline.entries);
+          if (enc) symTag = `  [in ${enc.name} (L${enc.startLine}-L${enc.endLine})]`;
+        }
+        outLines.push(`${row.lineNum}${sepChar} ${text}${symTag}`);
         prevLineNum = row.lineNum;
       }
       if (perFileTruncated) {
@@ -283,7 +412,18 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
       : bodyText + note;
     return {
       text: finalText,
-      meta: { query, path: targetRel, matchCount, totalMatchingFiles, offset, backend: backendName, filesOnly: !!files_only, ...(allRoots ? { allRoots: true } : {}) }
+      meta: {
+        query,
+        path: targetRel,
+        matchCount,
+        totalMatchingFiles,
+        matchedPaths,
+        offset,
+        backend: backendName,
+        filesOnly: !!files_only,
+        ...(include_symbol ? { includeSymbol: true } : {}),
+        ...(allRoots ? { allRoots: true } : {})
+      }
     };
   }
 
@@ -377,7 +517,7 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
           if (isNoisySearchFile(rel) || !matchesFileFilter(rel)) continue;
           let entry = fileMap.get(rel);
           if (!entry) {
-            entry = { matchCount: 0, rows: [] };
+            entry = { abs: absHit, matchCount: 0, rows: [] };
             fileMap.set(rel, entry);
           }
           const isMatch = ev.type === 'match';
@@ -461,7 +601,7 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
                 : (case_insensitive ? lineText.toLowerCase().includes(needle) : lineText.includes(needle)));
             let entry = fileMap.get(rel);
             if (!entry) {
-              entry = { matchCount: 0, rows: [] };
+              entry = { abs: absHit, matchCount: 0, rows: [] };
               fileMap.set(rel, entry);
             }
             if (isMatch) entry.matchCount++;
@@ -480,11 +620,13 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
   async function tryFastSearchAsync(deps, opts) {
     const collected = await collectFastSearchRootAsync(deps, opts);
     if (!collected) return null;
-    return formatSearchFileGroups(collected.fileMap, {
+    return await formatSearchFileGroupsAsync(deps, collected.fileMap, {
       query: opts.query,
       targetRel: opts.targetRel,
       ctx: opts.ctx,
       files_only: opts.files_only,
+      include_symbol: !!opts.include_symbol,
+      expand_symbol: !!opts.expand_symbol,
       maxMatches: opts.maxMatches,
       maxMatchesPerFile: opts.maxMatchesPerFile,
       offset: opts.offset,
@@ -495,6 +637,112 @@ const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/out
       backendName: collected.backend,
       extraNote: opts.extraNote || ''
     });
+  }
+
+  async function discoverMatchingFilesAsync(deps, { targetAbs, targetRel, isDir, query, case_insensitive = false, regex = false, filePattern = '', excludeMatchers = [], searchRe = null, needle = '', protectSecrets = true, allRoots = false, skipReadOnlyExtraRoots = false }) {
+    let fileRe = null;
+    let fileNeedle = '';
+    if (filePattern) {
+      const fp = String(filePattern);
+      if (/[*?]/.test(fp)) fileRe = globToRegExp(fp);
+      else fileNeedle = fp.toLowerCase();
+    }
+    const extraRoots = getMountedExtraRoots(deps);
+    const skippedReadOnlyRoots = [];
+    const rootTargets = [{ targetAbs, targetRel }];
+    if (isDir && allRoots && extraRoots.length > 0) {
+      for (const er of extraRoots) {
+        if (!er || !er.alias || !er.path) continue;
+        if (skipReadOnlyExtraRoots && er.readOnly) {
+          skippedReadOnlyRoots.push('@' + er.alias);
+          continue;
+        }
+        try {
+          const rawStat = await fs.promises.stat(er.path);
+          if (!rawStat.isDirectory()) continue;
+          const erAbs = deps.pathGuard.resolveInProject('@' + er.alias);
+          const erStat = await fs.promises.stat(erAbs);
+          if (!erStat.isDirectory()) continue;
+          rootTargets.push({ targetAbs: erAbs, targetRel: deps.pathGuard.relOf(erAbs) });
+        } catch {}
+      }
+    }
+
+    const matched = [];
+    const seenAbs = new Set();
+    let skippedSecretCount = 0;
+    const addMatch = (abs, rel) => {
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seenAbs.has(key)) return;
+      seenAbs.add(key);
+      matched.push({ abs, rel });
+    };
+
+    if (!isDir) {
+      const rel = targetRel;
+      if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(targetAbs))) {
+        skippedSecretCount++;
+      } else {
+        try {
+          const text = await readTextFileAsync(targetAbs, 2 * 1024 * 1024);
+          const hit = searchRe
+            ? searchRe.test(text)
+            : (case_insensitive ? text.toLowerCase().includes(needle) : text.includes(needle));
+          if (hit) addMatch(targetAbs, rel);
+        } catch {}
+      }
+      return { files: matched, skippedSecretCount, skippedReadOnlyRoots };
+    }
+
+    const deadline = Date.now() + 10000;
+    for (const rt of rootTargets) {
+      const fast = await collectFastSearchRootAsync(deps, {
+        projectRoot: deps.getProjectRoot(),
+        targetAbs: rt.targetAbs,
+        targetRel: rt.targetRel,
+        query,
+        case_insensitive,
+        regex,
+        ctx: 0,
+        files_only: true,
+        filePattern,
+        fileRe,
+        fileNeedle,
+        excludeMatchers,
+        searchRe,
+        needle,
+        protectSecrets
+      });
+      if (fast) {
+        skippedSecretCount += fast.skippedSecretCount;
+        for (const [rel, entry] of fast.fileMap.entries()) {
+          if (entry && entry.matchCount > 0 && entry.abs) addMatch(entry.abs, rel);
+        }
+        continue;
+      }
+      const walk = await deps.fs.walkFiles(rt.targetAbs);
+      for (const f of walk.files) {
+        if (Date.now() > deadline) break;
+        const rel = deps.pathGuard.relOf(f);
+        if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(f))) {
+          skippedSecretCount++;
+          continue;
+        }
+        if (isNoisySearchFile(rel) || matchesExcludePatterns(rel, excludeMatchers)) continue;
+        if (fileRe || fileNeedle) {
+          const name = path.basename(f);
+          const ok = fileRe ? (fileRe.test(rel) || fileRe.test(name)) : rel.toLowerCase().includes(fileNeedle);
+          if (!ok) continue;
+        }
+        let text;
+        try { text = await readTextFileAsync(f, 2 * 1024 * 1024); } catch { continue; }
+        const hit = searchRe
+          ? searchRe.test(text)
+          : (case_insensitive ? text.toLowerCase().includes(needle) : text.includes(needle));
+        if (hit) addMatch(f, rel);
+      }
+    }
+    return { files: matched, skippedSecretCount, skippedReadOnlyRoots };
   }
 
   async function collectFastFindFilesRootAsync(deps, { projectRoot, targetAbs, targetRel, re, needle, excludeMatchers = [], protectSecrets }) {
@@ -726,7 +974,7 @@ const tools = [
 
       },
       category: 'File Read',
-      description: 'Search file contents across the project (uses ripgrep or git grep when available, including git submodules, with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file with per-file caps and pagination (offset).',
+      description: 'Search file contents across the project (uses ripgrep or git grep when available, including git submodules, with JS fallback; respects .gitignore and skips build/lock/minified/binary files and protected secrets). Results are grouped by file with per-file caps, pagination (offset), up to 15 context_lines, and optional include_symbol / expand_symbol enrichment.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -742,18 +990,23 @@ const tools = [
             ],
             description: 'Optional glob or path substring (or array of up to 25) to exclude from results (e.g. "*.test.js", "fixtures/**").'
           },
-          context_lines: { type: 'number', description: 'Optional surrounding context lines (integer 0–5, default 0).' },
-          files_only: { type: 'boolean', description: 'Return only matching file paths and match counts.' },
+          context_lines: { type: 'number', description: 'Optional surrounding context lines (integer 0–15, default 0).' },
+          files_only: { type: 'boolean', description: 'Return only matching file paths and match counts (mutually exclusive with expand_symbol).' },
+          include_symbol: { type: 'boolean', description: 'Optional: annotate each displayed match line with its enclosing symbol name and line span via file_outline (default false).' },
+          expand_symbol: { type: 'boolean', description: 'Optional: expand each displayed match to its deduplicated enclosing symbol body (N|line) within the 25 KB search budget (default false; cannot be combined with files_only: true).' },
           max_matches_per_file: { type: 'number', description: 'Optional max matches shown per file (integer 1–200; defaults to 20 when searching a directory).' },
           offset: { type: 'number', description: 'Optional number of matching files to skip for pagination (integer >= 0, default 0).' },
           all_roots: { type: 'boolean', description: 'When true and path is omitted or ".", search primary project root AND all mounted extra folders (default false).' }
         },
         required: ['query']
       },
-      async run({ query, path: p, case_insensitive, regex, file_pattern, exclude_pattern, context_lines, files_only, max_matches_per_file, offset, all_roots }, _ctx, deps) {
+      async run({ query, path: p, case_insensitive, regex, file_pattern, exclude_pattern, context_lines, files_only, include_symbol, expand_symbol, max_matches_per_file, offset, all_roots }, _ctx, deps) {
         if (typeof query !== 'string' || !query.length) throw new Error('query must be a non-empty string');
-        if (context_lines !== undefined && (!Number.isInteger(context_lines) || context_lines < 0 || context_lines > 5)) {
-          throw new Error('context_lines must be an integer between 0 and 5');
+        if (context_lines !== undefined && (!Number.isInteger(context_lines) || context_lines < 0 || context_lines > 15)) {
+          throw codedError('VALIDATION_ERROR', 'context_lines must be an integer between 0 and 15');
+        }
+        if (expand_symbol && files_only) {
+          throw codedError('VALIDATION_ERROR', 'expand_symbol cannot be combined with files_only: true');
         }
         if (max_matches_per_file !== undefined && (!Number.isInteger(max_matches_per_file) || max_matches_per_file < 1 || max_matches_per_file > 200)) {
           throw new Error('max_matches_per_file must be an integer between 1 and 200');
@@ -810,6 +1063,8 @@ const tools = [
             regex: !!regex,
             ctx,
             files_only: !!files_only,
+            include_symbol: !!include_symbol,
+            expand_symbol: !!expand_symbol,
             filePattern: file_pattern ? String(file_pattern) : '',
             fileRe,
             fileNeedle,
@@ -923,16 +1178,18 @@ const tools = [
                       rows.push({ lineNum: i + 1, text: lines[i], isMatch: matchSet.has(i) });
                     }
                   }
-                  mergedMap.set(rel, { matchCount: matchedIdx.length, rows });
+                  mergedMap.set(rel, { abs: f, rawText: text, matchCount: matchedIdx.length, rows });
                 }
               }
             }
             const backendName = backendsUsed.size === 1 ? [...backendsUsed][0] : 'mixed';
-            return formatSearchFileGroups(mergedMap, {
+            return await formatSearchFileGroupsAsync(deps, mergedMap, {
               query,
               targetRel: deps.pathGuard.relOf(base),
               ctx,
               files_only: !!files_only,
+              include_symbol: !!include_symbol,
+              expand_symbol: !!expand_symbol,
               maxMatches: MAX_MATCHES,
               maxMatchesPerFile: effPerFileCap,
               offset: effOffset,
@@ -984,14 +1241,14 @@ const tools = [
           files = walkRes.files;
           truncated = walkRes.truncated;
         }
-        const matchedEntries = [];
+        const jsFileMap = new Map();
         let skippedSecrets = 0;
         const SEARCH_DEADLINE_MS = Date.now() + 10000;
         let timedOut = false;
         for (const f of files) {
           if (Date.now() > SEARCH_DEADLINE_MS) { timedOut = true; break; }
           const rel = deps.pathGuard.relOf(f);
-          if (protectSecrets && (isDir ? isSensitiveRelPath(rel) : deps.pathGuard.isSensitivePath(f))) {
+          if (protectSecrets && (isSensitiveRelPath(rel) || deps.pathGuard.isSensitivePath(f))) {
             skippedSecrets++;
             continue;
           }
@@ -1017,132 +1274,41 @@ const tools = [
             if (lineHit) matchedIdx.push(i);
           }
           if (!matchedIdx.length) continue;
-          matchedEntries.push({ rel, lines, matchedIdx });
+          const matchSet = new Set(matchedIdx);
+          const rows = [];
+          if (ctx === 0) {
+            for (const i of matchedIdx) rows.push({ lineNum: i + 1, text: lines[i], isMatch: true });
+          } else {
+            const visible = new Set();
+            for (const i of matchedIdx) {
+              for (let j = Math.max(0, i - ctx); j <= Math.min(lines.length - 1, i + ctx); j++) visible.add(j);
+            }
+            for (const i of [...visible].sort((a, b) => a - b)) {
+              rows.push({ lineNum: i + 1, text: lines[i], isMatch: matchSet.has(i) });
+            }
+          }
+          jsFileMap.set(rel, { abs: f, rawText: text, matchCount: matchedIdx.length, rows });
         }
 
-        const totalMatchingFiles = matchedEntries.length;
-        const blocks = [];
-        let totalChars = 0;
-        let matchCount = 0;
-        let charCapped = false;
-        let displayedFiles = 0;
-        const sep = files_only ? '\n' : '\n\n';
-        const buildNote = (isCharCapped, dispFiles) => {
-          const starved = Math.max(0, totalMatchingFiles - effOffset - dispFiles);
-          const notes = [];
-          if (effOffset > 0) notes.push(`skipped first ${effOffset} matching file(s) via offset`);
-          if (matchCount >= MAX_MATCHES) notes.push(`results capped at ${MAX_MATCHES} matches`);
-          if (isCharCapped) notes.push(`output capped at ${MAX_SEARCH_OUTPUT_CHARS.toLocaleString('en-US')} chars — pass path, file_pattern, or files_only:true to narrow`);
-          if (starved > 0) notes.push(`${starved} more matching file${starved === 1 ? '' : 's'} omitted — pass offset=${effOffset + dispFiles} to continue`);
-          if (skippedSecrets > 0) notes.push(`skipped ${skippedSecrets} protected secret file${skippedSecrets === 1 ? '' : 's'}`);
-          if (truncated) notes.push(`scan reached ${MAX_WALK_FILES}-file / depth-${MAX_WALK_DEPTH} limit; results may be incomplete`);
-          if (timedOut) notes.push('search timed out; results may be incomplete');
-          if (extraRootsHint) notes.push(extraRootsHint);
-          return notes.length ? `\n\n[note: ${notes.join('; ')}]` : '';
-        };
-        const reservedNoteLen = buildNote(true, 0).length;
-        const bodyBudget = Math.max(0, MAX_SEARCH_OUTPUT_CHARS - reservedNoteLen);
-        for (let idx = effOffset; idx < matchedEntries.length; idx++) {
-          if (matchCount >= MAX_MATCHES || charCapped) break;
-          const { rel, lines, matchedIdx } = matchedEntries[idx];
-          const remainingMatches = MAX_MATCHES - matchCount;
-          const fileCap = Math.min(effPerFileCap, remainingMatches);
-          const takeMatches = Math.min(matchedIdx.length, fileCap);
-          const perFileTruncated = matchedIdx.length > takeMatches && takeMatches === effPerFileCap && effPerFileCap < remainingMatches;
-          const shownIdx = matchedIdx.slice(0, takeMatches);
-          if (files_only) {
-            const shownCnt = perFileTruncated ? matchedIdx.length : takeMatches;
-            const entry = `${rel} (${shownCnt} match${shownCnt === 1 ? '' : 'es'})`;
-            const addLen = (blocks.length ? 1 : 0) + entry.length;
-            if (totalChars + addLen > bodyBudget) {
-              if (blocks.length === 0 && bodyBudget > 0) {
-                blocks.push(safePrefix(entry, bodyBudget));
-                totalChars = blocks[0].length;
-                matchCount += takeMatches;
-                displayedFiles++;
-              }
-              charCapped = true;
-              break;
-            }
-            matchCount += takeMatches;
-            blocks.push(entry);
-            totalChars += addLen;
-            displayedFiles++;
-            continue;
-          }
-          const fileLinesOut = [`=== ${rel} ===`];
-          if (ctx === 0) {
-            for (const i of shownIdx) {
-              fileLinesOut.push(`${i + 1}: ${lines[i].trim().slice(0, 200)}`);
-            }
-          } else {
-            const matchSet = new Set(shownIdx);
-            const ranges = [];
-            for (const i of shownIdx) {
-              const s = Math.max(0, i - ctx);
-              const e = Math.min(lines.length - 1, i + ctx);
-              if (ranges.length && s <= ranges[ranges.length - 1][1] + 1) {
-                ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], e);
-              } else {
-                ranges.push([s, e]);
-              }
-            }
-            for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
-              const [s, e] = ranges[rIdx];
-              if (rIdx > 0) fileLinesOut.push('--');
-              for (let i = s; i <= e; i++) {
-                const sepChar = matchSet.has(i) ? ':' : '-';
-                fileLinesOut.push(`${i + 1}${sepChar} ${lines[i].trimEnd().slice(0, 200)}`);
-              }
-            }
-          }
-          if (perFileTruncated) {
-            const extra = matchedIdx.length - takeMatches;
-            fileLinesOut.push(`  ... (+${extra} more match${extra === 1 ? '' : 'es'} in ${rel}; narrow path or increase max_matches_per_file)`);
-          }
-          const block = fileLinesOut.join('\n');
-          const addLen = (blocks.length ? 2 : 0) + block.length;
-          if (totalChars + addLen > bodyBudget) {
-            if (blocks.length === 0 && bodyBudget > 0) {
-              const fitted = [];
-              let fitLen = 0;
-              for (const l of fileLinesOut) {
-                const lAdd = (fitted.length ? 1 : 0) + l.length;
-                if (fitLen + lAdd > bodyBudget) {
-                  if (fitted.length === 0) fitted.push(safePrefix(l, bodyBudget));
-                  break;
-                }
-                fitted.push(l);
-                fitLen += lAdd;
-              }
-              const trimmedBlock = fitted.join('\n');
-              if (trimmedBlock) {
-                blocks.push(trimmedBlock);
-                totalChars = trimmedBlock.length;
-                matchCount += takeMatches;
-                displayedFiles++;
-              }
-            }
-            charCapped = true;
-            break;
-          }
-          matchCount += takeMatches;
-          blocks.push(block);
-          totalChars += addLen;
-          displayedFiles++;
-        }
-        const note = buildNote(charCapped, displayedFiles);
-        const emptyMsg = effOffset > 0 && totalMatchingFiles > 0
-          ? `No matches at offset ${effOffset} (${totalMatchingFiles} matching file${totalMatchingFiles === 1 ? '' : 's'} total).`
-          : 'No matches.';
-        const bodyText = blocks.length ? blocks.join(sep) : emptyMsg;
-        const finalText = (bodyText.length + note.length > MAX_SEARCH_OUTPUT_CHARS)
-          ? safePrefix(bodyText, Math.max(0, MAX_SEARCH_OUTPUT_CHARS - note.length)) + note
-          : bodyText + note;
-        return {
-          text: finalText,
-          meta: { query, path: deps.pathGuard.relOf(base), matchCount, totalMatchingFiles, offset: effOffset, filesOnly: !!files_only, backend: 'js', ...(searchingAllRoots ? { allRoots: true } : {}) }
-        };
+        return await formatSearchFileGroupsAsync(deps, jsFileMap, {
+          query,
+          targetRel: deps.pathGuard.relOf(base),
+          ctx,
+          files_only: !!files_only,
+          include_symbol: !!include_symbol,
+          expand_symbol: !!expand_symbol,
+          maxMatches: MAX_MATCHES,
+          maxMatchesPerFile: effPerFileCap,
+          offset: effOffset,
+          maxOutputChars: MAX_SEARCH_OUTPUT_CHARS,
+          skippedSecretCount: skippedSecrets,
+          timedOut,
+          cappedBuf: false,
+          truncated,
+          backendName: 'js',
+          extraNote: extraRootsHint,
+          allRoots: searchingAllRoots
+        });
       }
     },
     {
@@ -1313,15 +1479,33 @@ const tools = [
       annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
       formatSummary(a, m, { isDot, fileNameOf }) {
-      return 'Checked project summary';
+      const p = m.path || a.path || '.';
+      return isDot(p) ? 'Checked project summary' : `Checked project summary: ${p}`;
 
       },
       category: 'File Read',
-      description: 'Get a one-shot overview of the project: workspace path, file count, detected manifests/scripts, 2-level directory tree, common file types, and git status. Useful for orienting in a new project with a single call.',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      async run(_args, _ctx, deps) {
-        const projectRoot = deps.pathGuard.resolveInProject('.');
-        const { files: rawFiles, truncated } = await deps.fs.walkFiles(projectRoot);
+      description: 'Get a one-shot overview of the project (or a specific subdirectory / @alias root): workspace path, file count, detected manifests, package.json script commands, configured allowlisted presets, 2-level directory tree, common file types, and git status.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Optional relative subdirectory or mounted @alias root to summarize (defaults to project root ".").' }
+        },
+        additionalProperties: false
+      },
+      async run({ path: p } = {}, _ctx, deps) {
+        const targetAbs = deps.pathGuard.resolveInProject(p || '.');
+        deps.pathGuard.assertNotSensitive(targetAbs);
+        const rel = deps.pathGuard.relOf(targetAbs);
+        let targetStat;
+        try {
+          targetStat = await fs.promises.stat(targetAbs);
+        } catch (err) {
+          throw deps.fs.wrapFsErr(err, p || '.');
+        }
+        if (!targetStat.isDirectory()) {
+          throw codedError('VALIDATION_ERROR', `Not a directory: ${rel}`);
+        }
+        const { files: rawFiles, truncated } = await deps.fs.walkFiles(targetAbs);
         const protectSecrets = deps.isProtectSecrets();
         const files = protectSecrets
           ? rawFiles.filter(f => !(isSensitiveRelPath(deps.pathGuard.relOf(f)) || deps.pathGuard.isSensitivePath(f)))
@@ -1333,26 +1517,64 @@ const tools = [
         }
         const exts = Object.entries(extCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)
           .map(([e, n]) => `${e}: ${n}`).join(', ') || '(none)';
-        const treeLines = await deps.fs.listDirectoryTreeAsync(projectRoot, 2, 80, {
-          isSensitive: deps.isProtectSecrets() ? (full) => deps.pathGuard.isSensitivePath(full) : null
+        const treeLines = await deps.fs.listDirectoryTreeAsync(targetAbs, 2, 80, {
+          isSensitive: protectSecrets ? (full) => deps.pathGuard.isSensitivePath(full) : null
         });
-        const manifests = await deps.fs.detectProjectManifestsAsync(projectRoot);
-        const git = await deps.runner.runGit(['status', '--short', '--branch']);
+        const manifests = await deps.fs.detectProjectManifestsAsync(targetAbs);
+        const git = await deps.runner.runGit(['status', '--short', '--branch'], 30000, targetAbs);
         const extraRoots = getMountedExtraRoots(deps);
         const sections = [
-          `Project: ${projectRoot}`
+          isRootPathArg(p) ? `Project: ${targetAbs}` : `Project: ${targetAbs} (scope: ${rel})`
         ];
-        if (extraRoots.length > 0) {
+        if (isRootPathArg(p) && extraRoots.length > 0) {
           sections.push(`Mounted extra folders:\n${extraRoots.map(r => `- @${r.alias}: ${r.path} (${r.readOnly ? 'read-only' : 'read-write'})`).join('\n')}`);
         }
         sections.push(`Files (recursive; respects .gitignore & skips build/vendor dirs): ${files.length}${truncated ? ' (capped)' : ''}`);
         sections.push(`Common file types: ${exts}`);
         if (manifests.length) sections.push(`Detected stack / manifests:\n${manifests.map(m => '- ' + m).join('\n')}`);
+
+        // Inline package.json script commands (up to 15, redacted)
+        try {
+          const pkg = JSON.parse(await fs.promises.readFile(path.join(targetAbs, 'package.json'), 'utf8'));
+          if (pkg && pkg.scripts && typeof pkg.scripts === 'object') {
+            const scriptEntries = Object.entries(pkg.scripts).filter(([, cmd]) => typeof cmd === 'string');
+            if (scriptEntries.length > 0) {
+              const shown = scriptEntries.slice(0, 15).map(([k, cmd]) => {
+                const safeCmd = deps.redactSecrets(cmd.replace(/\s+/g, ' ').trim());
+                return `- ${k}: ${safeCmd.length > 120 ? safePrefix(safeCmd, 117) + '...' : safeCmd}`;
+              });
+              if (scriptEntries.length > 15) shown.push(`- (+${scriptEntries.length - 15} more scripts)`);
+              sections.push(`Scripts (package.json):\n${shown.join('\n')}`);
+            }
+          }
+        } catch {}
+
+        // Inline visible allowlisted presets (respecting Read-Only Mode)
+        try {
+          const rawPresets = typeof deps.loadPresets === 'function' ? (deps.loadPresets() || {}) : {};
+          const effReadOnly = typeof deps.getEffectivePolicy === 'function' ? deps.getEffectivePolicy().effReadOnly : !!deps.isReadOnly();
+          const presetLines = [];
+          for (const [name, raw] of Object.entries(rawPresets)) {
+            const spec = normalizePresetSpec(raw);
+            if (!spec.argv.length) continue;
+            if (effReadOnly && !spec.readOnly) continue;
+            const tags = [];
+            if (spec.readOnly) tags.push('read-only');
+            if (spec.cwd) tags.push(`cwd: ${spec.cwd}`);
+            const tagStr = tags.length ? ` [${tags.join(', ')}]` : '';
+            const descStr = spec.description ? ` — ${spec.description.slice(0, 80)}` : '';
+            presetLines.push(`- ${name}${tagStr}${descStr}`);
+          }
+          if (presetLines.length > 0) {
+            sections.push(`Allowlisted presets (run_preset):\n${presetLines.slice(0, 20).join('\n')}${presetLines.length > 20 ? `\n- (+${presetLines.length - 20} more)` : ''}`);
+          }
+        } catch {}
+
         sections.push(`Git:\n${git.output.split('\n').slice(0, 20).join('\n') || '(not a git repo / clean)'}`);
         sections.push(`Tree (depth 2, max 80 entries):\n${treeLines.join('\n') || '(empty)'}`);
         return {
           text: sections.join('\n\n'),
-          meta: { fileCount: files.length, truncated, extraRoots: extraRoots.length }
+          meta: { path: rel, fileCount: files.length, truncated, extraRoots: extraRoots.length }
         };
       }
     },
@@ -1363,5 +1585,7 @@ module.exports = {
   execSearchProcess,
   findGitRepoRootAsync,
   discoverSubmoduleRootsAsync,
-  tryFastSearchAsync
+  tryFastSearchAsync,
+  compileExcludePatterns,
+  discoverMatchingFilesAsync
 };
