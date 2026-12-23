@@ -9,10 +9,10 @@ const { createTestRegistry, createTempDir, writeFiles } = require('../helpers/wo
 const { assertRejectsCode, assertWithinBudget } = require('../helpers/assertions');
 const { startTestServer } = require('../helpers/server');
 const { formatCallSummary } = require('../../server/tools');
-const { extractFileOutline } = require('../../server/tools/shared/fs-helpers');
+const { extractFileOutline, findOutlineSymbol } = require('../../server/tools/shared/fs-helpers');
 
 describe('agent-turn-saving tooling upgrades and bug fixes', () => {
-  it('findBraceBlockEnd handles Rust lifetimes and JS quote regexes accurately', () => {
+  it('findOutlineSymbol resolves Rust lifetimes and JS regexes cleanly using next-symbol bounds', () => {
     const rsSrc = [
       "pub fn borrow<'a>(input: &'a str) -> &'a str {",
       "    let trimmed = input.trim();",
@@ -27,10 +27,14 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.equal(rsOut.entries.length, 2);
     assert.equal(rsOut.entries[0].name, 'borrow');
     assert.equal(rsOut.entries[0].startLine, 1);
-    assert.equal(rsOut.entries[0].endLine, 4);
     assert.equal(rsOut.entries[1].name, 'second');
     assert.equal(rsOut.entries[1].startLine, 6);
-    assert.equal(rsOut.entries[1].endLine, 8);
+    const rsFirst = findOutlineSymbol(rsSrc, '/tmp/lib.rs', 'borrow');
+    assert.equal(rsFirst.match.startLine, 1);
+    assert.equal(rsFirst.match.endLine, 4);
+    const rsSecond = findOutlineSymbol(rsSrc, '/tmp/lib.rs', 'second');
+    assert.equal(rsSecond.match.startLine, 6);
+    assert.equal(rsSecond.match.endLine, 8);
 
     const jsSrc = [
       'function parseQuote(s) {',
@@ -41,11 +45,12 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
       '  return 1;',
       '}'
     ].join('\n');
-    const jsOut = extractFileOutline(jsSrc, '/tmp/a.js', Infinity);
-    assert.equal(jsOut.entries[0].name, 'parseQuote');
-    assert.equal(jsOut.entries[0].endLine, 4);
-    assert.equal(jsOut.entries[1].name, 'after');
-    assert.equal(jsOut.entries[1].startLine, 5);
+    const jsFirst = findOutlineSymbol(jsSrc, '/tmp/a.js', 'parseQuote');
+    assert.equal(jsFirst.match.name, 'parseQuote');
+    assert.equal(jsFirst.match.endLine, 4);
+    const jsSecond = findOutlineSymbol(jsSrc, '/tmp/a.js', 'after');
+    assert.equal(jsSecond.match.name, 'after');
+    assert.equal(jsSecond.match.startLine, 5);
   });
 
   it('background_job(status) defaults wait_ms to 10s when running and supports wait_ms: 0 for instant check', async (t) => {
@@ -126,7 +131,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     );
   });
 
-  it('file_outline supports batch paths, query filtering past symbol 200, and Secret Guard isolation', async (t) => {
+  it('file_outline supports query filtering past symbol 200 and Secret Guard enforcement', async (t) => {
     const manyFns = [];
     for (let i = 1; i <= 215; i++) {
       manyFns.push(`function fn_${i}() { return ${i}; }`);
@@ -136,7 +141,6 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     const { registry } = createTestRegistry(t, {
       files: {
         'many.js': manyFns.join('\n'),
-        'small.js': 'function helperOne() { return 1; }\nfunction targetSmall() { return 2; }\n',
         '.env': 'SECRET_KEY=topsecret\n'
       }
     });
@@ -150,21 +154,9 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.match(qSingle.text, /targetLateSymbol/);
     assert.equal(qSingle.meta.symbolCount, 1);
 
-    // Batch paths + query + Secret Guard partial error isolation
-    const qBatch = await registry.callToolDetailed('file_outline', {
-      paths: ['many.js', 'small.js', '.env'],
-      query: 'target'
-    });
-    assert.equal(qBatch.isError, false);
-    assert.match(qBatch.text, /targetLateSymbol/);
-    assert.match(qBatch.text, /targetSmall/);
-    assert.match(qBatch.text, /\[error\]/);
-    assert.equal(qBatch.meta.partialErrors, 1);
-    assert.deepEqual(qBatch.meta.paths, ['many.js', 'small.js']);
-
     await assertRejectsCode(
-      () => registry.callTool('file_outline', { path: 'small.js', paths: ['many.js'] }),
-      'VALIDATION_ERROR'
+      () => registry.callTool('file_outline', { path: '.env' }),
+      'SECRET_GUARD'
     );
     await assertRejectsCode(
       () => registry.callTool('file_outline', {}),
@@ -288,19 +280,28 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
       }
     });
 
-    // Typed from_step piping in batch_read: search_files -> read_files & find_files -> file_outline
+    // Typed from_step piping in batch_read: search_files -> read_files
     const piped = await registry.callToolDetailed('batch_read', {
       calls: [
         { id: 's1', tool: 'search_files', arguments: { query: 'PIPE_TOKEN', files_only: true } },
-        { id: 'r1', tool: 'read_files', from_step: 's1', max_paths: 5 },
-        { id: 'f1', tool: 'find_files', arguments: { pattern: '*.js', path: 'src' } },
-        { id: 'o1', tool: 'file_outline', from_step: 'f1' }
+        { id: 'r1', tool: 'read_files', from_step: 's1', max_paths: 5 }
       ]
     });
     assert.equal(piped.isError, false);
-    assert.equal(piped.meta.okCount, 4);
+    assert.equal(piped.meta.okCount, 2);
     assert.match(piped.text, /alphaPipe/);
     assert.match(piped.text, /betaPipe/);
+
+    // Piping into file_outline is rejected (only read_files is supported)
+    await assertRejectsCode(
+      () => registry.callTool('batch_read', {
+        calls: [
+          { id: 'f1', tool: 'find_files', arguments: { pattern: '*.js', path: 'src' } },
+          { id: 'o1', tool: 'file_outline', from_step: 'f1' }
+        ]
+      }),
+      'VALIDATION_ERROR'
+    );
 
     // Empty-match from_step skips cleanly instead of erroring
     const emptyPipe = await registry.callToolDetailed('batch_read', {

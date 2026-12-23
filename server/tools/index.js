@@ -233,11 +233,11 @@ function createToolRegistry({
 
   function validateToolInvocation(name, toolArgs, authCtx = null, opts = {}) {
     const argFieldPrefix = opts.argFieldPrefix || 'arguments';
-    if (opts.disallowBatch && (name === 'batch' || name === 'batch_read' || name === 'batch_search')) {
-      throw codedError('NESTED_BATCH', 'Nested batch calls are not allowed');
-    }
     const tool = TOOLS.find(t => t.name === name);
     if (!tool) throw codedError('UNKNOWN_TOOL', `Unknown tool: ${name}`);
+    if (opts.disallowBatch && tool.batchTool) {
+      throw codedError('NESTED_BATCH', 'Nested batch calls are not allowed');
+    }
     if (authCtx && authCtx.scopes && !isToolAllowedByScope(tool, authCtx.scopes)) {
       const reqScope = requiredScopeForTool(tool);
       throw new ScopeError(
@@ -250,35 +250,36 @@ function createToolRegistry({
       throw codedError('NO_ACTIVE_FOLDER', NO_ACTIVE_FOLDER_ERROR);
     }
     const { profile, effReadOnly, effDisableShell } = getEffectivePolicy();
+    const skipJail = isSkipJail();
     const profileBlockReason = isToolBlockedByProfile(tool, profile);
     if (profileBlockReason) {
-      const execAlt = name === 'execute_command' ? permittedProfileExecTools(profile) : [];
+      const execAlt = tool.suggestProfileExecAlternatives ? permittedProfileExecTools(profile) : [];
       const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
       throw codedError('PROFILE_BLOCKED', `Tool "${name}" is not enabled in the active profile "${profile.name}".${hint}`);
     }
     if (getDisabledTools().has(name)) throw codedError('TOOL_DISABLED', `Tool "${name}" is currently disabled in the Easy MCP dashboard`);
-    if (name === 'set_project' && !isSkipJail()) throw codedError('TOOL_DISABLED', 'set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+    if (typeof tool.checkPreSchemaPolicy === 'function') {
+      tool.checkPreSchemaPolicy({ profile, effReadOnly, effDisableShell, skipJail, authCtx });
+    }
     const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
-    const preValidateForReadOnly = name === 'run_preset' || (tool.profileExec && typeof tool.isReadOnlyCall === 'function');
+    const preValidateForReadOnly = typeof tool.isReadOnlyCall === 'function';
     if (preValidateForReadOnly) {
       validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
     }
-    if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
-      let allowInReadOnly = false;
-      if (tool.preset && name === 'run_preset' && normalizedArgs && typeof normalizedArgs === 'object' && typeof normalizedArgs.name === 'string') {
-        const rawMap = loadPresets() || {};
-        const rawEntry = rawMap[normalizedArgs.name.trim()];
-        if (rawEntry && normalizePresetSpec(rawEntry).readOnly) {
-          allowInReadOnly = true;
-        }
-      } else if (tool.profileExec && typeof tool.isReadOnlyCall === 'function' && tool.isReadOnlyCall(normalizedArgs)) {
-        allowInReadOnly = true;
+    const buildReadOnlyErr = () => {
+      const roPresets = getVisiblePresetEntries(true).map(p => p.name);
+      const hint = roPresets.length
+        ? ` Read-only presets available via run_preset: ${roPresets.slice(0, 6).join(', ')}.`
+        : ' Turn off Read-Only Mode in the Easy MCP dashboard to allow writes or commands.';
+      if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
+        return codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked).${hint}`);
       }
+      return codedError('READ_ONLY', `Server is read-only (file writes and command execution are blocked).${hint}`);
+    };
+    if (effReadOnly && (tool.write || tool.shell || tool.preset || tool.profileExec)) {
+      const allowInReadOnly = typeof tool.isReadOnlyCall === 'function' && !!tool.isReadOnlyCall(normalizedArgs, { loadPresets });
       if (!allowInReadOnly) {
-        if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
-          throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
-        }
-        throw codedError('READ_ONLY', 'Server is read-only (file writes and command execution are blocked)');
+        throw buildReadOnlyErr();
       }
     }
     if (effDisableShell && tool.shell) {
@@ -292,43 +293,42 @@ function createToolRegistry({
     if (!preValidateForReadOnly) {
       validateSchemaValue(normalizedArgs, tool.inputSchema, argFieldPrefix);
     }
-    if (name === 'background_job') {
-      const act = normalizedArgs.action;
-      if ((act === 'start' || act === 'stop') && authCtx && authCtx.scopes && !scopeAllowsShell(authCtx.scopes)) {
-        throw new ScopeError(
-          'mcp:shell',
-          `Insufficient OAuth scope for tool "background_job" action "${act}" (requires "mcp:shell", token has "${authCtx.scope || 'none'}")`
-        );
-      }
-      if ((act === 'start' || act === 'stop') && effReadOnly) {
-        if (profile.readOnlyOverride === 'force_read_only' && !isReadOnly()) {
-          throw codedError('READ_ONLY', `Active profile "${profile.name}" enforces Read-Only mode (file writes and command execution are blocked)`);
-        }
-        throw codedError('READ_ONLY', 'Server is read-only (file writes and command execution are blocked)');
-      }
-      if (act === 'start' && effDisableShell) {
-        if (profile.shellPolicy === 'disabled') {
-          const execAlt = permittedProfileExecTools(profile);
-          const hint = execAlt.length ? ` Use ${execAlt.join(', ')} instead.` : '';
-          throw codedError('PROFILE_BLOCKED', `Tool "background_job" action "start" is disabled by the active profile "${profile.name}".${hint}`);
-        }
-        throw codedError('SHELL_DISABLED', 'Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
-      }
+    if (typeof tool.checkPolicy === 'function') {
+      tool.checkPolicy(normalizedArgs, {
+        profile,
+        effReadOnly,
+        effDisableShell,
+        skipJail,
+        authCtx,
+        buildReadOnlyErr,
+        permittedProfileExecTools
+      });
     }
     return { tool, normalizedArgs };
   }
 
   async function runSingleToolCore(tool, normalizedArgs, subCtx, projectRoot, canonicalRoot) {
     const raw = await tool.run(normalizedArgs, subCtx);
-    if (tool.write || tool.name === 'set_project') {
+    if (tool.write || tool.clearDedupOnRun) {
       runner.clearCommandDedupCache();
     }
     const isRich = raw && typeof raw === 'object' && typeof raw.text === 'string';
-    const text = isRich ? raw.text : String(raw);
+    const rawText = isRich ? raw.text : String(raw);
     const meta = isRich ? (raw.meta || null) : null;
     const isError = !!(isRich && raw.isError);
     const extraRootsForRedact = fsHelpers.getExtraRootsForRedaction();
-    const error = isError ? redactProjectRoot(raw.error || text, projectRoot, canonicalRoot, extraRootsForRedact) : '';
+
+    // Centralized output guardrail: secret redaction, host-path redaction, and UTF-16 surrogate safety
+    const keepRoot = !isError && !!tool.keepProjectRoot;
+    let text = redactSecrets(rawText);
+    if (!keepRoot && projectRoot) {
+      text = redactProjectRoot(text, projectRoot, canonicalRoot, extraRootsForRedact);
+    }
+    text = text.replace(/[\uD800-\uDBFF]$/, '');
+
+    const error = isError
+      ? redactSecrets(redactProjectRoot(raw.error || text, projectRoot, canonicalRoot, extraRootsForRedact))
+      : '';
     return { text, meta, isError, error };
   }
 
@@ -408,15 +408,20 @@ function createToolRegistry({
     return TOOLS.some(x => x.profileExec && !isToolBlockedByProfile(x, profile) && !disabledTools.has(x.name));
   }
 
+  function isToolPolicyHidden(t, policyCtx) {
+    if (policyCtx.effReadOnly && (t.write || t.shell || isProfileExecBlockedByReadOnly(t))) return true;
+    if (policyCtx.effReadOnly && t.preset && policyCtx.visiblePresets.length === 0) return true;
+    if (policyCtx.effDisableShell && t.shell) return true;
+    if (typeof t.isPolicyHidden === 'function' && t.isPolicyHidden(policyCtx)) return true;
+    return false;
+  }
+
   function isToolVisibleInProfile(t, { profile, effReadOnly, effDisableShell, disabledTools, skipJail, visiblePresets, scopes }) {
     if (isToolBlockedByProfile(t, profile)) return false;
-    if (!skipJail && t.name === 'set_project') return false;
-    if (effReadOnly && (t.write || t.shell || isProfileExecBlockedByReadOnly(t))) return false;
-    if (effReadOnly && t.preset && visiblePresets.length === 0) return false;
-    if (effDisableShell && t.shell) return false;
     const hasDetachable = hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly);
-    if (t.name === 'background_job' && (effReadOnly ? (runner.jobs.size === 0 && !hasDetachable) : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) return false;
-    if (t.name === 'run_preset' && visiblePresets.length === 0) return false;
+    if (isToolPolicyHidden(t, { effReadOnly, effDisableShell, skipJail, visiblePresets, activeJobsCount: runner.jobs.size, hasDetachable })) {
+      return false;
+    }
     if (disabledTools.has(t.name)) return false;
     if (scopes && !isToolAllowedByScope(t, scopes)) return false;
     return true;
@@ -432,13 +437,14 @@ function createToolRegistry({
     const skipJail = isSkipJail();
     const disabledTools = getDisabledTools();
     const hasDetachable = hasDetachableToolsActive(profile, visiblePresets, disabledTools, effReadOnly);
-    const policyHidden = !profileBlocked && (
-      (!skipJail && t.name === 'set_project') ||
-      (effReadOnly && (!!(t.write || t.shell || isProfileExecBlockedByReadOnly(t)) || (!!t.preset && visiblePresets.length === 0))) ||
-      (effDisableShell && !!t.shell) ||
-      (t.name === 'background_job' && (effReadOnly ? (runner.jobs.size === 0 && !hasDetachable) : (effDisableShell && runner.jobs.size === 0 && !hasDetachable))) ||
-      (t.name === 'run_preset' && visiblePresets.length === 0)
-    );
+    const policyHidden = !profileBlocked && isToolPolicyHidden(t, {
+      effReadOnly,
+      effDisableShell,
+      skipJail,
+      visiblePresets,
+      activeJobsCount: runner.jobs.size,
+      hasDetachable
+    });
     return {
       profileBlocked,
       profileBlockReason: profileReason || (profileShellBlocked ? 'profile_shell_disabled' : (profileReadOnlyBlocked ? 'profile_read_only' : null)),
@@ -446,6 +452,26 @@ function createToolRegistry({
       effReadOnly,
       effDisableShell
     };
+  }
+
+  function enforceStrictObjectSchema(schema) {
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return schema;
+    const out = { ...schema };
+    if (out.type === 'object' && out.properties && typeof out.properties === 'object') {
+      if (out.additionalProperties === undefined) out.additionalProperties = false;
+      const nextProps = {};
+      for (const [k, v] of Object.entries(out.properties)) {
+        nextProps[k] = enforceStrictObjectSchema(v);
+      }
+      out.properties = nextProps;
+    }
+    if (out.items && typeof out.items === 'object') {
+      out.items = enforceStrictObjectSchema(out.items);
+    }
+    if (Array.isArray(out.oneOf)) {
+      out.oneOf = out.oneOf.map(enforceStrictObjectSchema);
+    }
+    return out;
   }
 
   function toolList(authCtx = null) {
@@ -465,10 +491,10 @@ function createToolRegistry({
     })).map(t => ({
       name: t.name,
       title: FRIENDLY_TOOL_NAMES[t.name] || t.name,
-      description: t.name === 'run_preset'
-        ? `${t.description} Available presets: ${formatPresetsListForDescription(visiblePresets)}.`
+      description: typeof t.formatDescription === 'function'
+        ? t.formatDescription(t.description, { visiblePresets, formatPresetsListForDescription })
         : t.description,
-      inputSchema: t.inputSchema,
+      inputSchema: enforceStrictObjectSchema(t.inputSchema),
       annotations: t.annotations ? { ...t.annotations } : (
         READ_ONLY_TOOLS.has(t.name)
           ? { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: t.name === 'fetch_url' }

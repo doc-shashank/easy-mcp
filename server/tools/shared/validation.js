@@ -63,9 +63,11 @@ function validateSchemaValue(value, schema, fieldPath = 'arguments') {
     }
     const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
     if (props) {
+      const allowedKeys = Object.keys(props);
       for (const k of Object.keys(value)) {
         if (!Object.prototype.hasOwnProperty.call(props, k) && value[k] !== undefined) {
-          throw validationError(`Unexpected argument "${k}" in ${fieldPath}`, k);
+          const hint = allowedKeys.length ? ` (allowed: ${allowedKeys.join(', ')})` : '';
+          throw validationError(`Unexpected argument "${k}" in ${fieldPath}${hint}`, k);
         }
       }
     }

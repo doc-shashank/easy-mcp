@@ -211,8 +211,8 @@ describe('tool upgrades integration suite', () => {
 
     const outline = await registry.callToolDetailed('file_outline', { path: 'math.js' });
     assert.equal(outline.isError, false);
-    assert.match(outline.text, /1-3: function add\(a, b\)/);
-    assert.match(outline.text, /5-8: function multiply\(a, b\)/);
+    assert.match(outline.text, /1: function add\(a, b\)/);
+    assert.match(outline.text, /5: function multiply\(a, b\)/);
 
     const symRead = await registry.callToolDetailed('read_files', { path: 'math.js', symbol: 'multiply' });
     assert.equal(symRead.isError, false);

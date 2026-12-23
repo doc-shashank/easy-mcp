@@ -10,6 +10,8 @@ const tools = [
 
       summary: "List configured local CLI executables, modes, paths, and live REPL session status.",
 
+      keepProjectRoot: true,
+
       annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
       formatSummary(a, m, { isDot, fileNameOf }) {
@@ -103,6 +105,7 @@ const tools = [
       summary: "Run an allowlisted local CLI tool in one-shot, persistent REPL, or auto mode.",
 
       cliExec: true,
+      keepProjectRoot: true,
 
       annotations: {"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},
 

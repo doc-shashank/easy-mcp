@@ -238,4 +238,70 @@ describe('search_files and find_files integration', () => {
     assert.match(ctxJs.text, /4- HIT_TWO/);
     assert.equal(ctxJs.text.includes('HIT_THREE'), false);
   });
+
+  it('supports offset pagination, AbortSignal cancellation, centralized secret/path redaction, and actionable errors', async (t) => {
+    const secretTok = 'SUPER_SECRET_TOKEN_XYZ_999';
+    const { registry, dir } = createTestRegistry(t, {
+      redactSecrets: (s) => String(s ?? '').replaceAll(secretTok, '[REDACTED]'),
+      files: {
+        'a.txt': 'PAGINATE_HIT\n',
+        'b.txt': 'PAGINATE_HIT\n',
+        'c.txt': 'PAGINATE_HIT\n',
+        'leak.txt': `token=${secretTok}\n`
+      }
+    });
+    fs.writeFileSync(path.join(dir, 'bin.dat'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+
+    // find_files offset pagination
+    const f1 = await registry.callToolDetailed('find_files', { pattern: '*.txt', limit: 2, offset: 0 });
+    assert.equal(f1.meta.matchCount, 2);
+    assert.equal(f1.meta.totalMatches, 4);
+    assert.equal(f1.meta.nextOffset, 2);
+    assert.match(f1.text, /pass offset=2 to continue/);
+
+    const f2 = await registry.callToolDetailed('find_files', { pattern: '*.txt', limit: 2, offset: 2 });
+    assert.equal(f2.meta.matchCount, 2);
+    assert.equal(f2.meta.nextOffset, undefined);
+
+    const fPast = await registry.callToolDetailed('find_files', { pattern: '*.txt', limit: 2, offset: 99 });
+    assert.equal(fPast.meta.matchCount, 0);
+    assert.match(fPast.text, /No more matches/);
+
+    // search_files offset pagination
+    const sAll = await registry.callToolDetailed('search_files', { query: 'PAGINATE_HIT', files_only: true });
+    assert.equal(sAll.meta.totalMatchingFiles, 3);
+    const sPage2 = await registry.callToolDetailed('search_files', { query: 'PAGINATE_HIT', files_only: true, offset: 1 });
+    assert.equal(sPage2.meta.offset, 1);
+    assert.equal(sPage2.meta.matchedPaths.length, 2);
+    const sPast = await registry.callToolDetailed('search_files', { query: 'PAGINATE_HIT', offset: 10 });
+    assert.match(sPast.text, /No more matching files/);
+
+    // AbortSignal propagation
+    const ac = new AbortController();
+    ac.abort();
+    const sAborted = await registry.callToolDetailed('search_files', { query: 'PAGINATE_HIT' }, '', 'MCP', '', null, { signal: ac.signal });
+    assert.match(sAborted.text, /search aborted/);
+    const fAborted = await registry.callToolDetailed('find_files', { pattern: '*.txt' }, '', 'MCP', '', null, { signal: ac.signal });
+    assert.match(fAborted.text, /search aborted/);
+
+    // Centralized output guardrail redacts secrets even in read_files
+    const readLeak = await registry.callToolDetailed('read_files', { path: 'leak.txt' });
+    assert.equal(readLeak.text.includes(secretTok), false);
+    assert.match(readLeak.text, /\[REDACTED\]/);
+
+    // Actionable BINARY_FILE error suggests list_directory
+    await assertRejectsCode(() => registry.callTool('read_files', { path: 'bin.dat' }), 'BINARY_FILE');
+    await assert.rejects(() => registry.callTool('read_files', { path: 'bin.dat' }), /list_directory/);
+
+    // Actionable READ_ONLY error lists available read-only presets
+    const { registry: roReg } = createTestRegistry(t, {
+      readOnly: true,
+      presets: { check: { argv: ['node', '-v'], readOnly: true } },
+      files: { 'a.txt': 'hi\n' }
+    });
+    await assert.rejects(
+      () => roReg.callTool('write_files', { files: [{ path: 'a.txt', content: 'x' }] }),
+      /Read-only presets available via run_preset: check/
+    );
+  });
 });

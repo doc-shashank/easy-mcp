@@ -10,7 +10,7 @@ const BATCH_SUBCALL_MIN_INTERVAL_MS = 100;
 const BATCH_TOOL_NAMES = new Set(['batch', 'batch_read', 'batch_search']);
 const SEARCH_BATCH_TOOLS = new Set(['search_files', 'find_files']);
 const PIPE_SOURCE_TOOLS = new Set(['search_files', 'find_files']);
-const PIPE_TARGET_TOOLS = new Set(['read_files', 'file_outline']);
+const PIPE_TARGET_TOOLS = new Set(['read_files']);
 
   function validateBatchStepPiping(calls) {
     const idToIndices = new Map();
@@ -37,7 +37,7 @@ const PIPE_TARGET_TOOLS = new Set(['read_files', 'file_outline']);
           throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step "${refId}": source tool "${srcTool}" is not pipeable (only search_files and find_files are supported)`);
         }
         if (!PIPE_TARGET_TOOLS.has(stepToolName)) {
-          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step "${refId}": target tool "${stepToolName}" does not support from_step piping (only read_files and file_outline are supported)`);
+          throw codedError('VALIDATION_ERROR', `Invalid calls[${i}].from_step "${refId}": target tool "${stepToolName}" does not support from_step piping (only read_files is supported)`);
         }
         const rawArgs = (rawStep.arguments && typeof rawStep.arguments === 'object') ? rawStep.arguments : {};
         if (rawArgs.paths !== undefined || rawArgs.ranges !== undefined || rawArgs.path !== undefined) {
@@ -147,6 +147,7 @@ const tools = [
       summary: "Execute up to 15 tool calls in a single turn with parallel read waves and unified Undo.",
 
       batchTool: true,
+      keepProjectRoot: true,
 
       annotations: {"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},
 
@@ -166,7 +167,7 @@ const tools = [
         return { ...meta, steps: undefined };
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, optional per-step run_if ("always" | "on_success" | "on_error") conditionals, typed from_step path piping (search_files/find_files -> read_files/file_outline), and unified 1-click Undo. For purely search-only exploration, prefer batch_search; for mixed read-only exploration, prefer batch_read instead (readOnlyHint: true).',
+      description: 'Execute 1 to 15 mixed or mutating Easy MCP tool calls in a single turn with parallel read waves, sequential write barriers, optional per-step run_if ("always" | "on_success" | "on_error") conditionals, typed from_step path piping (search_files/find_files -> read_files), and unified 1-click Undo. For purely search-only exploration, prefer batch_search; for mixed read-only exploration, prefer batch_read instead (readOnlyHint: true).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -182,7 +183,7 @@ const tools = [
                 tool: { type: 'string', minLength: 1, description: 'Name of the tool to invoke (cannot be "batch", "batch_read", or "batch_search").' },
                 arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' },
                 run_if: { type: 'string', enum: ['always', 'on_success', 'on_error'], description: 'Optional execution condition: "on_error" runs only if an earlier step failed (even when stop_on_error is true), "always" runs regardless of prior errors, "on_success" runs only if all prior steps succeeded.' },
-                from_step: { type: 'string', minLength: 1, description: 'Optional earlier search_files/find_files step id whose matched paths are injected into arguments.paths for read_files or file_outline.' },
+                from_step: { type: 'string', minLength: 1, description: 'Optional earlier search_files/find_files step id whose matched paths are injected into arguments.paths for read_files.' },
                 max_paths: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional maximum number of paths piped from from_step (1–20, default 15).' }
               },
               required: ['tool']
@@ -801,6 +802,9 @@ const tools = [
 
       summary: "Execute up to 15 read-only tool calls in parallel in a single turn (readOnlyHint: true).",
 
+      batchTool: true,
+      keepProjectRoot: true,
+
       annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
       formatSummary(a, m, { isDot, fileNameOf }) {
@@ -819,7 +823,7 @@ const tools = [
         return { ...meta, steps: undefined };
       },
       category: 'Workflow',
-      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn, with optional run_if conditionals and typed from_step path piping (search_files/find_files -> read_files/file_outline). For search-only batches (search_files / find_files), prefer batch_search instead. Rejects any mutating or command-executing sub-call before execution.',
+      description: 'Execute 1 to 15 read-only Easy MCP tool calls in parallel (up to 5 concurrent workers) in a single turn, with optional run_if conditionals and typed from_step path piping (search_files/find_files -> read_files). For search-only batches (search_files / find_files), prefer batch_search instead. Rejects any mutating or command-executing sub-call before execution.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -835,7 +839,7 @@ const tools = [
                 tool: { type: 'string', minLength: 1, description: 'Name of a read-only tool to invoke (cannot be "batch", "batch_read", or "batch_search").' },
                 arguments: { type: 'object', description: 'Arguments object passed to the sub-tool.' },
                 run_if: { type: 'string', enum: ['always', 'on_success', 'on_error'], description: 'Optional execution condition: "always", "on_success", or "on_error".' },
-                from_step: { type: 'string', minLength: 1, description: 'Optional earlier search_files/find_files step id whose matched paths are injected into arguments.paths for read_files or file_outline.' },
+                from_step: { type: 'string', minLength: 1, description: 'Optional earlier search_files/find_files step id whose matched paths are injected into arguments.paths for read_files.' },
                 max_paths: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional maximum number of paths piped from from_step (1–20, default 15).' }
               },
               required: ['tool']
@@ -888,6 +892,9 @@ const tools = [
       friendlyName: "Batch Search Calls",
 
       summary: "Execute up to 15 search_files / find_files calls in parallel in a single turn (readOnlyHint: true).",
+
+      batchTool: true,
+      keepProjectRoot: true,
 
       annotations: {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
 
