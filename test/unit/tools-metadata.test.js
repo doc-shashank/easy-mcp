@@ -26,14 +26,19 @@ describe('tool registry metadata invariants', () => {
       assert.ok(toolsMod.TOOL_CATEGORIES.includes(tool.category), `${tool.name} has invalid category: ${tool.category}`);
       assert.ok(tool.inputSchema && typeof tool.inputSchema === 'object', `${tool.name} missing inputSchema`);
       assert.ok(tool.annotations && typeof tool.annotations === 'object', `${tool.name} missing annotations`);
-      assert.equal(typeof tool.formatSummary, 'function', `${tool.name} missing formatSummary`);
       assert.equal(typeof tool.run, 'function', `${tool.name} missing run`);
 
       // Derived lookup tables stay in sync
       assert.equal(toolsMod.FRIENDLY_TOOL_NAMES[tool.name], tool.friendlyName);
       assert.equal(toolsMod.TOOL_SUMMARIES[tool.name], tool.summary);
 
-      // Summary formatter never returns empty
+      // Summary formatter (either summary-tokens.js structured builder or tool.formatSummary) never returns empty
+      const tokens = toolsMod.formatCallSummaryTokens(tool.name, {}, {});
+      const hasStructuredTokens = Array.isArray(tokens) && tokens.some(tok => tok && tok.t !== 'plain');
+      assert.ok(
+        hasStructuredTokens || typeof tool.formatSummary === 'function',
+        `${tool.name} missing summary formatter (neither structured summary-tokens builder nor formatSummary)`
+      );
       const formatted = toolsMod.formatCallSummary(tool.name, {}, {});
       assert.ok(typeof formatted === 'string' && formatted.length > 0, `${tool.name} formatCallSummary returned empty`);
 

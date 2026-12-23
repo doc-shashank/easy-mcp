@@ -515,35 +515,13 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     }
   }
 
-  // Async .gitattributes EOL cache (per projectRoot, 10s TTL)
-  let gitAttrEolCache = { root: '', ts: 0, eol: null };
-  async function getRepoGitattributesEolAsync(projectRoot) {
-    const now = Date.now();
-    if (gitAttrEolCache.root === projectRoot && now - gitAttrEolCache.ts < 10000) {
-      return gitAttrEolCache.eol;
-    }
-    let eol = null;
-    try {
-      const raw = await fs.promises.readFile(path.join(projectRoot, '.gitattributes'), 'utf8');
-      if (/(?:^|\s)eol=crlf\b/im.test(raw)) eol = '\r\n';
-      else if (/(?:^|\s)eol=lf\b/im.test(raw)) eol = '\n';
-    } catch {}
-    gitAttrEolCache = { root: projectRoot, ts: now, eol };
-    return eol;
-  }
-
-  async function detectPreferredEolAsync(prevBuf, projectRoot) {
-    if (Buffer.isBuffer(prevBuf) && prevBuf.length > 0) {
-      const s = prevBuf.toString('utf8');
-      const totalLf = (s.match(/\n/g) || []).length;
-      if (totalLf > 0) {
-        const crlfCount = (s.match(/\r\n/g) || []).length;
-        const lfOnlyCount = totalLf - crlfCount;
-        if (crlfCount > 0 && crlfCount >= lfOnlyCount) return '\r\n';
-        if (lfOnlyCount > 0) return '\n';
-      }
-    }
-    return await getRepoGitattributesEolAsync(projectRoot);
+  function detectPreferredEol(prevBuf) {
+    if (!Buffer.isBuffer(prevBuf) || prevBuf.length === 0) return null;
+    const s = prevBuf.toString('utf8');
+    const totalLf = (s.match(/\n/g) || []).length;
+    if (totalLf === 0) return null;
+    const crlfCount = (s.match(/\r\n/g) || []).length;
+    return crlfCount >= (totalLf - crlfCount) ? '\r\n' : '\n';
   }
 
   function normalizeEol(content, targetEol) {
@@ -551,6 +529,19 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     if (targetEol === '\r\n') return content.replace(/\r?\n/g, '\r\n');
     if (targetEol === '\n') return content.replace(/\r\n/g, '\n');
     return content;
+  }
+
+  async function readPrevForSnapshot(abs, rel, { label = 'File' } = {}) {
+    const st = await fs.promises.stat(abs);
+    if (st.isDirectory()) return { st, prevBuf: null, snapReason: '' };
+    if (st.size <= MAX_SINGLE_SNAPSHOT_BYTES) {
+      return { st, prevBuf: await fs.promises.readFile(abs), snapReason: '' };
+    }
+    return {
+      st,
+      prevBuf: null,
+      snapReason: `${label} ${rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`
+    };
   }
 
   async function loadGitignoreMatcherAsync(root) {
@@ -757,16 +748,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
   }
 
   function resolveWritePath(rawPath, allowShellScope) {
-    if (typeof pathGuard.resolveForWrite === 'function') {
-      return pathGuard.resolveForWrite(rawPath, { allowShellScope });
-    }
-    const abs = pathGuard.resolveInProject(rawPath, { write: true });
-    if (typeof pathGuard.assertWritable === 'function') pathGuard.assertWritable(abs);
-    pathGuard.assertNotSensitive(abs);
-    pathGuard.assertNotGitInternal(abs, { forceBlock: !allowShellScope });
-    const rel = pathGuard.relOf(abs);
-    const root = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(abs)?.path : null) || getProjectRoot();
-    return { abs, rel, root };
+    return pathGuard.resolveForWrite(rawPath, { allowShellScope });
   }
 
   async function writeFilesAtomically(items, ctx, { mkdir = false, snapReason = '' } = {}) {
@@ -824,9 +806,9 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     MAX_SINGLE_SNAPSHOT_BYTES,
     withFileLock,
     resolveWritePath,
+    readPrevForSnapshot,
     writeFilesAtomically,
-    getRepoGitattributesEolAsync,
-    detectPreferredEolAsync,
+    detectPreferredEol,
     normalizeEol,
     loadGitignoreMatcherAsync,
     walkFiles,

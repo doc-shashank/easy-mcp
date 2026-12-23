@@ -258,10 +258,10 @@ describe('file tools integration', () => {
     assertWithinBudget(res.contents[0].text, 60000, 'readResource');
   });
 
-  it('supports edit_files top-level path default, replace_all, .gitattributes CRLF, and concurrent file lock serialization', async (t) => {
+  it('supports edit_files top-level path default, replace_all, EOL preservation, and concurrent file lock serialization', async (t) => {
     const { dir, registry } = createTestRegistry(t, {
       files: {
-        '.gitattributes': '* text=auto eol=crlf\n',
+        'crlf.txt': 'first\r\nsecond\r\n',
         'single.txt': 'only-one-line',
         'batch-edit.txt': 'l1\nl2\nl3\nl4\nl5\n',
         'multi.txt': 'foo\nbar\nfoo\nbaz\n',
@@ -301,9 +301,11 @@ describe('file tools integration', () => {
     assert.equal(delLine.isError, false);
     assert.equal(fs.readFileSync(path.join(dir, 'multi.txt'), 'utf8'), 'FOO\nFOO\nbaz\n');
 
-    // .gitattributes eol=crlf applied when single-line file gains newlines
+    // Existing CRLF file preserves CRLF on write_files overwrite; single-line file keeps caller LF
+    await registry.callTool('write_files', { files: [{ path: 'crlf.txt', content: 'a\nb\n' }] });
+    assert.equal(fs.readFileSync(path.join(dir, 'crlf.txt'), 'utf8'), 'a\r\nb\r\n');
     await registry.callTool('edit_files', { path: 'single.txt', edits: [{ old_text: 'only-one-line', new_text: 'line1\nline2' }] });
-    assert.equal(fs.readFileSync(path.join(dir, 'single.txt'), 'utf8'), 'line1\r\nline2');
+    assert.equal(fs.readFileSync(path.join(dir, 'single.txt'), 'utf8'), 'line1\nline2');
 
     // Concurrent edits on the same file are serialized cleanly by withFileLock
     await Promise.all([
@@ -430,7 +432,7 @@ describe('file tools integration', () => {
       assert.equal(fs.readFileSync(path.join(dir, 'CaseFile.txt'), 'utf8'), 'case payload\n');
     }
 
-    // move_file rejects moving a directory into itself (without leaving orphan subdirs) and rejects overwriting a directory
+    // move_file rejects moving a directory into itself (without leaving orphan subdirs) and rejects overwriting existing files or directories
     fs.mkdirSync(path.join(dir, 'folderA'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'folderB'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'folderA', 'f.txt'), 'a\n');
@@ -438,6 +440,7 @@ describe('file tools integration', () => {
     assert.equal(fs.existsSync(path.join(dir, 'folderA', 'sub')), false, 'Failed self-move must not leave orphan parent dirs');
     await assertRejectsCode(() => registry.callTool('move_file', { from: 'folderA', to: 'folderB' }), 'EISDIR');
     await assertRejectsCode(() => registry.callTool('move_file', { from: 'same.txt', to: 'folderB' }), 'EISDIR');
+    await assertRejectsCode(() => registry.callTool('move_file', { from: 'same.txt', to: 'short.txt' }), 'EEXIST');
 
     // Concurrent write_files + delete_file on the same path serialize cleanly via withFileLock
     const results = await Promise.allSettled([

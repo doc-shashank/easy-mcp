@@ -4,8 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { sha256Buf, codedError } = require('../../security');
 const { buildDiffTextMeta, MAX_EDIT_DIFF_CHARS } = require('../shared/edit-engine');
-const { pathExists, movePathCrossDevice } = require('../shared/fs-helpers');
-const { formatBytesShort } = require('../shared/output');
+const { movePathCrossDevice } = require('../shared/fs-helpers');
 
 function isBinaryBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
@@ -34,12 +33,6 @@ function buildWriteDiffMeta(existed, prevBuf, finalContent) {
   return buildDiffTextMeta(prevBuf.toString('utf8'), finalContent, 1);
 }
 
-function isWorkspaceRootPath(pathGuard, abs, getProjectRoot) {
-  return typeof pathGuard.isWorkspaceRoot === 'function'
-    ? pathGuard.isWorkspaceRoot(abs)
-    : (pathGuard.realpathOrAncestor(abs) === pathGuard.realpathOrAncestor(getProjectRoot()));
-}
-
 function isSubPath(parentDir, candidate) {
   const rel = process.platform === 'win32'
     ? path.relative(parentDir.toLowerCase(), candidate.toLowerCase())
@@ -53,21 +46,6 @@ const tools = [
     friendlyName: 'Write Files',
     summary: 'Create or overwrite one or more text files atomically in one call.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    formatSummary(a, m, { fileNameOf }) {
-      const metaFiles = Array.isArray(m.files) ? m.files : [];
-      if (metaFiles.length === 1) {
-        const f0 = metaFiles[0] || {};
-        const p = fileNameOf(f0.path || '(unknown)');
-        const verb = f0.created === false ? 'Wrote' : 'Created';
-        return f0.lines > 0 ? `${verb} ${p} +${f0.lines}` : `${verb} ${p}`;
-      }
-      const list = (metaFiles.length
-        ? metaFiles.map(x => x.path)
-        : (Array.isArray(a.files) ? a.files.map(x => x?.path).filter(Boolean) : [])).map(fileNameOf);
-      if (list.length === 1) return `Written to ${list[0]}`;
-      const preview = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3} more` : '');
-      return `Written to ${list.length} files${preview ? ': ' + preview : ''}`;
-    },
     compactMeta(meta) {
       if (!Array.isArray(meta.files)) return meta;
       return {
@@ -98,47 +76,39 @@ const tools = [
     },
     write: true,
     async run({ files }, ctx, deps) {
-      if (!Array.isArray(files) || files.length === 0) {
-        throw codedError('VALIDATION_ERROR', 'files must be a non-empty array of { path, content } objects');
-      }
       const preChecked = [];
       const seenAbs = new Set();
       for (const f of files) {
-        if (!f || typeof f.path !== 'string' || !f.path.trim() || typeof f.content !== 'string') {
+        if (!f.path.trim()) {
           throw codedError('VALIDATION_ERROR', 'Each entry in files must have a non-empty string path and string content');
         }
-        const { abs, rel, root } = deps.fs.resolveWritePath(f.path, ctx.allowShellScope);
+        const { abs, rel } = deps.fs.resolveWritePath(f.path, ctx.allowShellScope);
         const normKey = process.platform === 'win32' ? abs.toLowerCase() : abs;
         if (seenAbs.has(normKey)) {
           throw codedError('VALIDATION_ERROR', `Duplicate path in write_files: "${rel}"`);
         }
         seenAbs.add(normKey);
-        preChecked.push({ abs, rel, root, content: f.content });
+        preChecked.push({ abs, rel, content: f.content });
       }
 
       return await deps.fs.withFileLock(preChecked.map(x => x.abs), async () => {
         let snapReason = '';
-        const validated = await Promise.all(preChecked.map(async (item) => {
-          const { abs, rel, root, content } = item;
+        const validated = await Promise.all(preChecked.map(async ({ abs, rel, content }) => {
           let existed = false;
           let prevBuf = null;
           try {
-            const st = await fs.promises.stat(abs);
-            if (st.isDirectory()) {
+            const snap = await deps.fs.readPrevForSnapshot(abs, rel, { label: 'Previous file' });
+            if (snap.st.isDirectory()) {
               throw codedError('EISDIR', `Path is a directory, not a file: ${rel}`);
             }
             existed = true;
-            if (st.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
-              prevBuf = await fs.promises.readFile(abs);
-            } else if (!snapReason) {
-              snapReason = `Previous file ${rel} exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
-            }
+            prevBuf = snap.prevBuf;
+            if (snap.snapReason && !snapReason) snapReason = snap.snapReason;
           } catch (err) {
             if (err && err.code === 'EISDIR') throw err;
             if (err && err.code !== 'ENOENT') throw deps.fs.wrapFsErr(err, rel);
           }
-          const targetEol = await deps.fs.detectPreferredEolAsync(prevBuf, root);
-          const finalContent = deps.fs.normalizeEol(content, targetEol);
+          const finalContent = deps.fs.normalizeEol(content, deps.fs.detectPreferredEol(prevBuf));
           const newBuf = Buffer.from(finalContent, 'utf8');
           return { abs, rel, content: finalContent, newBuf, existed, prevBuf };
         }));
@@ -147,8 +117,7 @@ const tools = [
 
         const metaFiles = [];
         const linesOut = [];
-        for (const item of validated) {
-          const { rel, content, newBuf, existed, prevBuf } = item;
+        for (const { rel, content, newBuf, existed, prevBuf } of validated) {
           const bytes = newBuf.length;
           const lines = content.length === 0 ? 0 : content.split('\n').length;
           const diffMeta = buildWriteDiffMeta(existed, prevBuf, content);
@@ -166,9 +135,6 @@ const tools = [
     friendlyName: 'Delete File',
     summary: 'Delete a single file inside the project folder (reversible via Undo).',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    formatSummary(a, m, { fileNameOf }) {
-      return `Deleted ${fileNameOf(m.path || a.path || '(unknown)')}`;
-    },
     compactMeta(meta) {
       const { removedText, insertedText, ...rest } = meta;
       return rest;
@@ -182,32 +148,26 @@ const tools = [
     },
     write: true,
     async run({ path: p }, ctx, deps) {
-      if (!String(p).trim()) throw codedError('VALIDATION_ERROR', 'path must be a non-empty string');
+      if (!p.trim()) throw codedError('VALIDATION_ERROR', 'path must be a non-empty string');
       const { abs, rel } = deps.fs.resolveWritePath(p, ctx.allowShellScope);
       return await deps.fs.withFileLock(abs, async () => {
-        let st;
-        try { st = await fs.promises.stat(abs); }
-        catch (err) {
+        let snap;
+        try {
+          snap = await deps.fs.readPrevForSnapshot(abs, rel, { label: 'Deleted file' });
+        } catch (err) {
           if (err && err.code === 'ENOENT') throw codedError('ENOENT', `Not found: ${p}.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
           throw deps.fs.wrapFsErr(err, rel);
         }
-        if (st.isDirectory()) throw codedError('EISDIR', 'delete_file only deletes files, not folders');
-        if (isWorkspaceRootPath(deps.pathGuard, abs, deps.getProjectRoot)) {
+        if (snap.st.isDirectory()) throw codedError('EISDIR', 'delete_file only deletes files, not folders');
+        if (deps.pathGuard.isWorkspaceRoot(abs)) {
           throw codedError('VALIDATION_ERROR', rel === '.' ? 'Cannot delete the project folder itself' : 'Cannot delete a mounted root folder');
-        }
-        let prevBuf = null;
-        let snapReason = '';
-        if (st.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
-          try { prevBuf = await fs.promises.readFile(abs); }
-          catch (e) { snapReason = `Could not snapshot deleted file: ${e.message}`; }
-        } else {
-          snapReason = `Deleted file exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
         }
         try {
           await fs.promises.unlink(abs);
         } catch (err) {
           throw deps.fs.wrapFsErr(err, rel);
         }
+        const { st, prevBuf, snapReason } = snap;
         if (ctx?.recordSnapshot) {
           ctx.recordSnapshot(
             snapReason ? [] : [{ kind: 'file', abs, rel, existed: true, prevBuf, postHash: null }],
@@ -233,20 +193,8 @@ const tools = [
     friendlyName: 'Move / Rename File',
     summary: 'Move or rename a file or folder inside the project directory.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    formatSummary(a, m) {
-      const from = m.from || a.from || '?';
-      const to = m.to || a.to || '?';
-      const fromPosix = String(from).replace(/\\/g, '/');
-      const toPosix = String(to).replace(/\\/g, '/');
-      const oldDir = path.posix.dirname(fromPosix);
-      const newDir = path.posix.dirname(toPosix);
-      const oldBase = path.posix.basename(fromPosix);
-      const newBase = path.posix.basename(toPosix);
-      if (oldDir === newDir) return `Renamed ${oldBase} to ${newBase}`;
-      return `Moved ${oldBase} from ${oldDir} to ${newDir}`;
-    },
     category: 'File Write',
-    description: 'Move or rename a file or folder in the project folder or mounted @alias root (from -> to). Missing parent folders of the destination are created. Rejects moving a directory into itself or overwriting an existing directory.',
+    description: 'Move or rename a file or folder in the project folder or mounted @alias root (from -> to). Missing parent folders of the destination are created. Rejects moving a directory into itself or overwriting an existing file or directory.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -257,7 +205,7 @@ const tools = [
     },
     write: true,
     async run({ from, to }, ctx, deps) {
-      if (!String(from).trim() || !String(to).trim()) {
+      if (!from.trim() || !to.trim()) {
         throw codedError('VALIDATION_ERROR', 'Both from and to must be non-empty paths');
       }
       const { abs: src, rel: srcRel } = deps.fs.resolveWritePath(from, ctx.allowShellScope);
@@ -270,10 +218,10 @@ const tools = [
           if (err && err.code === 'ENOENT') throw codedError('ENOENT', `Not found: ${from}.${await deps.fs.suggestNearbyFilesAsync(src)}`);
           throw deps.fs.wrapFsErr(err, srcRel);
         }
-        if (isWorkspaceRootPath(deps.pathGuard, src, deps.getProjectRoot)) {
+        if (deps.pathGuard.isWorkspaceRoot(src)) {
           throw codedError('VALIDATION_ERROR', srcRel === '.' ? 'Cannot move the project folder itself' : 'Cannot move a mounted root folder');
         }
-        if (isWorkspaceRootPath(deps.pathGuard, dst, deps.getProjectRoot)) {
+        if (deps.pathGuard.isWorkspaceRoot(dst)) {
           throw codedError('VALIDATION_ERROR', 'Cannot overwrite a workspace root folder');
         }
         if (srcStat.isDirectory()) {
@@ -283,7 +231,7 @@ const tools = [
           await deps.pathGuard.assertDirHasNoSensitiveFiles(src);
           await deps.pathGuard.assertDirHasNoGitInternal(src, { forceBlock: !ctx.allowShellScope });
         }
-        const targetBase = path.basename(String(to).trim());
+        const targetBase = path.basename(to.trim());
         const sameCanonicalPath = process.platform === 'win32'
           ? src.toLowerCase() === dst.toLowerCase()
           : src === dst;
@@ -300,30 +248,20 @@ const tools = [
             };
           }
         }
-        const dstExisted = isCaseOnlyWin32Rename ? false : await pathExists(dstActual);
-        let dstPrevBuf = null;
-        let postHash = null;
-        let snapReason = '';
-        if (dstExisted) {
-          let dstStat;
-          try {
-            dstStat = await fs.promises.stat(dstActual);
-          } catch (e) {
-            snapReason = `Could not snapshot destination: ${e.message}`;
+        if (!isCaseOnlyWin32Rename) {
+          let dstStat = null;
+          try { dstStat = await fs.promises.stat(dstActual); } catch (err) {
+            if (err && err.code !== 'ENOENT') throw deps.fs.wrapFsErr(err, dstRelInit);
           }
           if (dstStat) {
             if (dstStat.isDirectory()) {
               throw codedError('EISDIR', `Cannot overwrite existing directory: ${dstRelInit}`);
             }
-            if (dstStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
-              try { dstPrevBuf = await fs.promises.readFile(dstActual); }
-              catch (e) { snapReason = `Could not snapshot destination: ${e.message}`; }
-            } else {
-              snapReason = `Overwritten destination exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
-            }
+            throw codedError('EEXIST', `Destination already exists: ${dstRelInit}`);
           }
         }
-        if (!snapReason && srcStat.isFile() && srcStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
+        let postHash = null;
+        if (srcStat.isFile() && srcStat.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
           try { postHash = sha256Buf(await fs.promises.readFile(src)); } catch {}
         }
         const dstRel = isCaseOnlyWin32Rename
@@ -340,20 +278,15 @@ const tools = [
         }
         const renamed = path.posix.dirname(String(srcRel).replace(/\\/g, '/')) === path.posix.dirname(String(dstRel).replace(/\\/g, '/'));
         if (ctx?.recordSnapshot) {
-          ctx.recordSnapshot(
-            snapReason ? [] : [{
-              kind: 'move',
-              srcAbs: src,
-              srcRel,
-              dstAbs: dstActual,
-              dstRel,
-              dstExisted,
-              dstPrevBuf,
-              postHash,
-              caseOnlyRename: isCaseOnlyWin32Rename
-            }],
-            snapReason
-          );
+          ctx.recordSnapshot([{
+            kind: 'move',
+            srcAbs: src,
+            srcRel,
+            dstAbs: dstActual,
+            dstRel,
+            postHash,
+            caseOnlyRename: isCaseOnlyWin32Rename
+          }], '');
         }
         return { text: `${renamed ? 'Renamed' : 'Moved'} ${srcRel} -> ${dstRel}`, meta: { from: srcRel, to: dstRel, renamed } };
       });

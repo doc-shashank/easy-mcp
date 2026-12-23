@@ -1152,8 +1152,8 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
           const title = (f.path || '(file)') + (editsArr.length > 1 ? ' #' + (idx + 1) : '') + lineTag;
           const multiOcc = mInfo && Number(mInfo.occurrences) > 1;
           const fromArgs = !!(mInfo && mInfo._fromArgs);
-          const oldStartLine = multiOcc || fromArgs ? null : (mInfo?.origStartLine ?? mInfo?.startLine ?? null);
-          const newStartLine = multiOcc || fromArgs ? null : (mInfo?.finalStartLine ?? mInfo?.startLine ?? null);
+          const oldStartLine = multiOcc || fromArgs ? null : (mInfo?.startLine ?? null);
+          const newStartLine = multiOcc || fromArgs ? null : (mInfo?.startLine ?? null);
           const badges = [];
           if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
           else if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
