@@ -1,6 +1,6 @@
 {
   "name": "@doc-shashank/easy-mcp",
-  "version": "3.0.0-beta.1",
+  "version": "3.0.0",
   "description": "Connect a local project folder to web AI clients over MCP, with a plain web dashboard. Zero dependencies.",
   "author": "Anh Phong",
   "license": "MIT",
