@@ -1,11 +1,10 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 const { buildSafeChildEnv, codedError } = require('../../security');
 const { normalizePresetSpec } = require('../../presets');
-const { stripAnsi, sliceCommandOutput, formatWrappedCommandOutput, redactProjectRoot } = require('./output');
+const { stripAnsi, formatWrappedCommandOutput } = require('./output');
 const {
   MIN_DETACH_AFTER_MS,
   MAX_DETACH_AFTER_MS,
@@ -15,298 +14,223 @@ const {
   formatDurationMs,
   killProcessTree
 } = require('./process-primitives');
+const {
+  isRegularFileAsync,
+  findSystemBinaryAsync,
+  resolveShellCommandAsync,
+  resolveWin32PresetSpawn,
+  resolveProfileBinary
+} = require('./process-resolver');
+const { MAX_FINISHED_JOBS, MAX_RUNNING_JOBS, createJobStore } = require('./job-store');
+const { normalizeShellCmd, canonKeyPath, createRunCoalescer } = require('./run-coalescer');
 
-const MAX_FINISHED_JOBS = 20;
-const MAX_RUNNING_JOBS = 10;
+function buildExecSchemaProps({ minTimeoutMs = 1000, includeDetach = true, subject = 'command' } = {}) {
+  const props = {
+    timeout_ms: {
+      type: 'number',
+      minimum: minTimeoutMs,
+      maximum: 600000,
+      description: `Optional hard timeout in milliseconds (${minTimeoutMs}–600000, default 120000).`
+    }
+  };
+  if (includeDetach) {
+    props.detach_after_ms = {
+      type: 'number',
+      minimum: MIN_DETACH_AFTER_MS,
+      maximum: MAX_DETACH_AFTER_MS,
+      description: `Milliseconds before auto-detaching a slow ${subject} to background_job (${MIN_DETACH_AFTER_MS}–${MAX_DETACH_AFTER_MS}, default ${DEFAULT_DETACH_AFTER_MS}; cannot be disabled).`
+    };
+  }
+  props.max_output_chars = {
+    type: 'integer',
+    minimum: 2000,
+    maximum: 60000,
+    description: 'Optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).'
+  };
+  props.force = {
+    type: 'boolean',
+    description: 'Bypass duplicate-command coalescing and force a fresh run.'
+  };
+  return props;
+}
+
+function parseExecOptions(
+  { timeout_ms, detach_after_ms, max_output_chars } = {},
+  { minTimeoutMs = 1, defaultTimeoutMs = 120000, defaultMaxOutputChars = 20000, clamp = false } = {}
+) {
+  if (clamp) {
+    return {
+      timeoutMs: timeout_ms !== undefined ? Math.min(Math.max(minTimeoutMs, Number(timeout_ms) || defaultTimeoutMs), 600000) : defaultTimeoutMs,
+      detachAfterMs: clampDetachAfterMs(detach_after_ms),
+      maxOutputChars: max_output_chars !== undefined ? Math.min(Math.max(2000, Number(max_output_chars) || defaultMaxOutputChars), 60000) : defaultMaxOutputChars,
+      hasExplicitTimeout: timeout_ms !== undefined
+    };
+  }
+  if (timeout_ms !== undefined && (!Number.isFinite(timeout_ms) || timeout_ms < minTimeoutMs || timeout_ms > 600000)) {
+    throw codedError('VALIDATION_ERROR', `timeout_ms must be a number between ${minTimeoutMs} and 600000`);
+  }
+  if (detach_after_ms !== undefined && (!Number.isFinite(detach_after_ms) || detach_after_ms < MIN_DETACH_AFTER_MS || detach_after_ms > MAX_DETACH_AFTER_MS)) {
+    throw codedError('VALIDATION_ERROR', `detach_after_ms must be a number between ${MIN_DETACH_AFTER_MS} and ${MAX_DETACH_AFTER_MS} (cannot be disabled)`);
+  }
+  if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
+    throw codedError('VALIDATION_ERROR', 'max_output_chars must be an integer between 2000 and 60000');
+  }
+  return {
+    timeoutMs: timeout_ms !== undefined ? timeout_ms : defaultTimeoutMs,
+    detachAfterMs: clampDetachAfterMs(detach_after_ms),
+    maxOutputChars: max_output_chars !== undefined ? max_output_chars : defaultMaxOutputChars,
+    hasExplicitTimeout: timeout_ms !== undefined
+  };
+}
+
+function formatCommandRunResult(r, {
+  subject = 'exact same command',
+  detachSubject = 'Command',
+  detachAfterMs = DEFAULT_DETACH_AFTER_MS,
+  maxOutputChars = 20000,
+  metaBase = {},
+  outputSuffix = '',
+  redactSecrets = (s) => String(s ?? '')
+} = {}) {
+  const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
+  if (r.coalesced && r.running) {
+    const prefix = r.jobId
+      ? `[Coalesced: ${subject} is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
+      : `[Coalesced: ${subject} is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
+    const text = formatWrappedCommandOutput(prefix, r.output, maxOutputChars, '(no output yet)', redactSecrets);
+    return { text, meta: { ...metaBase, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
+  }
+  if (r.coalesced && r.cached) {
+    const prefix = `[Deduplicated: ${subject} finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
+    const text = formatWrappedCommandOutput(prefix, r.output, maxOutputChars, '(no output)', redactSecrets);
+    return {
+      text,
+      meta: { ...metaBase, coalesced: true, cached: true, exitCode: r.exitCode },
+      isError: r.exitCode !== 0,
+      error: r.exitCode !== 0 ? text : ''
+    };
+  }
+  if (r.detached) {
+    const prefix = `${warnPrefix}${detachSubject} is still running after ${detachAfterMs} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
+    const text = formatWrappedCommandOutput(prefix, r.output, maxOutputChars, '(no output yet)', redactSecrets);
+    return {
+      text,
+      meta: { ...metaBase, detached: true, jobId: r.jobId, pid: r.pid }
+    };
+  }
+  const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, (r.output || '') + outputSuffix, maxOutputChars, '(no output)', redactSecrets);
+  return {
+    text,
+    meta: { ...metaBase, exitCode: r.exitCode },
+    isError: r.exitCode !== 0,
+    error: r.exitCode !== 0 ? text : ''
+  };
+}
 
 function createProcessRunner({
   pathGuard,
   getProjectRoot,
-  isSkipJail = () => false,
   loadPresets,
   redactSecrets = (s) => String(s ?? ''),
   onLog = () => {},
   onJobsChanged,
   onJobActivity = null,
-  resolveActiveProfile,
   getCliRunner = () => null,
   now = Date.now
 }) {
-  const nowFn = typeof now === 'function' ? now : Date.now;
-  const jobs = new Map();
-  const jobWaiters = new Map();
-  let jobSeq = 0;
-
-  function appendJobLog(job, chunk) {
-    const s = String(chunk || '');
-    if (!s) return;
-    job.log += s;
-    if (job.log.length > 200000) {
-      const trimmed = job.log.length - 200000;
-      job.log = job.log.slice(-200000);
-      job.logOffsetBase = (job.logOffsetBase || 0) + trimmed;
-    }
-  }
-
-  function notifyJobFinished(jobId) {
-    const set = jobWaiters.get(jobId);
-    if (!set) return;
-    jobWaiters.delete(jobId);
-    for (const fn of set) {
-      try { fn(); } catch {}
-    }
-  }
-
-  async function waitForJob(id, waitMs = 0, signal = null) {
-    const clamped = Math.max(0, Math.min(25000, Math.floor(Number(waitMs) || 0)));
-    const job = jobs.get(id);
-    if (!job || job.status !== 'running' || clamped <= 0) return job || null;
-    if (signal && signal.aborted) return job;
-    await new Promise((resolve) => {
-      let settled = false;
-      let timer = null;
-      let onAbort = null;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        const set = jobWaiters.get(id);
-        if (set) {
-          set.delete(done);
-          if (set.size === 0) jobWaiters.delete(id);
-        }
-        if (signal && onAbort) {
-          try { signal.removeEventListener('abort', onAbort); } catch {}
-        }
-        resolve();
-      };
-      let set = jobWaiters.get(id);
-      if (!set) {
-        set = new Set();
-        jobWaiters.set(id, set);
+  const coalescer = createRunCoalescer({
+    now,
+    onClearCache: () => {
+      const cr = getCliRunner();
+      if (cr && typeof cr.clearCompletedCache === 'function') {
+        cr.clearCompletedCache();
       }
-      set.add(done);
-      timer = setTimeout(done, clamped);
-      if (typeof timer.unref === 'function') timer.unref();
-      if (signal) {
-        onAbort = () => done();
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      if (job.status !== 'running') done();
-    });
-    return jobs.get(id) || job;
-  }
-
-  const SHELL_DEDUP_COOLDOWN_MS = 8000;
-  const SHELL_DEDUP_MAX = 100;
-  const activeShellRuns = new Map();
-  const recentCompletedShellRuns = new Map();
-  let shellRunSeq = 0;
-  let lastWorkspaceMutationAt = 0;
-  let workspaceMutationEpoch = 0;
-
-  function pruneCompletedShellRuns() {
-    const now = nowFn();
-    for (const [k, v] of recentCompletedShellRuns.entries()) {
-      if (now - v.ts > SHELL_DEDUP_COOLDOWN_MS) recentCompletedShellRuns.delete(k);
     }
-    while (recentCompletedShellRuns.size > SHELL_DEDUP_MAX) {
-      const oldest = recentCompletedShellRuns.keys().next().value;
-      if (oldest === undefined) break;
-      recentCompletedShellRuns.delete(oldest);
+  });
+
+  const jobStore = createJobStore({
+    redactSecrets,
+    onJobsChanged,
+    onJobActivity,
+    onJobKilled: (jobId) => coalescer.releaseByJobId(jobId),
+    onReset: () => coalescer.clearActiveRuns(),
+    now
+  });
+
+  function ensureEntryPromoted(entry) {
+    if (entry && !entry.jobId && typeof entry.promoteNow === 'function') {
+      try { entry.promoteNow(); } catch {}
     }
   }
 
-  function recordCompletedShellRun(cmdNorm, exitCode, output, errorCode = '') {
-    if (!cmdNorm) return;
-    recentCompletedShellRuns.set(cmdNorm, { ts: nowFn(), exitCode, output, errorCode });
-    pruneCompletedShellRuns();
-  }
+  function acquireRunSlot(cmdNorm, rawCmd, { force = false, allowCompletedCache = true } = {}) {
+    const decision = coalescer.evaluate(cmdNorm, { force, allowCompletedCache });
 
-  function normalizeShellCmd(cmd) {
-    return String(cmd || '').trim().replace(/\s+/g, ' ');
-  }
-
-  function releaseShellRun(runId) {
-    if (runId != null) activeShellRuns.delete(runId);
-  }
-
-  function releaseShellRunByJobId(jobId) {
-    if (!jobId) return;
-    for (const [k, entry] of activeShellRuns.entries()) {
-      if (entry.jobId === jobId) activeShellRuns.delete(k);
+    if (decision.action === 'stale_running') {
+      const { entry, elapsedMs } = decision;
+      ensureEntryPromoted(entry);
+      const ref = entry.jobId
+        ? ` as ${entry.jobId}. Stop it with background_job(action: "stop", id: "${entry.jobId}") before re-running, or pass force: true to run concurrently.`
+        : `. Wait for it to finish, inspect background_job(action: "list"), or pass force: true to run concurrently.`;
+      throw codedError(
+        'STALE_COMMAND_RUNNING',
+        `Stale pre-edit command ("${String(entry.rawCmd || '').slice(0, 80)}") started ${formatDurationMs(elapsedMs)} ago before recent file edits is still running${ref}`
+      );
     }
-  }
 
-  function canonKeyPath(p) {
-    return process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || '');
-  }
-
-  function clearCommandDedupCache() {
-    workspaceMutationEpoch++;
-    lastWorkspaceMutationAt = nowFn();
-    recentCompletedShellRuns.clear();
-    const cr = getCliRunner();
-    if (cr && typeof cr.clearCompletedCache === 'function') {
-      cr.clearCompletedCache();
-    }
-  }
-
-  function checkAndRegisterShellRun(cmdNorm, rawCmd, { force = false, allowCompletedCache = true } = {}) {
-    const now = nowFn();
-    pruneCompletedShellRuns();
-    let latestAny = null;
-    let latestSame = null;
-    for (const entry of activeShellRuns.values()) {
-      if (!latestAny || entry.startedAt > latestAny.startedAt) latestAny = entry;
-      if (entry.cmdNorm === cmdNorm && (!latestSame || entry.startedAt > latestSame.startedAt)) latestSame = entry;
-    }
-    if (!force && latestSame) {
-      const isStalePreEdit = latestSame.mutationEpoch < workspaceMutationEpoch || latestSame.startedAt < lastWorkspaceMutationAt;
-      if (!latestSame.jobId && typeof latestSame.promoteNow === 'function') {
-        try { latestSame.promoteNow(); } catch {}
-      }
-      const elapsedMs = now - latestSame.startedAt;
-      if (isStalePreEdit) {
-        const ref = latestSame.jobId
-          ? ` as ${latestSame.jobId}. Stop it with background_job(action: "stop", id: "${latestSame.jobId}") before re-running, or pass force: true to run concurrently.`
-          : `. Wait for it to finish, inspect background_job(action: "list"), or pass force: true to run concurrently.`;
-        throw codedError(
-          'STALE_COMMAND_RUNNING',
-          `Stale pre-edit command ("${String(latestSame.rawCmd || '').slice(0, 80)}") started ${formatDurationMs(elapsedMs)} ago before recent file edits is still running${ref}`
-        );
-      }
-      const partial = typeof latestSame.getPartialOutput === 'function' ? latestSame.getPartialOutput() : '';
+    if (decision.action === 'coalesce_running') {
+      const { entry, elapsedMs } = decision;
+      ensureEntryPromoted(entry);
+      const partial = typeof entry.getPartialOutput === 'function' ? entry.getPartialOutput() : '';
       return {
         coalesced: true,
         running: true,
-        jobId: latestSame.jobId,
-        pid: latestSame.pid,
+        jobId: entry.jobId,
+        pid: entry.pid,
         elapsedMs,
         output: partial,
         overlapWarning: ''
       };
     }
-    if (!force && allowCompletedCache) {
-      const cached = recentCompletedShellRuns.get(cmdNorm);
-      if (cached && (now - cached.ts) <= SHELL_DEDUP_COOLDOWN_MS) {
-        return {
-          coalesced: true,
-          cached: true,
-          ageMs: now - cached.ts,
-          exitCode: cached.exitCode,
-          output: cached.output,
-          errorCode: cached.errorCode || '',
-          overlapWarning: ''
-        };
-      }
+
+    if (decision.action === 'coalesce_cached') {
+      return {
+        coalesced: true,
+        cached: true,
+        ageMs: decision.ageMs,
+        exitCode: decision.exitCode,
+        output: decision.output,
+        errorCode: decision.errorCode,
+        overlapWarning: ''
+      };
     }
+
+    if (decision.action === 'rate_limited') {
+      const { entry, elapsedMs, waitMs } = decision;
+      throw codedError(
+        'RATE_LIMITED',
+        `Rate limited: another command ("${String(entry.rawCmd || '').slice(0, 60)}") started ${elapsedMs}ms ago and is still running. Wait ${waitMs}ms before starting a new command.`
+      );
+    }
+
     let overlapWarning = '';
-    if (latestAny && latestAny.cmdNorm !== cmdNorm) {
-      const elapsed = now - latestAny.startedAt;
-      if (elapsed < 500) {
-        throw codedError('RATE_LIMITED', `Rate limited: another command ("${String(latestAny.rawCmd || '').slice(0, 60)}") started ${elapsed}ms ago and is still running. Wait ${500 - elapsed}ms before starting a new command.`);
-      }
-      if (!latestAny.jobId) {
-        if (typeof latestAny.promoteNow === 'function') {
-          try { latestAny.promoteNow(); } catch {}
-        }
-        const jobRef = latestAny.jobId ? ` (promoted to ${latestAny.jobId})` : '';
-        overlapWarning = `[Notice: another command ("${String(latestAny.rawCmd || '').slice(0, 80)}") was still running in the foreground${jobRef}, started ${formatDurationMs(elapsed)} ago. Both commands are now running concurrently — avoid overlapping heavy builds/tests.]`;
-      }
+    if (decision.overlapEntry) {
+      ensureEntryPromoted(decision.overlapEntry);
+      const jobRef = decision.overlapEntry.jobId ? ` (promoted to ${decision.overlapEntry.jobId})` : '';
+      overlapWarning = `[Notice: another command ("${String(decision.overlapEntry.rawCmd || '').slice(0, 80)}") was still running in the foreground${jobRef}, started ${formatDurationMs(decision.overlapElapsedMs)} ago. Both commands are now running concurrently — avoid overlapping heavy builds/tests.]`;
     }
-    const runId = ++shellRunSeq;
-    const entry = {
-      runId,
-      cmdNorm,
-      rawCmd: String(rawCmd || ''),
-      startedAt: now,
-      mutationEpoch: workspaceMutationEpoch,
-      pid: null,
-      jobId: null,
-      promoteNow: null,
-      getPartialOutput: null
-    };
-    activeShellRuns.set(runId, entry);
+
+    const { runId, entry } = coalescer.registerRun(cmdNorm, rawCmd, decision.nowMs);
     return { coalesced: false, runId, entry, overlapWarning };
   }
 
-  function notifyJobsChanged() {
-    try { if (typeof onJobsChanged === 'function') onJobsChanged(); } catch {}
-  }
-
-  function notifyJobActivity() {
-    try { if (typeof onJobActivity === 'function') onJobActivity(); } catch {}
-  }
-
-  function pruneFinishedJobs() {
-    const prevSize = jobs.size;
-    const finished = [...jobs.values()].filter(j => j.status !== 'running');
-    if (finished.length <= MAX_FINISHED_JOBS) {
-      notifyJobActivity();
-      return;
-    }
-    for (const j of finished.slice(0, finished.length - MAX_FINISHED_JOBS)) {
-      jobs.delete(j.id);
-    }
-    if (prevSize > 0 && jobs.size === 0) notifyJobsChanged();
-    notifyJobActivity();
-  }
-
-  function killJob(job) {
-    if (job && job.id) {
-      releaseShellRunByJobId(job.id);
-      notifyJobFinished(job.id);
-    }
-    if (!job || !job.pid) return;
-    killProcessTree(job.pid);
-  }
-
-  async function resolveShellCommandAsync(command, shellOpt = 'auto') {
-    const mode = shellOpt || 'auto';
-    const projectRoot = getProjectRoot();
-    if (mode === 'powershell') {
-      const pwshBin = await findSystemBinaryAsync('pwsh', projectRoot);
-      const file = pwshBin || (process.platform === 'win32' ? 'powershell.exe' : 'pwsh');
-      const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${command}`;
-      const encoded = Buffer.from(script, 'utf16le').toString('base64');
-      return {
-        file,
-        args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-        windowsVerbatimArguments: false
-      };
-    }
-    if (mode === 'cmd') {
-      if (process.platform !== 'win32') throw new Error('shell="cmd" is only available on Windows');
-      return { file: 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true };
-    }
-    if (mode === 'bash') {
-      const bashBin = await findSystemBinaryAsync('bash', projectRoot);
-      return { file: bashBin || 'bash', args: ['-c', command], windowsVerbatimArguments: false };
-    }
-    if (mode === 'sh') {
-      if (process.platform === 'win32') {
-        const shBin = await findSystemBinaryAsync('sh', projectRoot);
-        if (!shBin) throw new Error('sh executable not found on PATH');
-        return { file: shBin, args: ['-c', command], windowsVerbatimArguments: false };
-      }
-      return { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
-    }
-    // auto
-    return process.platform === 'win32'
-      ? { file: 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true }
-      : { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
-  }
-
   async function startJob(command, shellOpt = 'auto', { force = false, cwd = null, cwdRel = '.' } = {}) {
-    let running = 0;
-    for (const j of jobs.values()) { if (j.status === 'running') running++; }
-    if (running >= MAX_RUNNING_JOBS) {
+    if (jobStore.countRunningJobs() >= MAX_RUNNING_JOBS) {
       throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
     }
     const effCwd = cwd || getProjectRoot();
     const normCmd = `${canonKeyPath(effCwd)}::shell:${shellOpt || 'auto'}::${normalizeShellCmd(command)}`;
-    const reg = checkAndRegisterShellRun(normCmd, command, { force, allowCompletedCache: false });
+    const reg = acquireRunSlot(normCmd, command, { force, allowCompletedCache: false });
     if (reg.coalesced && reg.running) {
       return {
         id: reg.jobId,
@@ -320,12 +244,11 @@ function createProcessRunner({
     const { runId, entry: runEntry, overlapWarning } = reg;
     let spec;
     try {
-      spec = await resolveShellCommandAsync(command, shellOpt);
+      spec = await resolveShellCommandAsync(command, shellOpt, getProjectRoot());
     } catch (err) {
-      releaseShellRun(runId);
+      coalescer.releaseRun(runId);
       throw err;
     }
-    const id = `job#${++jobSeq}`;
     const child = spawn(spec.file, spec.args, {
       cwd: effCwd,
       env: buildSafeChildEnv(),
@@ -333,29 +256,25 @@ function createProcessRunner({
       windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
       detached: process.platform !== 'win32'
     });
+    const job = jobStore.createJobRecord({
+      pid: child.pid,
+      command,
+      cwdRel,
+      startedAtMs: runEntry.startedAt,
+      overlapWarning
+    });
+    if (!job) {
+      coalescer.releaseRun(runId);
+      killProcessTree(child.pid);
+      throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
+    }
+    const id = job.id;
     runEntry.pid = child.pid;
     runEntry.jobId = id;
-    const job = {
-      id,
-      command,
-      cwdRel: cwdRel || '.',
-      pid: child.pid,
-      startedAt: new Date(runEntry.startedAt).toISOString(),
-      finishedAt: null,
-      status: 'running',
-      exitCode: null,
-      log: '',
-      logOffsetBase: 0,
-      overlapWarning
-    };
     runEntry.getPartialOutput = () => job.log.trim();
-    const push = d => { appendJobLog(job, d.toString()); };
+    const push = d => { jobStore.appendJobLog(job, d.toString()); };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
-    const hadJobs = jobs.size > 0;
-    jobs.set(id, job);
-    if (!hadJobs) notifyJobsChanged();
-    notifyJobActivity();
 
     return await new Promise((resolve, reject) => {
       let settled = false;
@@ -368,87 +287,39 @@ function createProcessRunner({
       if (typeof timer.unref === 'function') timer.unref();
 
       child.on('close', code => {
-        releaseShellRun(runId);
+        coalescer.releaseRun(runId);
         if (job.status === 'running') job.status = 'exited';
         if (!job.finishedAt) job.finishedAt = new Date().toISOString();
         job.exitCode = code;
-        notifyJobFinished(id);
+        jobStore.notifyJobFinished(id);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
           if (code !== 0) {
-            jobs.delete(id);
-            if (jobs.size === 0) notifyJobsChanged();
+            jobStore.deleteJob(id);
             const detail = redactSecrets(stripAnsi(job.log)).trim();
             return reject(new Error(`Command failed to start (exit ${code ?? -1})${detail ? ': ' + detail : ''}`));
           }
-          pruneFinishedJobs();
+          jobStore.pruneFinishedJobs();
           return resolve(job);
         }
-        pruneFinishedJobs();
+        jobStore.pruneFinishedJobs();
       });
       child.on('error', err => {
-        releaseShellRun(runId);
+        coalescer.releaseRun(runId);
         if (job.status === 'running') job.status = 'error';
         if (!job.finishedAt) job.finishedAt = new Date().toISOString();
-        appendJobLog(job, `\n${err.message}`);
-        notifyJobFinished(id);
+        jobStore.appendJobLog(job, `\n${err.message}`);
+        jobStore.notifyJobFinished(id);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          jobs.delete(id);
-          if (jobs.size === 0) notifyJobsChanged();
+          jobStore.deleteJob(id);
           return reject(new Error(`Failed to start command: ${err.message}`));
         }
-        pruneFinishedJobs();
+        jobStore.pruneFinishedJobs();
       });
     });
-  }
-
-  function stopAllJobs() {
-    for (const job of jobs.values()) {
-      if (job.status === 'running') {
-        job.status = 'stopped';
-        if (!job.finishedAt) job.finishedAt = new Date().toISOString();
-        killJob(job);
-      }
-    }
-  }
-
-  function resetJobs() {
-    const hadJobs = jobs.size > 0;
-    for (const job of jobs.values()) {
-      if (job.status === 'running') killJob(job);
-    }
-    jobs.clear();
-    activeShellRuns.clear();
-    jobSeq = 0;
-    if (hadJobs) notifyJobsChanged();
-  }
-
-  function promoteChildToJob(child, label, initialOut, startedAtMs = nowFn(), cwdRel = '.') {
-    let running = 0;
-    for (const j of jobs.values()) { if (j.status === 'running') running++; }
-    if (running >= MAX_RUNNING_JOBS) return null;
-    const hadJobs = jobs.size > 0;
-    const id = `job#${++jobSeq}`;
-    const trimmed = initialOut.length > 200000 ? initialOut.length - 200000 : 0;
-    const job = {
-      id,
-      command: label,
-      cwdRel: cwdRel || '.',
-      pid: child.pid,
-      startedAt: new Date(startedAtMs).toISOString(),
-      finishedAt: null,
-      status: 'running',
-      exitCode: null,
-      log: trimmed > 0 ? initialOut.slice(-200000) : initialOut,
-      logOffsetBase: trimmed
-    };
-    jobs.set(id, job);
-    if (!hadJobs) notifyJobsChanged();
-    notifyJobActivity();
-    return job;
   }
 
   function spawnManagedProcess(spec, {
@@ -503,28 +374,38 @@ function createProcessRunner({
         if (forceTimer) clearTimeout(forceTimer);
         resolve({ ...res, overlapWarning });
       };
-      runEntry.promoteNow = () => {
-        if (detachedJob) return detachedJob;
+      const promoteAndDetach = ({ keepTimer = false, aborted = false, logOnSuccess = null } = {}) => {
         if (settled) return null;
-        const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
+        const job = detachedJob || jobStore.promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
         if (!job) return null;
-        detachedJob = job;
-        runEntry.jobId = job.id;
-        if (typeof onDetachedJob === 'function') {
-          try { onDetachedJob(job.id); } catch {}
+        if (!detachedJob) {
+          detachedJob = job;
+          runEntry.jobId = job.id;
+          if (typeof onDetachedJob === 'function') {
+            try { onDetachedJob(job.id); } catch {}
+          }
         }
-        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
+        if (keepTimer && typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+        if (typeof logOnSuccess === 'function') {
+          onLog('warn', logOnSuccess(job));
+        }
         const partial = (detachedJob ? detachedJob.log : out).trim();
-        done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
+        done(
+          { exitCode: null, detached: true, ...(aborted ? { aborted: true } : {}), jobId: job.id, pid: job.pid, output: partial },
+          { keepTimer }
+        );
         return job;
       };
+      runEntry.promoteNow = () => detachedJob || promoteAndDetach({ keepTimer: true });
       const push = d => {
         const s = d.toString();
         if (typeof appendLiveOutput === 'function') {
           try { appendLiveOutput(s); } catch {}
         }
         if (detachedJob) {
-          appendJobLog(detachedJob, s);
+          jobStore.appendJobLog(detachedJob, s);
           return;
         }
         out += s;
@@ -533,14 +414,14 @@ function createProcessRunner({
       child.stdout.on('data', push);
       child.stderr.on('data', push);
       const timer = setTimeout(() => {
-        releaseShellRun(runId);
+        coalescer.releaseRun(runId);
         if (detachedJob) {
           if (detachedJob.status === 'running') {
             detachedJob.status = 'timed_out';
             if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-            appendJobLog(detachedJob, '\n[timed out]');
-            killJob(detachedJob);
-            pruneFinishedJobs();
+            jobStore.appendJobLog(detachedJob, '\n[timed out]');
+            jobStore.killJob(detachedJob);
+            jobStore.pruneFinishedJobs();
           }
           if (!settled) {
             didTimeout = true;
@@ -549,7 +430,7 @@ function createProcessRunner({
           return;
         }
         didTimeout = true;
-        killJob({ pid: child.pid });
+        jobStore.killJob({ pid: child.pid });
         out += '\n[timed out]';
         forceTimer = setTimeout(() => {
           try { child.stdout?.destroy(); } catch {}
@@ -561,42 +442,22 @@ function createProcessRunner({
       const effDetachMs = disableAutoDetach ? 0 : clampDetachAfterMs(detachAfterMs);
       if (!disableAutoDetach && effDetachMs > 0 && effDetachMs < timeoutMs) {
         detachTimer = setTimeout(() => {
-          if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
-          if (!job) return;
-          if (!detachedJob) {
-            detachedJob = job;
-            runEntry.jobId = job.id;
-            if (typeof onDetachedJob === 'function') {
-              try { onDetachedJob(job.id); } catch {}
-            }
-          }
-          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
-          const partial = (detachedJob ? detachedJob.log : out).trim();
-          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: keepTimeoutAfterDetach });
+          promoteAndDetach({ keepTimer: keepTimeoutAfterDetach });
         }, effDetachMs);
         if (typeof detachTimer.unref === 'function') detachTimer.unref();
       }
       if (signal) {
         onAbort = () => {
           if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
-          if (job) {
-            if (!detachedJob) {
-              detachedJob = job;
-              runEntry.jobId = job.id;
-              if (typeof onDetachedJob === 'function') {
-                try { onDetachedJob(job.id); } catch {}
-              }
-            }
-            if (typeof timer.unref === 'function') timer.unref();
-            onLog('warn', `Client disconnected mid-${abortLabel} — promoted PID ${child.pid} to ${job.id}`);
-            const partial = (detachedJob ? detachedJob.log : out).trim();
-            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
-          } else {
+          const job = promoteAndDetach({
+            keepTimer: true,
+            aborted: true,
+            logOnSuccess: (j) => `Client disconnected mid-${abortLabel} — promoted PID ${child.pid} to ${j.id}`
+          });
+          if (!job) {
             wasAborted = true;
-            releaseShellRun(runId);
-            killJob({ pid: child.pid });
+            coalescer.releaseRun(runId);
+            jobStore.killJob({ pid: child.pid });
             onLog('warn', `Client disconnected mid-${abortLabel} and max background jobs reached — terminated PID ${child.pid}`);
             done({ exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
           }
@@ -604,39 +465,39 @@ function createProcessRunner({
         signal.addEventListener('abort', onAbort, { once: true });
       }
       child.on('close', code => {
-        releaseShellRun(runId);
+        coalescer.releaseRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
           const wasRunning = detachedJob.status === 'running';
           if (wasRunning) detachedJob.status = 'exited';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
           detachedJob.exitCode = code;
-          notifyJobFinished(detachedJob.id);
-          pruneFinishedJobs();
+          jobStore.notifyJobFinished(detachedJob.id);
+          jobStore.pruneFinishedJobs();
           const finalOut = detachedJob.log.trim();
-          if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
-            recordCompletedShellRun(cmdNorm, code, finalOut);
+          if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted) {
+            coalescer.recordCompleted(cmdNorm, code, finalOut, '', runEntry.mutationEpoch);
           }
           if (settled) return;
           const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
           done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: finalOut });
           return;
         }
-        if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
-          recordCompletedShellRun(cmdNorm, code, out.trim());
+        if (!didTimeout && !wasAborted) {
+          coalescer.recordCompleted(cmdNorm, code, out.trim(), '', runEntry.mutationEpoch);
         }
         const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
         done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: out.trim() });
       });
       child.on('error', err => {
-        releaseShellRun(runId);
+        coalescer.releaseRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
           if (detachedJob.status === 'running') detachedJob.status = 'error';
           if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-          appendJobLog(detachedJob, `\n${err.message}`);
-          notifyJobFinished(detachedJob.id);
-          pruneFinishedJobs();
+          jobStore.appendJobLog(detachedJob, `\n${err.message}`);
+          jobStore.notifyJobFinished(detachedJob.id);
+          jobStore.pruneFinishedJobs();
           if (settled) return;
           done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
           return;
@@ -646,179 +507,27 @@ function createProcessRunner({
     });
   }
 
-  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false, cwd = null, cwdRel = '.' } = {}) {
+  async function executeManagedRun({
+    cmdNorm,
+    rawCmd,
+    cwd,
+    cwdRel = '.',
+    resolveSpec,
+    timeoutMs = 120000,
+    detachAfterMs = DEFAULT_DETACH_AFTER_MS,
+    keepTimeoutAfterDetach = false,
+    disableAutoDetach = false,
+    forceNoShell = false,
+    abortLabel = 'command',
+    signal = null,
+    appendLiveOutput = null,
+    onDetachedJob = null,
+    force = false
+  }) {
     if (signal && signal.aborted) {
-      throw new Error('Request aborted before command started');
+      throw new Error(`Request aborted before ${abortLabel} started`);
     }
-    const effCwd = cwd || getProjectRoot();
-    const normCmd = `${canonKeyPath(effCwd)}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
-    const reg = checkAndRegisterShellRun(normCmd, command, { force });
-    if (reg.coalesced) {
-      return {
-        coalesced: true,
-        running: !!reg.running,
-        cached: !!reg.cached,
-        detached: !!reg.running,
-        jobId: reg.jobId || null,
-        pid: reg.pid || null,
-        elapsedMs: reg.elapsedMs || 0,
-        ageMs: reg.ageMs || 0,
-        exitCode: reg.running ? null : reg.exitCode,
-        output: reg.output || '',
-        overlapWarning: ''
-      };
-    }
-    const { runId, entry: runEntry, overlapWarning } = reg;
-    let spec;
-    try {
-      spec = await resolveShellCommandAsync(command, shell);
-    } catch (err) {
-      releaseShellRun(runId);
-      throw err;
-    }
-    return await spawnManagedProcess(spec, {
-      cwd: effCwd,
-      cwdRel,
-      rawCmd: command,
-      cmdNorm: normCmd,
-      runId,
-      runEntry,
-      overlapWarning,
-      timeoutMs,
-      detachAfterMs,
-      keepTimeoutAfterDetach,
-      disableAutoDetach: false,
-      forceNoShell: false,
-      abortLabel: 'command',
-      signal,
-      appendLiveOutput,
-      onDetachedJob
-    });
-  }
-
-  async function isRegularFileAsync(p) {
-    try {
-      const st = await fs.promises.stat(p);
-      return st.isFile();
-    } catch {
-      return false;
-    }
-  }
-
-  async function searchSystemPathForBinary(binName, projectRoot, exts) {
-    const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-    const blockedDirs = [];
-    for (const d of [process.cwd(), projectRoot]) {
-      if (!d) continue;
-      try { blockedDirs.push(norm(await fs.promises.realpath(path.resolve(d)))); }
-      catch { blockedDirs.push(norm(path.resolve(d))); }
-    }
-    const isBlocked = (dir) => {
-      const nd = norm(dir);
-      return blockedDirs.some(b => {
-        if (nd === b) return true;
-        const rootLen = path.parse(b).root.length;
-        if (b.length <= rootLen) return false;
-        return nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
-      });
-    };
-    const pathEnv = process.env.PATH || process.env.Path || '';
-    const seen = new Set();
-    for (const rawEntry of pathEnv.split(path.delimiter)) {
-      const entry = rawEntry.trim().replace(/^"|"$/g, '');
-      if (!entry || !path.isAbsolute(entry)) continue;
-      let dirReal;
-      try { dirReal = await fs.promises.realpath(entry); } catch { continue; }
-      const key = norm(dirReal);
-      if (seen.has(key) || isBlocked(dirReal)) continue;
-      seen.add(key);
-      for (const ext of exts) {
-        const cand = path.join(dirReal, binName + ext);
-        if (!(await isRegularFileAsync(cand))) continue;
-        let binReal = cand;
-        try { binReal = await fs.promises.realpath(cand); } catch {}
-        if (isBlocked(path.dirname(binReal))) continue;
-        return binReal;
-      }
-    }
-    return '';
-  }
-
-  async function resolveWin32PresetSpawn(file, pargs, projectRoot) {
-    if (process.platform !== 'win32') {
-      return { file, args: pargs, shell: false, windowsVerbatimArguments: false };
-    }
-    const hasPathSep = /[\\/]/.test(file) || /^[A-Za-z]:/.test(file);
-    const ext = path.extname(file).toLowerCase();
-    const extsToTry = ext ? [''] : ['.exe', '.com', '.cmd', '.bat'];
-    let resolvedBin = '';
-
-    if (hasPathSep) {
-      const baseAbs = path.isAbsolute(file) ? file : path.resolve(projectRoot, file);
-      for (const e of extsToTry) {
-        const candidate = baseAbs + e;
-        if (await isRegularFileAsync(candidate)) {
-          resolvedBin = candidate;
-          break;
-        }
-      }
-    } else {
-      resolvedBin = await searchSystemPathForBinary(file, projectRoot, extsToTry);
-    }
-
-    if (!resolvedBin) {
-      return { file, args: pargs, shell: false, windowsVerbatimArguments: false };
-    }
-
-    const binExt = path.extname(resolvedBin).toLowerCase();
-    if (binExt !== '.cmd' && binExt !== '.bat') {
-      return { file: resolvedBin, args: pargs, shell: false, windowsVerbatimArguments: false };
-    }
-
-    const binBase = path.basename(resolvedBin).toLowerCase();
-    if (binBase === 'npm.cmd' || binBase === 'npx.cmd') {
-      const cliName = binBase === 'npx.cmd' ? 'npx-cli.js' : 'npm-cli.js';
-      const cliJs = path.join(path.dirname(resolvedBin), 'node_modules', 'npm', 'bin', cliName);
-      if (await isRegularFileAsync(cliJs)) {
-        return { file: process.execPath, args: [cliJs, ...pargs], shell: false, windowsVerbatimArguments: false };
-      }
-    }
-
-    if (/[\r\n\0&|<>^%!"]/.test(resolvedBin)) {
-      throw new Error('Executable path contains characters not allowed for Windows .cmd shims');
-    }
-    for (const a of pargs) {
-      if (/[\r\n\0&|<>^%!"]/.test(String(a))) {
-        throw new Error('Preset argument contains characters not allowed for Windows .cmd shims');
-      }
-    }
-    const quoteCmdArg = (s) => {
-      const str = String(s);
-      if (!str.length) return '""';
-      return /\s/.test(str) ? `"${str}"` : str;
-    };
-    const cmdLine = [quoteCmdArg(resolvedBin), ...pargs.map(quoteCmdArg)].join(' ');
-    return {
-      file: process.env.ComSpec || 'cmd.exe',
-      args: ['/d', '/s', '/c', `"${cmdLine}"`],
-      shell: false,
-      windowsVerbatimArguments: true
-    };
-  }
-
-  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null, force = false, disableAutoDetach = false } = {}) {
-    if (!Array.isArray(argv) || !argv.length) {
-      throw new Error('Preset argv must be a non-empty array');
-    }
-    if (signal && signal.aborted) {
-      throw new Error('Request aborted before preset started');
-    }
-    const projectRoot = getProjectRoot();
-    const effCwd = cwd || projectRoot;
-    const [rawFile, ...pargs] = argv;
-    const rawCmd = jobLabel || argv.join(' ');
-    const cmdNorm = `${canonKeyPath(projectRoot)}::cwd:${canonKeyPath(effCwd)}::${normalizeShellCmd(rawCmd)}`;
-    const reg = checkAndRegisterShellRun(cmdNorm, rawCmd, { force });
+    const reg = acquireRunSlot(cmdNorm, rawCmd, { force });
     if (reg.coalesced) {
       return {
         coalesced: true,
@@ -838,14 +547,14 @@ function createProcessRunner({
     const { runId, entry: runEntry, overlapWarning } = reg;
     let spec;
     try {
-      spec = await resolveWin32PresetSpawn(rawFile, pargs, effCwd);
+      spec = await resolveSpec();
     } catch (err) {
-      releaseShellRun(runId);
+      coalescer.releaseRun(runId);
       throw err;
     }
     return await spawnManagedProcess(spec, {
-      cwd: effCwd,
-      cwdRel: '.',
+      cwd,
+      cwdRel,
       rawCmd,
       cmdNorm,
       runId,
@@ -855,11 +564,61 @@ function createProcessRunner({
       detachAfterMs,
       keepTimeoutAfterDetach,
       disableAutoDetach,
+      forceNoShell,
+      abortLabel,
+      signal,
+      appendLiveOutput,
+      onDetachedJob
+    });
+  }
+
+  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false, cwd = null, cwdRel = '.' } = {}) {
+    const effCwd = cwd || getProjectRoot();
+    const normCmd = `${canonKeyPath(effCwd)}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
+    return await executeManagedRun({
+      cmdNorm: normCmd,
+      rawCmd: command,
+      cwd: effCwd,
+      cwdRel,
+      resolveSpec: () => resolveShellCommandAsync(command, shell, getProjectRoot()),
+      timeoutMs,
+      detachAfterMs,
+      keepTimeoutAfterDetach,
+      disableAutoDetach: false,
+      forceNoShell: false,
+      abortLabel: 'command',
+      signal,
+      appendLiveOutput,
+      onDetachedJob,
+      force
+    });
+  }
+
+  async function runPresetArgv(argv, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, jobLabel = '', keepTimeoutAfterDetach = false, { signal = null, presetName = '', appendLiveOutput = null, onDetachedJob = null, cwd = null, force = false, disableAutoDetach = false } = {}) {
+    if (!Array.isArray(argv) || !argv.length) {
+      throw new Error('Preset argv must be a non-empty array');
+    }
+    const projectRoot = getProjectRoot();
+    const effCwd = cwd || projectRoot;
+    const [rawFile, ...pargs] = argv;
+    const rawCmd = jobLabel || argv.join(' ');
+    const cmdNorm = `${canonKeyPath(projectRoot)}::cwd:${canonKeyPath(effCwd)}::${normalizeShellCmd(rawCmd)}`;
+    return await executeManagedRun({
+      cmdNorm,
+      rawCmd,
+      cwd: effCwd,
+      cwdRel: '.',
+      resolveSpec: () => resolveWin32PresetSpawn(rawFile, pargs, effCwd),
+      timeoutMs,
+      detachAfterMs,
+      keepTimeoutAfterDetach,
+      disableAutoDetach,
       forceNoShell: true,
       abortLabel: 'preset',
       signal,
       appendLiveOutput,
-      onDetachedJob
+      onDetachedJob,
+      force
     });
   }
 
@@ -896,72 +655,18 @@ function createProcessRunner({
     return { ...r, presetCwd: entry.cwd || '', presetReadOnly: !!entry.readOnly };
   }
 
-  function runGit(gitArgs, timeoutMs = 30000, cwd = getProjectRoot()) {
-    const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
-    const env = buildSafeChildEnv();
-    const projectRoot = getProjectRoot();
-    if (!isSkipJail()) {
-      const owning = typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(cwd) : null;
-      const ceilingRoot = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(projectRoot);
-      env.GIT_CEILING_DIRECTORIES = path.dirname(ceilingRoot);
-    }
-    return new Promise((resolve) => {
-      execFile('git', safeArgs, { cwd, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
-        if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine', stdout: '' });
-        resolve({
-          exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0,
-          output: ((stdout || '') + (stderr || '')).trim(),
-          stdout: stdout || ''
-        });
-      });
-    });
-  }
-
-  /**
-   * Resolve a trusted system executable from PATH while explicitly excluding
-   * CWD and projectRoot so a cloned repo cannot hijack `rg` or `git`.
-   */
-  async function findSystemBinaryAsync(binName, projectRoot) {
-    const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
-    return searchSystemPathForBinary(binName, projectRoot, exts);
-  }
-
-
-  async function resolveProfileBinary(rawPath, fallbackBin, profileLabel, { settingKey = null } = {}) {
-    const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
-    const bin = raw || fallbackBin;
-    if (/[\r\n\0]/.test(bin)) {
-      throw new Error(`Invalid ${settingKey || 'executable path'} configured in ${profileLabel} profile`);
-    }
-    if (path.isAbsolute(bin)) {
-      let st;
-      try {
-        st = await fs.promises.stat(bin);
-      } catch {
-        throw new Error(
-          settingKey
-            ? `${fallbackBin} executable not found at "${bin}" — verify ${settingKey} in the ${profileLabel} profile settings.`
-            : `Executable not found at "${bin}" — verify the executable path in ${profileLabel} profile settings.`
-        );
-      }
-      if (!st.isFile()) {
-        throw new Error(
-          settingKey
-            ? `Configured ${settingKey} "${bin}" is not a file — verify ${settingKey} in the ${profileLabel} profile settings.`
-            : `Configured path "${bin}" is not a file — verify the executable path in ${profileLabel} profile settings.`
-        );
-      }
-    }
-    return bin;
-  }
-
-
   async function runStructuredCommand(argv, { toolLabel, binName, profileLabel, settingKey, cwd = null, timeoutMs, detachAfterMs, maxOutputChars, force = false, metaExtra = {}, ctx } = {}) {
-    const effTimeout = timeoutMs !== undefined ? Math.min(Math.max(1000, Number(timeoutMs) || 120000), 600000) : 120000;
-    const effDetach = clampDetachAfterMs(detachAfterMs);
-    const maxOut = maxOutputChars !== undefined ? Math.min(Math.max(2000, Number(maxOutputChars) || 20000), 60000) : 20000;
+    const {
+      timeoutMs: effTimeout,
+      detachAfterMs: effDetach,
+      maxOutputChars: maxOut,
+      hasExplicitTimeout
+    } = parseExecOptions(
+      { timeout_ms: timeoutMs, detach_after_ms: detachAfterMs, max_output_chars: maxOutputChars },
+      { minTimeoutMs: 1000, clamp: true }
+    );
     const label = `${toolLabel} (${argv.join(' ')})`;
-    const r = await runPresetArgv(argv, effTimeout, effDetach, label, timeoutMs !== undefined, {
+    const r = await runPresetArgv(argv, effTimeout, effDetach, label, hasExplicitTimeout, {
       signal: ctx?.signal || null,
       appendLiveOutput: ctx?.appendLiveOutput || null,
       onDetachedJob: ctx?.onDetachedJob || null,
@@ -971,75 +676,34 @@ function createProcessRunner({
     if (r.exitCode === -1 && (r.errorCode === 'ENOENT' || /\bENOENT\b/i.test(String(r.output || '')))) {
       throw new Error(`Executable not found ("${binName}") — verify ${settingKey} in the ${profileLabel} profile settings.`);
     }
-    const warnPrefix = r.overlapWarning ? `${r.overlapWarning}\n\n` : '';
-    if (r.coalesced && r.running) {
-      const prefix = r.jobId
-        ? `[Coalesced: ${toolLabel} is already running as ${r.jobId} (pid ${r.pid}, started ${formatDurationMs(r.elapsedMs)} ago). Poll background_job(action: "status", id: "${r.jobId}") instead of re-running, or pass force: true.]\n\nPartial output so far:\n`
-        : `[Coalesced: ${toolLabel} is already running (pid ${r.pid ?? 'unknown'}, started ${formatDurationMs(r.elapsedMs)} ago). Wait for it to finish or inspect background_job(action: "list"), or pass force: true.]\n\nPartial output so far:\n`;
-      const text = formatWrappedCommandOutput(prefix, r.output, maxOut, '(no output yet)', redactSecrets);
-      return { text, meta: { ...metaExtra, coalesced: true, detached: true, jobId: r.jobId, pid: r.pid } };
-    }
-    if (r.coalesced && r.cached) {
-      const prefix = `[Deduplicated: ${toolLabel} finished ${r.ageMs}ms ago; pass force: true to re-run.]\nExit code: ${r.exitCode}\n\n`;
-      const text = formatWrappedCommandOutput(prefix, r.output, maxOut, '(no output)', redactSecrets);
-      return {
-        text,
-        meta: { ...metaExtra, coalesced: true, cached: true, exitCode: r.exitCode },
-        isError: r.exitCode !== 0,
-        error: r.exitCode !== 0 ? text : ''
-      };
-    }
-    if (r.detached) {
-      const prefix = `${warnPrefix}${toolLabel} is still running after ${effDetach} ms — detached to background job ${r.jobId} (pid ${r.pid}).\nUse background_job(action: "status", id: "${r.jobId}") to check progress or action: "stop" to terminate it.\n\nPartial output so far:\n`;
-      const text = formatWrappedCommandOutput(prefix, r.output, maxOut, '(no output yet)', redactSecrets);
-      return {
-        text,
-        meta: { ...metaExtra, detached: true, jobId: r.jobId, pid: r.pid }
-      };
-    }
-    const text = formatWrappedCommandOutput(`${warnPrefix}Exit code: ${r.exitCode}\n\n`, r.output, maxOut, '(no output)', redactSecrets);
-    return {
-      text,
-      meta: { ...metaExtra, exitCode: r.exitCode },
-      isError: r.exitCode !== 0,
-      error: r.exitCode !== 0 ? text : ''
-    };
-  }
-
-
-  function getJobLog(id) {
-    const job = jobs.get(String(id || ''));
-    if (!job) return null;
-    return {
-      id: job.id,
-      command: job.command,
-      pid: job.pid ?? null,
-      status: job.status,
-      exitCode: job.exitCode ?? null,
-      startedAt: job.startedAt,
-      finishedAt: job.finishedAt ?? null,
-      log: redactSecrets(stripAnsi(job.log)).slice(-30000)
-    };
+    return formatCommandRunResult(r, {
+      subject: toolLabel,
+      detachSubject: toolLabel,
+      detachAfterMs: effDetach,
+      maxOutputChars: maxOut,
+      metaBase: metaExtra,
+      redactSecrets
+    });
   }
 
   return {
-    jobs,
-    getJobLog,
-    waitForJob,
-    pruneFinishedJobs,
-    killJob,
-    stopAllJobs,
-    resetJobs,
-    promoteChildToJob,
-    clearCommandDedupCache,
-    resolveShellCommandAsync,
+    jobs: jobStore.jobs,
+    getJobLog: jobStore.getJobLog,
+    waitForJob: jobStore.waitForJob,
+    pruneFinishedJobs: jobStore.pruneFinishedJobs,
+    stopJob: jobStore.stopJob,
+    killJob: jobStore.killJob,
+    stopAllJobs: jobStore.stopAllJobs,
+    resetJobs: jobStore.resetJobs,
+    promoteChildToJob: jobStore.promoteChildToJob,
+    clearCommandDedupCache: coalescer.clearCompletedCache,
+    resolveShellCommandAsync: (command, shellOpt) => resolveShellCommandAsync(command, shellOpt, getProjectRoot()),
     startJob,
     runCommand,
     isRegularFileAsync,
     resolveWin32PresetSpawn,
     runPresetArgv,
     runPreset,
-    runGit,
     findSystemBinaryAsync,
     resolveProfileBinary,
     runStructuredCommand
@@ -1055,5 +719,8 @@ module.exports = {
   clampDetachAfterMs,
   sleepAbortable,
   formatDurationMs,
+  buildExecSchemaProps,
+  parseExecOptions,
+  formatCommandRunResult,
   createProcessRunner
 };

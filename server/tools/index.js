@@ -25,6 +25,7 @@ const fileWriteMod = require('./core/file-write');
 const fileEditMod = require('./core/file-edit');
 const searchMod = require('./core/search');
 const shellMod = require('./core/shell');
+const projectMod = require('./core/project');
 const gitMod = require('./core/git');
 const webMod = require('./core/web');
 const cliMod = require('./core/cli');
@@ -39,7 +40,7 @@ const pythonMod = require('./profiles/python');
 // Preserve exact deterministic tool order
 const byName = new Map();
 for (const mod of [
-  fileReadMod, fileWriteMod, fileEditMod, searchMod, shellMod,
+  fileReadMod, fileWriteMod, fileEditMod, searchMod, shellMod, projectMod,
   gitMod, webMod, cliMod, batchMod,
   dotnetMod, cargoMod, nodeMod, pythonMod
 ]) {
@@ -164,13 +165,11 @@ function createToolRegistry({
   const runner = createProcessRunner({
     pathGuard,
     getProjectRoot,
-    isSkipJail,
     loadPresets,
     redactSecrets,
     onLog,
     onJobsChanged,
     onJobActivity,
-    resolveActiveProfile,
     getCliRunner: () => cliRunner,
     now
   });

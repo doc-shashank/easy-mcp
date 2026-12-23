@@ -15,6 +15,7 @@ const {
   readTextFileAsync
 } = require('../shared/fs-helpers');
 const { formatBytesShort, safePrefix, escapeRegExpStr } = require('../shared/output');
+const { runGit } = require('./git');
 
 function execSearchProcess(bin, args, cwd, env, timeoutMs = 10000, killJob = null, signal = null) {
   if (signal?.aborted) {
@@ -908,7 +909,7 @@ const tools = [
         isSensitive: protectSecrets ? (full, name) => isSensitiveRelPath(name) || deps.pathGuard.isSensitivePath(full) : null
       });
       const { notes: manifests, pkgScripts } = await deps.fs.detectProjectManifestsAsync(targetAbs);
-      const git = await deps.runner.runGit(['status', '--short', '--branch'], 30000, targetAbs);
+      const git = await runGit(deps, ['status', '--short', '--branch'], 30000, targetAbs);
       const extraRoots = getMountedExtraRoots(deps);
       const sections = [
         isRootPathArg(p) ? `Project: ${targetAbs}` : `Project: ${targetAbs} (scope: ${rel})`
