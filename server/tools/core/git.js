@@ -7,6 +7,59 @@ const { isSensitiveRelPath, buildSafeChildEnv, codedError } = require('../../sec
 const { LOCKFILE_EXCLUDES } = require('../shared/fs-helpers');
 const { safePrefix } = require('../shared/output');
 
+const MAX_GIT_OUTPUT_CHARS = 25000;
+
+function formatGitOutput(rawOut, { emptyFallback, truncHint, sensitiveCount = 0 }) {
+  let out = rawOut || emptyFallback;
+  const secretNote = sensitiveCount > 0
+    ? `\n\n[note: omitted ${sensitiveCount} protected secret file(s)]`
+    : '';
+  const truncNote = `\n\n[output truncated at 25,000 chars — ${truncHint}]`;
+  if (out.length + secretNote.length > MAX_GIT_OUTPUT_CHARS) {
+    out = safePrefix(out, Math.max(0, MAX_GIT_OUTPUT_CHARS - secretNote.length - truncNote.length)) + secretNote + truncNote;
+  } else {
+    out = out + secretNote;
+  }
+  return out;
+}
+
+function toSecretExcludes(sensitivePaths) {
+  return sensitivePaths.map(sp => `:(literal,exclude)${sp}`);
+}
+
+function secretGuardError(relPath) {
+  return codedError(
+    'SECRET_GUARD',
+    `Access to sensitive file "${relPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`
+  );
+}
+
+function validateGitRef(raw, fieldName = 'ref') {
+  const s = String(raw ?? '').trim();
+  if (!s || s.startsWith('-') || s.includes('\0') || /[\r\n]/.test(s)) {
+    throw codedError('VALIDATION_ERROR', `Invalid git ${fieldName}`);
+  }
+  return s;
+}
+
+function validateSingleLineFilter(raw, fieldName, { trim = false } = {}) {
+  if (raw === undefined) return '';
+  const s = String(raw);
+  if (trim ? !s.trim() : s.length === 0) return '';
+  if (/[\r\n\0]/.test(s) || s.length > 200) {
+    throw codedError('VALIDATION_ERROR', `${fieldName} must be a single-line string <= 200 chars`);
+  }
+  return trim ? s.trim() : s;
+}
+
+function parsePositiveInt(raw, fieldName) {
+  if (raw === undefined) return null;
+  if (!Number.isInteger(raw) || raw < 1) {
+    throw codedError('VALIDATION_ERROR', `${fieldName} must be a positive integer`);
+  }
+  return raw;
+}
+
 function runGit(deps, gitArgs, timeoutMs = 30000, cwd = deps.getProjectRoot()) {
   const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
   const env = buildSafeChildEnv();
@@ -178,28 +231,28 @@ const tools = [
           } catch (err) {
             throw deps.fs.wrapFsErr(err, repo_path);
           }
-          if (!st.isDirectory()) throw new Error(`repo_path is not a directory: ${repo_path}`);
+          if (!st.isDirectory()) throw codedError('VALIDATION_ERROR', `repo_path is not a directory: ${repo_path}`);
           repoRel = deps.pathGuard.relOf(repoAbs);
         }
         const repoCanon = deps.pathGuard.realpathOrAncestor(repoAbs);
         const resolveRepoFilterPath = (rawP) => {
-          if (String(rawP).includes('\0')) throw new Error('Invalid path');
+          if (String(rawP).includes('\0')) throw codedError('VALIDATION_ERROR', 'Invalid path');
           const cand = path.isAbsolute(String(rawP))
             ? deps.pathGuard.resolveInProject(rawP)
             : deps.pathGuard.resolveInProject(path.join(repoAbs, String(rawP)));
           const relRepo = path.relative(repoCanon, cand).split(path.sep).join('/');
           if (relRepo === '..' || relRepo.startsWith('../') || path.isAbsolute(relRepo) || relRepo.startsWith(':')) {
-            throw new Error(`Path escapes repository "${repoRel}": ${rawP}`);
+            throw codedError('VALIDATION_ERROR', `Path escapes repository "${repoRel}": ${rawP}`);
           }
           return { abs: cand, relRepo: (relRepo === '' || relRepo === '.') ? '.' : relRepo, relProj: deps.pathGuard.relOf(cand) };
         };
 
-        const validateGitRef = (raw, fieldName = 'ref') => {
-          const s = String(raw ?? '').trim();
-          if (!s || s.startsWith('-') || s.includes('\0') || /[\r\n]/.test(s)) {
-            throw codedError('VALIDATION_ERROR', `Invalid git ${fieldName}`);
+        const assertRepoPathNotSensitive = (resolvedP) => {
+          if (!resolvedP) return;
+          deps.pathGuard.assertNotSensitive(resolvedP.abs);
+          if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
+            throw secretGuardError(resolvedP.relProj);
           }
-          return s;
         };
 
         if (action === 'status') {
@@ -218,19 +271,12 @@ const tools = [
           if (staged && (cleanBase || cleanRef)) {
             throw codedError('VALIDATION_ERROR', 'staged cannot be combined with base or ref');
           }
-          const diffRefArgs = [];
-          if (cleanBase && cleanRef) diffRefArgs.push(cleanBase, cleanRef);
-          else if (cleanBase) diffRefArgs.push(cleanBase);
-          else if (cleanRef) diffRefArgs.push(cleanRef);
+          const diffRefArgs = [cleanBase, cleanRef].filter(Boolean);
 
           const resolvedP = p ? resolveRepoFilterPath(p) : null;
           const rel = resolvedP ? resolvedP.relRepo : '';
-          if (resolvedP) {
-            deps.pathGuard.assertNotSensitive(resolvedP.abs);
-            if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
-              throw codedError('SECRET_GUARD', `Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
-            }
-          }
+          assertRepoPathNotSensitive(resolvedP);
+
           const gargs = ['diff', '--no-ext-diff', '--no-textconv'];
           if (staged) gargs.push('--cached');
           if (stat_only) gargs.push('--stat');
@@ -247,7 +293,7 @@ const tools = [
             }
           }
 
-          const secretExcludes = sensitivePaths.map(sp => `:(literal,exclude)${sp}`);
+          const secretExcludes = toSecretExcludes(sensitivePaths);
           if (rel) {
             gargs.push('--', rel, ...secretExcludes);
           } else {
@@ -256,20 +302,14 @@ const tools = [
 
           const diffRes = await runGit(deps, gargs, 30000, repoAbs);
           if (diffRes.exitCode !== 0) throw new Error(diffRes.output || 'git diff failed');
-          let out = diffRes.output;
-          if (deps.isProtectSecrets()) {
-            out = redactSensitiveDiffOutput(out, sensitivePaths);
-          }
-          if (!out) out = '(no diff)';
-          const secretNote = sensitivePaths.length > 0
-            ? `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`
-            : '';
-          const truncNote = '\n\n[output truncated at 25,000 chars — pass path or stat_only:true to narrow down]';
-          if (out.length + secretNote.length > 25000) {
-            out = safePrefix(out, Math.max(0, 25000 - secretNote.length - truncNote.length)) + secretNote + truncNote;
-          } else {
-            out = out + secretNote;
-          }
+          const rawOut = deps.isProtectSecrets()
+            ? redactSensitiveDiffOutput(diffRes.output, sensitivePaths)
+            : diffRes.output;
+          const out = formatGitOutput(rawOut, {
+            emptyFallback: '(no diff)',
+            truncHint: 'pass path or stat_only:true to narrow down',
+            sensitiveCount: sensitivePaths.length
+          });
           return {
             text: out,
             meta: {
@@ -285,32 +325,17 @@ const tools = [
         }
         if (action === 'log') {
           if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
-            throw new Error('limit must be an integer between 1 and 100');
+            throw codedError('VALIDATION_ERROR', 'limit must be an integer between 1 and 100');
           }
-          let cleanGrep = '';
-          if (grep !== undefined && String(grep).trim()) {
-            const g = String(grep);
-            if (/[\r\n\0]/.test(g) || g.length > 200) throw codedError('VALIDATION_ERROR', 'grep must be a single-line string <= 200 chars');
-            cleanGrep = g.trim();
-          }
-          let cleanSearch = '';
-          if (search !== undefined && String(search).length > 0) {
-            const s = String(search);
-            if (/[\r\n\0]/.test(s) || s.length > 200) throw codedError('VALIDATION_ERROR', 'search must be a single-line string <= 200 chars');
-            cleanSearch = s;
-          }
+          const cleanGrep = validateSingleLineFilter(grep, 'grep', { trim: true });
+          const cleanSearch = validateSingleLineFilter(search, 'search');
           const n = limit !== undefined ? limit : 20;
           const gargs = ['log', '--oneline', '--decorate', '-n', String(n)];
           if (cleanGrep) gargs.push('--regexp-ignore-case', `--grep=${cleanGrep}`);
           if (cleanSearch) gargs.push('-S', cleanSearch);
           const resolvedP = p ? resolveRepoFilterPath(p) : null;
           const rel = resolvedP ? resolvedP.relRepo : '';
-          if (resolvedP && cleanSearch) {
-            deps.pathGuard.assertNotSensitive(resolvedP.abs);
-            if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
-              throw codedError('SECRET_GUARD', `Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
-            }
-          }
+          if (cleanSearch) assertRepoPathNotSensitive(resolvedP);
           if (rel) gargs.push('--', rel);
           const logRes = await runGit(deps, gargs, 30000, repoAbs);
           if (logRes.exitCode !== 0) throw new Error(logRes.output || 'git log failed');
@@ -331,25 +356,10 @@ const tools = [
             throw codedError('VALIDATION_ERROR', 'path is required for action="blame"');
           }
           const resolvedP = resolveRepoFilterPath(p);
-          deps.pathGuard.assertNotSensitive(resolvedP.abs);
-          if (deps.isProtectSecrets() && (isSensitiveRelPath(resolvedP.relRepo) || isSensitiveRelPath(resolvedP.relProj))) {
-            throw codedError('SECRET_GUARD', `Access to sensitive file "${resolvedP.relProj}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
-          }
+          assertRepoPathNotSensitive(resolvedP);
           const cleanRef = (ref !== undefined && String(ref).trim()) ? validateGitRef(ref, 'ref') : '';
-          let sLine = null;
-          let eLine = null;
-          if (start_line !== undefined) {
-            if (!Number.isInteger(start_line) || start_line < 1) {
-              throw codedError('VALIDATION_ERROR', 'start_line must be a positive integer');
-            }
-            sLine = start_line;
-          }
-          if (end_line !== undefined) {
-            if (!Number.isInteger(end_line) || end_line < 1) {
-              throw codedError('VALIDATION_ERROR', 'end_line must be a positive integer');
-            }
-            eLine = end_line;
-          }
+          const sLine = parsePositiveInt(start_line, 'start_line');
+          const eLine = parsePositiveInt(end_line, 'end_line');
           if (sLine !== null && eLine !== null && eLine < sLine) {
             throw codedError('VALIDATION_ERROR', 'end_line must be >= start_line');
           }
@@ -361,11 +371,10 @@ const tools = [
           gargs.push('--', resolvedP.relRepo);
           const blameRes = await runGit(deps, gargs, 30000, repoAbs);
           if (blameRes.exitCode !== 0) throw new Error(blameRes.output || `git blame failed for "${resolvedP.relRepo}"`);
-          let out = blameRes.output || '(empty)';
-          const truncNote = '\n\n[output truncated at 25,000 chars — pass start_line/end_line to narrow down]';
-          if (out.length > 25000) {
-            out = safePrefix(out, Math.max(0, 25000 - truncNote.length)) + truncNote;
-          }
+          const out = formatGitOutput(blameRes.output, {
+            emptyFallback: '(empty)',
+            truncHint: 'pass start_line/end_line to narrow down'
+          });
           return {
             text: out,
             meta: {
@@ -379,8 +388,7 @@ const tools = [
           };
         }
         if (action === 'show') {
-          const rev = (ref === undefined ? 'HEAD' : String(ref)).trim();
-          if (!rev || rev.startsWith('-') || rev.includes('\0') || /[\r\n]/.test(rev)) throw new Error('Invalid git ref');
+          const rev = validateGitRef(ref === undefined ? 'HEAD' : ref, 'ref');
 
           let sensitivePaths = [];
           if (deps.isProtectSecrets()) {
@@ -391,7 +399,7 @@ const tools = [
               const normPath = rawPath.replace(/^(\.\/|\/)+/, '');
               const projNorm = normPath ? deps.pathGuard.relOf(path.resolve(repoAbs, normPath)) : '';
               if (normPath && (isSensitiveRelPath(normPath) || (projNorm && isSensitiveRelPath(projNorm)))) {
-                throw codedError('SECRET_GUARD', `Access to sensitive file "${normPath}" is blocked by Secret Guard. Ask the user to disable "Protect Secrets" in the Easy MCP dashboard if needed.`);
+                throw secretGuardError(normPath);
               }
             }
             if ((objType === 'blob' || objType === 'tree') && !hasExplicitPath) {
@@ -424,7 +432,7 @@ const tools = [
           if (patch) gargs.push('-p');
           gargs.push(rev);
           if (sensitivePaths.length > 0) {
-            gargs.push('--', '.', ...sensitivePaths.map(sp => `:(literal,exclude)${sp}`));
+            gargs.push('--', '.', ...toSecretExcludes(sensitivePaths));
           }
           const showRes = await runGit(deps, gargs, 30000, repoAbs);
           if (showRes.exitCode !== 0) {
@@ -432,26 +440,20 @@ const tools = [
           }
           const commitMatches = showRes.stdout.match(/^commit [0-9a-f]{40,}/gm);
           const commitCount = (commitMatches && commitMatches.length) || 1;
-          let out = showRes.output;
-          if (deps.isProtectSecrets()) {
-            out = redactSensitiveDiffOutput(out, sensitivePaths);
-          }
-          if (!out) out = '(no output)';
-          const secretNote = sensitivePaths.length > 0
-            ? `\n\n[note: omitted ${sensitivePaths.length} protected secret file(s)]`
-            : '';
-          const truncNote = '\n\n[output truncated at 25,000 chars — pass patch:false to see diffstat only]';
-          if (out.length + secretNote.length > 25000) {
-            out = safePrefix(out, Math.max(0, 25000 - secretNote.length - truncNote.length)) + secretNote + truncNote;
-          } else {
-            out = out + secretNote;
-          }
+          const rawOut = deps.isProtectSecrets()
+            ? redactSensitiveDiffOutput(showRes.output, sensitivePaths)
+            : showRes.output;
+          const out = formatGitOutput(rawOut, {
+            emptyFallback: '(no output)',
+            truncHint: 'pass patch:false to see diffstat only',
+            sensitiveCount: sensitivePaths.length
+          });
           return {
             text: out,
             meta: { action: 'show', repoPath: repoRel, ref: rev, patch: !!patch, commitCount }
           };
         }
-        throw new Error(`Invalid action: ${action}`);
+        throw codedError('VALIDATION_ERROR', `Invalid action: ${action}`);
       }
     },
 ];
