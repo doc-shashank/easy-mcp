@@ -1180,22 +1180,24 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
 
     const callDetailsById = {
       501: {
-        running: false, workspaceId: 'default', id: 501, tool: 'edit_file', ok: true, ms: 9,
+        running: false, workspaceId: 'default', id: 501, tool: 'edit_files', ok: true, ms: 9,
         ts: new Date().toISOString(), summary: 'Edited app.js +200 -200', source: 'MCP',
-        args: JSON.stringify({ path: 'src/app.js', old_text: old200, new_text: new200 }),
+        args: JSON.stringify({ path: 'src/app.js', edits: [{ old_text: old200, new_text: new200 }] }),
         meta: {
-          path: 'src/app.js',
-          edits: [
-            { startLine: 1, endLine: 200, origStartLine: 1, finalStartLine: 1, removedText: old200, insertedText: new200 },
-            { startLine: 300, endLine: 313, origStartLine: 300, finalStartLine: 300, removedText: sepOld, insertedText: sepNew }
-          ]
+          files: [{
+            path: 'src/app.js',
+            edits: [
+              { startLine: 1, endLine: 200, origStartLine: 1, finalStartLine: 1, removedText: old200, insertedText: new200 },
+              { startLine: 300, endLine: 313, origStartLine: 300, finalStartLine: 300, removedText: sepOld, insertedText: sepNew }
+            ]
+          }]
         },
         entries: [{ index: 0, kind: 'file', rel: 'src/app.js', reverted: false }]
       },
       502: {
-        running: false, workspaceId: 'default', id: 502, tool: 'edit_file', ok: false, ms: 4,
+        running: false, workspaceId: 'default', id: 502, tool: 'edit_files', ok: false, ms: 4,
         ts: new Date().toISOString(), summary: 'Edited app.js', source: 'MCP',
-        args: JSON.stringify({ path: 'src/app.js', old_text: 'missing()', new_text: 'fixed()' }),
+        args: JSON.stringify({ path: 'src/app.js', edits: [{ old_text: 'missing()', new_text: 'fixed()' }] }),
         error: 'old_text not found in src/app.js',
         meta: null
       }
@@ -1275,12 +1277,12 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     const nowIso = new Date(Date.now() - 120_000).toISOString();
     const callDetailsById = {
       601: {
-        running: false, workspaceId: 'default', id: 601, tool: 'edit_file', ok: true, ms: 18,
+        running: false, workspaceId: 'default', id: 601, tool: 'edit_files', ok: true, ms: 18,
         ts: nowIso, summary: 'Edited app.js +1 -1', source: 'MCP', sessionId: 'sess-601', ua: 'undici/6.19.0',
-        args: JSON.stringify({ path: 'src/app.js', old_text: 'old()', new_text: 'new()' }),
+        args: JSON.stringify({ path: 'src/app.js', edits: [{ old_text: 'old()', new_text: 'new()' }] }),
         result: 'Edited src/app.js (1 edit applied)',
         canRevert: true, canPartialRevert: false, reverted: false, totalEntryCount: 1, revertedCount: 0,
-        meta: { path: 'src/app.js', edits: [{ startLine: 5, endLine: 5, origStartLine: 5, finalStartLine: 5, removedText: 'old()', insertedText: 'new()' }] },
+        meta: { files: [{ path: 'src/app.js', edits: [{ startLine: 5, endLine: 5, origStartLine: 5, finalStartLine: 5, removedText: 'old()', insertedText: 'new()' }] }] },
         entries: [{ index: 0, kind: 'file', rel: 'src/app.js', reverted: false }]
       },
       602: {
@@ -1289,11 +1291,11 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
         args: '{}', result: 'Project: demo\nFiles: 12', meta: {}
       },
       603: {
-        running: false, workspaceId: 'default', id: 603, tool: 'edit_file', ok: true, ms: 7,
+        running: false, workspaceId: 'default', id: 603, tool: 'edit_files', ok: true, ms: 7,
         ts: nowIso, summary: 'Edited b.js', source: 'MCP',
-        args: JSON.stringify({ path: 'src/b.js', old_text: 'a', new_text: 'b' }),
+        args: JSON.stringify({ path: 'src/b.js', edits: [{ old_text: 'a', new_text: 'b' }] }),
         canRevert: false, reverted: true, revertedAt: nowIso,
-        meta: { path: 'src/b.js', edits: [{ startLine: 1, endLine: 1, removedText: 'a', insertedText: 'b' }] },
+        meta: { files: [{ path: 'src/b.js', edits: [{ startLine: 1, endLine: 1, removedText: 'a', insertedText: 'b' }] }] },
         entries: [{ index: 0, kind: 'file', rel: 'src/b.js', reverted: true }]
       }
     };
@@ -1303,7 +1305,7 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
         if (url.startsWith('/api/dashboard')) {
           return {
             status: 200,
-            json: sampleDashboardPayload({ toolLabels: { edit_file: 'Edit File', project_summary: 'Project Summary' } })
+            json: sampleDashboardPayload({ toolLabels: { edit_files: 'Edit Files', project_summary: 'Project Summary' } })
           };
         }
         if (url.startsWith('/api/call-details')) {
@@ -1325,8 +1327,8 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
     // Call #601: inline Friendly · raw title, Revert in sticky header, relative time in meta, no top-level Summary/Time/UA/Output
     await app.eval('openCallDetail(601)');
     await app.flush();
-    assert.match(titleEl.innerHTML, /Edit File/);
-    assert.match(titleEl.innerHTML, /call-head-raw[^>]*>· edit_file</);
+    assert.match(titleEl.innerHTML, /Edit Files/);
+    assert.match(titleEl.innerHTML, /call-head-raw[^>]*>· edit_files</);
     assert.match(headActions.innerHTML, /call-head-revert-btn[^>]*>Revert</);
     assert.match(headMeta.innerHTML, /data-time-ago=/);
     assert.equal(headMeta.innerHTML.includes('call-head-pills'), false);
@@ -1373,16 +1375,16 @@ describe('dashboard/app.js runtime flows (node:vm fake DOM)', () => {
         mode: 'parallel_reads',
         calls: [
           { id: 'r1', tool: 'read_file', arguments: { path: 'src/a.js' } },
-          { id: 'e1', tool: 'edit_file', arguments: { path: 'src/b.js', old_text: 'old', new_text: 'new' } },
+          { id: 'e1', tool: 'edit_files', arguments: { path: 'src/b.js', edits: [{ old_text: 'old', new_text: 'new' }] } },
           { id: 's1', tool: 'search_files', arguments: { query: 'boom' } }
         ]
       }),
-      result: 'batch: 2/3 succeeded (1 failed, 0 skipped) in 80ms\n\n=== [1/3] read_file (r1) · ok (20ms) ===\nFile: src/a.js (1 lines)\n1|const alpha = 42;\n\n=== [2/3] edit_file (e1) · ok (30ms) ===\nEdited src/b.js\n\n=== [3/3] search_files (s1) · ERROR (10ms) ===\nError: Regex error',
+      result: 'batch: 2/3 succeeded (1 failed, 0 skipped) in 80ms\n\n=== [1/3] read_file (r1) · ok (20ms) ===\nFile: src/a.js (1 lines)\n1|const alpha = 42;\n\n=== [2/3] edit_files (e1) · ok (30ms) ===\nEdited src/b.js\n\n=== [3/3] search_files (s1) · ERROR (10ms) ===\nError: Regex error',
       meta: {
         mode: 'parallel_reads', totalCount: 3, okCount: 2, failedCount: 1, skippedCount: 0,
         steps: [
           { index: 1, id: 'r1', tool: 'read_file', ok: true, skipped: false, ms: 20, offsetMs: 0, args: { path: 'src/a.js' }, meta: { path: 'src/a.js' }, output: 'File: src/a.js (1 lines)\n1|const alpha = 42;' },
-          { index: 2, id: 'e1', tool: 'edit_file', ok: true, skipped: false, ms: 30, offsetMs: 20, args: { path: 'src/b.js' }, meta: { path: 'src/b.js', addedLines: 1, removedLines: 1, edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] } },
+          { index: 2, id: 'e1', tool: 'edit_files', ok: true, skipped: false, ms: 30, offsetMs: 20, args: { path: 'src/b.js' }, meta: { files: [{ path: 'src/b.js', edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] }], addedLines: 1, removedLines: 1 } },
           { index: 3, id: 's1', tool: 'search_files', ok: false, skipped: false, ms: 10, offsetMs: 50, args: { query: 'boom' }, error: 'Regex error' }
         ]
       },

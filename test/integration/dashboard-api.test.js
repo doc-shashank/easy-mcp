@@ -27,11 +27,11 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     await app.callTool('find_files', { pattern: '*.txt' });
     await app.callTool('get_file_info', { path: 'sample.txt' });
     await app.callTool('background_job', { action: 'stop', id: 'missing-job' });
-    await app.callTool('edit_file', { path: 'big.js', old_text: bigInitial, new_text: bigUpdated });
+    await app.callTool('edit_files', { path: 'big.js', edits: [{ old_text: bigInitial, new_text: bigUpdated }] });
     await app.callTool('batch', {
       calls: [
         { id: 'r1', tool: 'read_file', arguments: { path: 'sample.txt' } },
-        { id: 'e1', tool: 'edit_file', arguments: { path: 'sample.txt', old_text: 'hello ui', new_text: 'hello batch ui' } }
+        { id: 'e1', tool: 'edit_files', arguments: { path: 'sample.txt', edits: [{ old_text: 'hello ui', new_text: 'hello batch ui' }] } }
       ]
     });
     await app.callTool('background_job', { action: 'start', command: `"${process.execPath}" -e "setTimeout(()=>{}, 1500)"` });
@@ -57,9 +57,9 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
       if (toolName === 'batch') assert.equal(det.meta.steps.length, 2);
     }
 
-    const bigEditDet = (await app.admin(`/api/call-details?id=${byTool.get('edit_file:true').id}`)).data;
-    assert.equal(bigEditDet.meta.edits[0].removedTruncated, true);
-    assert.equal(bigEditDet.meta.edits[0].insertedTruncated, true);
+    const bigEditDet = (await app.admin(`/api/call-details?id=${byTool.get('edit_files:true').id}`)).data;
+    assert.equal(bigEditDet.meta.files[0].edits[0].removedTruncated, true);
+    assert.equal(bigEditDet.meta.files[0].edits[0].insertedTruncated, true);
 
     // Policy-hidden & profile-blocked tools reject manual toggle (400) and unlock automatically on profile activation
     const setProj = dash.allTools.find(x => x.name === 'set_project');
@@ -107,8 +107,8 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     await app.callTool('batch', {
       mode: 'sequential',
       calls: [
-        { tool: 'write_file', arguments: { path: 'g1.txt', content: 'changed-1\n' } },
-        { tool: 'write_file', arguments: { path: 'g2.txt', content: 'changed-2\n' } }
+        { tool: 'write_files', arguments: { files: [{ path: 'g1.txt', content: 'changed-1\n' }] } },
+        { tool: 'write_files', arguments: { files: [{ path: 'g2.txt', content: 'changed-2\n' }] } }
       ]
     });
     const batchCall = (await app.admin('/api/dashboard')).data.recentCalls.find(c => c.tool === 'batch' && c.canRevert);
@@ -132,7 +132,7 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
       mode: 'sequential',
       calls: [
         { tool: 'move_file', arguments: { from: 'move-src.txt', to: 'move-dst.txt' } },
-        { tool: 'write_file', arguments: { path: 'g1.txt', content: 'after-move\n' } }
+        { tool: 'write_files', arguments: { files: [{ path: 'g1.txt', content: 'after-move\n' }] } }
       ]
     });
     const moveBatch = (await app.admin('/api/dashboard')).data.recentCalls[0];
@@ -422,10 +422,10 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     assert.equal(dashFunnelWs.tunnelExposed, false);
     assert.equal(dashFunnelWs.tunnelErrorCode, 'TAILSCALE_NOT_INSTALLED');
 
-    // Bug #28: failed edit_file step inside batch retains old_text / new_text in /api/call-details
+    // Bug #28: failed edit_files step inside batch retains old_text / new_text in /api/call-details
     await app.callTool('batch', {
       calls: [
-        { id: 'fail_edit', tool: 'edit_file', arguments: { path: 'edit-me.txt', old_text: 'MISSING_SENTINEL', new_text: 'REPLACEMENT' } }
+        { id: 'fail_edit', tool: 'edit_files', arguments: { path: 'edit-me.txt', edits: [{ old_text: 'MISSING_SENTINEL', new_text: 'REPLACEMENT' }] } }
       ]
     });
     const dashAfterBatch = (await app.admin('/api/dashboard')).data;
@@ -434,8 +434,8 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     const batchDetails = (await app.admin(`/api/call-details?id=${batchCall.id}`)).data;
     const failStep = batchDetails.meta?.steps?.[0];
     assert.ok(failStep && failStep.ok === false);
-    assert.equal(failStep.args?.old_text, 'MISSING_SENTINEL');
-    assert.equal(failStep.args?.new_text, 'REPLACEMENT');
+    assert.equal(failStep.args?.edits?.[0]?.old_text, 'MISSING_SENTINEL');
+    assert.equal(failStep.args?.edits?.[0]?.new_text, 'REPLACEMENT');
 
     // Bug #18: same Mcp-Session-Id on POST /mcp + GET /mcp deduplicates to 1 streamable-http+sse session
     const initRes = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dedup-test', version: '1.0' } });

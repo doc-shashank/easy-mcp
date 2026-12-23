@@ -78,7 +78,7 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
     assertMcpToolError(await app.mcp('tools/call', { name: 'list_directory', arguments: { depth: -1 } }));
     assertMcpToolError(await app.mcp('tools/call', { name: 'list_directory', arguments: { depth: 99 } }));
     assertMcpToolError(await app.mcp('tools/call', { name: 'write_files', arguments: { files: [] } }));
-    assertMcpToolError(await app.mcp('tools/call', { name: 'create_directory', arguments: { path: '.' } }));
+    assertMcpToolError(await app.mcp('tools/call', { name: 'edit_files', arguments: { edits: [] } }));
 
     // fetch_url never echoes embedded credentials
     const credErr = assertMcpToolError(await app.mcp('tools/call', { name: 'fetch_url', arguments: { url: 'https://alice:secretpass@example.com/' } }), /embedded credentials/i);
@@ -94,10 +94,10 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
     const badMsg = await fetch(`${app.baseUrl}/messages?sessionId=nonexistent_sse_id`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.masterToken}` },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'create_directory', arguments: { path: 'should_not_exist' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'write_files', arguments: { files: [{ path: 'should_not_exist.txt', content: 'no' }] } } })
     });
     assert.equal(badMsg.status, 404);
-    assert.equal(fs.existsSync(path.join(app.workDir, 'should_not_exist')), false);
+    assert.equal(fs.existsSync(path.join(app.workDir, 'should_not_exist.txt')), false);
   });
 
   it('exposes prompts and resources with Secret Guard and enforces git error reporting', async (t) => {
@@ -156,13 +156,13 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
     assert.equal(Array.isArray(batchRes.data), true);
     assert.equal(batchRes.data.length, 2);
 
-    // Duplicate JSON-RPC id replay & new-id idempotent edit_file retry
-    const e1 = await app.mcp('tools/call', { name: 'edit_file', arguments: { path: 'dedup.txt', old_text: 'beta', new_text: 'BETA_1' } }, { sessionId: sid, id: 301 });
+    // Duplicate JSON-RPC id replay returns cached result; new-id repeat reports already-applied hint
+    const e1 = await app.mcp('tools/call', { name: 'edit_files', arguments: { path: 'dedup.txt', edits: [{ old_text: 'beta', new_text: 'BETA_1' }] } }, { sessionId: sid, id: 301 });
     assertMcpToolOk(e1);
-    const e1Replay = await app.mcp('tools/call', { name: 'edit_file', arguments: { path: 'dedup.txt', old_text: 'beta', new_text: 'BETA_1' } }, { sessionId: sid, id: 301 });
-    assert.match(assertMcpToolOk(e1Replay), /BETA_1/);
-    const e1NewId = await app.mcp('tools/call', { name: 'edit_file', arguments: { path: 'dedup.txt', old_text: 'beta', new_text: 'BETA_1' } }, { sessionId: sid, id: 302 });
-    assert.match(assertMcpToolOk(e1NewId), /idempotent retry/);
+    const e1Replay = await app.mcp('tools/call', { name: 'edit_files', arguments: { path: 'dedup.txt', edits: [{ old_text: 'beta', new_text: 'BETA_1' }] } }, { sessionId: sid, id: 301 });
+    assert.match(assertMcpToolOk(e1Replay), /Edited dedup\.txt/);
+    const e1NewId = await app.mcp('tools/call', { name: 'edit_files', arguments: { path: 'dedup.txt', edits: [{ old_text: 'beta', new_text: 'BETA_1' }] } }, { sessionId: sid, id: 302 });
+    assertMcpToolError(e1NewId, /old_text not found/);
 
     // Soft-detach slow execute_command to background_job
     const slowOut = assertMcpToolOk(await app.mcp('tools/call', {

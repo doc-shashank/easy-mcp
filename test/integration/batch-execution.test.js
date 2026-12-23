@@ -22,7 +22,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
       calls: [
         { id: 'r1', tool: 'read_file', arguments: { path: 'alpha.txt' } },
         { id: 's1', tool: 'search_files', arguments: { query: 'version=1' } },
-        { id: 'e1', tool: 'edit_file', arguments: { path: 'alpha.txt', old_text: 'version=1', new_text: 'version=2\nextra=true' } },
+        { id: 'e1', tool: 'edit_files', arguments: { path: 'alpha.txt', edits: [{ old_text: 'version=1', new_text: 'version=2\nextra=true' }] } },
         { id: 'r2', tool: 'read_file', arguments: { path: 'alpha.txt' } }
       ]
     });
@@ -48,14 +48,14 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
 
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
       calls: [
-        { tool: 'write_file', arguments: { path: 'never1.txt', content: 'x' } },
+        { tool: 'write_files', arguments: { files: [{ path: 'never1.txt', content: 'x' }] } },
         { tool: 'batch', arguments: { calls: [{ tool: 'read_file', arguments: { path: 'a.txt' } }] } }
       ]
     }), 'NESTED_BATCH');
     assert.equal(fs.existsSync(path.join(dir, 'never1.txt')), false);
 
     await assertRejectsCode(() => registry.callToolDetailed('batch_read', {
-      calls: [{ tool: 'write_file', arguments: { path: 'never2.txt', content: 'x' } }]
+      calls: [{ tool: 'write_files', arguments: { files: [{ path: 'never2.txt', content: 'x' }] } }]
     }), 'BATCH_NON_READONLY');
 
     // batch_search executes search_files + find_files in parallel and rejects non-search tools
@@ -79,7 +79,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
 
     await assertRejectsCode(() => registry.callToolDetailed('batch', {
       calls: [
-        { tool: 'write_file', arguments: { path: 'never3.txt', content: 'x' } },
+        { tool: 'write_files', arguments: { files: [{ path: 'never3.txt', content: 'x' }] } },
         { tool: 'read_file', arguments: {} }
       ]
     }), 'VALIDATION_ERROR');
@@ -103,8 +103,8 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     // Two edits to the same file
     await registry.callToolDetailed('batch', {
       calls: [
-        { tool: 'edit_file', arguments: { path: 'same.txt', old_text: 'A', new_text: 'A1' } },
-        { tool: 'edit_file', arguments: { path: 'same.txt', old_text: 'C', new_text: 'C1' } }
+        { tool: 'edit_files', arguments: { path: 'same.txt', edits: [{ old_text: 'A', new_text: 'A1' }] } },
+        { tool: 'edit_files', arguments: { path: 'same.txt', edits: [{ old_text: 'C', new_text: 'C1' }] } }
       ]
     });
     const sameId = getLastCallId();
@@ -115,8 +115,8 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     // Edit + create
     await registry.callToolDetailed('batch', {
       calls: [
-        { tool: 'edit_file', arguments: { path: 'f1.txt', old_text: 'orig1', new_text: 'mod1' } },
-        { tool: 'write_file', arguments: { path: 'f2_new.txt', content: 'new\n' } }
+        { tool: 'edit_files', arguments: { path: 'f1.txt', edits: [{ old_text: 'orig1', new_text: 'mod1' }] } },
+        { tool: 'write_files', arguments: { files: [{ path: 'f2_new.txt', content: 'new\n' }] } }
       ]
     });
     const multiId = getLastCallId();
@@ -127,7 +127,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     // Edit + move
     await registry.callToolDetailed('batch', {
       calls: [
-        { tool: 'edit_file', arguments: { path: 'move_src.txt', old_text: 'initial', new_text: 'edited' } },
+        { tool: 'edit_files', arguments: { path: 'move_src.txt', edits: [{ old_text: 'initial', new_text: 'edited' }] } },
         { tool: 'move_file', arguments: { from: 'move_src.txt', to: 'move_dst.txt' } }
       ]
     });
@@ -140,7 +140,7 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     await registry.callToolDetailed('batch', {
       calls: [
         { tool: 'move_file', arguments: { from: 'm2_src.txt', to: 'm2_dst.txt' } },
-        { tool: 'edit_file', arguments: { path: 'm2_dst.txt', old_text: 'before', new_text: 'after' } }
+        { tool: 'edit_files', arguments: { path: 'm2_dst.txt', edits: [{ old_text: 'before', new_text: 'after' }] } }
       ]
     });
     const moveEditId = getLastCallId();
@@ -156,9 +156,9 @@ describe('batch and batch_read execution, snapshots, and pacing', () => {
     const midFail = await registry.callToolDetailed('batch', {
       stop_on_error: true,
       calls: [
-        { tool: 'edit_file', arguments: { path: 'partial.txt', old_text: 'orig', new_text: 'changed' } },
+        { tool: 'edit_files', arguments: { path: 'partial.txt', edits: [{ old_text: 'orig', new_text: 'changed' }] } },
         { tool: 'read_file', arguments: { path: 'missing_999.txt' } },
-        { tool: 'write_file', arguments: { path: 'never_reached.txt', content: 'x' } }
+        { tool: 'write_files', arguments: { files: [{ path: 'never_reached.txt', content: 'x' }] } }
       ]
     });
     const midId = getLastCallId();

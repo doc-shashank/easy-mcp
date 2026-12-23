@@ -245,8 +245,8 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(removed.folders[0].readOnly, true);
     assert.equal(ws.primaryReadOnly, true);
 
-    await assertRejectsCode(() => ws.toolRegistry.callTool('write_file', { path: 'blocked.txt', content: 'no' }), 'READ_ONLY');
-    await ws.toolRegistry.callTool('write_file', { path: '@rw2/allowed.txt', content: 'yes\n' });
+    await assertRejectsCode(() => ws.toolRegistry.callTool('write_files', { files: [{ path: 'blocked.txt', content: 'no' }] }), 'READ_ONLY');
+    await ws.toolRegistry.callTool('write_files', { files: [{ path: '@rw2/allowed.txt', content: 'yes\n' }] });
     assert.equal(fs.readFileSync(path.join(rw2, 'allowed.txt'), 'utf8'), 'yes\n');
     mgr1.stopAll();
 
@@ -256,8 +256,8 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(reloaded.projectRoot, path.resolve(specs));
     assert.equal(reloaded.primaryReadOnly, true);
     assert.equal(reloaded.getFoldersList()[0].readOnly, true);
-    await assertRejectsCode(() => reloaded.toolRegistry.callTool('write_file', { path: 'still-blocked.txt', content: 'no' }), 'READ_ONLY');
-    await reloaded.toolRegistry.callTool('write_file', { path: '@rw2/still-allowed.txt', content: 'ok\n' });
+    await assertRejectsCode(() => reloaded.toolRegistry.callTool('write_files', { files: [{ path: 'still-blocked.txt', content: 'no' }] }), 'READ_ONLY');
+    await reloaded.toolRegistry.callTool('write_files', { files: [{ path: '@rw2/still-allowed.txt', content: 'ok\n' }] });
   });
 
   it('preserves Default Workspace saved primaryRoot (non-empty and empty) across reload when hasExplicitProjectRoot is false', async (t) => {
@@ -365,7 +365,7 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(wsRoOnly.primaryReadOnly, true);
     assert.equal(wsRoOnly.toolRegistry.getEffectivePolicy().effReadOnly, true);
     const roOnlyTools = new Set(wsRoOnly.toolRegistry.toolList().map(x => x.name));
-    assert.equal(roOnlyTools.has('write_file'), false);
+    assert.equal(roOnlyTools.has('write_files'), false);
     assert.equal(roOnlyTools.has('read_file'), true);
 
     // 2. Promoted read-only primary + writable extra root keeps effReadOnly=false so @rw writes work,
@@ -381,9 +381,9 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(wsMixed.primaryReadOnly, true);
     assert.equal(wsMixed.toolRegistry.getEffectivePolicy().effReadOnly, false);
     const mixedTools = new Set(wsMixed.toolRegistry.toolList().map(x => x.name));
-    assert.equal(mixedTools.has('write_file'), true);
-    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('write_file', { path: 'x.txt', content: 'no' }), 'READ_ONLY');
-    await wsMixed.toolRegistry.callTool('write_file', { path: '@rw/ok.txt', content: 'yes' });
+    assert.equal(mixedTools.has('write_files'), true);
+    await assertRejectsCode(() => wsMixed.toolRegistry.callTool('write_files', { files: [{ path: 'x.txt', content: 'no' }] }), 'READ_ONLY');
+    await wsMixed.toolRegistry.callTool('write_files', { files: [{ path: '@rw/ok.txt', content: 'yes' }] });
     assert.equal(fs.readFileSync(path.join(rwDir, 'ok.txt'), 'utf8'), 'yes');
 
     // Arg-less mutating ecosystem tools check assertWritable(primaryRoot)

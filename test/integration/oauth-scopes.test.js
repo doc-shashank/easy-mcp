@@ -83,7 +83,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     const names = new Set(listRes.data.result.tools.map(x => x.name));
     assert.equal(names.has('read_file'), true);
     assert.equal(names.has('batch'), true);
-    assert.equal(names.has('write_file'), false);
+    assert.equal(names.has('write_files'), false);
     assert.equal(names.has('execute_command'), false);
 
     // Pure-read batch succeeds
@@ -97,7 +97,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     const batchWriteDeny = await app.callTool('batch', {
       calls: [
         { tool: 'read_file', arguments: { path: 'hello.txt' } },
-        { tool: 'write_file', arguments: { path: 'nope.txt', content: 'x' } }
+        { tool: 'write_files', arguments: { files: [{ path: 'nope.txt', content: 'x' }] } }
       ]
     }, { bearer: readGrant.token.access_token });
     assert.equal(batchWriteDeny.status, 403);
@@ -120,7 +120,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     const legacyPost = await fetch(`${app.baseUrl}${legacyEp.data.trim()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'write_file', arguments: { path: 'sse_nope.txt', content: 'x' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'write_files', arguments: { files: [{ path: 'sse_nope.txt', content: 'x' }] } } })
     });
     assert.equal(legacyPost.status, 202);
     const legacyMsg = await legacySse.nextEvent('message');
@@ -162,11 +162,11 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
 
     // mcp:write allows writes, blocks shell & .git internals
     const writeGrant = await app.obtainOAuthToken({ scope: 'mcp:write' });
-    assertMcpToolOk(await app.mcp('tools/call', { name: 'write_file', arguments: { path: 'created.txt', content: 'ok\n' } }, { bearer: writeGrant.token.access_token }));
+    assertMcpToolOk(await app.mcp('tools/call', { name: 'write_files', arguments: { files: [{ path: 'created.txt', content: 'ok\n' }] } }, { bearer: writeGrant.token.access_token }));
 
     const writeBatchShell = await app.callTool('batch', {
       calls: [
-        { tool: 'write_file', arguments: { path: 'never.txt', content: 'x' } },
+        { tool: 'write_files', arguments: { files: [{ path: 'never.txt', content: 'x' }] } },
         { tool: 'execute_command', arguments: { command: 'echo no' } }
       ]
     }, { bearer: writeGrant.token.access_token });
@@ -175,7 +175,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     assert.equal(fs.existsSync(path.join(app.workDir, 'never.txt')), false);
 
     assertMcpToolError(
-      await app.mcp('tools/call', { name: 'write_file', arguments: { path: '.git/config', content: 'evil' } }, { bearer: writeGrant.token.access_token }),
+      await app.mcp('tools/call', { name: 'write_files', arguments: { files: [{ path: '.git/config', content: 'evil' }] } }, { bearer: writeGrant.token.access_token }),
       /git internals/i
     );
 
@@ -193,7 +193,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     assert.equal(narrowedRes.status, 200);
     const narrowed = await narrowedRes.json();
     assert.equal(narrowed.scope, 'mcp:read');
-    assertMcpToolError(await app.mcp('tools/call', { name: 'write_file', arguments: { path: 'after.txt', content: 'no' } }, { bearer: narrowed.access_token }));
+    assertMcpToolError(await app.mcp('tools/call', { name: 'write_files', arguments: { files: [{ path: 'after.txt', content: 'no' }] } }, { bearer: narrowed.access_token }));
 
     // mcp:shell allows shell, denies file read
     const shellGrant = await app.obtainOAuthToken({ scope: 'mcp:shell' });

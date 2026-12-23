@@ -23,14 +23,14 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(sReadFiles, /a\.js.*#1 - #4/);
     assert.equal(sReadFiles.includes('#1 - #10'), false);
 
-    const sEdit = ui.formatCallTableSummaryHtml({ tool: 'edit_file', ok: true, meta: { path: 'server/tools.js', addedLines: 5, removedLines: 0 } });
+    const sEdit = ui.formatCallTableSummaryHtml({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'server/tools.js' }], addedLines: 5, removedLines: 0 } });
     assert.match(sEdit, />Edited<\/span>.*tools\.js.*\+5/);
     assert.equal(sEdit.includes('server/'), false);
 
     const sBatch = ui.formatCallTableSummaryHtml({
       tool: 'batch',
       ok: true,
-      meta: { totalCount: 3, tools: ['read_file', 'edit_file', 'write_file'], addedLines: 5, removedLines: 2, hasWrites: true }
+      meta: { totalCount: 3, tools: ['read_file', 'edit_files', 'write_files'], addedLines: 5, removedLines: 2, hasWrites: true }
     });
     assert.match(sBatch, />Batch<\/span>.*3 calls.*\+5.*-2/);
 
@@ -76,16 +76,16 @@ describe('dashboard pure UI helper functions', () => {
       skippedCount: 0,
       steps: [
         {
-          index: 1, id: 'e1', tool: 'edit_file', ok: true, skipped: false, ms: 4,
+          index: 1, id: 'e1', tool: 'edit_files', ok: true, skipped: false, ms: 4,
           summary: 'Edited a.js +1 -1',
           args: { path: 'src/a.js' },
-          meta: { path: 'src/a.js', edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] }
+          meta: { files: [{ path: 'src/a.js', edits: [{ startLine: 1, endLine: 1, removedText: 'old', insertedText: 'new' }] }] }
         },
         {
-          index: 2, id: 'w1', tool: 'write_file', ok: true, skipped: false, ms: 3,
+          index: 2, id: 'w1', tool: 'write_files', ok: true, skipped: false, ms: 3,
           summary: 'Created b.js +2',
-          args: { path: 'src/b.js', content: 'line1\nline2' },
-          meta: { path: 'src/b.js', lines: 2 }
+          args: { files: [{ path: 'src/b.js', content: 'line1\nline2' }] },
+          meta: { files: [{ path: 'src/b.js', lines: 2, created: true }] }
         }
       ]
     });
@@ -183,17 +183,17 @@ describe('dashboard pure UI helper functions', () => {
     const sampleTools = [
       { name: 'read_file', category: 'File Read', summary: 'Read a text file', profileBlocked: false, policyHidden: false, hidden: false, disabled: false },
       { name: 'dotnet_build', category: 'C# / .NET', summary: 'Build .NET project', profileBlocked: true, policyHidden: false, hidden: true, disabled: false },
-      { name: 'edit_file', category: 'File Write', summary: 'Edit file contents', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }
+      { name: 'edit_files', category: 'File Write', summary: 'Edit file contents', profileBlocked: false, policyHidden: false, hidden: true, disabled: true }
     ];
-    const labels = { read_file: 'Read Single File', dotnet_build: '.NET Build', edit_file: 'Edit File' };
-    assert.deepEqual(ui.filterToolsList(sampleTools, labels, '', true).map(t => t.name), ['read_file', 'edit_file']);
+    const labels = { read_file: 'Read Single File', dotnet_build: '.NET Build', edit_files: 'Edit Files' };
+    assert.deepEqual(ui.filterToolsList(sampleTools, labels, '', true).map(t => t.name), ['read_file', 'edit_files']);
     assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', false).map(t => t.name), ['dotnet_build']);
     assert.deepEqual(ui.filterToolsList(sampleTools, labels, 'build', true).map(t => t.name), []);
 
     // Call filter
     const sampleCalls = [
       { id: 1, tool: 'read_file', ok: true, summary: 'Read app.js' },
-      { id: 2, tool: 'edit_file', ok: true, summary: 'Edited tools.js +3' },
+      { id: 2, tool: 'edit_files', ok: true, summary: 'Edited tools.js +3' },
       { id: 3, tool: 'execute_command', ok: false, error: 'Exit code: 1' },
       { id: 4, tool: 'batch', ok: true, summary: 'Batch', meta: { hasWrites: true } }
     ];
@@ -470,9 +470,9 @@ describe('dashboard pure UI helper functions', () => {
   });
 
   it('covers v3.0.0-alpha.4 pure UI fixes (write_file overwrite verb, timeAgo guard, aligned split diff, valid batch markup, CSS, Read-Only lock, CLI regex)', () => {
-    // Bug #22: write_file distinguishes overwrite (Wrote) from create (Created)
-    const sCreate = ui.formatCallTableSummaryHtml({ tool: 'write_file', ok: true, meta: { path: 'src/new.js', lines: 10, created: true } });
-    const sOverwrite = ui.formatCallTableSummaryHtml({ tool: 'write_file', ok: true, meta: { path: 'src/existing.js', lines: 10, created: false } });
+    // Bug #22: write_files distinguishes overwrite (Wrote) from create (Created) for single file
+    const sCreate = ui.formatCallTableSummaryHtml({ tool: 'write_files', ok: true, meta: { files: [{ path: 'src/new.js', lines: 10, created: true }] } });
+    const sOverwrite = ui.formatCallTableSummaryHtml({ tool: 'write_files', ok: true, meta: { files: [{ path: 'src/existing.js', lines: 10, created: false }] } });
     assert.match(sCreate, />Created<\/span>.*new\.js.*\+10/);
     assert.match(sOverwrite, />Wrote<\/span>.*existing\.js.*\+10/);
 
@@ -493,10 +493,10 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(cols[2], /class="diff-sign">\+<\/span>[\s\S]*?<mark class="diff-word-add">new<\/mark> hunk 0/);
     assert.equal(cols[2].includes('diff-empty-slot'), false);
 
-    // Bug #28: Failed line-range edit_file renders attempted range without misleading "(no changes)"
-    const failedRangeHtml = ui.renderStructuredArgs('edit_file', { path: 'a.js', start_line: 10, end_line: 15, new_text: 'const x = 1;' }, null);
-    assert.match(failedRangeHtml, /lines 10–15/);
-    assert.match(failedRangeHtml, /Replace lines 10–15/);
+    // Bug #28: Failed edit_files renders attempted diff without misleading "(no changes)"
+    const failedRangeHtml = ui.renderStructuredArgs('edit_files', { path: 'a.js', edits: [{ old_text: 'const x = 0;', new_text: 'const x = 1;' }] }, null, { ok: false });
+    assert.match(failedRangeHtml, /Attempted Diff/);
+    assert.match(failedRangeHtml, /Attempted · Not applied/);
     assert.equal(failedRangeHtml.includes('(no changes)'), false);
 
     // Bug #31: Batch call cell must not nest block <div> inside <button>
@@ -504,7 +504,7 @@ describe('dashboard pure UI helper functions', () => {
       id: 99,
       tool: 'batch',
       ok: false,
-      meta: { totalCount: 2, okCount: 1, stepSummaries: [{ index: 1, tool: 'read_file', ok: true, meta: { path: 'a.js' } }, { index: 2, tool: 'edit_file', ok: false, error: 'boom' }] }
+      meta: { totalCount: 2, okCount: 1, stepSummaries: [{ index: 1, tool: 'read_file', ok: true, meta: { path: 'a.js' } }, { index: 2, tool: 'edit_files', ok: false, error: 'boom' }] }
     }, false);
     assert.equal(/<div\b/i.test(batchCell), false, 'Batch call <button> must contain phrasing <span> elements only');
     assert.match(batchCell, /class="sum-verb ico-err"/);
@@ -579,10 +579,10 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(capHtml, /data-split-total="200"/);
     assert.match(capHtml, /data-split-rest="0"/);
 
-    // Failed edit_file renders unapplied collapsed diff with Attempted badge and 4,000-char cap when from batch fallback
+    // Failed edit_files renders unapplied collapsed diff with Attempted badge and 4,000-char cap when from batch fallback
     const failedHtml = ui.renderStructuredArgs(
-      'edit_file',
-      { path: 'src/app.js', old_text: 'oldFn()', new_text: 'newFn()', oldTextTruncated: true },
+      'edit_files',
+      { path: 'src/app.js', edits: [{ old_text: 'oldFn()', new_text: 'newFn()', oldTextTruncated: true }] },
       null,
       { ok: false }
     );
@@ -591,11 +591,11 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(failedHtml, /Attempted · Not applied/);
     assert.match(failedHtml, /Preview truncated at 4,000 chars per side/);
 
-    // Reverted path badge propagates on edit_file & write_file & delete_file
+    // Reverted path badge propagates on edit_files & write_files & delete_file
     const writeOverwrite = ui.renderStructuredArgs(
-      'write_file',
-      { path: 'src/cfg.json', content: '{"a":2}\n' },
-      { path: 'src/cfg.json', lines: 2, created: false, removedText: '{"a":1}\n', insertedText: '{"a":2}\n' },
+      'write_files',
+      { files: [{ path: 'src/cfg.json', content: '{"a":2}\n' }] },
+      { files: [{ path: 'src/cfg.json', lines: 2, created: false, removedText: '{"a":1}\n', insertedText: '{"a":2}\n' }] },
       { ok: true, reverted: false, entries: [{ rel: 'src/cfg.json', reverted: true }] }
     );
     assert.match(writeOverwrite, /diff-badge-info">Overwritten</);
@@ -676,9 +676,9 @@ describe('dashboard pure UI helper functions', () => {
     assert.match(searchArgs, /Matches[\s\S]*7/);
 
     // Redundant Output suppressed for diff-backed write/edit/delete tools and step-backed batches
-    assert.equal(ui.isToolResultSuppressed({ ok: true, tool: 'edit_file', result: 'Edited a.js' }), true);
-    assert.equal(ui.renderToolResult({ ok: true, tool: 'edit_file', result: 'Edited a.js' }), '');
-    assert.equal(ui.renderToolResult({ ok: true, tool: 'write_file', result: 'Wrote a.js (10 lines)' }), '');
+    assert.equal(ui.isToolResultSuppressed({ ok: true, tool: 'edit_files', result: 'Edited a.js' }), true);
+    assert.equal(ui.renderToolResult({ ok: true, tool: 'edit_files', result: 'Edited a.js' }), '');
+    assert.equal(ui.renderToolResult({ ok: true, tool: 'write_files', result: 'Wrote a.js (10 lines)' }), '');
     assert.equal(ui.renderToolResult({ ok: true, tool: 'delete_file', result: 'Deleted a.js' }), '');
     assert.equal(ui.renderToolResult({ ok: true, tool: 'batch', meta: { steps: [{ index: 1, tool: 'read_file' }] }, result: '=== [1/1] ===' }), '');
     // Batch without steps still falls back to Output
@@ -726,7 +726,7 @@ describe('dashboard pure UI helper functions', () => {
         calls: [
           { id: 'r1', tool: 'read_file', arguments: { path: 'src/a.js' } },
           { id: 's1', tool: 'search_files', arguments: { query: 'hello' } },
-          { id: 'e1', tool: 'edit_file', arguments: { path: 'src/b.js', old_text: 'x', new_text: 'y' } }
+          { id: 'e1', tool: 'edit_files', arguments: { path: 'src/b.js', edits: [{ old_text: 'x', new_text: 'y' }] } }
         ]
       },
       [
@@ -748,8 +748,8 @@ describe('dashboard pure UI helper functions', () => {
       { rel: 'src/a.js', reverted: true },
       { rel: 'src/b.js', reverted: false }
     ];
-    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_file', ok: true, meta: { path: 'src/a.js' } }, entries, false), 'all');
-    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_file', ok: true, meta: { path: 'src/b.js' } }, entries, false), '');
+    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/a.js' }] } }, entries, false), 'all');
+    assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/b.js' }] } }, entries, false), '');
     assert.equal(ui.getBatchStepRevertState({ tool: 'edit_files', ok: true, meta: { files: [{ path: 'src/a.js' }, { path: 'src/b.js' }] } }, entries, false), 'partial');
     assert.equal(ui.getBatchStepRevertState({ tool: 'read_file', ok: true, meta: { path: 'src/a.js' } }, entries, true), '');
 
@@ -767,15 +767,15 @@ describe('dashboard pure UI helper functions', () => {
           output: 'File: src/a.js (1 lines)\n1|export const ok = true;'
         },
         {
-          index: 2, id: 'w1', tool: 'edit_file', ok: true, skipped: false, ms: 20, offsetMs: 15,
+          index: 2, id: 'w1', tool: 'edit_files', ok: true, skipped: false, ms: 20, offsetMs: 15,
           args: { path: 'src/a.js' },
-          meta: { path: 'src/a.js', addedLines: 1, removedLines: 1, edits: [{ startLine: 1, endLine: 1, removedText: 'a', insertedText: 'b' }] },
+          meta: { files: [{ path: 'src/a.js', addedLines: 1, removedLines: 1, edits: [{ startLine: 1, endLine: 1, removedText: 'a', insertedText: 'b' }] }], addedLines: 1, removedLines: 1 },
           output: 'Edited src/a.js (1 edit applied)'
         },
         {
-          index: 3, id: 'w2', tool: 'write_file', ok: true, skipped: false, ms: 10, offsetMs: 35,
-          args: { path: 'src/b.js', content: 'hi' },
-          meta: { path: 'src/b.js', lines: 1, created: true, removedText: '', insertedText: 'hi' }
+          index: 3, id: 'w2', tool: 'write_files', ok: true, skipped: false, ms: 10, offsetMs: 35,
+          args: { files: [{ path: 'src/b.js', content: 'hi' }] },
+          meta: { files: [{ path: 'src/b.js', lines: 1, created: true, removedText: '', insertedText: 'hi' }] }
         },
         {
           index: 4, id: 'w3', tool: 'delete_file', ok: true, skipped: false, ms: 5, offsetMs: 45,

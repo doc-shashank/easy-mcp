@@ -68,7 +68,7 @@ Managed globally from the Landing Page under **MCP Link Management** (saved in `
 - **39 profile-aware MCP tools** across 11 categories, including dedicated read-only **`read_batch`** and mixed **`batch`** meta-tools with unified 1-click Undo and accurate per-tool MCP annotations.
 - **Hot-switchable Tool Call Profiles** — structured `shell: false` workflows for **C# / .NET**, **Rust / Cargo**, **Node.js / TS**, **Python**, and **CLI Sandbox** (oneshot + persistent REPL).
 - **Mandatory auto-detach & duplicate coalescing** — slow commands auto-detach into `background_job` (default 20s, max 25s) to prevent HTTP timeouts, and rapid duplicate commands coalesce cleanly instead of spawning duplicates.
-- **Smart file editing** — `edit_file` and `edit_files` with 4-pass matching (exact, CRLF, trailing whitespace, uniform indentation delta), line-offset auto-shifting, and granular per-file revert.
+- **Smart file editing** — `edit_files` with 3-pass matching (exact, CRLF, trailing whitespace), UTF-8 BOM preservation, `symbol` scoping, multi-hunk `dry_run` previews, and granular per-file revert.
 - **Real-time dashboard** — SSE live tool feed, inline diffs, 1-click Undo/Revert, preset manager, live console, and background job viewer.
 
 ## Upcoming Features (`v3.0.0`)
@@ -92,7 +92,7 @@ Managed globally from the Landing Page under **MCP Link Management** (saved in `
 ## Reference Documentation
 
 - [Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md) — `v3.0.0-beta.1` beta pre-release notice, upcoming `v3.0.0` features, and latest stable `v2.7.1` highlights.
-- [Tools Reference (`docs/TOOLS.md`)](docs/TOOLS.md) — full 41-tool catalog, MCP annotations, batching, and editing capabilities.
+- [Tools Reference (`docs/TOOLS.md`)](docs/TOOLS.md) — full 38-tool catalog, MCP annotations, batching, and editing capabilities.
 - [Profiles, CLI Sandbox & Dashboard (`docs/PROFILES.md`)](docs/PROFILES.md) — ecosystem profiles, 3-mode CLI runner, and dashboard controls.
 - [Security Model (`docs/SECURITY.md`)](docs/SECURITY.md) — OAuth 2.1 scopes, Folder Jail, Secret Guard, and SSRF protection.
 - [CLI Options (`docs/CLI_OPTIONS.md`)](docs/CLI_OPTIONS.md) — command-line flags and configuration files.

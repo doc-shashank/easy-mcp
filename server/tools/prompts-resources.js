@@ -127,7 +127,7 @@ function createPromptsAndResources({
             role: 'user',
             content: {
               type: 'text',
-              text: `${runnerHint} Inspect any failing tests, read the relevant source files in parallel with batch_read / read_files(ranges) or read_file(symbol), and combine minimal fixes (edit_file / edit_files) with re-running the tests in a single batch call until the test suite passes.`
+              text: `${runnerHint} Inspect any failing tests, read the relevant source files in parallel with batch_read / read_files(ranges) or read_file(symbol), and combine minimal fixes (edit_files) with re-running the tests in a single batch call until the test suite passes.`
             }
           }
         ]
