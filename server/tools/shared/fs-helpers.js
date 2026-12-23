@@ -275,6 +275,85 @@ function extractSymbolName(label, ext) {
   return s.slice(0, 80);
 }
 
+const CS_SKIP = new Set(['if', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock', 'fixed', 'return', 'new', 'throw', 'await']);
+const C_SKIP = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof']);
+const JS_SKIP = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'return', 'new', 'throw', 'await']);
+
+const OUTLINE_LANG_SPECS = [
+  {
+    exts: ['.py'],
+    rules: [{ re: /^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/, raw: true, kind: 'indent', clean: (s) => s.replace(/:\s*$/, '') }]
+  },
+  {
+    exts: ['.go'],
+    rules: [{ re: /^\s*(?:func\s+|type\s+[A-Za-z_]\w*\s+(?:struct|interface)\b)/, raw: true, stripBrace: true }]
+  },
+  {
+    exts: ['.rs'],
+    rules: [{ re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\b/, raw: true, stripBrace: true }]
+  },
+  {
+    exts: ['.cs'],
+    skipComments: true,
+    rules: [
+      { re: /^namespace\s+[A-Za-z_][\w.]*\s*[;{]?/, stripBrace: true },
+      { re: /^(?:(?:public|internal|private|protected|file|static|abstract|sealed|partial|readonly|ref|unsafe|new)\s+)*(?:record\s+(?:class|struct)|class|struct|interface|enum|delegate)\s+[A-Za-z_][\w<>,\s]*/, stripBrace: true },
+      { re: /^\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route|Fact|Theory|Test|TestMethod)\b/, kind: 'single' },
+      { re: /^(?:(?:public|internal|private|protected|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial)\s+)+(?:[\w<>?[\],.]+\s+)+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:where\b[^{;]*)?(?:\{|=>|$)/, stripBrace: true, skipSet: CS_SKIP, skipRe: /([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(/ },
+      { re: /^(?:(?:public|internal|private|protected|static|virtual|override|abstract|required|new)\s+)+[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\{\s*(?:get|set|init)\b/ }
+    ]
+  },
+  {
+    exts: ['.csproj', '.fsproj', '.vbproj'],
+    rules: [{ re: /^<(?:TargetFrameworks?|PackageReference|ProjectReference)\b/, kind: 'single' }]
+  },
+  {
+    exts: ['.sln'],
+    rules: [{ re: /^Project\s*\(/, kind: 'single' }]
+  },
+  {
+    exts: ['.java'],
+    skipComments: true,
+    rules: [{ re: /^(?:package\s+[A-Za-z_][\w.]*;|(?:(?:public|private|protected|abstract|final|sealed|non-sealed|static)\s+)*(?:class|interface|enum|record)\s+[A-Za-z_]\w*|(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)+(?:<[^>]+>\s+)?[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{?)/, stripBrace: true }]
+  },
+  {
+    exts: ['.c', '.h', '.cpp', '.hpp', '.cc', '.cxx', '.hh'],
+    skipComments: true,
+    rules: [
+      { re: /^#define\s+[A-Za-z_]\w*/, kind: 'single' },
+      { re: /^(?:namespace\s+[A-Za-z_]\w*|(?:template\s*<[^>]+>\s*)?(?:class|struct|enum(?:\s+class)?|union)\s+[A-Za-z_]\w*)/, stripBrace: true },
+      { re: /^(?:(?:static|inline|virtual|extern|constexpr|const|unsigned|signed|struct)\s+)*[\w:*&<>]+\s+[A-Za-z_~][\w:~]*\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{/, stripBrace: true, skipSet: C_SKIP, skipRe: /([A-Za-z_~]\w*)\s*\(/ }
+    ]
+  },
+  {
+    exts: ['.sql'],
+    rules: [{ re: /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|TYPE)\b/i, kind: 'single' }]
+  },
+  {
+    exts: ['.yml', '.yaml'],
+    rules: [{ re: /^[A-Za-z0-9_.-]+\s*:/, raw: true, kind: 'indent' }]
+  },
+  {
+    exts: ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'],
+    skipComments: true,
+    rules: [
+      { re: /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*|class\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|type\s+[A-Za-z_$][\w$]*\s*=|enum\s+[A-Za-z_$][\w$]*)/, stripBrace: true },
+      { re: /^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/, raw: true, stripBrace: true },
+      { re: /^export\s+(?:const|let|var)\s+[A-Za-z_$][\w$]*/, stripBrace: true },
+      { re: /^(?:  |\t)(?:public|private|protected|static|readonly|async|get|set|\s)*([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?::[^{;]+)?\{/, raw: true, stripBrace: true, skipSet: JS_SKIP, skipRe: /([A-Za-z_$][\w$]*)\s*\(/ }
+    ]
+  }
+];
+
+const OUTLINE_FALLBACK_SPEC = {
+  rules: [{ re: /^(?:export\s+)?(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?(?:class|function|def|func|fn|struct|interface|enum|trait|module)\s+[A-Za-z_$][\w$]*/, stripBrace: true }]
+};
+
+const OUTLINE_SPEC_BY_EXT = new Map();
+for (const spec of OUTLINE_LANG_SPECS) {
+  for (const ext of spec.exts) OUTLINE_SPEC_BY_EXT.set(ext, spec);
+}
+
 function extractFileOutline(text, absPath, maxChars = 15000) {
   const ext = path.extname(absPath).toLowerCase();
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -341,119 +420,25 @@ function extractFileOutline(text, absPath, maxChars = 15000) {
         if (!push(i + 1, l, 'md')) break;
       }
     }
-  } else if (ext === '.py') {
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      if (/^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/.test(l)) {
-        if (!push(i + 1, l.replace(/:\s*$/, ''), 'indent')) break;
-      }
-    }
-  } else if (ext === '.go') {
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      if (/^\s*(?:func\s+|type\s+[A-Za-z_]\w*\s+(?:struct|interface)\b)/.test(l)) {
-        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      }
-    }
-  } else if (ext === '.rs') {
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      if (/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\b/.test(l)) {
-        if (!push(i + 1, l.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      }
-    }
-  } else if (ext === '.cs') {
-    const csSkip = new Set(['if', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock', 'fixed', 'return', 'new', 'throw', 'await']);
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
-      if (/^namespace\s+[A-Za-z_][\w.]*\s*[;{]?/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      } else if (/^(?:(?:public|internal|private|protected|file|static|abstract|sealed|partial|readonly|ref|unsafe|new)\s+)*(?:record\s+(?:class|struct)|class|struct|interface|enum|delegate)\s+[A-Za-z_][\w<>,\s]*/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      } else if (/^\[(?:Http(?:Get|Post|Put|Delete|Patch)|Route|Fact|Theory|Test|TestMethod)\b/.test(trimmed)) {
-        if (!push(i + 1, trimmed, 'single')) break;
-      } else if (/^(?:(?:public|internal|private|protected|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial)\s+)+(?:[\w<>?[\],.]+\s+)+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)\s*(?:where\b[^{;]*)?(?:\{|=>|$)/.test(trimmed)) {
-        const m = trimmed.match(/([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\(/);
-        if (m && !csSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      } else if (/^(?:(?:public|internal|private|protected|static|virtual|override|abstract|required|new)\s+)+[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\{\s*(?:get|set|init)\b/.test(trimmed)) {
-        if (!push(i + 1, trimmed, 'brace')) break;
-      }
-    }
-  } else if (ext === '.csproj' || ext === '.fsproj' || ext === '.vbproj') {
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (/^<(?:TargetFrameworks?|PackageReference|ProjectReference)\b/.test(trimmed)) {
-        if (!push(i + 1, trimmed, 'single')) break;
-      }
-    }
-  } else if (ext === '.sln') {
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (/^Project\s*\(/.test(trimmed)) {
-        if (!push(i + 1, trimmed, 'single')) break;
-      }
-    }
-  } else if (ext === '.java') {
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
-      if (/^(?:package\s+[A-Za-z_][\w.]*;|(?:(?:public|private|protected|abstract|final|sealed|non-sealed|static)\s+)*(?:class|interface|enum|record)\s+[A-Za-z_]\w*|(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)+(?:<[^>]+>\s+)?[\w<>?[\],.]+\s+[A-Za-z_]\w*\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{?)/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      }
-    }
-  } else if (['.c', '.h', '.cpp', '.hpp', '.cc', '.cxx', '.hh'].includes(ext)) {
-    const cSkip = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof']);
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
-      if (/^(?:namespace\s+[A-Za-z_]\w*|(?:template\s*<[^>]+>\s*)?(?:class|struct|enum(?:\s+class)?|union)\s+[A-Za-z_]\w*|#define\s+[A-Za-z_]\w*)/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), trimmed.startsWith('#define') ? 'single' : 'brace')) break;
-      } else if (/^(?:(?:static|inline|virtual|extern|constexpr|const|unsigned|signed|struct)\s+)*[\w:*&<>]+\s+[A-Za-z_~][\w:~]*\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{/.test(trimmed)) {
-        const m = trimmed.match(/([A-Za-z_~]\w*)\s*\(/);
-        if (m && !cSkip.has(m[1]) && !push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      }
-    }
-  } else if (ext === '.sql') {
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|INDEX|UNIQUE\s+INDEX|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|TYPE)\b/i.test(trimmed)) {
-        if (!push(i + 1, trimmed, 'single')) break;
-      }
-    }
-  } else if (ext === '.yml' || ext === '.yaml') {
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      if (/^[A-Za-z0-9_.-]+\s*:/.test(l)) {
-        if (!push(i + 1, l.trim(), 'indent')) break;
-      }
-    }
-  } else if (['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'].includes(ext)) {
-    const jsSkip = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'return', 'new', 'throw', 'await']);
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      const trimmed = l.trim();
-      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
-      let matched = false;
-      if (/^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*|class\s+[A-Za-z_$][\w$]*|interface\s+[A-Za-z_$][\w$]*|type\s+[A-Za-z_$][\w$]*\s*=|enum\s+[A-Za-z_$][\w$]*)/.test(trimmed)) {
-        matched = true;
-      } else if (/^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(l)) {
-        matched = true;
-      } else if (/^export\s+(?:const|let|var)\s+[A-Za-z_$][\w$]*/.test(trimmed)) {
-        matched = true;
-      } else if (/^(?:  |\t)(?:public|private|protected|static|readonly|async|get|set|\s)*([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?::[^{;]+)?\{/.test(l)) {
-        const m = l.match(/([A-Za-z_$][\w$]*)\s*\(/);
-        if (m && !jsSkip.has(m[1])) matched = true;
-      }
-      if (matched) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
-      }
-    }
   } else {
+    const spec = OUTLINE_SPEC_BY_EXT.get(ext) || OUTLINE_FALLBACK_SPEC;
     for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (/^(?:export\s+)?(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?(?:class|function|def|func|fn|struct|interface|enum|trait|module)\s+[A-Za-z_$][\w$]*/.test(trimmed)) {
-        if (!push(i + 1, trimmed.replace(/\s*\{\s*$/, ''), 'brace')) break;
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (spec.skipComments && (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*'))) continue;
+      for (const rule of spec.rules) {
+        const target = rule.raw ? raw : trimmed;
+        if (!rule.re.test(target)) continue;
+        if (rule.skipSet && rule.skipRe) {
+          const m = target.match(rule.skipRe);
+          if (!m || rule.skipSet.has(m[1])) continue;
+        }
+        let label = trimmed;
+        if (rule.clean) label = rule.clean(label);
+        if (rule.stripBrace) label = label.replace(/\s*\{\s*$/, '');
+        if (!push(i + 1, label, rule.kind || 'brace')) return { symbols, entries, truncated, totalLines: lines.length };
+        break;
       }
     }
   }
@@ -473,31 +458,6 @@ function findOutlineSymbol(text, absPath, symbolQuery) {
     null;
   const candidates = entries.slice(0, 12).map(e => e.name);
   return { match, candidates };
-}
-
-function findEnclosingOutlineSymbol(rawText, absPath, lineNum, preParsedEntries = null) {
-  const ln = Math.floor(Number(lineNum));
-  if (!Number.isFinite(ln) || ln < 1) return null;
-  const entries = Array.isArray(preParsedEntries)
-    ? preParsedEntries
-    : extractFileOutline(rawText, absPath, Infinity).entries;
-  let best = null;
-  let bestSpan = Infinity;
-  for (const e of entries) {
-    if (!e || ln < e.startLine || ln > e.endLine) continue;
-    const span = e.endLine - e.startLine;
-    if (span < bestSpan || (span === bestSpan && (!best || e.startLine > best.startLine))) {
-      best = e;
-      bestSpan = span;
-    }
-  }
-  if (!best) return null;
-  return {
-    name: best.name,
-    label: best.label,
-    startLine: best.startLine,
-    endLine: best.endLine
-  };
 }
 
 function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], isProtectSecrets, snapshots }) {
@@ -627,6 +587,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     let truncated = false;
     let skippedSecrets = 0;
     const isSensitive = opts && typeof opts.isSensitive === 'function' ? opts.isSensitive : null;
+    const skipIgnored = opts?.skipIgnored !== false;
     const walk = async (dir, depth) => {
       let entries;
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -638,14 +599,14 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
       const indent = '  '.repeat(depth);
       for (const e of entries) {
         const full = path.join(dir, e.name);
-        if (isSensitive && isSensitive(full)) {
+        if (isSensitive && isSensitive(full, e.name)) {
           skippedSecrets++;
           continue;
         }
         if (count >= maxEntries) { truncated = true; return; }
         count++;
         if (e.isDirectory()) {
-          if (SKIP_DIRS.has(e.name)) {
+          if (skipIgnored && SKIP_DIRS.has(e.name)) {
             lines.push(`${indent}${e.name}/ (skipped)`);
             continue;
           }
@@ -931,7 +892,6 @@ module.exports = {
   movePathCrossDevice,
   extractFileOutline,
   findOutlineSymbol,
-  findEnclosingOutlineSymbol,
   resolveSafeRelPathArg,
   resolveToolPathArg,
   createFsHelpers

@@ -4,7 +4,7 @@
 
 | Category | Tools |
 |---|---|
-| **File Read (6)** | `read_files` *(single `path` with optional `start_line`/`end_line`/`symbol`, batch `paths`, or `ranges` slices)*, `file_outline` *(single `path` or batch `paths` + `query` filter)*, `list_directory` *(folders or single-file metadata)*, `search_files` *(`context_lines` up to 15, `include_symbol`)*, `find_files`, `project_summary` *(optional `path`, inline scripts & presets)* |
+| **File Read (6)** | `read_files` *(single `path` with optional `start_line`/`end_line`/`symbol`, batch `paths`, or `ranges` slices)*, `file_outline` *(single `path` or batch `paths` + `query` filter)*, `list_directory` *(folders or single-file metadata)*, `search_files` *(`context_lines` up to 15)*, `find_files`, `project_summary` *(optional `path`, inline scripts)* |
 | **File Write (4)** | `write_files` *(atomic single/multi-file create or overwrite, auto-creates parent dirs)*, `edit_files` *(atomic single/multi-file search/replace edits with optional top-level `path`)*, `delete_file`, `move_file` |
 | **Git (1)** | `git` (`action`: `status`, `diff` with optional `base`/`ref`, `log` with optional `grep`/`search`, `show`, `blame`, `branches`) |
 | **Web (1)** | `fetch_url` |

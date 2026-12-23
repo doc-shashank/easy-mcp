@@ -9,7 +9,7 @@ const { createTestRegistry, createTempDir, writeFiles } = require('../helpers/wo
 const { assertRejectsCode, assertWithinBudget } = require('../helpers/assertions');
 const { startTestServer } = require('../helpers/server');
 const { formatCallSummary } = require('../../server/tools');
-const { extractFileOutline, findEnclosingOutlineSymbol } = require('../../server/tools/shared/fs-helpers');
+const { extractFileOutline } = require('../../server/tools/shared/fs-helpers');
 
 describe('agent-turn-saving tooling upgrades and bug fixes', () => {
   it('findBraceBlockEnd handles Rust lifetimes and JS quote regexes accurately', () => {
@@ -31,11 +31,6 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.equal(rsOut.entries[1].name, 'second');
     assert.equal(rsOut.entries[1].startLine, 6);
     assert.equal(rsOut.entries[1].endLine, 8);
-
-    const enc = findEnclosingOutlineSymbol(rsSrc, '/tmp/lib.rs', 2);
-    assert.equal(enc?.name, 'borrow');
-    assert.equal(enc?.startLine, 1);
-    assert.equal(enc?.endLine, 4);
 
     const jsSrc = [
       'function parseQuote(s) {',
@@ -177,7 +172,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     );
   });
 
-  it('search_files supports context_lines up to 15, include_symbol, and meta.matchedPaths', async (t) => {
+  it('search_files supports context_lines up to 15 and meta.matchedPaths', async (t) => {
     const lines = [];
     for (let i = 1; i <= 12; i++) lines.push(`// header ${i}`);
     lines.push('function computeInvoice(x) {');
@@ -203,20 +198,13 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.ok(Array.isArray(ctxRes.meta.matchedPaths));
     assert.ok(ctxRes.meta.matchedPaths.includes('billing.js'));
 
-    const incSym = await registry.callToolDetailed('search_files', {
-      query: 'MAGIC_NEEDLE',
-      include_symbol: true
-    });
-    assert.equal(incSym.isError, false);
-    assert.match(incSym.text, /\[in computeInvoice \(L13-L16\)\]/);
-
     await assertRejectsCode(
       () => registry.callTool('search_files', { query: 'MAGIC_NEEDLE', context_lines: 16 }),
       'VALIDATION_ERROR'
     );
   });
 
-  it('project_summary supports subdirectory/@alias path, inline scripts, and Read-Only-aware presets', async (t) => {
+  it('project_summary supports subdirectory/@alias path and inline scripts', async (t) => {
     const extraDir = createTempDir(t, 'emcp-sum-extra-');
     writeFiles(extraDir, {
       'package.json': JSON.stringify({
@@ -229,10 +217,6 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     const { registry } = createTestRegistry(t, {
       readOnly: true,
       extraRoots: [{ alias: 'libs', path: extraDir, readOnly: true }],
-      presets: {
-        ro_check: { argv: ['node', '-v'], readOnly: true, description: 'Read-only check' },
-        rw_deploy: { argv: ['node', '-e', '1'], readOnly: false, description: 'Write deploy' }
-      },
       files: {
         'packages/web/package.json': JSON.stringify({
           name: 'web-app',
@@ -247,8 +231,6 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.match(subSum.text, /scope: packages\/web/);
     assert.match(subSum.text, /Scripts \(package\.json\):/);
     assert.match(subSum.text, /- dev: vite/);
-    assert.match(subSum.text, /ro_check \[read-only\]/);
-    assert.doesNotMatch(subSum.text, /rw_deploy/);
 
     const aliasSum = await registry.callToolDetailed('project_summary', { path: '@libs' });
     assert.equal(aliasSum.isError, false);
