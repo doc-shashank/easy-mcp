@@ -268,7 +268,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.match(aliasSum.text, /- build: tsc -b/);
   });
 
-  it('edit_file and edit_files support symbol scoping, CRLF preservation, dry_run, and continue_on_error', async (t) => {
+  it('edit_files preserves CRLF and applies multi-file edits atomically', async (t) => {
     const crlfSrc = [
       'function first() {',
       '  return 1;',
@@ -287,106 +287,28 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
       }
     });
 
-    // dry_run does not modify disk or poison subsequent real edit
-    const dryRes = await registry.callToolDetailed('edit_files', {
-      path: 'dup.js',
-      edits: [{ symbol: 'second', old_text: 'return 1;', new_text: 'return 2;' }],
-      dry_run: true
-    });
-    assert.equal(dryRes.isError, false);
-    assert.equal(dryRes.meta.dryRun, true);
-    assert.match(dryRes.text, /\[DRY RUN/);
-    assert.match(dryRes.text, /-  return 1;/);
-    assert.match(dryRes.text, /\+  return 2;/);
-    assert.equal(fs.readFileSync(path.join(rootDir, 'dup.js'), 'utf8'), crlfSrc);
-
-    // Real symbol-scoped edit modifies ONLY second() and preserves CRLF
+    // Context-disambiguated edit modifies ONLY second() and preserves CRLF
     const realRes = await registry.callToolDetailed('edit_files', {
       path: 'dup.js',
-      edits: [{ symbol: 'second', old_text: 'return 1;', new_text: 'return 2;' }]
+      edits: [{ old_text: 'function second() {\n  return 1;\n}', new_text: 'function second() {\n  return 2;\n}' }]
     });
     assert.equal(realRes.isError, false);
     const updatedDup = fs.readFileSync(path.join(rootDir, 'dup.js'), 'utf8');
     assert.ok(updatedDup.includes('function first() {\r\n  return 1;\r\n}'));
     assert.ok(updatedDup.includes('function second() {\r\n  return 2;\r\n}'));
 
-    // edit_files continue_on_error writes good.js and reports bad.js
-    const partialRes = await registry.callToolDetailed('edit_files', {
-      continue_on_error: true,
-      edits: [
-        { path: 'good.js', old_text: 'const a = 1;', new_text: 'const a = 10;' },
-        { path: 'bad.js', old_text: 'const DOES_NOT_EXIST = 999;', new_text: 'const x = 1;' }
-      ]
-    });
-    assert.equal(partialRes.isError, false);
-    assert.equal(partialRes.meta.partialErrors, 1);
-    assert.deepEqual(partialRes.meta.failedFiles, ['bad.js']);
-    assert.match(partialRes.text, /\[Failed files \(1\)\]/);
-    assert.equal(fs.readFileSync(path.join(rootDir, 'good.js'), 'utf8'), 'const a = 10;\n');
+    // Multi-file batch fails atomically if any edit misses
+    await assertRejectsCode(
+      () => registry.callToolDetailed('edit_files', {
+        edits: [
+          { path: 'good.js', old_text: 'const a = 1;', new_text: 'const a = 10;' },
+          { path: 'bad.js', old_text: 'const DOES_NOT_EXIST = 999;', new_text: 'const x = 1;' }
+        ]
+      }),
+      'EDIT_NOT_FOUND'
+    );
+    assert.equal(fs.readFileSync(path.join(rootDir, 'good.js'), 'utf8'), 'const a = 1;\n');
     assert.equal(fs.readFileSync(path.join(rootDir, 'bad.js'), 'utf8'), 'const b = 2;\n');
-  });
-
-  it('replace_in_files supports literal $-safe replace, regex capture replace, dry_run, fail-closed max_files, and unified Undo', async (t) => {
-    const { registry, dir: rootDir, snapshots, getLastCallId } = createTestRegistry(t, {
-      files: {
-        'a.js': 'const price = OLD_PRICE;\r\n',
-        'b.js': 'const other = OLD_PRICE;\n',
-        'c.js': 'const third = OLD_PRICE;\n',
-        '.env': 'OLD_PRICE=secret\n'
-      }
-    });
-
-    // Rejects multiline queries (must use edit_files)
-    await assertRejectsCode(
-      () => registry.callTool('replace_in_files', { query: 'line1\nline2', replacement: 'x' }),
-      'VALIDATION_ERROR'
-    );
-
-    // Fail-closed when matched files > max_files
-    await assertRejectsCode(
-      () => registry.callTool('replace_in_files', { query: 'OLD_PRICE', replacement: '$100', max_files: 2 }),
-      'MAX_FILES_EXCEEDED'
-    );
-    assert.equal(fs.readFileSync(path.join(rootDir, 'a.js'), 'utf8'), 'const price = OLD_PRICE;\r\n');
-
-    // dry_run previews up to max_files without writing
-    const dryRep = await registry.callToolDetailed('replace_in_files', {
-      query: 'OLD_PRICE',
-      replacement: '$100',
-      max_files: 2,
-      dry_run: true
-    });
-    assert.equal(dryRep.isError, false);
-    assert.equal(dryRep.meta.dryRun, true);
-    assert.match(dryRep.text, /\[DRY RUN/);
-    assert.equal(fs.readFileSync(path.join(rootDir, 'a.js'), 'utf8'), 'const price = OLD_PRICE;\r\n');
-
-    // Literal replace preserves $100 verbatim, preserves CRLF on a.js, skips .env
-    const litRep = await registry.callToolDetailed('replace_in_files', {
-      query: 'OLD_PRICE',
-      replacement: '$100 ($&)'
-    });
-    assert.equal(litRep.isError, false);
-    assert.equal(litRep.meta.fileCount, 3);
-    assert.equal(litRep.meta.replacements, 3);
-    assert.equal(fs.readFileSync(path.join(rootDir, 'a.js'), 'utf8'), 'const price = $100 ($&);\r\n');
-    assert.equal(fs.readFileSync(path.join(rootDir, 'b.js'), 'utf8'), 'const other = $100 ($&);\n');
-    assert.equal(fs.readFileSync(path.join(rootDir, '.env'), 'utf8'), 'OLD_PRICE=secret\n');
-
-    // Unified 1-click Undo restores all 3 files
-    const rev = await snapshots.revertCallSnapshotAsync(getLastCallId());
-    assert.equal(rev.revertedCount, 3);
-    assert.equal(fs.readFileSync(path.join(rootDir, 'a.js'), 'utf8'), 'const price = OLD_PRICE;\r\n');
-    assert.equal(fs.readFileSync(path.join(rootDir, 'b.js'), 'utf8'), 'const other = OLD_PRICE;\n');
-
-    // Regex replace with capture group $1
-    const rxRep = await registry.callToolDetailed('replace_in_files', {
-      query: 'const (\\w+) = OLD_PRICE;',
-      replacement: 'let $1 = NEW_PRICE;',
-      regex: true
-    });
-    assert.equal(rxRep.isError, false);
-    assert.equal(fs.readFileSync(path.join(rootDir, 'b.js'), 'utf8'), 'let other = NEW_PRICE;\n');
   });
 
   it('batch and batch_read support run_if conditionals and typed from_step piping', async (t) => {

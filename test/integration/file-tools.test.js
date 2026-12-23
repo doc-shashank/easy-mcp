@@ -314,7 +314,7 @@ describe('file tools integration', () => {
     assert.equal(fs.readFileSync(path.join(dir, 'lock.txt'), 'utf8'), 'A_DONE\nB_DONE\nC_DONE\n');
   });
 
-  it('aggregates edit_files errors across multiple files and returns compact confirmations on success', async (t) => {
+  it('fails fast on edit_files mismatches across multiple files and returns compact confirmations on success', async (t) => {
     const { dir, registry } = createTestRegistry(t, {
       files: {
         'multi-a.txt': 'a1\na2\na3\na4\n',
@@ -334,13 +334,14 @@ describe('file tools integration', () => {
     assert.match(multiSingleFile.text, /Edited multi-a\.txt \(2 edits/);
     assert.equal(fs.readFileSync(path.join(dir, 'multi-a.txt'), 'utf8'), 'A1_UPDATED\na2\na3\nA4_UPDATED\n');
 
-    // edit_files aggregates EDIT_NOT_FOUND across multiple files in one retryable error
+    // edit_files fails fast on the first EDIT_NOT_FOUND without mutating any files
     await assertRejectsCode(() => registry.callTool('edit_files', {
       edits: [
         { path: 'multi-a.txt', old_text: 'MISSING_IN_A', new_text: 'x' },
-        { path: 'multi-b.txt', old_text: 'MISSING_IN_B', new_text: 'y' }
+        { path: 'multi-b.txt', old_text: 'b2', new_text: 'B2_SHOULD_NOT_WRITE' }
       ]
-    }), 'EDIT_NOT_FOUND', /Multiple edits failed across files[\s\S]*multi-a\.txt[\s\S]*multi-b\.txt/);
+    }), 'EDIT_NOT_FOUND', /Edit #1 \(multi-a\.txt\): old_text not found/);
+    assert.equal(fs.readFileSync(path.join(dir, 'multi-b.txt'), 'utf8'), 'b1\nb2\nb3\n');
 
     const multiFilesOk = await registry.callToolDetailed('edit_files', {
       edits: [

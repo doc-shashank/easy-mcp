@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isSensitiveRelPath } = require('../../security');
+const { isSensitiveRelPath, sha256Buf } = require('../../security');
 const { formatBytesShort, sanitizeFsError } = require('./output');
 
 const SKIP_DIRS = new Set([
@@ -756,6 +756,64 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     }).filter(Boolean);
   }
 
+  function resolveWritePath(rawPath, allowShellScope) {
+    if (typeof pathGuard.resolveForWrite === 'function') {
+      return pathGuard.resolveForWrite(rawPath, { allowShellScope });
+    }
+    const abs = pathGuard.resolveInProject(rawPath, { write: true });
+    if (typeof pathGuard.assertWritable === 'function') pathGuard.assertWritable(abs);
+    pathGuard.assertNotSensitive(abs);
+    pathGuard.assertNotGitInternal(abs, { forceBlock: !allowShellScope });
+    const rel = pathGuard.relOf(abs);
+    const root = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(abs)?.path : null) || getProjectRoot();
+    return { abs, rel, root };
+  }
+
+  async function writeFilesAtomically(items, ctx, { mkdir = false, snapReason = '' } = {}) {
+    const written = [];
+    const snapEntries = [];
+    let reason = snapReason || '';
+    try {
+      for (const item of items) {
+        if (mkdir) {
+          await fs.promises.mkdir(path.dirname(item.abs), { recursive: true });
+        }
+        await fs.promises.writeFile(item.abs, item.newBuf);
+        written.push(item);
+        if (!reason) {
+          if (!item.existed || (Buffer.isBuffer(item.prevBuf) && item.prevBuf.length <= MAX_SINGLE_SNAPSHOT_BYTES)) {
+            snapEntries.push({
+              kind: 'file',
+              abs: item.abs,
+              rel: item.rel,
+              existed: !!item.existed,
+              prevBuf: item.prevBuf ?? null,
+              postHash: item.postHash || sha256Buf(item.newBuf)
+            });
+          } else {
+            reason = `File ${item.rel} exceeded ${formatBytesShort(MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
+          }
+        }
+      }
+    } catch (err) {
+      for (let i = written.length - 1; i >= 0; i--) {
+        const w = written[i];
+        try {
+          if (w.existed && Buffer.isBuffer(w.prevBuf)) {
+            await fs.promises.writeFile(w.abs, w.prevBuf);
+          } else if (!w.existed) {
+            await fs.promises.unlink(w.abs);
+          }
+        } catch {}
+      }
+      const failedItem = items[written.length];
+      throw wrapFsErr(err, failedItem ? failedItem.rel : '');
+    }
+    if (ctx?.recordSnapshot) {
+      ctx.recordSnapshot(reason ? [] : snapEntries, reason);
+    }
+  }
+
   function wrapFsErr(err, relLabel) {
     const projectRoot = getProjectRoot();
     const canonicalRoot = pathGuard.realpathOrAncestor(projectRoot);
@@ -765,6 +823,8 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
   return {
     MAX_SINGLE_SNAPSHOT_BYTES,
     withFileLock,
+    resolveWritePath,
+    writeFilesAtomically,
     getRepoGitattributesEolAsync,
     detectPreferredEolAsync,
     normalizeEol,

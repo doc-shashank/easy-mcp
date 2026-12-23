@@ -40,19 +40,6 @@ function isWorkspaceRootPath(pathGuard, abs, getProjectRoot) {
     : (pathGuard.realpathOrAncestor(abs) === pathGuard.realpathOrAncestor(getProjectRoot()));
 }
 
-function resolveWritePath(pathGuard, rawPath, allowShellScope, getProjectRoot) {
-  if (typeof pathGuard.resolveForWrite === 'function') {
-    return pathGuard.resolveForWrite(rawPath, { allowShellScope });
-  }
-  const abs = pathGuard.resolveInProject(rawPath, { write: true });
-  if (typeof pathGuard.assertWritable === 'function') pathGuard.assertWritable(abs);
-  pathGuard.assertNotSensitive(abs);
-  pathGuard.assertNotGitInternal(abs, { forceBlock: !allowShellScope });
-  const rel = pathGuard.relOf(abs);
-  const root = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(abs)?.path : null) || getProjectRoot();
-  return { abs, rel, root };
-}
-
 function isSubPath(parentDir, candidate) {
   const rel = process.platform === 'win32'
     ? path.relative(parentDir.toLowerCase(), candidate.toLowerCase())
@@ -120,7 +107,7 @@ const tools = [
         if (!f || typeof f.path !== 'string' || !f.path.trim() || typeof f.content !== 'string') {
           throw codedError('VALIDATION_ERROR', 'Each entry in files must have a non-empty string path and string content');
         }
-        const { abs, rel, root } = resolveWritePath(deps.pathGuard, f.path, ctx.allowShellScope, deps.getProjectRoot);
+        const { abs, rel, root } = deps.fs.resolveWritePath(f.path, ctx.allowShellScope);
         const normKey = process.platform === 'win32' ? abs.toLowerCase() : abs;
         if (seenAbs.has(normKey)) {
           throw codedError('VALIDATION_ERROR', `Duplicate path in write_files: "${rel}"`);
@@ -135,7 +122,6 @@ const tools = [
           const { abs, rel, root, content } = item;
           let existed = false;
           let prevBuf = null;
-          let rollbackBuf = null;
           try {
             const st = await fs.promises.stat(abs);
             if (st.isDirectory()) {
@@ -144,7 +130,6 @@ const tools = [
             existed = true;
             if (st.size <= deps.fs.MAX_SINGLE_SNAPSHOT_BYTES) {
               prevBuf = await fs.promises.readFile(abs);
-              rollbackBuf = prevBuf;
             } else if (!snapReason) {
               snapReason = `Previous file ${rel} exceeded ${formatBytesShort(deps.fs.MAX_SINGLE_SNAPSHOT_BYTES)} snapshot limit`;
             }
@@ -154,45 +139,21 @@ const tools = [
           }
           const targetEol = await deps.fs.detectPreferredEolAsync(prevBuf, root);
           const finalContent = deps.fs.normalizeEol(content, targetEol);
-          return { abs, rel, content: finalContent, existed, prevBuf, rollbackBuf };
+          const newBuf = Buffer.from(finalContent, 'utf8');
+          return { abs, rel, content: finalContent, newBuf, existed, prevBuf };
         }));
 
+        await deps.fs.writeFilesAtomically(validated, ctx, { mkdir: true, snapReason });
+
         const metaFiles = [];
-        const snapEntries = [];
         const linesOut = [];
-        const written = [];
-        try {
-          for (const item of validated) {
-            const { abs, rel, content, existed, prevBuf } = item;
-            await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-            const newBuf = Buffer.from(content, 'utf8');
-            await fs.promises.writeFile(abs, newBuf);
-            written.push(item);
-            if (!snapReason) {
-              snapEntries.push({ kind: 'file', abs, rel, existed, prevBuf, postHash: sha256Buf(newBuf) });
-            }
-            const bytes = newBuf.length;
-            const lines = content.length === 0 ? 0 : content.split('\n').length;
-            const diffMeta = buildWriteDiffMeta(existed, prevBuf, content);
-            metaFiles.push({ path: rel, bytes, lines, created: !existed, ...diffMeta });
-            linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
-          }
-        } catch (err) {
-          for (let i = written.length - 1; i >= 0; i--) {
-            const w = written[i];
-            try {
-              if (w.existed && w.rollbackBuf !== null) {
-                await fs.promises.writeFile(w.abs, w.rollbackBuf);
-              } else if (!w.existed) {
-                await fs.promises.unlink(w.abs);
-              }
-            } catch {}
-          }
-          const failedItem = validated[written.length];
-          throw deps.fs.wrapFsErr(err, failedItem ? failedItem.rel : '');
-        }
-        if (ctx?.recordSnapshot) {
-          ctx.recordSnapshot(snapReason ? [] : snapEntries, snapReason);
+        for (const item of validated) {
+          const { rel, content, newBuf, existed, prevBuf } = item;
+          const bytes = newBuf.length;
+          const lines = content.length === 0 ? 0 : content.split('\n').length;
+          const diffMeta = buildWriteDiffMeta(existed, prevBuf, content);
+          metaFiles.push({ path: rel, bytes, lines, created: !existed, ...diffMeta });
+          linesOut.push(`${existed ? 'Wrote' : 'Created'} ${rel} (${lines} lines, ${bytes.toLocaleString('en-US')} bytes)`);
         }
         const addedLines = metaFiles.reduce((s, f) => s + (f.addedLines || 0), 0);
         const removedLines = metaFiles.reduce((s, f) => s + (f.removedLines || 0), 0);
@@ -222,7 +183,7 @@ const tools = [
     write: true,
     async run({ path: p }, ctx, deps) {
       if (!String(p).trim()) throw codedError('VALIDATION_ERROR', 'path must be a non-empty string');
-      const { abs, rel } = resolveWritePath(deps.pathGuard, p, ctx.allowShellScope, deps.getProjectRoot);
+      const { abs, rel } = deps.fs.resolveWritePath(p, ctx.allowShellScope);
       return await deps.fs.withFileLock(abs, async () => {
         let st;
         try { st = await fs.promises.stat(abs); }
@@ -299,8 +260,8 @@ const tools = [
       if (!String(from).trim() || !String(to).trim()) {
         throw codedError('VALIDATION_ERROR', 'Both from and to must be non-empty paths');
       }
-      const { abs: src, rel: srcRel } = resolveWritePath(deps.pathGuard, from, ctx.allowShellScope, deps.getProjectRoot);
-      const { abs: dst, rel: dstRelInit } = resolveWritePath(deps.pathGuard, to, ctx.allowShellScope, deps.getProjectRoot);
+      const { abs: src, rel: srcRel } = deps.fs.resolveWritePath(from, ctx.allowShellScope);
+      const { abs: dst, rel: dstRelInit } = deps.fs.resolveWritePath(to, ctx.allowShellScope);
       return await deps.fs.withFileLock([src, dst], async () => {
         let srcStat;
         try {
