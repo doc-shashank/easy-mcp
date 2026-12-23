@@ -57,7 +57,7 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     // MCP isolation: default reads default only, B reads B & @specs, URL-token route works
     assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'default-only.txt' } })), /from-default/);
     assertMcpToolError(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'beta-only.txt' } }));
-    assertMcpToolOk(await app.mcp('tools/call', { name: 'write_file', arguments: { path: 'def-write.txt', content: 'ok' } }));
+    assertMcpToolOk(await app.mcp('tools/call', { name: 'write_files', arguments: { files: [{ path: 'def-write.txt', content: 'ok' }] } }));
     assert.equal(fs.readFileSync(path.join(dirDefault, 'def-write.txt'), 'utf8'), 'ok');
 
     const initB = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'mw', version: '1.0' } }, { workspaceId: wsBId, bearer: wsBToken });
@@ -76,7 +76,7 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.match((await urlTokRes.json()).result.content[0].text, /shared-spec-content/);
 
     // B blocks writes while readOnly
-    assertMcpToolError(await app.mcp('tools/call', { name: 'write_file', arguments: { path: 'nope.txt', content: 'no' } }, { workspaceId: wsBId, bearer: wsBToken }));
+    assertMcpToolError(await app.mcp('tools/call', { name: 'write_files', arguments: { files: [{ path: 'nope.txt', content: 'no' }] } }, { workspaceId: wsBId, bearer: wsBToken }));
     assert.equal(fs.existsSync(path.join(dirB, 'nope.txt')), false);
 
     // Legacy SSE on /w/<wsB>/sse

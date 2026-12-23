@@ -69,7 +69,7 @@ describe('tool registry metadata invariants', () => {
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('read_file'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('batch_read'), true);
     assert.equal(toolsMod.READ_ONLY_TOOLS.has('batch_search'), true);
-    assert.equal(toolsMod.READ_ONLY_TOOLS.has('write_file'), false);
+    assert.equal(toolsMod.READ_ONLY_TOOLS.has('write_files'), false);
     assert.equal(toolsMod.SHELL_EXEC_TOOLS.has('execute_command'), true);
     assert.equal(toolsMod.SHELL_EXEC_TOOLS.has('run_preset'), true);
     assert.equal(toolsMod.SHELL_READ_TOOLS.has('background_job'), true);
@@ -88,9 +88,7 @@ describe('tool registry metadata invariants', () => {
     assert.match(byName.batch_search.description, /instead of batch_read/i);
     assert.equal(RESULT_PREVIEW_TOOLS.has('batch_read'), true);
     assert.equal(RESULT_PREVIEW_TOOLS.has('batch_search'), true);
-    assert.equal(byName.edit_file.annotations.destructiveHint, false);
-    assert.equal(byName.create_directory.annotations.destructiveHint, false);
-    assert.equal(byName.create_directory.annotations.idempotentHint, true);
+    assert.equal(byName.edit_files.annotations.destructiveHint, false);
     assert.equal(byName.delete_file.annotations.destructiveHint, true);
     assert.equal(byName.execute_command.annotations.destructiveHint, true);
 
@@ -122,16 +120,14 @@ describe('tool registry metadata invariants', () => {
     assert.equal(summary.contents.length, 1);
     assert.ok(summary.contents[0].text.length > 0);
 
-    const editRes = await registry.callToolDetailed('edit_file', {
+    const editRes = await registry.callToolDetailed('edit_files', {
       path: 'big.txt',
-      old_text: 'line two',
-      new_text: 'line TWO'
+      edits: [{ old_text: 'line two', new_text: 'line TWO' }]
     });
     assert.equal(editRes.isError, false);
 
-    const writeRes = await registry.callToolDetailed('write_file', {
-      path: 'big.txt',
-      content: 'overwritten content well over 16 bytes\n'
+    const writeRes = await registry.callToolDetailed('write_files', {
+      files: [{ path: 'big.txt', content: 'overwritten content well over 16 bytes\n' }]
     });
     assert.equal(writeRes.isError, false);
   });

@@ -218,8 +218,12 @@ function createSnapshotStore({ pathGuard, getProjectRoot, pushServerLog }) {
           const checkSrc = !e.supersededSrcInBatch;
           const checkDst = !e.supersededDstInBatch;
           if (!checkSrc && !checkDst) continue;
+          const isCaseOnlyWin32 = process.platform === 'win32' && (
+            e.caseOnlyRename ||
+            (e.srcAbs && e.dstAbs && e.srcAbs.toLowerCase() === e.dstAbs.toLowerCase())
+          );
           const dstExists = checkDst ? await pathExists(e.dstAbs) : true;
-          const srcExists = checkSrc ? await pathExists(e.srcAbs) : false;
+          const srcExists = (checkSrc && !isCaseOnlyWin32) ? await pathExists(e.srcAbs) : false;
           if ((checkDst && !dstExists) || (checkSrc && srcExists)) {
             conflicts.push(`${e.srcRel} → ${e.dstRel}`);
           } else if (checkDst && e.postHash) {

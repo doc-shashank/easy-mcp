@@ -203,23 +203,20 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       r(' ' + disp.slice(0, 90));
       break;
     }
-    case 'create_directory':
-      v('Created directory');
-      r(': ' + (m.path || a.path || '(unknown)'));
-      break;
-    case 'write_file': {
-      const p = _sumBaseOf(m.path || a.path || '(unknown)');
-      v(m.created === false ? 'Wrote' : 'Created');
-      r(' ' + p);
-      if (m.lines != null && Number(m.lines) > 0) {
-        sp();
-        add('+' + m.lines);
-      }
-      break;
-    }
     case 'write_files': {
-      const list = (Array.isArray(m.files)
-        ? m.files.map(x => x.path)
+      const metaFiles = Array.isArray(m.files) ? m.files : [];
+      if (metaFiles.length === 1) {
+        const f0 = metaFiles[0] || {};
+        v(f0.created === false ? 'Wrote' : 'Created');
+        r(' ' + _sumBaseOf(f0.path || '(unknown)'));
+        if (f0.lines != null && Number(f0.lines) > 0) {
+          sp();
+          add('+' + f0.lines);
+        }
+        break;
+      }
+      const list = (metaFiles.length
+        ? metaFiles.map(x => x.path)
         : (Array.isArray(a.files) ? a.files.map(x => x?.path).filter(Boolean) : [])).map(_sumBaseOf);
       v('Written');
       if (list.length === 1) {
@@ -230,20 +227,10 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       }
       break;
     }
-    case 'edit_file': {
-      const p = _sumBaseOf(m.path || a.path || '(unknown)');
-      const adds = Number(m.addedLines || 0);
-      const dels = Number(m.removedLines || 0);
-      v((m.dryRun ?? a.dry_run) ? 'Dry-run edit' : 'Edited');
-      r(' ' + p);
-      if (adds > 0) { sp(); add('+' + adds); }
-      if (dels > 0) { sp(); del('-' + dels); }
-      break;
-    }
     case 'edit_files': {
       const list = (Array.isArray(m.files)
         ? m.files.map(x => x.path)
-        : (Array.isArray(a.edits) ? [...new Set(a.edits.map(x => x?.path).filter(Boolean))] : [])).map(_sumBaseOf);
+        : (Array.isArray(a.edits) ? [...new Set(a.edits.map(x => x?.path || a.path).filter(Boolean))] : (a.path ? [a.path] : []))).map(_sumBaseOf);
       const adds = Number(m.addedLines || 0);
       const dels = Number(m.removedLines || 0);
       const label = list.length === 1

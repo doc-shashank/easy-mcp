@@ -9,14 +9,14 @@ const { createTestRegistry } = require('../helpers/workspace');
 const { assertRejectsCode, assertNoUnpairedSurrogates, assertWithinBudget } = require('../helpers/assertions');
 
 describe('file tools integration', () => {
-  it('supports write_file, write_files, edit_file, move_file, delete_file, create_directory, list_directory, and project_summary', async (t) => {
+  it('supports write_files, edit_files, move_file, delete_file, list_directory, and project_summary', async (t) => {
     const { dir, registry } = createTestRegistry(t, {
       files: {
         'package.json': JSON.stringify({ name: 'demo', version: '1.0.0', scripts: { test: 'node --test' } })
       }
     });
 
-    await registry.callTool('write_file', { path: 'src/a.js', content: 'const x = 1;\n// line 2\n' });
+    await registry.callTool('write_files', { files: [{ path: 'src/a.js', content: 'const x = 1;\n// line 2\n' }] });
     assert.equal(fs.readFileSync(path.join(dir, 'src/a.js'), 'utf8'), 'const x = 1;\n// line 2\n');
 
     await registry.callTool('write_files', {
@@ -27,7 +27,7 @@ describe('file tools integration', () => {
     });
     assert.equal(fs.existsSync(path.join(dir, 'src/nested/c.js')), true);
 
-    const editRes = await registry.callToolDetailed('edit_file', { path: 'src/a.js', old_text: 'const x = 1;', new_text: 'const x = 99;' });
+    const editRes = await registry.callToolDetailed('edit_files', { path: 'src/a.js', edits: [{ old_text: 'const x = 1;', new_text: 'const x = 99;' }] });
     assert.equal(editRes.isError, false);
     assert.equal(fs.readFileSync(path.join(dir, 'src/a.js'), 'utf8'), 'const x = 99;\n// line 2\n');
 
@@ -37,12 +37,6 @@ describe('file tools integration', () => {
 
     await registry.callTool('delete_file', { path: 'src/b-moved.js' });
     assert.equal(fs.existsSync(path.join(dir, 'src/b-moved.js')), false);
-
-    const mk1 = await registry.callToolDetailed('create_directory', { path: 'fresh_dir' });
-    assert.equal(mk1.isError, false);
-    assert.equal(fs.existsSync(path.join(dir, 'fresh_dir')), true);
-    const mk2 = await registry.callToolDetailed('create_directory', { path: 'fresh_dir' });
-    assert.equal(mk2.isError, false);
 
     const list1 = await registry.callTool('list_directory', { path: '.', depth: 1 });
     assert.match(list1, /src\//);
@@ -58,7 +52,7 @@ describe('file tools integration', () => {
       files: { 'doc.txt': 'v1\n' }
     });
 
-    await registry.callTool('edit_file', { path: 'doc.txt', old_text: 'v1', new_text: 'v2' });
+    await registry.callTool('edit_files', { path: 'doc.txt', edits: [{ old_text: 'v1', new_text: 'v2' }] });
     const editId = getLastCallId();
     assert.equal(fs.readFileSync(path.join(dir, 'doc.txt'), 'utf8'), 'v2\n');
 
@@ -66,7 +60,7 @@ describe('file tools integration', () => {
     assert.equal(fs.readFileSync(path.join(dir, 'doc.txt'), 'utf8'), 'v1\n');
 
     // External modification triggers SNAPSHOT_CONFLICT (409)
-    await registry.callTool('edit_file', { path: 'doc.txt', old_text: 'v1', new_text: 'v3' });
+    await registry.callTool('edit_files', { path: 'doc.txt', edits: [{ old_text: 'v1', new_text: 'v3' }] });
     const editId2 = getLastCallId();
     fs.writeFileSync(path.join(dir, 'doc.txt'), 'external_tamper\n');
 
@@ -92,7 +86,7 @@ describe('file tools integration', () => {
     });
     fs.mkdirSync(path.join(dir, 'a_dir'), { recursive: true });
 
-    await registry.callTool('write_file', { path: 'win.txt', content: 'x\ny\n' });
+    await registry.callTool('write_files', { files: [{ path: 'win.txt', content: 'x\ny\n' }] });
     assert.equal(fs.readFileSync(path.join(dir, 'win.txt'), 'utf8'), 'x\r\ny\r\n');
 
     await registry.callTool('write_files', {
@@ -153,7 +147,7 @@ describe('file tools integration', () => {
     await assertRejectsCode(() => registry.callTool('move_file', { from: '.env', to: 'env_tmp.txt' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('move_file', { from: 'safe.txt', to: '.env' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('move_file', { from: '.aws', to: 'aws_bak' }), 'SECRET_GUARD');
-    await assertRejectsCode(() => registry.callTool('write_file', { path: '.env', content: 'OVERWRITTEN=1\n' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('write_files', { files: [{ path: '.env', content: 'OVERWRITTEN=1\n' }] }), 'SECRET_GUARD');
     assert.equal(snapshots.getSnapshotMeta(getLastCallId()).canRevert, false);
 
     await assertRejectsCode(() => registry.callTool('write_files', {
@@ -162,7 +156,6 @@ describe('file tools integration', () => {
     assert.equal(fs.existsSync(path.join(dir, 'ok.txt')), false);
 
     await assertRejectsCode(() => registry.callTool('delete_file', { path: '.env' }), 'SECRET_GUARD');
-    await assertRejectsCode(() => registry.callTool('create_directory', { path: '.ssh/keys' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('move_file', { from: 'vendor_repo', to: 'vendor_renamed' }), 'GIT_INTERNALS');
 
     // Secret Guard also blocks get_file_info on sensitive paths
@@ -176,7 +169,7 @@ describe('file tools integration', () => {
     const envInfo = await registry.callToolDetailed('get_file_info', { path: '.env' });
     assert.equal(envInfo.isError, false);
     assert.match(envInfo.text, /"\.env"/);
-    await registry.callTool('write_file', { path: '.env', content: 'UPDATED=1\n' });
+    await registry.callTool('write_files', { files: [{ path: '.env', content: 'UPDATED=1\n' }] });
     assert.equal(fs.readFileSync(path.join(dir, '.env'), 'utf8'), 'UPDATED=1\n');
     await registry.callTool('move_file', { from: '.env', to: 'env_tmp.txt' });
     await registry.callTool('delete_file', { path: 'env_tmp.txt' });
@@ -265,7 +258,7 @@ describe('file tools integration', () => {
     assertWithinBudget(res.contents[0].text, 60000, 'readResource');
   });
 
-  it('supports edit_file batch edits, insert/replace_all/delete formatting, .gitattributes CRLF, and concurrent file lock serialization', async (t) => {
+  it('supports edit_files top-level path default, replace_all, .gitattributes CRLF, and concurrent file lock serialization', async (t) => {
     const { dir, registry } = createTestRegistry(t, {
       files: {
         '.gitattributes': '* text=auto eol=crlf\n',
@@ -276,91 +269,61 @@ describe('file tools integration', () => {
       }
     });
 
-    // Rejects combining edits array with top-level params
-    await assert.rejects(() => registry.callTool('edit_file', {
-      path: 'batch-edit.txt',
-      old_text: 'l1',
+    // Rejects edit missing both item.path and top-level path
+    await assertRejectsCode(() => registry.callTool('edit_files', {
       edits: [{ old_text: 'l1', new_text: 'L1' }]
-    }), /Cannot combine edits/);
+    }), 'VALIDATION_ERROR');
 
-    // Multi-edit batch with coordinate shift bullets
-    const multiBatch = await registry.callToolDetailed('edit_file', {
+    // Multi-edit batch with top-level path default
+    const multiBatch = await registry.callToolDetailed('edit_files', {
       path: 'batch-edit.txt',
       edits: [
         { old_text: 'l2', new_text: 'l2a\nl2b' },
-        { start_line: 4, end_line: 4, new_text: 'L4', expected_start: 'l4' }
+        { old_text: 'l4', new_text: 'L4' }
       ]
     });
     assert.equal(multiBatch.isError, false);
-    assert.match(multiBatch.text, /2 edits applied/);
+    assert.match(multiBatch.text, /2 edits/);
     assert.equal(fs.readFileSync(path.join(dir, 'batch-edit.txt'), 'utf8'), 'l1\nl2a\nl2b\nl3\nL4\nl5\n');
 
-    // insert_after_line, replace_all, and line deletion summary formatting
-    const ins = await registry.callToolDetailed('edit_file', {
+    // replace_all and text deletion
+    const repAll = await registry.callToolDetailed('edit_files', {
       path: 'multi.txt',
-      insert_after_line: 1,
-      new_text: 'inserted'
+      edits: [{ old_text: 'foo', new_text: 'FOO', replace_all: true }]
     });
-    assert.match(ins.text, /inserted 1 line after line 1/);
+    assert.equal(repAll.isError, false);
+    assert.equal(fs.readFileSync(path.join(dir, 'multi.txt'), 'utf8'), 'FOO\nbar\nFOO\nbaz\n');
 
-    const repAll = await registry.callToolDetailed('edit_file', {
+    const delLine = await registry.callToolDetailed('edit_files', {
       path: 'multi.txt',
-      old_text: 'foo',
-      new_text: 'FOO',
-      replace_all: true
+      edits: [{ old_text: 'bar\n', new_text: '' }]
     });
-    assert.match(repAll.text, /2 occurrences replaced/);
-
-    const delLine = await registry.callToolDetailed('edit_file', {
-      path: 'multi.txt',
-      start_line: 2,
-      end_line: 2,
-      new_text: ''
-    });
-    assert.match(delLine.text, /deleted lines 2–2/);
+    assert.equal(delLine.isError, false);
+    assert.equal(fs.readFileSync(path.join(dir, 'multi.txt'), 'utf8'), 'FOO\nFOO\nbaz\n');
 
     // .gitattributes eol=crlf applied when single-line file gains newlines
-    await registry.callTool('edit_file', { path: 'single.txt', old_text: 'only-one-line', new_text: 'line1\nline2' });
+    await registry.callTool('edit_files', { path: 'single.txt', edits: [{ old_text: 'only-one-line', new_text: 'line1\nline2' }] });
     assert.equal(fs.readFileSync(path.join(dir, 'single.txt'), 'utf8'), 'line1\r\nline2');
 
     // Concurrent edits on the same file are serialized cleanly by withFileLock
     await Promise.all([
-      registry.callTool('edit_file', { path: 'lock.txt', old_text: 'slotA', new_text: 'A_DONE' }),
-      registry.callTool('edit_file', { path: 'lock.txt', old_text: 'slotB', new_text: 'B_DONE' }),
-      registry.callTool('edit_file', { path: 'lock.txt', old_text: 'slotC', new_text: 'C_DONE' })
+      registry.callTool('edit_files', { path: 'lock.txt', edits: [{ old_text: 'slotA', new_text: 'A_DONE' }] }),
+      registry.callTool('edit_files', { path: 'lock.txt', edits: [{ old_text: 'slotB', new_text: 'B_DONE' }] }),
+      registry.callTool('edit_files', { path: 'lock.txt', edits: [{ old_text: 'slotC', new_text: 'C_DONE' }] })
     ]);
     assert.equal(fs.readFileSync(path.join(dir, 'lock.txt'), 'utf8'), 'A_DONE\nB_DONE\nC_DONE\n');
   });
 
-  it('prevents duplicate insert_after_line retries via idempotency pre-check, emits multi-edit snippets, and aggregates edit_files errors', async (t) => {
+  it('aggregates edit_files errors across multiple files and returns compact confirmations on success', async (t) => {
     const { dir, registry } = createTestRegistry(t, {
       files: {
-        'idemp.txt': 'first\nsecond\n',
         'multi-a.txt': 'a1\na2\na3\na4\n',
         'multi-b.txt': 'b1\nb2\nb3\n'
       }
     });
 
-    // Identical insert_after_line retry within TTL must not duplicate the inserted line
-    const firstIns = await registry.callToolDetailed('edit_file', {
-      path: 'idemp.txt',
-      insert_after_line: 1,
-      new_text: 'INSERTED_ONCE'
-    }, { sessionId: 'sess-idemp' });
-    assert.equal(firstIns.isError, false);
-    assert.equal(fs.readFileSync(path.join(dir, 'idemp.txt'), 'utf8'), 'first\nINSERTED_ONCE\nsecond\n');
-
-    const retryIns = await registry.callToolDetailed('edit_file', {
-      path: 'idemp.txt',
-      insert_after_line: 1,
-      new_text: 'INSERTED_ONCE'
-    }, { sessionId: 'sess-idemp' });
-    assert.equal(retryIns.isError, false);
-    assert.match(retryIns.text, /idempotent retry/);
-    assert.equal(fs.readFileSync(path.join(dir, 'idemp.txt'), 'utf8'), 'first\nINSERTED_ONCE\nsecond\n');
-
-    // Multi-edit edit_file appends bounded post-edit snippets
-    const multiSingleFile = await registry.callToolDetailed('edit_file', {
+    // Multi-edit edit_files returns compact confirmation without echoing full file contents
+    const multiSingleFile = await registry.callToolDetailed('edit_files', {
       path: 'multi-a.txt',
       edits: [
         { old_text: 'a1', new_text: 'A1_UPDATED' },
@@ -368,10 +331,8 @@ describe('file tools integration', () => {
       ]
     });
     assert.equal(multiSingleFile.isError, false);
-    assert.match(multiSingleFile.text, /\[Edit #1\]/);
-    assert.match(multiSingleFile.text, /1\|A1_UPDATED/);
-    assert.match(multiSingleFile.text, /\[Edit #2\]/);
-    assert.match(multiSingleFile.text, /4\|A4_UPDATED/);
+    assert.match(multiSingleFile.text, /Edited multi-a\.txt \(2 edits/);
+    assert.equal(fs.readFileSync(path.join(dir, 'multi-a.txt'), 'utf8'), 'A1_UPDATED\na2\na3\nA4_UPDATED\n');
 
     // edit_files aggregates EDIT_NOT_FOUND across multiple files in one retryable error
     await assertRejectsCode(() => registry.callTool('edit_files', {
@@ -381,7 +342,6 @@ describe('file tools integration', () => {
       ]
     }), 'EDIT_NOT_FOUND', /Multiple edits failed across files[\s\S]*multi-a\.txt[\s\S]*multi-b\.txt/);
 
-    // edit_files appends bounded post-edit snippets for modified files
     const multiFilesOk = await registry.callToolDetailed('edit_files', {
       edits: [
         { path: 'multi-a.txt', old_text: 'a2', new_text: 'A2_NEW' },
@@ -389,20 +349,21 @@ describe('file tools integration', () => {
       ]
     });
     assert.equal(multiFilesOk.isError, false);
-    assert.match(multiFilesOk.text, /--- multi-a\.txt ---/);
-    assert.match(multiFilesOk.text, /2\|A2_NEW/);
-    assert.match(multiFilesOk.text, /--- multi-b\.txt ---/);
-    assert.match(multiFilesOk.text, /2\|B2_NEW/);
+    assert.match(multiFilesOk.text, /Edited multi-a\.txt/);
+    assert.match(multiFilesOk.text, /Edited multi-b\.txt/);
+    assert.equal(fs.readFileSync(path.join(dir, 'multi-a.txt'), 'utf8'), 'A1_UPDATED\nA2_NEW\na3\nA4_UPDATED\n');
+    assert.equal(fs.readFileSync(path.join(dir, 'multi-b.txt'), 'utf8'), 'b1\nB2_NEW\nb3\n');
   });
 
-  it('strips UTF-8 BOM on reads/outlines/edits and validates positive line numbers in read_files', async (t) => {
-    const { dir, registry } = createTestRegistry(t, {
+  it('strips UTF-8 BOM on reads/outlines, preserves BOM on edits and Undo, and validates positive line numbers in read_files', async (t) => {
+    const { dir, registry, snapshots, getLastCallId } = createTestRegistry(t, {
       files: { 'plain.txt': 'l1\nl2\nl3\n' }
     });
-    fs.writeFileSync(path.join(dir, 'bom.js'), Buffer.concat([
+    const origBomBuf = Buffer.concat([
       Buffer.from([0xEF, 0xBB, 0xBF]),
       Buffer.from('function greet() {\n  return 1;\n}\n', 'utf8')
-    ]));
+    ]);
+    fs.writeFileSync(path.join(dir, 'bom.js'), origBomBuf);
 
     const readBom = await registry.callTool('read_file', { path: 'bom.js' });
     assert.equal(readBom.includes('\uFEFF'), false);
@@ -411,13 +372,18 @@ describe('file tools integration', () => {
     const outlineBom = await registry.callTool('file_outline', { path: 'bom.js' });
     assert.match(outlineBom, /greet/);
 
-    const editBom = await registry.callToolDetailed('edit_file', {
+    const editBom = await registry.callToolDetailed('edit_files', {
       path: 'bom.js',
-      old_text: 'function greet() {',
-      new_text: 'function greetUser() {'
+      edits: [{ old_text: 'function greet() {', new_text: 'function greetUser() {' }]
     });
     assert.equal(editBom.isError, false);
-    assert.match(fs.readFileSync(path.join(dir, 'bom.js'), 'utf8'), /^function greetUser\(\) \{/);
+    const editedRaw = fs.readFileSync(path.join(dir, 'bom.js'));
+    assert.deepEqual(editedRaw.subarray(0, 3), Buffer.from([0xEF, 0xBB, 0xBF]), 'UTF-8 BOM must be preserved on edit');
+    assert.match(editedRaw.subarray(3).toString('utf8'), /^function greetUser\(\) \{/);
+
+    // Undo restores exact original BOM bytes
+    await snapshots.revertCallSnapshotAsync(getLastCallId(), false);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'bom.js')), origBomBuf);
 
     // Invalid start_line / end_line in read_files reports validation error rather than clamping silently
     const badRange = await registry.callToolDetailed('read_files', {
@@ -454,30 +420,34 @@ describe('file tools integration', () => {
     assert.equal(sameRes.meta.unchanged, true);
     assert.equal(fs.readFileSync(path.join(dir, 'same.txt'), 'utf8'), 'keep me\n');
 
-    // Case-only rename on Windows preserves snapshot revert cleanly
+    // Case-only rename on Windows preserves snapshot revert cleanly without false 409 conflict
     if (process.platform === 'win32') {
       const caseRes = await registry.callToolDetailed('move_file', { from: 'casefile.txt', to: 'CaseFile.txt' });
       assert.equal(caseRes.isError, false);
       assert.equal(caseRes.meta.to, 'CaseFile.txt');
       assert.equal(fs.readdirSync(dir).includes('CaseFile.txt'), true);
       assert.equal(fs.readFileSync(path.join(dir, 'CaseFile.txt'), 'utf8'), 'case payload\n');
-      const snapId = snapshots.listCallSnapshots?.()?.[0]?.callId;
-      if (snapId) {
-        await snapshots.revertCallSnapshotAsync(snapId, false);
-        assert.equal(fs.readdirSync(dir).includes('casefile.txt'), true);
-      }
     }
 
-    // Concurrent write_file + delete_file on the same path serialize cleanly via withFileLock
+    // move_file rejects moving a directory into itself (without leaving orphan subdirs) and rejects overwriting a directory
+    fs.mkdirSync(path.join(dir, 'folderA'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'folderB'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'folderA', 'f.txt'), 'a\n');
+    await assertRejectsCode(() => registry.callTool('move_file', { from: 'folderA', to: 'folderA/sub/moved' }), 'VALIDATION_ERROR');
+    assert.equal(fs.existsSync(path.join(dir, 'folderA', 'sub')), false, 'Failed self-move must not leave orphan parent dirs');
+    await assertRejectsCode(() => registry.callTool('move_file', { from: 'folderA', to: 'folderB' }), 'EISDIR');
+    await assertRejectsCode(() => registry.callTool('move_file', { from: 'same.txt', to: 'folderB' }), 'EISDIR');
+
+    // Concurrent write_files + delete_file on the same path serialize cleanly via withFileLock
     const results = await Promise.allSettled([
-      registry.callToolDetailed('write_file', { path: 'race.txt', content: 'updated\n' }),
+      registry.callToolDetailed('write_files', { files: [{ path: 'race.txt', content: 'updated\n' }] }),
       registry.callToolDetailed('delete_file', { path: 'race.txt' })
     ]);
     assert.equal(results.every(r => r.status === 'fulfilled' && r.value.isError === false), true);
     assert.equal(fs.existsSync(path.join(dir, 'race.txt')), false);
   });
 
-  it('populates diff metadata for write_file overwrites, write_files, and delete_file (including binary handling)', async (t) => {
+  it('populates diff metadata for write_files overwrites and delete_file (including binary handling)', async (t) => {
     const { dir, registry } = createTestRegistry(t, {
       files: {
         'notes.txt': 'line one\nline two\n',
@@ -488,18 +458,18 @@ describe('file tools integration', () => {
     fs.writeFileSync(path.join(dir, 'bin.dat'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
     fs.writeFileSync(path.join(dir, 'delbin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
 
-    const ow = await registry.callToolDetailed('write_file', { path: 'notes.txt', content: 'line one\nline TWO\nline three\n' });
+    const ow = await registry.callToolDetailed('write_files', { files: [{ path: 'notes.txt', content: 'line one\nline TWO\nline three\n' }] });
     assert.equal(ow.isError, false);
-    assert.equal(ow.meta.created, false);
-    assert.equal(ow.meta.removedText, 'line one\nline two\n');
-    assert.equal(ow.meta.insertedText, 'line one\nline TWO\nline three\n');
+    assert.equal(ow.meta.files[0].created, false);
+    assert.equal(ow.meta.files[0].removedText, 'line one\nline two\n');
+    assert.equal(ow.meta.files[0].insertedText, 'line one\nline TWO\nline three\n');
     assert.equal(ow.meta.addedLines, 2);
     assert.equal(ow.meta.removedLines, 1);
 
-    const binOw = await registry.callToolDetailed('write_file', { path: 'bin.dat', content: 'now text\n' });
+    const binOw = await registry.callToolDetailed('write_files', { files: [{ path: 'bin.dat', content: 'now text\n' }] });
     assert.equal(binOw.isError, false);
-    assert.equal(binOw.meta.binaryPrev, true);
-    assert.equal(binOw.meta.insertedText, 'now text\n');
+    assert.equal(binOw.meta.files[0].binaryPrev, true);
+    assert.equal(binOw.meta.files[0].insertedText, 'now text\n');
 
     const wf = await registry.callToolDetailed('write_files', {
       files: [

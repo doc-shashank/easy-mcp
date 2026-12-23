@@ -406,15 +406,6 @@ const tools = [
 
         const compactStepArgs = (toolName, argsObj) => {
           const src = (argsObj && typeof argsObj === 'object') ? argsObj : {};
-          if (toolName === 'write_file') {
-            const c = typeof src.content === 'string' ? src.content : '';
-            const trunc = c.length > BATCH_STEP_CONTENT_CAP;
-            return {
-              path: src.path,
-              content: trunc ? c.slice(0, BATCH_STEP_CONTENT_CAP) : c,
-              ...(trunc ? { contentTruncated: true } : {})
-            };
-          }
           if (toolName === 'write_files' && Array.isArray(src.files)) {
             return {
               files: src.files.slice(0, 20).map(f => {
@@ -442,21 +433,14 @@ const tools = [
               out.new_text = trunc ? e.new_text.slice(0, 4000) + '…' : e.new_text;
               if (trunc) out.newTextTruncated = true;
             }
-            for (const k of ['symbol', 'start_line', 'end_line', 'insert_after_line', 'expected_start', 'expected_end', 'replace_all']) {
+            for (const k of ['symbol', 'replace_all']) {
               if (e[k] !== undefined) out[k] = typeof e[k] === 'string' && e[k].length > 500 ? e[k].slice(0, 500) + '…' : e[k];
             }
             return out;
           };
-          if (toolName === 'edit_file') {
-            const out = compactEditEntry(src, true);
-            if (src.line_coords !== undefined) out.line_coords = src.line_coords;
-            if (src.dry_run !== undefined) out.dry_run = src.dry_run;
-            if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 20).map(e => compactEditEntry(e, false));
-            return out;
-          }
           if (toolName === 'edit_files') {
             const out = {};
-            if (src.line_coords !== undefined) out.line_coords = src.line_coords;
+            if (src.path !== undefined) out.path = src.path;
             if (src.dry_run !== undefined) out.dry_run = src.dry_run;
             if (src.continue_on_error !== undefined) out.continue_on_error = src.continue_on_error;
             if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 25).map(e => compactEditEntry(e, true));
@@ -464,7 +448,7 @@ const tools = [
           }
           if (toolName === 'replace_in_files') {
             const out = {};
-            for (const k of ['query', 'replacement', 'path', 'file_pattern', 'exclude_pattern', 'case_insensitive', 'regex', 'dry_run', 'max_files', 'all_roots']) {
+            for (const k of ['query', 'replacement', 'path', 'file_pattern', 'exclude_pattern', 'case_insensitive', 'regex', 'dry_run', 'max_files']) {
               if (src[k] !== undefined) out[k] = typeof src[k] === 'string' && src[k].length > 2000 ? src[k].slice(0, 2000) + '…' : src[k];
             }
             return out;
@@ -589,16 +573,9 @@ const tools = [
             const stepMeta = res.meta || null;
             if ((st.toolObj.write && !effArgs?.dry_run) || snapCollector.hasData()) hasWrites = true;
             if (ok && stepMeta && !stepMeta.dryRun) {
-              if (st.toolName === 'edit_file' || st.toolName === 'edit_files' || st.toolName === 'replace_in_files') {
+              if (st.toolName === 'edit_files' || st.toolName === 'replace_in_files') {
                 totalAddedLines += Number(stepMeta.addedLines || 0);
                 totalRemovedLines += Number(stepMeta.removedLines || 0);
-              } else if (st.toolName === 'write_file') {
-                if (stepMeta.addedLines != null || stepMeta.removedLines != null) {
-                  totalAddedLines += Number(stepMeta.addedLines || 0);
-                  totalRemovedLines += Number(stepMeta.removedLines || 0);
-                } else {
-                  totalAddedLines += Number(stepMeta.lines || 0);
-                }
               } else if (st.toolName === 'write_files') {
                 if (stepMeta.addedLines != null || stepMeta.removedLines != null) {
                   totalAddedLines += Number(stepMeta.addedLines || 0);

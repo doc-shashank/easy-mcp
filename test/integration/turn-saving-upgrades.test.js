@@ -288,11 +288,9 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     });
 
     // dry_run does not modify disk or poison subsequent real edit
-    const dryRes = await registry.callToolDetailed('edit_file', {
+    const dryRes = await registry.callToolDetailed('edit_files', {
       path: 'dup.js',
-      symbol: 'second',
-      old_text: 'return 1;',
-      new_text: 'return 2;',
+      edits: [{ symbol: 'second', old_text: 'return 1;', new_text: 'return 2;' }],
       dry_run: true
     });
     assert.equal(dryRes.isError, false);
@@ -303,11 +301,9 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.equal(fs.readFileSync(path.join(rootDir, 'dup.js'), 'utf8'), crlfSrc);
 
     // Real symbol-scoped edit modifies ONLY second() and preserves CRLF
-    const realRes = await registry.callToolDetailed('edit_file', {
+    const realRes = await registry.callToolDetailed('edit_files', {
       path: 'dup.js',
-      symbol: 'second',
-      old_text: 'return 1;',
-      new_text: 'return 2;'
+      edits: [{ symbol: 'second', old_text: 'return 1;', new_text: 'return 2;' }]
     });
     assert.equal(realRes.isError, false);
     const updatedDup = fs.readFileSync(path.join(rootDir, 'dup.js'), 'utf8');
@@ -339,6 +335,12 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
         '.env': 'OLD_PRICE=secret\n'
       }
     });
+
+    // Rejects multiline queries (must use edit_files)
+    await assertRejectsCode(
+      () => registry.callTool('replace_in_files', { query: 'line1\nline2', replacement: 'x' }),
+      'VALIDATION_ERROR'
+    );
 
     // Fail-closed when matched files > max_files
     await assertRejectsCode(
@@ -459,9 +461,9 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     );
   });
 
-  it('write_file formatSummary uses Wrote on overwrite and initialize reflects 20s detach guidance', async (t) => {
-    assert.equal(formatCallSummary('write_file', { path: 'a.js' }, { path: 'a.js', created: false, lines: 5 }), 'Wrote a.js +5');
-    assert.equal(formatCallSummary('write_file', { path: 'a.js' }, { path: 'a.js', created: true, lines: 5 }), 'Created a.js +5');
+  it('write_files formatSummary uses Wrote on overwrite and initialize reflects 20s detach guidance', async (t) => {
+    assert.equal(formatCallSummary('write_files', { files: [{ path: 'a.js' }] }, { files: [{ path: 'a.js', created: false, lines: 5 }] }), 'Wrote a.js +5');
+    assert.equal(formatCallSummary('write_files', { files: [{ path: 'a.js' }] }, { files: [{ path: 'a.js', created: true, lines: 5 }] }), 'Created a.js +5');
 
     const app = await startTestServer(t, { files: { 'hello.txt': 'hi\n' } });
     const init = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });

@@ -65,7 +65,7 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     assert.notEqual(r3.meta.cached, true);
 
     // File write invalidates dedup cache
-    await registry.callToolDetailed('write_file', { path: 'invalidate.txt', content: 'changed\n' });
+    await registry.callToolDetailed('write_files', { files: [{ path: 'invalidate.txt', content: 'changed\n' }] });
     const r4 = await registry.callToolDetailed('execute_command', { command: fastCmd });
     assert.notEqual(r4.meta.cached, true);
 
@@ -116,7 +116,7 @@ describe('shell execution, rate limiting, deduplication, and background jobs', (
     const staleDet = await registry.callToolDetailed('execute_command', { command: staleCmd, detach_after_ms: 120 });
     assert.equal(staleDet.meta.detached, true);
     const staleJobId = staleDet.meta.jobId;
-    await registry.callTool('write_file', { path: 'edited_midrun.txt', content: 'updated\n' });
+    await registry.callTool('write_files', { files: [{ path: 'edited_midrun.txt', content: 'updated\n' }] });
     await assertRejectsCode(
       () => registry.callTool('execute_command', { command: staleCmd }),
       'STALE_COMMAND_RUNNING'

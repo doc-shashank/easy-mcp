@@ -375,7 +375,7 @@ const tools = [
       return `Switched project: ${m.project || a.path || ''}`;
 
       },
-      category: 'File Write',
+      category: 'Workflow',
       description: 'Switch the project folder all tools operate on.',
       inputSchema: {
         type: 'object',

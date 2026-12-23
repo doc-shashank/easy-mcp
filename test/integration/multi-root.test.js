@@ -33,13 +33,13 @@ describe('multi-root workspace tools integration', () => {
     assert.match(await registry.callTool('get_file_info', { path: '@specs/spec.md' }), /@specs\/spec\.md/);
 
     // All mutations blocked on read-only @specs (including atomic multi-file writes/edits)
-    await assertRejectsCode(() => registry.callTool('write_file', { path: '@specs/new.md', content: 'no' }), 'READ_ONLY');
+    await assertRejectsCode(() => registry.callTool('write_files', { files: [{ path: '@specs/new.md', content: 'no' }] }), 'READ_ONLY');
     await assertRejectsCode(() => registry.callTool('write_files', {
       files: [{ path: '@rw/atomic.txt', content: 'no' }, { path: '@specs/new2.md', content: 'no' }]
     }), 'READ_ONLY');
     assert.equal(fs.existsSync(path.join(rw, 'atomic.txt')), false);
 
-    await assertRejectsCode(() => registry.callTool('edit_file', { path: '@specs/spec.md', old_text: '# Spec v1', new_text: 'x' }), 'READ_ONLY');
+    await assertRejectsCode(() => registry.callTool('edit_files', { path: '@specs/spec.md', edits: [{ old_text: '# Spec v1', new_text: 'x' }] }), 'READ_ONLY');
     await assertRejectsCode(() => registry.callTool('edit_files', {
       edits: [
         { path: '@rw/note.txt', old_text: 'original note', new_text: 'no' },
@@ -51,19 +51,17 @@ describe('multi-root workspace tools integration', () => {
     await assertRejectsCode(() => registry.callTool('delete_file', { path: '@specs/spec.md' }), 'READ_ONLY');
     await assertRejectsCode(() => registry.callTool('move_file', { from: '@specs/spec.md', to: '@rw/stolen.md' }), 'READ_ONLY');
     await assertRejectsCode(() => registry.callTool('move_file', { from: '@rw/keep.txt', to: '@specs/injected.txt' }), 'READ_ONLY');
-    await assertRejectsCode(() => registry.callTool('create_directory', { path: '@specs/newdir' }), 'READ_ONLY');
 
     // Deleting/moving the mounted root itself is blocked
     await assert.rejects(() => registry.callTool('delete_file', { path: '@rw' }), /only deletes files|mounted root/i);
     await assert.rejects(() => registry.callTool('move_file', { from: '@rw', to: 'rw-moved' }), /mounted root/i);
     await assert.rejects(() => registry.callTool('move_file', { from: '@rw/keep.txt', to: '@rw' }), /workspace root/i);
 
-    // Mutations succeed on @rw and snapshot revert respects dynamic readOnly flag
-    await registry.callTool('create_directory', { path: '@rw/created-dir' });
-    await registry.callTool('write_file', { path: '@rw/created-dir/a.txt', content: 'alpha\n' });
+    // Mutations succeed on @rw (write_files auto-creates parent dirs) and snapshot revert respects dynamic readOnly flag
+    await registry.callTool('write_files', { files: [{ path: '@rw/created-dir/a.txt', content: 'alpha\n' }] });
     assert.equal(fs.readFileSync(path.join(rw, 'created-dir', 'a.txt'), 'utf8'), 'alpha\n');
 
-    await registry.callToolDetailed('edit_file', { path: '@rw/note.txt', old_text: 'original note', new_text: 'edited note' });
+    await registry.callToolDetailed('edit_files', { path: '@rw/note.txt', edits: [{ old_text: 'original note', new_text: 'edited note' }] });
     const editCallId = getLastCallId();
     assert.equal(fs.readFileSync(path.join(rw, 'note.txt'), 'utf8'), 'edited note\nline two\n');
 
@@ -76,7 +74,7 @@ describe('multi-root workspace tools integration', () => {
     assert.equal(fs.readFileSync(path.join(rw, 'note.txt'), 'utf8'), 'original note\nline two\n');
 
     // Reverting created file in @rw deletes it
-    await registry.callToolDetailed('write_file', { path: '@rw/temp-snap.txt', content: 'tmp\n' });
+    await registry.callToolDetailed('write_files', { files: [{ path: '@rw/temp-snap.txt', content: 'tmp\n' }] });
     const createCallId = getLastCallId();
     await snapshots.revertCallSnapshotAsync(createCallId);
     assert.equal(fs.existsSync(path.join(rw, 'temp-snap.txt')), false);
@@ -102,7 +100,7 @@ describe('multi-root workspace tools integration', () => {
     await assertRejectsCode(() => registry.callTool('read_file', { path: '@specs/.env' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('read_file', { path: '@specs/.ssh/id_rsa' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('read_file', { path: '@rw/.env' }), 'SECRET_GUARD');
-    await assertRejectsCode(() => registry.callTool('write_file', { path: '@rw/.git/config', content: 'evil' }), 'GIT_INTERNALS');
+    await assertRejectsCode(() => registry.callTool('write_files', { files: [{ path: '@rw/.git/config', content: 'evil' }] }), 'GIT_INTERNALS');
 
     const specSearch = await registry.callTool('search_files', { query: 'SECRET_TOKEN', path: '@specs' });
     assertNoSecretLeak(specSearch, ['SPEC_SECRET_XYZ']);

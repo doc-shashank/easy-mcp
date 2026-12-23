@@ -502,6 +502,53 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
     await walk(dirAbs, 0);
   }
 
+  function resolveForWrite(rawPath, { allowShellScope = true } = {}) {
+    const abs = resolveInProject(rawPath, { write: true });
+    const skipJail = isSkipJail();
+    const canonical = skipJail ? resolveCanonicalPath(abs) : abs;
+    const entry = rootOf(canonical);
+    const rootCanon = entry ? entry.canonicalPath : owningRootCanonical(canonical);
+    const checkPaths = (p) => {
+      if (!rootCanon) return String(p || '').split(path.sep).join('/');
+      return path.relative(rootCanon, p).split(path.sep).join('/');
+    };
+    const relInput = checkPaths(abs);
+    const relCanonical = skipJail ? checkPaths(canonical) : relInput;
+    if (isProtectSecrets()) {
+      if (isSensitiveRelPath(relInput) || (skipJail && isSensitiveRelPath(relCanonical))) {
+        throw secretGuardError(relOf(abs));
+      }
+    }
+    if (isDisableShell() || !allowShellScope) {
+      if (hasGitInternalSegment(relInput) || (skipJail && hasGitInternalSegment(relCanonical))) {
+        throw codedError('GIT_INTERNALS', 'Writing git internals is blocked while the shell is disabled or token lacks mcp:shell scope');
+      }
+    }
+    let rel;
+    if (entry && !entry.isPrimary) {
+      let r = path.relative(entry.canonicalPath, canonical);
+      if (r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
+        r = path.relative(entry.path, abs);
+      }
+      const posix = r.split(path.sep).join('/');
+      rel = (posix === '' || posix === '.') ? '@' + entry.alias : '@' + entry.alias + '/' + posix;
+    } else {
+      const projectRoot = getProjectRoot();
+      const r = rootCanon ? path.relative(rootCanon, abs) : '';
+      if (!rootCanon || r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)) {
+        const r2 = projectRoot ? path.relative(projectRoot, abs) : abs;
+        if (r2 === '..' || r2.startsWith('..' + path.sep) || path.isAbsolute(r2)) {
+          rel = abs.split(path.sep).join('/');
+        } else {
+          rel = r2 === '' ? '.' : r2.split(path.sep).join('/');
+        }
+      } else {
+        rel = r === '' ? '.' : r.split(path.sep).join('/');
+      }
+    }
+    return { abs, rel, root: entry ? entry.path : (getProjectRoot() || '') };
+  }
+
   function hasExtraRootAlias(alias) {
     const key = String(alias || '').trim().toLowerCase();
     if (!key) return false;
@@ -512,6 +559,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
     realpathOrAncestor,
     resolveCanonicalPath,
     resolveInProject,
+    resolveForWrite,
     resolveGitPath,
     relOf,
     rootOf,

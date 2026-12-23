@@ -56,10 +56,10 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
       kind: 'custom',
       shellPolicy: 'inherit',
       readOnlyOverride: 'force_read_only',
-      toolPolicy: { mode: 'allowlist', tools: ['read_file', 'write_file'] }
+      toolPolicy: { mode: 'allowlist', tools: ['read_file', 'write_files'] }
     });
     profileManager.activateProfile('strict-ro');
-    await assertRejectsCode(() => registry.callToolDetailed('write_file', { path: 'x.txt', content: 'no' }), 'READ_ONLY');
+    await assertRejectsCode(() => registry.callToolDetailed('write_files', { files: [{ path: 'x.txt', content: 'no' }] }), 'READ_ONLY');
     await assertRejectsCode(() => registry.callToolDetailed('search_files', { query: 'hi' }), 'PROFILE_BLOCKED');
 
     // Profile-aware run-and-fix prompts (custom CLI Sandbox fork since stock built-in cli-sandbox is unactivatable)

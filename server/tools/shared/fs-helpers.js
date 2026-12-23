@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { sha256hex, sha256Buf, isSensitiveRelPath } = require('../../security');
+const { isSensitiveRelPath } = require('../../security');
 const { formatBytesShort, sanitizeFsError } = require('./output');
 
 const SKIP_DIRS = new Set([
@@ -50,7 +50,7 @@ function bufferToUtf8Text(buf) {
   return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
 
-async function readTextFileAsync(abs, maxBytes = MAX_READ_BYTES) {
+async function readTextFileWithMetaAsync(abs, maxBytes = MAX_READ_BYTES) {
   const st = await fs.promises.stat(abs);
   if (st.isDirectory()) {
     const err = new Error('Path is a directory, not a file');
@@ -60,7 +60,17 @@ async function readTextFileAsync(abs, maxBytes = MAX_READ_BYTES) {
   if (st.size > maxBytes) {
     throw new Error(`File too large to read as text (${(st.size / 1048576).toFixed(1)} MB)`);
   }
-  return bufferToUtf8Text(await fs.promises.readFile(abs));
+  const rawBuf = await fs.promises.readFile(abs);
+  if (rawBuf.subarray(0, 8192).includes(0)) throw new Error('Binary file, cannot read as text');
+  const hasBom = rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
+  const rawText = rawBuf.toString('utf8');
+  const text = rawText.charCodeAt(0) === 0xFEFF ? rawText.slice(1) : rawText;
+  return { text, rawBuf, hasBom };
+}
+
+async function readTextFileAsync(abs, maxBytes = MAX_READ_BYTES) {
+  const { text } = await readTextFileWithMetaAsync(abs, maxBytes);
+  return text;
 }
 
 async function pathExists(p) {
@@ -505,61 +515,6 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     }
   }
 
-  // Idempotent retry cache for edit_file / edit_files (handles retries with new JSON-RPC IDs)
-  const EDIT_IDEMPOTENT_TTL_MS = 30000;
-  const EDIT_IDEMPOTENT_MAX = 100;
-  const recentEditOutcomes = new Map();
-
-  function pruneEditOutcomes() {
-    const now = Date.now();
-    for (const [k, v] of recentEditOutcomes.entries()) {
-      if (now - v.ts > EDIT_IDEMPOTENT_TTL_MS) recentEditOutcomes.delete(k);
-    }
-    while (recentEditOutcomes.size > EDIT_IDEMPOTENT_MAX) {
-      const oldest = recentEditOutcomes.keys().next().value;
-      if (oldest === undefined) break;
-      recentEditOutcomes.delete(oldest);
-    }
-  }
-
-  function makeEditCacheKey(sessionId, toolName, argsObj) {
-    try {
-      return sha256hex(JSON.stringify([sessionId || '', toolName, argsObj || {}]));
-    } catch {
-      return '';
-    }
-  }
-
-  function recordIdempotentEditResult(cacheKey, result, postHashes) {
-    if (!cacheKey || !postHashes || postHashes.size === 0) return;
-    recentEditOutcomes.set(cacheKey, { ts: Date.now(), result, postHashes });
-    pruneEditOutcomes();
-  }
-
-  async function tryGetIdempotentEditResult(cacheKey) {
-    if (!cacheKey) return null;
-    pruneEditOutcomes();
-    const cached = recentEditOutcomes.get(cacheKey);
-    if (!cached) return null;
-    const ageMs = Date.now() - cached.ts;
-    if (ageMs > EDIT_IDEMPOTENT_TTL_MS) {
-      recentEditOutcomes.delete(cacheKey);
-      return null;
-    }
-    for (const [absPath, expectedHash] of cached.postHashes.entries()) {
-      try {
-        const curBuf = await fs.promises.readFile(absPath);
-        if (sha256Buf(curBuf) !== expectedHash) return null;
-      } catch {
-        return null;
-      }
-    }
-    return {
-      ...cached.result,
-      text: `${cached.result.text}\n\n[note: idempotent retry — this exact edit was already applied ${ageMs}ms ago and the file on disk still matches]`
-    };
-  }
-
   // Async .gitattributes EOL cache (per projectRoot, 10s TTL)
   let gitAttrEolCache = { root: '', ts: 0, eol: null };
   async function getRepoGitattributesEolAsync(projectRoot) {
@@ -810,9 +765,6 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
   return {
     MAX_SINGLE_SNAPSHOT_BYTES,
     withFileLock,
-    makeEditCacheKey,
-    recordIdempotentEditResult,
-    tryGetIdempotentEditResult,
     getRepoGitattributesEolAsync,
     detectPreferredEolAsync,
     normalizeEol,
@@ -916,6 +868,7 @@ module.exports = {
   isNoisySearchFile,
   globToRegExp,
   bufferToUtf8Text,
+  readTextFileWithMetaAsync,
   readTextFileAsync,
   pathExists,
   movePathCrossDevice,

@@ -731,7 +731,7 @@ function renderGitDiffResult(resultStr, meta){
   return out;
 }
 
-const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_file', 'edit_files', 'replace_in_files', 'write_file', 'write_files', 'delete_file']);
+const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_files', 'replace_in_files', 'write_files', 'delete_file']);
 
 function parseBatchStepOutputs(resultStr){
   const out = {};
@@ -1118,69 +1118,7 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
   const c = (ctx && typeof ctx === 'object') ? ctx : {};
   const isFailed = c.ok === false;
   let html = '';
-  if (tool === 'edit_file') {
-    const p = m.path || a.path || '';
-    if (p) html += detailMetaGrid([{ k: 'Target File', v: p, title: p, copyValue: p, wide: true }]);
-    const parsedItems = Array.isArray(a.edits) && a.edits.length
-      ? a.edits
-      : ((a.old_text !== undefined || a.new_text !== undefined || a.start_line !== undefined || a.insert_after_line !== undefined)
-        ? [{ old_text: a.old_text, new_text: a.new_text, start_line: a.start_line, end_line: a.end_line, insert_after_line: a.insert_after_line, oldTextTruncated: a.oldTextTruncated, newTextTruncated: a.newTextTruncated }]
-        : []);
-    const metaEdits = Array.isArray(m.edits) ? m.edits : [];
-    const editCount = Math.max(parsedItems.length, metaEdits.length);
-    const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
-    const blocks = [];
-    for (let idx = 0; idx < editCount; idx++) {
-      const it = parsedItems[idx] || {};
-      const mInfo = metaEdits[idx] || null;
-      let lineTag = '';
-      if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
-      else if (mInfo && mInfo.startLine) lineTag = ' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')';
-      else if (it.insert_after_line != null) lineTag = ' (insert after line ' + it.insert_after_line + ')';
-      else if (it.start_line != null) lineTag = ' (lines ' + it.start_line + '–' + (it.end_line ?? it.start_line) + ')';
-      const title = (editCount > 1 ? 'Edit #' + (idx + 1) : 'Changes') + lineTag;
-      if (!mInfo && it.old_text === undefined && (it.start_line != null || it.insert_after_line != null)) {
-        const actionKind = it.insert_after_line != null
-          ? ('Insert after line ' + it.insert_after_line)
-          : ((it.new_text === '' || it.new_text == null)
-            ? ('Delete lines ' + it.start_line + '–' + (it.end_line ?? it.start_line))
-            : ('Replace lines ' + it.start_line + '–' + (it.end_line ?? it.start_line)));
-        const preview = (it.new_text != null && it.new_text !== '')
-          ? textareaRowMarkup(it.new_text, { rows: Math.min(10, Math.max(2, String(it.new_text).split('\n').length)), wrap: false })
-          : '<div class="muted mono" style="font-size:11px;padding:6px 8px;">(empty replacement — deletes target line range)</div>';
-        const badgeHtml = isFailed
-          ? '<span class="diff-badge diff-badge-warn">Attempted · Not applied</span>'
-          : '';
-        const collapseBtn = isFailed
-          ? '<button type="button" class="diff-collapse-btn" data-diff-collapse="1" aria-expanded="false" title="Expand diff">' + renderDiffChevronSvg() + '</button>'
-          : '';
-        blocks.push('<div class="diff-block' + (isFailed ? ' is-unapplied is-collapsed' : '') + '"><div class="diff-hdr"><span class="diff-hdr-left">' + collapseBtn + '<span class="diff-title">' + esc(title) + '</span>' + badgeHtml + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div class="diff-content" style="padding:6px;">' + preview + '</div></div>');
-        continue;
-      }
-      const beforeText = (mInfo && mInfo.removedText !== undefined) ? mInfo.removedText : (it.old_text ?? '');
-      const afterText = (mInfo && mInfo.insertedText !== undefined) ? mInfo.insertedText : (it.new_text ?? '');
-      const multiOcc = mInfo && Number(mInfo.occurrences) > 1;
-      const oldStartLine = multiOcc ? null : (mInfo ? (mInfo.mode === 'insert-after' ? null : (mInfo.origStartLine ?? mInfo.startLine ?? null)) : (Number.isInteger(it.start_line) ? it.start_line : null));
-      const newStartLine = multiOcc ? null : (mInfo ? (mInfo.finalStartLine ?? (mInfo.mode === 'insert-after' ? ((mInfo.origAfterLine ?? mInfo.afterLine ?? 0) + 1) : (mInfo.startLine ?? null))) : (Number.isInteger(it.insert_after_line) ? (it.insert_after_line + 1) : (Number.isInteger(it.start_line) ? it.start_line : null)));
-      const badges = [];
-      if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
-      else if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
-      const fromCompactFallback = !mInfo && (it.oldTextTruncated || it.newTextTruncated);
-      blocks.push(renderDiffBlock(title, beforeText, afterText, {
-        oldStartLine,
-        newStartLine,
-        occurrences: mInfo ? mInfo.occurrences : undefined,
-        badges,
-        unapplied: isFailed,
-        collapsible: editCount > 1 || isFailed,
-        collapsed: isFailed,
-        removedTruncated: !!(mInfo ? mInfo.removedTruncated : it.oldTextTruncated),
-        insertedTruncated: !!(mInfo ? mInfo.insertedTruncated : it.newTextTruncated),
-        truncationCap: fromCompactFallback ? 4000 : 16000
-      }));
-    }
-    if (blocks.length) html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', blocks.join(''));
-  } else if (tool === 'edit_files') {
+  if (tool === 'edit_files') {
     const metaFiles = Array.isArray(m.files) ? m.files : [];
     const argEdits = Array.isArray(a.edits) ? a.edits : [];
     const filesForView = metaFiles.length
@@ -1188,15 +1126,12 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
       : (() => {
           const byPath = new Map();
           for (const it of argEdits) {
-            const fp = it?.path || '(unknown)';
+            const fp = it?.path || a.path || '(unknown)';
             if (!byPath.has(fp)) byPath.set(fp, { path: fp, edits: [] });
             byPath.get(fp).edits.push({
               _fromArgs: true,
               old_text: it?.old_text,
               new_text: it?.new_text,
-              start_line: it?.start_line,
-              end_line: it?.end_line,
-              insert_after_line: it?.insert_after_line,
               oldTextTruncated: it?.oldTextTruncated,
               newTextTruncated: it?.newTextTruncated,
               removedText: it?.old_text ?? '',
@@ -1213,32 +1148,12 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
         const editsArr = Array.isArray(f.edits) ? f.edits : [];
         const revertedPath = !isFailed && isPathRevertedInEntries(f.path, c.entries, c.reverted);
         editsArr.forEach((mInfo, idx) => {
-          let lineTag = '';
-          if (mInfo && mInfo.mode === 'insert-after') lineTag = ' (inserted after line ' + mInfo.afterLine + ')';
-          else if (mInfo && mInfo.startLine) lineTag = ' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')';
-          else if (mInfo && mInfo.insert_after_line != null) lineTag = ' (insert after line ' + mInfo.insert_after_line + ')';
-          else if (mInfo && mInfo.start_line != null) lineTag = ' (lines ' + mInfo.start_line + '–' + (mInfo.end_line ?? mInfo.start_line) + ')';
+          const lineTag = (mInfo && mInfo.startLine) ? (' (lines ' + mInfo.startLine + '–' + mInfo.endLine + ')') : '';
           const title = (f.path || '(file)') + (editsArr.length > 1 ? ' #' + (idx + 1) : '') + lineTag;
-          if (mInfo && mInfo._fromArgs && mInfo.old_text === undefined && (mInfo.start_line != null || mInfo.insert_after_line != null)) {
-            const actionKind = mInfo.insert_after_line != null
-              ? ('Insert after line ' + mInfo.insert_after_line)
-              : ((mInfo.new_text === '' || mInfo.new_text == null)
-                ? ('Delete lines ' + mInfo.start_line + '–' + (mInfo.end_line ?? mInfo.start_line))
-                : ('Replace lines ' + mInfo.start_line + '–' + (mInfo.end_line ?? mInfo.start_line)));
-            const preview = (mInfo.new_text != null && mInfo.new_text !== '')
-              ? textareaRowMarkup(mInfo.new_text, { rows: Math.min(10, Math.max(2, String(mInfo.new_text).split('\n').length)), wrap: false })
-              : '<div class="muted mono" style="font-size:11px;padding:6px 8px;">(empty replacement — deletes target line range)</div>';
-            const badgeHtml = isFailed ? '<span class="diff-badge diff-badge-warn">Attempted · Not applied</span>' : '';
-            const collapseBtn = isFailed
-              ? '<button type="button" class="diff-collapse-btn" data-diff-collapse="1" aria-expanded="false" title="Expand diff">' + renderDiffChevronSvg() + '</button>'
-              : '';
-            allBlocks.push('<div class="diff-block' + (isFailed ? ' is-unapplied is-collapsed' : '') + '"><div class="diff-hdr"><span class="diff-hdr-left">' + collapseBtn + '<span class="diff-title">' + esc(title) + '</span>' + badgeHtml + '</span><span class="diff-hdr-right"><span class="pill info">' + esc(actionKind) + '</span></span></div><div class="diff-content" style="padding:6px;">' + preview + '</div></div>');
-            return;
-          }
           const multiOcc = mInfo && Number(mInfo.occurrences) > 1;
           const fromArgs = !!(mInfo && mInfo._fromArgs);
-          const oldStartLine = multiOcc ? null : (fromArgs ? (Number.isInteger(mInfo.start_line) ? mInfo.start_line : null) : (mInfo && mInfo.mode === 'insert-after' ? null : (mInfo?.origStartLine ?? mInfo?.startLine ?? null)));
-          const newStartLine = multiOcc ? null : (fromArgs ? (Number.isInteger(mInfo.insert_after_line) ? (mInfo.insert_after_line + 1) : (Number.isInteger(mInfo.start_line) ? mInfo.start_line : null)) : (mInfo?.finalStartLine ?? (mInfo?.mode === 'insert-after' ? ((mInfo.origAfterLine ?? mInfo.afterLine ?? 0) + 1) : (mInfo?.startLine ?? null))));
+          const oldStartLine = multiOcc || fromArgs ? null : (mInfo?.origStartLine ?? mInfo?.startLine ?? null);
+          const newStartLine = multiOcc || fromArgs ? null : (mInfo?.finalStartLine ?? mInfo?.startLine ?? null);
           const badges = [];
           if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
           else if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
@@ -1258,56 +1173,6 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
         });
       }
       if (allBlocks.length) html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', allBlocks.join(''));
-    }
-  } else if (tool === 'write_file') {
-    const p = m.path || a.path || '';
-    html += detailMetaGrid([
-      p ? { k: 'Target File', v: p, title: p, copyValue: p, wide: m.lines == null } : null,
-      m.lines != null ? { k: 'Lines', v: String(m.lines) } : null
-    ]);
-    const revertedPath = !isFailed && isPathRevertedInEntries(p, c.entries, c.reverted);
-    const badges = [];
-    if (isFailed) badges.push({ text: 'Attempted · Not applied', variant: 'warn' });
-    else if (m.created === false) badges.push({ text: 'Overwritten', variant: 'info' });
-    else if (m.created === true) badges.push({ text: 'Created', variant: 'ok' });
-    if (revertedPath) badges.push({ text: 'Reverted', variant: 'info' });
-    const hasMetaDiff = m.removedText !== undefined || m.insertedText !== undefined;
-    if (m.binaryPrev || m.prevUnavailable) {
-      const nextContent = m.insertedText !== undefined ? m.insertedText : (typeof a.content === 'string' ? a.content : '');
-      const note = m.binaryPrev
-        ? 'Previous file was binary — showing new text content.'
-        : 'Previous file exceeded snapshot limit — showing new content only.';
-      html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', renderDiffBlock(p || 'File Content', '', nextContent, {
-        newStartLine: 1,
-        badges,
-        note,
-        unapplied: isFailed,
-        collapsible: isFailed,
-        collapsed: isFailed,
-        insertedTruncated: !!(m.insertedTruncated || a.contentTruncated)
-      }));
-    } else if (hasMetaDiff) {
-      const beforeText = m.removedText ?? '';
-      const afterText = m.insertedText !== undefined ? m.insertedText : (typeof a.content === 'string' ? a.content : '');
-      html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', renderDiffBlock(p || 'File Content', beforeText, afterText, {
-        oldStartLine: m.created === true ? null : 1,
-        newStartLine: 1,
-        badges,
-        unapplied: isFailed,
-        collapsible: isFailed,
-        collapsed: isFailed,
-        removedTruncated: !!m.removedTruncated,
-        insertedTruncated: !!m.insertedTruncated
-      }));
-    } else if (typeof a.content === 'string') {
-      html += detailHtmlRow(isFailed ? 'Attempted Diff' : 'Diff', renderDiffBlock(p || 'File Content', '', a.content, {
-        newStartLine: 1,
-        badges,
-        unapplied: isFailed,
-        collapsible: isFailed,
-        collapsed: isFailed,
-        insertedTruncated: !!a.contentTruncated
-      }));
     }
   } else if (tool === 'write_files' && (Array.isArray(m.files) || Array.isArray(a.files))) {
     const metaFiles = Array.isArray(m.files) ? m.files : [];
@@ -1532,7 +1397,7 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
   return html;
 }
 
-const DIFF_STRUCTURED_TOOLS = new Set(['edit_file', 'edit_files', 'write_file', 'write_files', 'delete_file']);
+const DIFF_STRUCTURED_TOOLS = new Set(['edit_files', 'write_files', 'delete_file']);
 
 function isToolResultSuppressed(d){
   if (!d || !d.ok) return false;
@@ -1652,7 +1517,7 @@ function renderToolResult(d){
   return '';
 }
 
-const WRITE_TOOL_NAMES = new Set(['write_file', 'write_files', 'edit_file', 'edit_files', 'replace_in_files', 'delete_file', 'move_file', 'create_directory', 'set_project']);
+const WRITE_TOOL_NAMES = new Set(['write_files', 'edit_files', 'replace_in_files', 'delete_file', 'move_file']);
 
 function filterRecentCalls(calls, mode, query){
   const list = Array.isArray(calls) ? calls : [];
