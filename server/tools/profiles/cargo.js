@@ -1,8 +1,12 @@
 'use strict';
 
-const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
-const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
+const {
+  EXEC_TIMEOUT_PROPS,
+  EXEC_NO_DETACH_PROPS,
+  resolveOptionalProfilePath,
+  validateSingleLineString
+} = require('./_shared');
 
   function validateCargoIdent(raw, fieldName) {
     if (raw === undefined || raw === null || raw === '') return '';
@@ -27,17 +31,12 @@ const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
     return out;
   }
 
-function resolveCargoManifestParts(pathGuard, rawManifest, profile, { forMutation = false, cwd = null } = {}) {
-  const picked = (rawManifest !== undefined && rawManifest !== null && String(rawManifest).trim())
-    ? String(rawManifest).trim()
-    : String(profile?.rustConfig?.defaultManifestPath || '').trim();
-  if (!picked) return null;
-  const resolved = resolveToolPathArg(pathGuard, picked, 'manifest_path', { forMutation, cwd });
-  return resolved.displayRel === '.' ? null : resolved;
+function resolveCargoManifestParts(pathGuard, rawManifest, profile, opts) {
+  return resolveOptionalProfilePath(pathGuard, rawManifest, profile?.rustConfig?.defaultManifestPath, 'manifest_path', opts);
 }
 
-function resolveCargoManifest(pathGuard, rawManifest, profile, { forMutation = false, cwd = null } = {}) {
-  const parts = resolveCargoManifestParts(pathGuard, rawManifest, profile, { forMutation, cwd });
+function resolveCargoManifest(pathGuard, rawManifest, profile, opts) {
+  const parts = resolveCargoManifestParts(pathGuard, rawManifest, profile, opts);
   return parts ? parts.displayRel : null;
 }
 
@@ -217,13 +216,7 @@ const tools = [
         const manifestParts = resolveCargoManifestParts(deps.pathGuard, manifest_path, profile, { cwd: deps.getProjectRoot() });
         const effRelease = release !== undefined ? !!release : !!profile?.rustConfig?.defaultRelease;
         const cleanPkg = validateCargoIdent(pkg, 'package');
-        let cleanFilter = '';
-        if (filter !== undefined) {
-          if (typeof filter !== 'string' || !filter.trim() || /[\r\n\0]/.test(filter) || filter.trim().startsWith('-')) {
-            throw new Error('filter must be a single-line non-empty string not starting with "-"');
-          }
-          cleanFilter = filter.trim();
-        }
+        const cleanFilter = validateSingleLineString(filter, 'filter', { disallowLeadingDash: true });
         const argv = buildCargoArgv('test', {
           cargoBin, relManifest: manifestParts?.cliArg || null, package: cleanPkg, filter: cleanFilter, release: effRelease, nocapture: !!nocapture, libOnly: !!lib_only
         });

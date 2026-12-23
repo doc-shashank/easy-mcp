@@ -2,15 +2,16 @@
 
 const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
-const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
+const {
+  EXEC_TIMEOUT_PROPS,
+  EXEC_NO_DETACH_PROPS,
+  resolveToolPathList,
+  validateSingleLineString
+} = require('./_shared');
 
-  function validateSingleLineOpt(val, fieldName) {
-    if (val === undefined || val === null || val === '') return '';
-    if (typeof val !== 'string' || !val.trim() || /[\r\n\0]/.test(val) || val.length > 200) {
-      throw new Error(`${fieldName} must be a single-line non-empty string <= 200 chars`);
-    }
-    return val.trim();
-  }
+function validateSingleLineOpt(val, fieldName) {
+  return validateSingleLineString(val, fieldName, { allowEmpty: true, maxLen: 200 });
+}
 
   function buildPythonArgv(kind, opts = {}) {
     const py = opts.pythonBin || 'python';
@@ -70,15 +71,8 @@ const tools = [
         const profile = deps.resolveActiveProfile();
         const pythonBin = await deps.runner.resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
         const cwd = deps.getProjectRoot();
-        const cliPaths = [];
-        const displayPaths = [];
-        if (Array.isArray(paths) && paths.length) {
-          for (const p of paths) {
-            const r = resolveToolPathArg(deps.pathGuard, p, 'paths', { cwd });
-            cliPaths.push(r.cliArg);
-            displayPaths.push(r.displayRel);
-          }
-        } else if (profile?.pythonConfig?.defaultTestPath) {
+        const { cliPaths, displayPaths } = resolveToolPathList(deps.pathGuard, paths, 'paths', { cwd });
+        if (!cliPaths.length && profile?.pythonConfig?.defaultTestPath) {
           const r = resolveToolPathArg(deps.pathGuard, profile.pythonConfig.defaultTestPath, 'defaultTestPath', { cwd });
           cliPaths.push(r.cliArg);
           displayPaths.push(r.displayRel);
@@ -131,15 +125,7 @@ const tools = [
         const pythonBin = await deps.runner.resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
         const forMutation = action === 'format' || !!fix;
         const cwd = deps.getProjectRoot();
-        const cliPaths = [];
-        const displayPaths = [];
-        if (Array.isArray(paths) && paths.length) {
-          for (const p of paths) {
-            const r = resolveToolPathArg(deps.pathGuard, p, 'paths', { forMutation, cwd });
-            cliPaths.push(r.cliArg);
-            displayPaths.push(r.displayRel);
-          }
-        }
+        const { cliPaths, displayPaths } = resolveToolPathList(deps.pathGuard, paths, 'paths', { forMutation, cwd });
         if (forMutation && cliPaths.length === 0) {
           deps.pathGuard.assertWritable(cwd);
         }
@@ -181,15 +167,7 @@ const tools = [
         const pythonBin = await deps.runner.resolveProfileBinary(profile?.pythonConfig?.pythonPath, 'python', 'Python');
         const tc = tool || profile?.pythonConfig?.typechecker || 'pyright';
         const cwd = deps.getProjectRoot();
-        const cliPaths = [];
-        const displayPaths = [];
-        if (Array.isArray(paths) && paths.length) {
-          for (const p of paths) {
-            const r = resolveToolPathArg(deps.pathGuard, p, 'paths', { cwd });
-            cliPaths.push(r.cliArg);
-            displayPaths.push(r.displayRel);
-          }
-        }
+        const { cliPaths, displayPaths } = resolveToolPathList(deps.pathGuard, paths, 'paths', { cwd });
         const argv = buildPythonArgv('typecheck', { pythonBin, tool: tc, paths: cliPaths });
         return deps.runner.runStructuredCommand(argv, {
           toolLabel: `python_typecheck:${tc}`, binName: pythonBin, profileLabel: 'Python', settingKey: 'pythonPath',

@@ -451,40 +451,29 @@ function createProcessRunner({
     return job;
   }
 
-  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false, cwd = null, cwdRel = '.' } = {}) {
-    if (signal && signal.aborted) {
-      throw new Error('Request aborted before command started');
-    }
-    const effCwd = cwd || getProjectRoot();
-    const normCmd = `${canonKeyPath(effCwd)}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
-    const reg = checkAndRegisterShellRun(normCmd, command, { force });
-    if (reg.coalesced) {
-      return {
-        coalesced: true,
-        running: !!reg.running,
-        cached: !!reg.cached,
-        detached: !!reg.running,
-        jobId: reg.jobId || null,
-        pid: reg.pid || null,
-        elapsedMs: reg.elapsedMs || 0,
-        ageMs: reg.ageMs || 0,
-        exitCode: reg.running ? null : reg.exitCode,
-        output: reg.output || '',
-        overlapWarning: ''
-      };
-    }
-    const { runId, entry: runEntry, overlapWarning } = reg;
-    let spec;
-    try {
-      spec = await resolveShellCommandAsync(command, shell);
-    } catch (err) {
-      releaseShellRun(runId);
-      throw err;
-    }
-    return await new Promise((resolve) => {
+  function spawnManagedProcess(spec, {
+    cwd,
+    cwdRel = '.',
+    rawCmd,
+    cmdNorm,
+    runId,
+    runEntry,
+    overlapWarning,
+    timeoutMs,
+    detachAfterMs,
+    keepTimeoutAfterDetach = false,
+    disableAutoDetach = false,
+    forceNoShell = false,
+    abortLabel = 'command',
+    signal = null,
+    appendLiveOutput = null,
+    onDetachedJob = null
+  }) {
+    return new Promise((resolve) => {
       const child = spawn(spec.file, spec.args, {
-        cwd: effCwd,
+        cwd,
         env: buildSafeChildEnv(),
+        ...(forceNoShell ? { shell: false } : {}),
         windowsHide: true,
         windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
         detached: process.platform !== 'win32'
@@ -517,7 +506,7 @@ function createProcessRunner({
       runEntry.promoteNow = () => {
         if (detachedJob) return detachedJob;
         if (settled) return null;
-        const job = promoteChildToJob(child, command, out, runEntry.startedAt, cwdRel);
+        const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
         if (!job) return null;
         detachedJob = job;
         runEntry.jobId = job.id;
@@ -569,11 +558,11 @@ function createProcessRunner({
         }, 2500);
         forceTimer.unref();
       }, timeoutMs);
-      const effDetachMs = clampDetachAfterMs(detachAfterMs);
-      if (effDetachMs > 0 && effDetachMs < timeoutMs) {
+      const effDetachMs = disableAutoDetach ? 0 : clampDetachAfterMs(detachAfterMs);
+      if (!disableAutoDetach && effDetachMs > 0 && effDetachMs < timeoutMs) {
         detachTimer = setTimeout(() => {
           if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt, cwdRel);
+          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
           if (!job) return;
           if (!detachedJob) {
             detachedJob = job;
@@ -591,7 +580,7 @@ function createProcessRunner({
       if (signal) {
         onAbort = () => {
           if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, command, out, runEntry.startedAt, cwdRel);
+          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt, cwdRel);
           if (job) {
             if (!detachedJob) {
               detachedJob = job;
@@ -601,14 +590,14 @@ function createProcessRunner({
               }
             }
             if (typeof timer.unref === 'function') timer.unref();
-            onLog('warn', `Client disconnected mid-command — promoted PID ${child.pid} to ${job.id}`);
+            onLog('warn', `Client disconnected mid-${abortLabel} — promoted PID ${child.pid} to ${job.id}`);
             const partial = (detachedJob ? detachedJob.log : out).trim();
             done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
           } else {
             wasAborted = true;
             releaseShellRun(runId);
             killJob({ pid: child.pid });
-            onLog('warn', `Client disconnected mid-command and max background jobs reached — terminated PID ${child.pid}`);
+            onLog('warn', `Client disconnected mid-${abortLabel} and max background jobs reached — terminated PID ${child.pid}`);
             done({ exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
           }
         };
@@ -626,7 +615,7 @@ function createProcessRunner({
           pruneFinishedJobs();
           const finalOut = detachedJob.log.trim();
           if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
-            recordCompletedShellRun(normCmd, code, finalOut);
+            recordCompletedShellRun(cmdNorm, code, finalOut);
           }
           if (settled) return;
           const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
@@ -634,7 +623,7 @@ function createProcessRunner({
           return;
         }
         if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
-          recordCompletedShellRun(normCmd, code, out.trim());
+          recordCompletedShellRun(cmdNorm, code, out.trim());
         }
         const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
         done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: out.trim() });
@@ -657,6 +646,56 @@ function createProcessRunner({
     });
   }
 
+  async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false, cwd = null, cwdRel = '.' } = {}) {
+    if (signal && signal.aborted) {
+      throw new Error('Request aborted before command started');
+    }
+    const effCwd = cwd || getProjectRoot();
+    const normCmd = `${canonKeyPath(effCwd)}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
+    const reg = checkAndRegisterShellRun(normCmd, command, { force });
+    if (reg.coalesced) {
+      return {
+        coalesced: true,
+        running: !!reg.running,
+        cached: !!reg.cached,
+        detached: !!reg.running,
+        jobId: reg.jobId || null,
+        pid: reg.pid || null,
+        elapsedMs: reg.elapsedMs || 0,
+        ageMs: reg.ageMs || 0,
+        exitCode: reg.running ? null : reg.exitCode,
+        output: reg.output || '',
+        overlapWarning: ''
+      };
+    }
+    const { runId, entry: runEntry, overlapWarning } = reg;
+    let spec;
+    try {
+      spec = await resolveShellCommandAsync(command, shell);
+    } catch (err) {
+      releaseShellRun(runId);
+      throw err;
+    }
+    return await spawnManagedProcess(spec, {
+      cwd: effCwd,
+      cwdRel,
+      rawCmd: command,
+      cmdNorm: normCmd,
+      runId,
+      runEntry,
+      overlapWarning,
+      timeoutMs,
+      detachAfterMs,
+      keepTimeoutAfterDetach,
+      disableAutoDetach: false,
+      forceNoShell: false,
+      abortLabel: 'command',
+      signal,
+      appendLiveOutput,
+      onDetachedJob
+    });
+  }
+
   async function isRegularFileAsync(p) {
     try {
       const st = await fs.promises.stat(p);
@@ -666,22 +705,16 @@ function createProcessRunner({
     }
   }
 
-  async function resolveWin32PresetSpawn(file, pargs, projectRoot) {
-    if (process.platform !== 'win32') {
-      return { file, args: pargs, shell: false, windowsVerbatimArguments: false };
-    }
-    const normWin = (p) => path.resolve(p).toLowerCase();
+  async function searchSystemPathForBinary(binName, projectRoot, exts) {
+    const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
     const blockedDirs = [];
     for (const d of [process.cwd(), projectRoot]) {
       if (!d) continue;
-      try {
-        blockedDirs.push(normWin(await fs.promises.realpath(path.resolve(d))));
-      } catch {
-        blockedDirs.push(normWin(path.resolve(d)));
-      }
+      try { blockedDirs.push(norm(await fs.promises.realpath(path.resolve(d)))); }
+      catch { blockedDirs.push(norm(path.resolve(d))); }
     }
-    const isBlockedDir = (dir) => {
-      const nd = normWin(dir);
+    const isBlocked = (dir) => {
+      const nd = norm(dir);
       return blockedDirs.some(b => {
         if (nd === b) return true;
         const rootLen = path.parse(b).root.length;
@@ -689,7 +722,32 @@ function createProcessRunner({
         return nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
       });
     };
+    const pathEnv = process.env.PATH || process.env.Path || '';
+    const seen = new Set();
+    for (const rawEntry of pathEnv.split(path.delimiter)) {
+      const entry = rawEntry.trim().replace(/^"|"$/g, '');
+      if (!entry || !path.isAbsolute(entry)) continue;
+      let dirReal;
+      try { dirReal = await fs.promises.realpath(entry); } catch { continue; }
+      const key = norm(dirReal);
+      if (seen.has(key) || isBlocked(dirReal)) continue;
+      seen.add(key);
+      for (const ext of exts) {
+        const cand = path.join(dirReal, binName + ext);
+        if (!(await isRegularFileAsync(cand))) continue;
+        let binReal = cand;
+        try { binReal = await fs.promises.realpath(cand); } catch {}
+        if (isBlocked(path.dirname(binReal))) continue;
+        return binReal;
+      }
+    }
+    return '';
+  }
 
+  async function resolveWin32PresetSpawn(file, pargs, projectRoot) {
+    if (process.platform !== 'win32') {
+      return { file, args: pargs, shell: false, windowsVerbatimArguments: false };
+    }
     const hasPathSep = /[\\/]/.test(file) || /^[A-Za-z]:/.test(file);
     const ext = path.extname(file).toLowerCase();
     const extsToTry = ext ? [''] : ['.exe', '.com', '.cmd', '.bat'];
@@ -705,27 +763,7 @@ function createProcessRunner({
         }
       }
     } else {
-      const pathEnv = process.env.PATH || process.env.Path || '';
-      const seenDirs = new Set();
-      for (const rawEntry of pathEnv.split(path.delimiter)) {
-        const entry = rawEntry.trim().replace(/^"|"$/g, '');
-        if (!entry || !path.isAbsolute(entry)) continue;
-        let dirReal;
-        try { dirReal = await fs.promises.realpath(entry); } catch { continue; }
-        const key = normWin(dirReal);
-        if (seenDirs.has(key) || isBlockedDir(dirReal)) continue;
-        seenDirs.add(key);
-        for (const e of extsToTry) {
-          const candidate = path.join(dirReal, file + e);
-          if (!(await isRegularFileAsync(candidate))) continue;
-          let binReal = candidate;
-          try { binReal = await fs.promises.realpath(candidate); } catch {}
-          if (isBlockedDir(path.dirname(binReal))) continue;
-          resolvedBin = binReal;
-          break;
-        }
-        if (resolvedBin) break;
-      }
+      resolvedBin = await searchSystemPathForBinary(file, projectRoot, extsToTry);
     }
 
     if (!resolvedBin) {
@@ -805,180 +843,23 @@ function createProcessRunner({
       releaseShellRun(runId);
       throw err;
     }
-    return await new Promise((resolve) => {
-      const child = spawn(spec.file, spec.args, {
-        cwd: effCwd,
-        env: buildSafeChildEnv(),
-        shell: false,
-        windowsHide: true,
-        windowsVerbatimArguments: !!spec.windowsVerbatimArguments,
-        detached: process.platform !== 'win32'
-      });
-      runEntry.pid = child.pid;
-      let out = '';
-      let settled = false;
-      let didTimeout = false;
-      let wasAborted = false;
-      let detachedJob = null;
-      let forceTimer = null;
-      let detachTimer = null;
-      let onAbort = null;
-      runEntry.getPartialOutput = () => (detachedJob ? detachedJob.log : out).trim();
-      const cleanupSignal = () => {
-        if (signal && onAbort) {
-          try { signal.removeEventListener('abort', onAbort); } catch {}
-          onAbort = null;
-        }
-      };
-      const done = (res, { keepTimer = false } = {}) => {
-        if (settled) return;
-        settled = true;
-        cleanupSignal();
-        if (!keepTimer) clearTimeout(timer);
-        if (detachTimer) clearTimeout(detachTimer);
-        if (forceTimer) clearTimeout(forceTimer);
-        resolve({ ...res, overlapWarning });
-      };
-      runEntry.promoteNow = () => {
-        if (detachedJob) return detachedJob;
-        if (settled) return null;
-        const job = promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
-        if (!job) return null;
-        detachedJob = job;
-        runEntry.jobId = job.id;
-        if (typeof onDetachedJob === 'function') {
-          try { onDetachedJob(job.id); } catch {}
-        }
-        if (typeof timer !== 'undefined' && timer && typeof timer.unref === 'function') timer.unref();
-        const partial = (detachedJob ? detachedJob.log : out).trim();
-        done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
-        return job;
-      };
-      const push = d => {
-        const s = d.toString();
-        if (typeof appendLiveOutput === 'function') {
-          try { appendLiveOutput(s); } catch {}
-        }
-        if (detachedJob) {
-          appendJobLog(detachedJob, s);
-          return;
-        }
-        out += s;
-        if (out.length > 300000) out = out.slice(-300000);
-      };
-      child.stdout.on('data', push);
-      child.stderr.on('data', push);
-      const timer = setTimeout(() => {
-        releaseShellRun(runId);
-        if (detachedJob) {
-          if (detachedJob.status === 'running') {
-            detachedJob.status = 'timed_out';
-            if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-            appendJobLog(detachedJob, '\n[timed out]');
-            killJob(detachedJob);
-            pruneFinishedJobs();
-          }
-          if (!settled) {
-            didTimeout = true;
-            done({ exitCode: -1, output: detachedJob.log.trim() });
-          }
-          return;
-        }
-        didTimeout = true;
-        killJob({ pid: child.pid });
-        out += '\n[timed out]';
-        forceTimer = setTimeout(() => {
-          try { child.stdout?.destroy(); } catch {}
-          try { child.stderr?.destroy(); } catch {}
-          done({ exitCode: -1, timedOut: true, output: out.trim() });
-        }, 2500);
-        forceTimer.unref();
-      }, timeoutMs);
-      const effDetachMs = disableAutoDetach ? 0 : clampDetachAfterMs(detachAfterMs);
-      if (!disableAutoDetach && effDetachMs > 0 && effDetachMs < timeoutMs) {
-        detachTimer = setTimeout(() => {
-          if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
-          if (!job) return;
-          if (!detachedJob) {
-            detachedJob = job;
-            runEntry.jobId = job.id;
-            if (typeof onDetachedJob === 'function') {
-              try { onDetachedJob(job.id); } catch {}
-            }
-          }
-          if (keepTimeoutAfterDetach && typeof timer.unref === 'function') timer.unref();
-          const partial = (detachedJob ? detachedJob.log : out).trim();
-          done({ exitCode: null, detached: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: keepTimeoutAfterDetach });
-        }, effDetachMs);
-        if (typeof detachTimer.unref === 'function') detachTimer.unref();
-      }
-      if (signal) {
-        onAbort = () => {
-          if (settled) return;
-          const job = detachedJob || promoteChildToJob(child, rawCmd, out, runEntry.startedAt);
-          if (job) {
-            if (!detachedJob) {
-              detachedJob = job;
-              runEntry.jobId = job.id;
-              if (typeof onDetachedJob === 'function') {
-                try { onDetachedJob(job.id); } catch {}
-              }
-            }
-            if (typeof timer.unref === 'function') timer.unref();
-            onLog('warn', `Client disconnected mid-preset — promoted PID ${child.pid} to ${job.id}`);
-            const partial = (detachedJob ? detachedJob.log : out).trim();
-            done({ exitCode: null, detached: true, aborted: true, jobId: job.id, pid: job.pid, output: partial }, { keepTimer: true });
-          } else {
-            wasAborted = true;
-            releaseShellRun(runId);
-            killJob({ pid: child.pid });
-            onLog('warn', `Client disconnected mid-preset and max background jobs reached — terminated PID ${child.pid}`);
-            done({ exitCode: -1, aborted: true, output: (out + '\n[aborted: client disconnected]').trim() });
-          }
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      child.on('close', code => {
-        releaseShellRun(runId);
-        clearTimeout(timer);
-        if (detachedJob) {
-          const wasRunning = detachedJob.status === 'running';
-          if (wasRunning) detachedJob.status = 'exited';
-          if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-          detachedJob.exitCode = code;
-          notifyJobFinished(detachedJob.id);
-          pruneFinishedJobs();
-          const finalOut = detachedJob.log.trim();
-          if (wasRunning && detachedJob.status === 'exited' && !didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
-            recordCompletedShellRun(cmdNorm, code, finalOut);
-          }
-          if (settled) return;
-          const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
-          done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: finalOut });
-          return;
-        }
-        if (!didTimeout && !wasAborted && runEntry.mutationEpoch === workspaceMutationEpoch) {
-          recordCompletedShellRun(cmdNorm, code, out.trim());
-        }
-        const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
-        done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: out.trim() });
-      });
-      child.on('error', err => {
-        releaseShellRun(runId);
-        clearTimeout(timer);
-        if (detachedJob) {
-          if (detachedJob.status === 'running') detachedJob.status = 'error';
-          if (!detachedJob.finishedAt) detachedJob.finishedAt = new Date().toISOString();
-          appendJobLog(detachedJob, `\n${err.message}`);
-          notifyJobFinished(detachedJob.id);
-          pruneFinishedJobs();
-          if (settled) return;
-          done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
-          return;
-        }
-        done({ exitCode: -1, output: err.message, errorCode: err.code || '' });
-      });
+    return await spawnManagedProcess(spec, {
+      cwd: effCwd,
+      cwdRel: '.',
+      rawCmd,
+      cmdNorm,
+      runId,
+      runEntry,
+      overlapWarning,
+      timeoutMs,
+      detachAfterMs,
+      keepTimeoutAfterDetach,
+      disableAutoDetach,
+      forceNoShell: true,
+      abortLabel: 'preset',
+      signal,
+      appendLiveOutput,
+      onDetachedJob
     });
   }
 
@@ -1041,61 +922,34 @@ function createProcessRunner({
    * CWD and projectRoot so a cloned repo cannot hijack `rg` or `git`.
    */
   async function findSystemBinaryAsync(binName, projectRoot) {
-    const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-    const blockedDirs = [];
-    for (const d of [process.cwd(), projectRoot]) {
-      if (!d) continue;
-      try { blockedDirs.push(norm(await fs.promises.realpath(path.resolve(d)))); }
-      catch { blockedDirs.push(norm(path.resolve(d))); }
-    }
-    const isBlocked = (dir) => {
-      const nd = norm(dir);
-      return blockedDirs.some(b => {
-        if (nd === b) return true;
-        const rootLen = path.parse(b).root.length;
-        if (b.length <= rootLen) return false;
-        return nd.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
-      });
-    };
-    const pathEnv = process.env.PATH || process.env.Path || '';
     const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
-    const seen = new Set();
-    for (const rawEntry of pathEnv.split(path.delimiter)) {
-      const entry = rawEntry.trim().replace(/^"|"$/g, '');
-      if (!entry || !path.isAbsolute(entry)) continue;
-      let dirReal;
-      try { dirReal = await fs.promises.realpath(entry); } catch { continue; }
-      const key = norm(dirReal);
-      if (seen.has(key) || isBlocked(dirReal)) continue;
-      seen.add(key);
-      for (const ext of exts) {
-        const cand = path.join(dirReal, binName + ext);
-        if (!(await isRegularFileAsync(cand))) continue;
-        let binReal = cand;
-        try { binReal = await fs.promises.realpath(cand); } catch {}
-        if (isBlocked(path.dirname(binReal))) continue;
-        return binReal;
-      }
-    }
-    return '';
+    return searchSystemPathForBinary(binName, projectRoot, exts);
   }
 
 
-  async function resolveProfileBinary(rawPath, fallbackBin, profileLabel) {
+  async function resolveProfileBinary(rawPath, fallbackBin, profileLabel, { settingKey = null } = {}) {
     const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
     const bin = raw || fallbackBin;
     if (/[\r\n\0]/.test(bin)) {
-      throw new Error(`Invalid executable path configured in ${profileLabel} profile`);
+      throw new Error(`Invalid ${settingKey || 'executable path'} configured in ${profileLabel} profile`);
     }
     if (path.isAbsolute(bin)) {
       let st;
       try {
         st = await fs.promises.stat(bin);
       } catch {
-        throw new Error(`Executable not found at "${bin}" — verify the executable path in ${profileLabel} profile settings.`);
+        throw new Error(
+          settingKey
+            ? `${fallbackBin} executable not found at "${bin}" — verify ${settingKey} in the ${profileLabel} profile settings.`
+            : `Executable not found at "${bin}" — verify the executable path in ${profileLabel} profile settings.`
+        );
       }
       if (!st.isFile()) {
-        throw new Error(`Configured path "${bin}" is not a file — verify the executable path in ${profileLabel} profile settings.`);
+        throw new Error(
+          settingKey
+            ? `Configured ${settingKey} "${bin}" is not a file — verify ${settingKey} in the ${profileLabel} profile settings.`
+            : `Configured path "${bin}" is not a file — verify the executable path in ${profileLabel} profile settings.`
+        );
       }
     }
     return bin;

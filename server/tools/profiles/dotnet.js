@@ -1,44 +1,20 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
-const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
+const {
+  EXEC_TIMEOUT_PROPS,
+  EXEC_NO_DETACH_PROPS,
+  resolveOptionalProfilePath,
+  resolveToolPathList,
+  validateSingleLineString
+} = require('./_shared');
 
-  async function resolveDotnetBinary(profile) {
-    const raw = (profile && profile.csharpConfig && typeof profile.csharpConfig.dotnetPath === 'string')
-      ? profile.csharpConfig.dotnetPath.trim()
-      : 'dotnet';
-    const bin = raw || 'dotnet';
-    if (/[\r\n\0]/.test(bin)) {
-      throw new Error('Invalid dotnetPath configured in C# / .NET profile');
-    }
-    if (path.isAbsolute(bin)) {
-      let st;
-      try {
-        st = await fs.promises.stat(bin);
-      } catch {
-        throw new Error(`dotnet executable not found at "${bin}" — verify dotnetPath in the C# / .NET profile settings.`);
-      }
-      if (!st.isFile()) {
-        throw new Error(`Configured dotnetPath "${bin}" is not a file — verify dotnetPath in the C# / .NET profile settings.`);
-      }
-    }
-    return bin;
-  }
-
-function resolveDotnetTargetParts(pathGuard, rawTarget, profile, { forMutation = false, cwd = null } = {}) {
-  const picked = (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim())
-    ? String(rawTarget).trim()
-    : String(profile?.csharpConfig?.defaultTarget || '').trim();
-  if (!picked) return null;
-  const resolved = resolveToolPathArg(pathGuard, picked, 'target', { forMutation, cwd });
-  return resolved.displayRel === '.' ? null : resolved;
+function resolveDotnetTargetParts(pathGuard, rawTarget, profile, opts) {
+  return resolveOptionalProfilePath(pathGuard, rawTarget, profile?.csharpConfig?.defaultTarget, 'target', opts);
 }
 
-function resolveDotnetTarget(pathGuard, rawTarget, profile, { forMutation = false, cwd = null } = {}) {
-  const parts = resolveDotnetTargetParts(pathGuard, rawTarget, profile, { forMutation, cwd });
+function resolveDotnetTarget(pathGuard, rawTarget, profile, opts) {
+  const parts = resolveDotnetTargetParts(pathGuard, rawTarget, profile, opts);
   return parts ? parts.displayRel : null;
 }
 
@@ -128,7 +104,7 @@ const tools = [
       },
       async run({ target, configuration, no_restore, verbosity, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
-        const dotnetBin = await resolveDotnetBinary(profile);
+        const dotnetBin = await deps.runner.resolveProfileBinary(profile?.csharpConfig?.dotnetPath, 'dotnet', 'C# / .NET', { settingKey: 'dotnetPath' });
         const targetParts = resolveDotnetTargetParts(deps.pathGuard, target, profile, { cwd: deps.getProjectRoot() });
         const cfg = configuration || profile?.csharpConfig?.defaultConfiguration || 'Debug';
         const verb = verbosity || 'minimal';
@@ -174,15 +150,13 @@ const tools = [
       },
       async run({ target, filter, configuration, no_build, verbosity, blame_hang_timeout, timeout_ms, detach_after_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
-        const dotnetBin = await resolveDotnetBinary(profile);
+        const dotnetBin = await deps.runner.resolveProfileBinary(profile?.csharpConfig?.dotnetPath, 'dotnet', 'C# / .NET', { settingKey: 'dotnetPath' });
         const targetParts = resolveDotnetTargetParts(deps.pathGuard, target, profile, { cwd: deps.getProjectRoot() });
         const cfg = configuration || profile?.csharpConfig?.defaultConfiguration || 'Debug';
         const verb = verbosity || 'minimal';
-        if (filter !== undefined) {
-          if (typeof filter !== 'string' || !filter.trim() || /[\r\n\0]/.test(filter)) {
-            throw new Error('filter must be a single-line non-empty string without NUL bytes');
-          }
-        }
+        const cleanFilter = validateSingleLineString(filter, 'filter', {
+          errorMessage: 'filter must be a single-line non-empty string without NUL bytes'
+        });
         if (blame_hang_timeout !== undefined) {
           if (typeof blame_hang_timeout !== 'string' || !/^\d+(ms|s|m)$/.test(blame_hang_timeout.trim())) {
             throw new Error('blame_hang_timeout must match /^\\d+(ms|s|m)$/ (e.g. "30s", "5000ms", "2m")');
@@ -194,7 +168,7 @@ const tools = [
           configuration: cfg,
           verbosity: verb,
           noBuild: !!no_build,
-          filter: filter ? filter.trim() : '',
+          filter: cleanFilter,
           blameHangTimeout: blame_hang_timeout ? blame_hang_timeout.trim() : ''
         });
         return runDotnetCommand(deps, argv, {
@@ -204,7 +178,7 @@ const tools = [
           detachAfterMs: detach_after_ms,
           maxOutputChars: max_output_chars,
           force: !!force,
-          metaExtra: { target: targetParts?.displayRel || '', configuration: cfg, filter: filter ? filter.trim() : '', noBuild: !!no_build },
+          metaExtra: { target: targetParts?.displayRel || '', configuration: cfg, filter: cleanFilter, noBuild: !!no_build },
           ctx
         });
       }
@@ -242,16 +216,11 @@ const tools = [
       },
       async run({ target, verify_no_changes, severity, include, timeout_ms, max_output_chars, force }, ctx, deps) {
         const profile = deps.resolveActiveProfile();
-        const dotnetBin = await resolveDotnetBinary(profile);
+        const dotnetBin = await deps.runner.resolveProfileBinary(profile?.csharpConfig?.dotnetPath, 'dotnet', 'C# / .NET', { settingKey: 'dotnetPath' });
         const forMutation = !verify_no_changes;
         const cwd = deps.getProjectRoot();
         const targetParts = resolveDotnetTargetParts(deps.pathGuard, target, profile, { forMutation, cwd });
-        const validatedIncludes = [];
-        if (Array.isArray(include) && include.length) {
-          for (const rawInc of include) {
-            validatedIncludes.push(resolveToolPathArg(deps.pathGuard, rawInc, 'include', { forMutation, cwd }).cliArg);
-          }
-        }
+        const { cliPaths: validatedIncludes } = resolveToolPathList(deps.pathGuard, include, 'include', { forMutation, cwd });
         if (forMutation && !targetParts && validatedIncludes.length === 0) {
           deps.pathGuard.assertWritable(cwd);
         }
@@ -304,7 +273,7 @@ const tools = [
           throw new Error('outdated is only supported when action="list_packages"');
         }
         const profile = deps.resolveActiveProfile();
-        const dotnetBin = await resolveDotnetBinary(profile);
+        const dotnetBin = await deps.runner.resolveProfileBinary(profile?.csharpConfig?.dotnetPath, 'dotnet', 'C# / .NET', { settingKey: 'dotnetPath' });
         const forMutation = action === 'restore' || action === 'clean';
         const targetParts = action === 'info' ? null : resolveDotnetTargetParts(deps.pathGuard, target, profile, { forMutation, cwd: deps.getProjectRoot() });
         if (forMutation && !targetParts) {
@@ -332,7 +301,6 @@ const tools = [
 
 module.exports = {
   tools,
-  resolveDotnetBinary,
   resolveDotnetTarget,
   buildDotnetArgv,
   runDotnetCommand

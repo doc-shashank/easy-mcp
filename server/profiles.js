@@ -301,6 +301,30 @@ function cloneBuiltIn(id) {
   return JSON.parse(JSON.stringify(base));
 }
 
+function normalizeConfigSingleLine(rawVal, defaultVal, { fieldName, maxLen, allowEmpty = false, strict = false, desc = null }) {
+  if (rawVal === undefined) return defaultVal;
+  const val = String(rawVal).trim();
+  if ((!allowEmpty && !val) || /[\r\n\0]/.test(val) || val.length > maxLen) {
+    if (strict) {
+      const label = desc || `a single-line ${allowEmpty ? '' : 'non-empty '}path (<= ${maxLen} chars)`;
+      throw new Error(`${fieldName} must be ${label}`);
+    }
+    return defaultVal;
+  }
+  return val;
+}
+
+function normalizeConfigEnum(rawVal, defaultVal, allowed, { fieldName, lowercase = false, strict = false }) {
+  if (rawVal === undefined) return defaultVal;
+  const raw = String(rawVal).trim();
+  const val = lowercase ? raw.toLowerCase() : raw;
+  if (!allowed.includes(val)) {
+    if (strict) throw new Error(`${fieldName} must be one of: ${allowed.join(', ')}`);
+    return defaultVal;
+  }
+  return val;
+}
+
 function defaultCsharpConfig() {
   return {
     dotnetPath: 'dotnet',
@@ -311,34 +335,10 @@ function defaultCsharpConfig() {
 
 function normalizeCsharpConfig(raw, { strict = false } = {}) {
   const base = defaultCsharpConfig();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return base;
-  }
-  const dotnetPath = raw.dotnetPath !== undefined ? String(raw.dotnetPath).trim() : base.dotnetPath;
-  if (!dotnetPath || /[\r\n\0]/.test(dotnetPath) || dotnetPath.length > 500) {
-    if (strict) throw new Error('csharpConfig.dotnetPath must be a single-line non-empty path (<= 500 chars)');
-  } else {
-    base.dotnetPath = dotnetPath;
-  }
-
-  if (raw.defaultConfiguration !== undefined) {
-    const cfg = String(raw.defaultConfiguration).trim();
-    if (!DOTNET_CONFIGURATIONS.includes(cfg)) {
-      if (strict) throw new Error(`csharpConfig.defaultConfiguration must be one of: ${DOTNET_CONFIGURATIONS.join(', ')}`);
-    } else {
-      base.defaultConfiguration = cfg;
-    }
-  }
-
-  if (raw.defaultTarget !== undefined) {
-    const target = String(raw.defaultTarget).trim();
-    if (/[\r\n\0]/.test(target) || target.length > 300) {
-      if (strict) throw new Error('csharpConfig.defaultTarget must be a single-line relative path (<= 300 chars)');
-    } else {
-      base.defaultTarget = target;
-    }
-  }
-
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  base.dotnetPath = normalizeConfigSingleLine(raw.dotnetPath, base.dotnetPath, { fieldName: 'csharpConfig.dotnetPath', maxLen: 500, strict });
+  base.defaultConfiguration = normalizeConfigEnum(raw.defaultConfiguration, base.defaultConfiguration, DOTNET_CONFIGURATIONS, { fieldName: 'csharpConfig.defaultConfiguration', strict });
+  base.defaultTarget = normalizeConfigSingleLine(raw.defaultTarget, base.defaultTarget, { fieldName: 'csharpConfig.defaultTarget', maxLen: 300, allowEmpty: true, strict, desc: 'a single-line relative path (<= 300 chars)' });
   return base;
 }
 
@@ -353,25 +353,11 @@ function defaultRustConfig() {
 
 function normalizeRustConfig(raw, { strict = false } = {}) {
   const base = defaultRustConfig();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return base;
-  }
-  const cargoPath = raw.cargoPath !== undefined ? String(raw.cargoPath).trim() : base.cargoPath;
-  if (!cargoPath || /[\r\n\0]/.test(cargoPath) || cargoPath.length > 500) {
-    if (strict) throw new Error('rustConfig.cargoPath must be a single-line non-empty path (<= 500 chars)');
-  } else {
-    base.cargoPath = cargoPath;
-  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  base.cargoPath = normalizeConfigSingleLine(raw.cargoPath, base.cargoPath, { fieldName: 'rustConfig.cargoPath', maxLen: 500, strict });
   base.defaultRelease = !!raw.defaultRelease;
   base.allTargets = !!raw.allTargets;
-  if (raw.defaultManifestPath !== undefined) {
-    const mp = String(raw.defaultManifestPath).trim();
-    if (/[\r\n\0]/.test(mp) || mp.length > 300) {
-      if (strict) throw new Error('rustConfig.defaultManifestPath must be a single-line relative path (<= 300 chars)');
-    } else {
-      base.defaultManifestPath = mp;
-    }
-  }
+  base.defaultManifestPath = normalizeConfigSingleLine(raw.defaultManifestPath, base.defaultManifestPath, { fieldName: 'rustConfig.defaultManifestPath', maxLen: 300, allowEmpty: true, strict, desc: 'a single-line relative path (<= 300 chars)' });
   return base;
 }
 
@@ -386,39 +372,11 @@ function defaultNodeConfig() {
 
 function normalizeNodeConfig(raw, { strict = false } = {}) {
   const base = defaultNodeConfig();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return base;
-  }
-  if (raw.packageManager !== undefined) {
-    const pm = String(raw.packageManager).trim().toLowerCase();
-    if (!NODE_PACKAGE_MANAGERS.includes(pm)) {
-      if (strict) throw new Error(`nodeConfig.packageManager must be one of: ${NODE_PACKAGE_MANAGERS.join(', ')}`);
-    } else {
-      base.packageManager = pm;
-    }
-  }
-  if (raw.pmPath !== undefined) {
-    const pmp = String(raw.pmPath).trim();
-    if (/[\r\n\0]/.test(pmp) || pmp.length > 500) {
-      if (strict) throw new Error('nodeConfig.pmPath must be a single-line path (<= 500 chars)');
-    } else {
-      base.pmPath = pmp;
-    }
-  }
-  const nodePath = raw.nodePath !== undefined ? String(raw.nodePath).trim() : base.nodePath;
-  if (!nodePath || /[\r\n\0]/.test(nodePath) || nodePath.length > 500) {
-    if (strict) throw new Error('nodeConfig.nodePath must be a single-line non-empty path (<= 500 chars)');
-  } else {
-    base.nodePath = nodePath;
-  }
-  if (raw.defaultWorkspaceDir !== undefined) {
-    const wd = String(raw.defaultWorkspaceDir).trim();
-    if (/[\r\n\0]/.test(wd) || wd.length > 300) {
-      if (strict) throw new Error('nodeConfig.defaultWorkspaceDir must be a single-line relative path (<= 300 chars)');
-    } else {
-      base.defaultWorkspaceDir = wd;
-    }
-  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  base.packageManager = normalizeConfigEnum(raw.packageManager, base.packageManager, NODE_PACKAGE_MANAGERS, { fieldName: 'nodeConfig.packageManager', lowercase: true, strict });
+  base.pmPath = normalizeConfigSingleLine(raw.pmPath, base.pmPath, { fieldName: 'nodeConfig.pmPath', maxLen: 500, allowEmpty: true, strict });
+  base.nodePath = normalizeConfigSingleLine(raw.nodePath, base.nodePath, { fieldName: 'nodeConfig.nodePath', maxLen: 500, strict });
+  base.defaultWorkspaceDir = normalizeConfigSingleLine(raw.defaultWorkspaceDir, base.defaultWorkspaceDir, { fieldName: 'nodeConfig.defaultWorkspaceDir', maxLen: 300, allowEmpty: true, strict, desc: 'a single-line relative path (<= 300 chars)' });
   return base;
 }
 
@@ -432,32 +390,41 @@ function defaultPythonConfig() {
 
 function normalizePythonConfig(raw, { strict = false } = {}) {
   const base = defaultPythonConfig();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return base;
-  }
-  const pyPath = raw.pythonPath !== undefined ? String(raw.pythonPath).trim() : base.pythonPath;
-  if (!pyPath || /[\r\n\0]/.test(pyPath) || pyPath.length > 500) {
-    if (strict) throw new Error('pythonConfig.pythonPath must be a single-line non-empty path (<= 500 chars)');
-  } else {
-    base.pythonPath = pyPath;
-  }
-  if (raw.defaultTestPath !== undefined) {
-    const tp = String(raw.defaultTestPath).trim();
-    if (/[\r\n\0]/.test(tp) || tp.length > 300) {
-      if (strict) throw new Error('pythonConfig.defaultTestPath must be a single-line relative path (<= 300 chars)');
-    } else {
-      base.defaultTestPath = tp;
-    }
-  }
-  if (raw.typechecker !== undefined) {
-    const tc = String(raw.typechecker).trim().toLowerCase();
-    if (!PYTHON_TYPECHECKERS.includes(tc)) {
-      if (strict) throw new Error(`pythonConfig.typechecker must be one of: ${PYTHON_TYPECHECKERS.join(', ')}`);
-    } else {
-      base.typechecker = tc;
-    }
-  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  base.pythonPath = normalizeConfigSingleLine(raw.pythonPath, base.pythonPath, { fieldName: 'pythonConfig.pythonPath', maxLen: 500, strict });
+  base.defaultTestPath = normalizeConfigSingleLine(raw.defaultTestPath, base.defaultTestPath, { fieldName: 'pythonConfig.defaultTestPath', maxLen: 300, allowEmpty: true, strict, desc: 'a single-line relative path (<= 300 chars)' });
+  base.typechecker = normalizeConfigEnum(raw.typechecker, base.typechecker, PYTHON_TYPECHECKERS, { fieldName: 'pythonConfig.typechecker', lowercase: true, strict });
   return base;
+}
+
+async function checkProfileExecutablePaths(profile) {
+  if (!profile || typeof profile !== 'object') return [];
+  const entries = [];
+  if (profile.kind === 'csharp' && profile.csharpConfig) {
+    entries.push(['dotnetPath', profile.csharpConfig.dotnetPath]);
+  } else if (profile.kind === 'rust' && profile.rustConfig) {
+    entries.push(['cargoPath', profile.rustConfig.cargoPath]);
+  } else if (profile.kind === 'node' && profile.nodeConfig) {
+    entries.push(['pmPath', profile.nodeConfig.pmPath], ['nodePath', profile.nodeConfig.nodePath]);
+  } else if (profile.kind === 'python' && profile.pythonConfig) {
+    entries.push(['pythonPath', profile.pythonConfig.pythonPath]);
+  }
+  const warnings = [];
+  for (const [settingKey, rawPath] of entries) {
+    const bin = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (!bin || !path.isAbsolute(bin)) continue;
+    let st;
+    try {
+      st = await fs.promises.stat(bin);
+    } catch {
+      warnings.push(`Executable for "${settingKey}" not found on disk: ${bin}`);
+      continue;
+    }
+    if (!st.isFile()) {
+      warnings.push(`Configured "${settingKey}" is not a file: ${bin}`);
+    }
+  }
+  return warnings;
 }
 
 function normalizeToolPolicy(raw, { strict = false } = {}) {
@@ -1054,5 +1021,6 @@ module.exports = {
   validatePromptPattern,
   normalizeCliTool,
   normalizeProfile,
+  checkProfileExecutablePaths,
   createProfileManager
 };
