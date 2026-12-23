@@ -1,6 +1,7 @@
 'use strict';
 
 const { HttpError } = require('../../security');
+const { checkProfileExecutablePaths } = require('../../profiles');
 
 async function handleProfilesAdminRoute(req, res, url, ctx) {
   const {
@@ -86,7 +87,7 @@ async function handleProfilesAdminRoute(req, res, url, ctx) {
       const prevProfile = body?.profile?.id ? profileManager.getProfile(body.profile.id) : null;
       const result = profileManager.saveProfile(body.profile);
       notifyWorkspacesOfProfileChange(result.profile.id, { prevProfile, nextProfile: result.profile, mode: 'updated' });
-      const warnings = [];
+      const warnings = await checkProfileExecutablePaths(result.profile);
       const cliPathStatuses = {};
       if (result.profile.kind === 'cli_restricted' && Array.isArray(result.profile.cliTools)) {
         for (const entry of result.profile.cliTools) {

@@ -12,7 +12,8 @@ const {
   generateCustomProfileId,
   isProfileActivatable,
   isShellBinaryPath,
-  validatePromptPattern
+  validatePromptPattern,
+  checkProfileExecutablePaths
 } = require('../../server/profiles');
 const { createTempDir, createTestRegistry } = require('../helpers/workspace');
 const { assertThrowsCode } = require('../helpers/assertions');
@@ -256,5 +257,32 @@ describe('profile manager unit behavior', () => {
       registry.buildPythonArgv('typecheck', { pythonBin: 'python', tool: 'mypy', paths: ['src'] }),
       ['python', '-m', 'mypy', 'src']
     );
+  });
+
+  it('checks configured absolute executable paths for language profiles on save', async (t) => {
+    const tmpDir = createTempDir(t, 'emcp-prof-exechk-');
+    const missingBin = path.join(tmpDir, 'missing-dotnet.exe');
+
+    // Relative / PATH names produce no warnings
+    assert.deepEqual(await checkProfileExecutablePaths(BUILT_IN_PROFILES.csharp), []);
+    // Existing file produces no warnings
+    assert.deepEqual(await checkProfileExecutablePaths({
+      kind: 'node',
+      nodeConfig: { packageManager: 'npm', pmPath: '', nodePath: process.execPath, defaultWorkspaceDir: '' }
+    }), []);
+    // Missing absolute path produces a warning
+    const missingWarns = await checkProfileExecutablePaths({
+      kind: 'csharp',
+      csharpConfig: { dotnetPath: missingBin, defaultConfiguration: 'Debug', defaultTarget: '' }
+    });
+    assert.equal(missingWarns.length, 1);
+    assert.match(missingWarns[0], /dotnetPath.*not found on disk/i);
+    // Directory instead of file produces a warning
+    const dirWarns = await checkProfileExecutablePaths({
+      kind: 'python',
+      pythonConfig: { pythonPath: tmpDir, defaultTestPath: '', typechecker: 'pyright' }
+    });
+    assert.equal(dirWarns.length, 1);
+    assert.match(dirWarns[0], /pythonPath.*not a file/i);
   });
 });

@@ -4,7 +4,12 @@ const fs = require('fs');
 const path = require('path');
 const { resolveToolPathArg } = require('../shared/fs-helpers');
 const { DEFAULT_DETACH_AFTER_MS } = require('../shared/runner');
-const { EXEC_TIMEOUT_PROPS, EXEC_NO_DETACH_PROPS } = require('./_shared');
+const {
+  EXEC_TIMEOUT_PROPS,
+  EXEC_NO_DETACH_PROPS,
+  resolveToolPathList,
+  validateSingleLineString
+} = require('./_shared');
 
 function resolveNodeWorkspaceDir(deps, rawDir, profile) {
   const picked = (rawDir !== undefined && rawDir !== null && String(rawDir).trim())
@@ -167,19 +172,8 @@ const tools = [
         const profile = deps.resolveActiveProfile();
         const { cwdAbs, relDir } = resolveNodeWorkspaceDir(deps, dir, profile);
         const pm = profile?.nodeConfig?.packageManager || 'npm';
-        const validatedPaths = [];
-        if (Array.isArray(paths) && paths.length) {
-          for (const p of paths) {
-            validatedPaths.push(resolveToolPathArg(deps.pathGuard, p, 'paths', { baseDir: cwdAbs, cwd: cwdAbs }).cliArg);
-          }
-        }
-        let cleanPat = '';
-        if (test_name_pattern !== undefined) {
-          if (typeof test_name_pattern !== 'string' || !test_name_pattern.trim() || /[\r\n\0]/.test(test_name_pattern)) {
-            throw new Error('test_name_pattern must be a single-line non-empty string');
-          }
-          cleanPat = test_name_pattern.trim();
-        }
+        const { cliPaths: validatedPaths } = resolveToolPathList(deps.pathGuard, paths, 'paths', { baseDir: cwdAbs, cwd: cwdAbs });
+        const cleanPat = validateSingleLineString(test_name_pattern, 'test_name_pattern');
         const bin = runner === 'pm'
           ? await deps.runner.resolveProfileBinary(profile?.nodeConfig?.pmPath || pm, pm, 'Node.js / TS')
           : await deps.runner.resolveProfileBinary(profile?.nodeConfig?.nodePath, 'node', 'Node.js / TS');
