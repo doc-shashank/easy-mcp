@@ -304,7 +304,7 @@ const tools = [
         const extractLightBatchArgs = (a) => {
           if (!a || typeof a !== 'object') return null;
           const lightArgs = {};
-          for (const k of ['path', 'start_line', 'end_line', 'symbol', 'query', 'replacement', 'pattern', 'action', 'staged', 'stat_only', 'limit', 'id', 'command', 'url', 'from', 'to', 'name', 'target', 'configuration', 'filter', 'verify_no_changes', 'identifier', 'dry_run', 'continue_on_error', 'run_if', 'from_step']) {
+          for (const k of ['path', 'start_line', 'end_line', 'symbol', 'query', 'pattern', 'action', 'staged', 'stat_only', 'limit', 'id', 'command', 'url', 'from', 'to', 'name', 'target', 'configuration', 'filter', 'verify_no_changes', 'identifier', 'run_if', 'from_step']) {
             if (a[k] !== undefined) lightArgs[k] = typeof a[k] === 'string' ? a[k].slice(0, 120) : a[k];
           }
           if (Array.isArray(a.paths)) lightArgs.paths = a.paths.slice(0, 6);
@@ -433,24 +433,13 @@ const tools = [
               out.new_text = trunc ? e.new_text.slice(0, 4000) + '…' : e.new_text;
               if (trunc) out.newTextTruncated = true;
             }
-            for (const k of ['symbol', 'replace_all']) {
-              if (e[k] !== undefined) out[k] = typeof e[k] === 'string' && e[k].length > 500 ? e[k].slice(0, 500) + '…' : e[k];
-            }
+            if (e.replace_all !== undefined) out.replace_all = e.replace_all;
             return out;
           };
           if (toolName === 'edit_files') {
             const out = {};
             if (src.path !== undefined) out.path = src.path;
-            if (src.dry_run !== undefined) out.dry_run = src.dry_run;
-            if (src.continue_on_error !== undefined) out.continue_on_error = src.continue_on_error;
             if (Array.isArray(src.edits)) out.edits = src.edits.slice(0, 25).map(e => compactEditEntry(e, true));
-            return out;
-          }
-          if (toolName === 'replace_in_files') {
-            const out = {};
-            for (const k of ['query', 'replacement', 'path', 'file_pattern', 'exclude_pattern', 'case_insensitive', 'regex', 'dry_run', 'max_files']) {
-              if (src[k] !== undefined) out[k] = typeof src[k] === 'string' && src[k].length > 2000 ? src[k].slice(0, 2000) + '…' : src[k];
-            }
             return out;
           }
           const out = {};
@@ -571,9 +560,9 @@ const tools = [
             const ms = nowFn() - stT0;
             const ok = !res.isError;
             const stepMeta = res.meta || null;
-            if ((st.toolObj.write && !effArgs?.dry_run) || snapCollector.hasData()) hasWrites = true;
-            if (ok && stepMeta && !stepMeta.dryRun) {
-              if (st.toolName === 'edit_files' || st.toolName === 'replace_in_files') {
+            if (st.toolObj.write || snapCollector.hasData()) hasWrites = true;
+            if (ok && stepMeta) {
+              if (st.toolName === 'edit_files') {
                 totalAddedLines += Number(stepMeta.addedLines || 0);
                 totalRemovedLines += Number(stepMeta.removedLines || 0);
               } else if (st.toolName === 'write_files') {

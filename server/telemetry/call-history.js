@@ -9,7 +9,6 @@ const RPC_DEDUP_MAX = 200;
 const RESULT_PREVIEW_TOOLS = new Set([
   'execute_command', 'run_preset', 'background_job',
   'project_summary', 'list_directory', 'find_files', 'get_file_info', 'git',
-  'replace_in_files',
   'dotnet_build', 'dotnet_test', 'dotnet_format', 'dotnet_project',
   'cargo_check', 'cargo_build', 'cargo_test', 'cargo_lint',
   'node_script', 'node_test', 'node_typecheck',

@@ -731,7 +731,7 @@ function renderGitDiffResult(resultStr, meta){
   return out;
 }
 
-const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_files', 'replace_in_files', 'write_files', 'delete_file']);
+const BATCH_AUTO_OPEN_WRITE_TOOLS = new Set(['edit_files', 'write_files', 'delete_file']);
 
 function parseBatchStepOutputs(resultStr){
   const out = {};
@@ -1298,16 +1298,6 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
     if (outlinePaths) {
       html += detailTextareaRow('Files (' + outlinePaths.length + ')', outlinePaths.join('\n'), { wrap: false });
     }
-  } else if (tool === 'replace_in_files') {
-    html += detailMetaGrid([
-      a.query != null ? { k: 'Query', v: String(a.query) } : null,
-      a.replacement != null ? { k: 'Replacement', v: String(a.replacement) } : null,
-      (a.path && a.path !== '.' && a.path !== './') ? { k: 'Scope', v: a.path } : null,
-      a.file_pattern ? { k: 'File Pattern', v: a.file_pattern } : null,
-      a.regex ? { k: 'Mode', v: 'regex' + (a.case_insensitive ? ' (case-insensitive)' : '') } : (a.case_insensitive ? { k: 'Mode', v: 'case-insensitive' } : null),
-      (m.dryRun ?? a.dry_run) ? { k: 'Dry Run', v: 'preview only' } : null,
-      m.fileCount != null ? { k: 'Files', v: String(m.fileCount) + (m.replacements != null ? ' (' + m.replacements + ' replacements)' : '') } : null
-    ]);
   } else if (tool === 'search_files') {
     html += detailMetaGrid([
       a.query ? { k: 'Query', v: a.query } : null,
@@ -1517,7 +1507,7 @@ function renderToolResult(d){
   return '';
 }
 
-const WRITE_TOOL_NAMES = new Set(['write_files', 'edit_files', 'replace_in_files', 'delete_file', 'move_file']);
+const WRITE_TOOL_NAMES = new Set(['write_files', 'edit_files', 'delete_file', 'move_file']);
 
 function filterRecentCalls(calls, mode, query){
   const list = Array.isArray(calls) ? calls : [];

@@ -236,25 +236,8 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       const label = list.length === 1
         ? list[0]
         : (list.length + ' files' + (list.length ? ': ' + list.slice(0, 3).join(', ') + (list.length > 3 ? ' +' + (list.length - 3) + ' more' : '') : ''));
-      v((m.dryRun ?? a.dry_run) ? 'Dry-run edit' : 'Edited');
+      v('Edited');
       r(' ' + label);
-      if (adds > 0) { sp(); add('+' + adds); }
-      if (dels > 0) { sp(); del('-' + dels); }
-      break;
-    }
-    case 'replace_in_files': {
-      const n = Array.isArray(m.files) ? m.files.length : (m.fileCount != null ? Number(m.fileCount) : 0);
-      const reps = m.replacements != null ? Number(m.replacements) : null;
-      const adds = Number(m.addedLines || 0);
-      const dels = Number(m.removedLines || 0);
-      v((m.dryRun ?? a.dry_run) ? 'Dry-run replace' : 'Replaced');
-      if (n > 0) {
-        const repPart = reps != null ? ' (' + reps + ' replacement' + (reps === 1 ? '' : 's') + ')' : '';
-        r(' in ' + n + ' file' + (n === 1 ? '' : 's') + repPart);
-      } else {
-        const q = String(m.query ?? a.query ?? '').slice(0, 40);
-        if (q) r(' "' + q + '"');
-      }
       if (adds > 0) { sp(); add('+' + adds); }
       if (dels > 0) { sp(); del('-' + dels); }
       break;

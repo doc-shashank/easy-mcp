@@ -68,7 +68,7 @@ Managed globally from the Landing Page under **MCP Link Management** (saved in `
 - **39 profile-aware MCP tools** across 11 categories, including dedicated read-only **`read_batch`** and mixed **`batch`** meta-tools with unified 1-click Undo and accurate per-tool MCP annotations.
 - **Hot-switchable Tool Call Profiles** — structured `shell: false` workflows for **C# / .NET**, **Rust / Cargo**, **Node.js / TS**, **Python**, and **CLI Sandbox** (oneshot + persistent REPL).
 - **Mandatory auto-detach & duplicate coalescing** — slow commands auto-detach into `background_job` (default 20s, max 25s) to prevent HTTP timeouts, and rapid duplicate commands coalesce cleanly instead of spawning duplicates.
-- **Smart file editing** — `edit_files` with 3-pass matching (exact, CRLF, trailing whitespace), UTF-8 BOM preservation, `symbol` scoping, multi-hunk `dry_run` previews, and granular per-file revert.
+- **Smart file editing** — atomic `edit_files` with exact & CRLF-normalized matching, UTF-8 BOM preservation, and granular per-file revert.
 - **Real-time dashboard** — SSE live tool feed, inline diffs, 1-click Undo/Revert, preset manager, live console, and background job viewer.
 
 ## Upcoming Features (`v3.0.0`)
