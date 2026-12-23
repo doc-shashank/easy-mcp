@@ -1150,18 +1150,22 @@ function renderStructuredArgs(tool, parsedArgs, meta, ctx){
         ? { k: 'URL', html: '<a class="tool-link mono" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(safeUrl) + '</a>', copyValue: safeUrl, wide: true }
         : { k: 'URL', v: String(a.url), wide: true }
     ]);
-  } else if (tool === 'read_file') {
-    html += detailMetaGrid([
-      a.path ? { k: 'File', v: a.path, title: a.path, copyValue: a.path } : null,
-      (a.start_line != null || a.end_line != null)
-        ? { k: 'Line Range', v: (a.start_line ?? 1) + ' – ' + (a.end_line ?? 'end') }
-        : null
-    ]);
-  } else if (tool === 'read_files' && (Array.isArray(a.paths) || Array.isArray(a.ranges))) {
-    const list = Array.isArray(a.ranges)
-      ? a.ranges.map(r => (r?.path || '?') + (r?.symbol ? ' (symbol ' + r.symbol + ')' : (r?.start_line != null || r?.end_line != null ? ' (lines ' + (r?.start_line ?? 1) + '–' + (r?.end_line ?? 'end') + ')' : '')))
-      : a.paths;
-    html += detailTextareaRow('Files (' + list.length + ')', list.join('\n'), { wrap: false });
+  } else if (tool === 'read_files') {
+    if (Array.isArray(a.paths) || Array.isArray(a.ranges)) {
+      const list = Array.isArray(a.ranges)
+        ? a.ranges.map(r => (r?.path || a.path || '?') + (r?.symbol ? ' (symbol ' + r.symbol + ')' : (r?.start_line != null || r?.end_line != null ? ' (lines ' + (r?.start_line ?? 1) + '–' + (r?.end_line ?? 'end') + ')' : '')))
+        : a.paths;
+      html += detailTextareaRow('Files (' + list.length + ')', list.join('\n'), { wrap: false });
+    } else if (a.path) {
+      html += detailMetaGrid([
+        { k: 'File', v: a.path, title: a.path, copyValue: a.path },
+        a.symbol
+          ? { k: 'Symbol', v: a.symbol }
+          : ((a.start_line != null || a.end_line != null)
+            ? { k: 'Line Range', v: (a.start_line ?? 1) + ' – ' + (a.end_line ?? 'end') }
+            : null)
+      ]);
+    }
   } else if (tool === 'file_outline') {
     const outlinePaths = Array.isArray(m.paths) && m.paths.length ? m.paths : (Array.isArray(a.paths) && a.paths.length ? a.paths : null);
     html += detailMetaGrid([
@@ -1359,21 +1363,6 @@ function renderToolResult(d){
     const countLabel = matches.length + (m.truncated ? ' (capped)' : '');
     const body = matches.length ? matches.join('\n') : '(no matches)';
     return detailTextareaRow('Matched Files (' + countLabel + ')', body, { wrap: false, copyable: matches.length > 0 });
-  }
-  if (d.tool === 'get_file_info') {
-    let info = null;
-    try { info = resultStr ? JSON.parse(resultStr) : null; } catch {}
-    if (!info && m.path) info = m;
-    if (!info) return resultStr ? detailTextareaRow('File Info', resultStr, { wrap: false, copyable: true }) : '';
-    const sizeLabel = info.size != null
-      ? fmtBytesShort(info.size) + ' (' + Number(info.size).toLocaleString('en-US') + ' bytes)'
-      : '—';
-    return detailMetaGrid([
-      { k: 'Type', v: info.type || '—' },
-      { k: 'Size', v: sizeLabel },
-      info.modified ? { k: 'Modified', html: formatCallTimeHtml(info.modified), title: info.modified } : null,
-      info.created ? { k: 'Created', html: formatCallTimeHtml(info.created), title: info.created } : null
-    ]);
   }
   if (resultStr) {
     return detailTextareaRow('Output', resultStr, { wrap: true, copyable: true });

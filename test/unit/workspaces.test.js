@@ -366,7 +366,7 @@ describe('createWorkspaceManager unit behavior', () => {
     assert.equal(wsRoOnly.toolRegistry.getEffectivePolicy().effReadOnly, true);
     const roOnlyTools = new Set(wsRoOnly.toolRegistry.toolList().map(x => x.name));
     assert.equal(roOnlyTools.has('write_files'), false);
-    assert.equal(roOnlyTools.has('read_file'), true);
+    assert.equal(roOnlyTools.has('read_files'), true);
 
     // 2. Promoted read-only primary + writable extra root keeps effReadOnly=false so @rw writes work,
     // while primary writes and arg-less mutating ecosystem tools are blocked with READ_ONLY

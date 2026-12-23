@@ -60,7 +60,7 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
     assert.equal((await app.mcp('tools/list', { unknown: true })).data.error.code, -32602);
 
     // Type coercion & unexpected args
-    assertMcpToolError(await app.mcp('tools/call', { name: 'read_file', arguments: { path: ['package.json'] } }), /expected string/);
+    assertMcpToolError(await app.mcp('tools/call', { name: 'read_files', arguments: { path: ['package.json'] } }), /expected string/);
     assertMcpToolError(await app.mcp('tools/call', { name: 'git', arguments: { action: 'status', foo: 'bar' } }), /Unexpected argument/);
 
     // Partial vs total read_files failure
@@ -149,7 +149,7 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
       sessionId: sid,
       rawBody: [
         { jsonrpc: '2.0', id: 210, method: 'ping' },
-        { jsonrpc: '2.0', id: 211, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'safe.txt' } } }
+        { jsonrpc: '2.0', id: 211, method: 'tools/call', params: { name: 'read_files', arguments: { path: 'safe.txt' } } }
       ]
     });
     assert.equal(batchRes.status, 200);
@@ -206,7 +206,7 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${app.masterToken}`, 'Mcp-Session-Id': sid },
       body: JSON.stringify({
         jsonrpc: '2.0', id: 308, method: 'tools/call',
-        params: { name: 'read_file', arguments: { path: 'dedup.txt' }, _meta: { progressToken: 'tok-ack-1' } }
+        params: { name: 'read_files', arguments: { path: 'dedup.txt' }, _meta: { progressToken: 'tok-ack-1' } }
       })
     });
     assert.equal(progRes.status, 200);
@@ -220,7 +220,7 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${app.masterToken}`, 'Mcp-Session-Id': sid },
       body: JSON.stringify({
         jsonrpc: '2.0', id: 309, method: 'tools/call',
-        params: { name: 'read_file', arguments: { path: 'dedup.txt' }, _meta: { progressToken: { invalid: true } } }
+        params: { name: 'read_files', arguments: { path: 'dedup.txt' }, _meta: { progressToken: { invalid: true } } }
       })
     });
     const badProgBody = await badProgRes.text();

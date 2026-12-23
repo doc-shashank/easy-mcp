@@ -666,9 +666,11 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
 
   async function detectProjectManifestsAsync(rootDir) {
     const notes = [];
+    let pkgScripts = null;
     try {
       const pkg = JSON.parse(await fs.promises.readFile(path.join(rootDir, 'package.json'), 'utf8'));
       const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? Object.keys(pkg.scripts) : [];
+      if (scripts.length) pkgScripts = pkg.scripts;
       notes.push(`Node.js (package.json): ${pkg.name || '(unnamed)'}${pkg.version ? '@' + pkg.version : ''}${scripts.length ? ' · Scripts: ' + scripts.join(', ') : ''}`);
     } catch {}
     try {
@@ -705,7 +707,7 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
       }
       if (names.includes('CMakeLists.txt')) notes.push('C/C++ (CMakeLists.txt)');
     } catch {}
-    return notes;
+    return { notes, pkgScripts };
   }
 
   async function suggestNearbyFilesAsync(absTarget) {

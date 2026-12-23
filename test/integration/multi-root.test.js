@@ -28,9 +28,9 @@ describe('multi-root workspace tools integration', () => {
     });
 
     // Reading works across both roots
-    assert.match(await registry.callTool('read_file', { path: '@specs/spec.md' }), /# Spec v1/);
-    assert.match(await registry.callTool('read_file', { path: '@rw/note.txt' }), /original note/);
-    assert.match(await registry.callTool('get_file_info', { path: '@specs/spec.md' }), /@specs\/spec\.md/);
+    assert.match(await registry.callTool('read_files', { path: '@specs/spec.md' }), /# Spec v1/);
+    assert.match(await registry.callTool('read_files', { path: '@rw/note.txt' }), /original note/);
+    assert.match(await registry.callTool('list_directory', { path: '@specs/spec.md' }), /@specs\/spec\.md/);
 
     // All mutations blocked on read-only @specs (including atomic multi-file writes/edits)
     await assertRejectsCode(() => registry.callTool('write_files', { files: [{ path: '@specs/new.md', content: 'no' }] }), 'READ_ONLY');
@@ -97,9 +97,9 @@ describe('multi-root workspace tools integration', () => {
       ]
     });
 
-    await assertRejectsCode(() => registry.callTool('read_file', { path: '@specs/.env' }), 'SECRET_GUARD');
-    await assertRejectsCode(() => registry.callTool('read_file', { path: '@specs/.ssh/id_rsa' }), 'SECRET_GUARD');
-    await assertRejectsCode(() => registry.callTool('read_file', { path: '@rw/.env' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('read_files', { path: '@specs/.env' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('read_files', { path: '@specs/.ssh/id_rsa' }), 'SECRET_GUARD');
+    await assertRejectsCode(() => registry.callTool('read_files', { path: '@rw/.env' }), 'SECRET_GUARD');
     await assertRejectsCode(() => registry.callTool('write_files', { files: [{ path: '@rw/.git/config', content: 'evil' }] }), 'GIT_INTERNALS');
 
     const specSearch = await registry.callTool('search_files', { query: 'SECRET_TOKEN', path: '@specs' });

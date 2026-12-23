@@ -56,7 +56,7 @@ describe('profiles HTTP API, MCP gating, and REPL cleanup (in-process)', () => {
     // Custom profile + project auto-switch
     assert.equal((await app.admin('/api/profiles/save', {
       method: 'POST',
-      body: { profile: { id: 'minimal', name: 'Minimal', kind: 'custom', shellPolicy: 'disabled', readOnlyOverride: 'inherit', toolPolicy: { mode: 'allowlist', tools: ['read_file'] } } }
+      body: { profile: { id: 'minimal', name: 'Minimal', kind: 'custom', shellPolicy: 'disabled', readOnlyOverride: 'inherit', toolPolicy: { mode: 'allowlist', tools: ['read_files'] } } }
     })).status, 200);
 
     await app.admin('/api/profiles/project-binding', { method: 'POST', body: { autoSwitchByProject: true } });

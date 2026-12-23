@@ -81,7 +81,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     // tools/list only includes read-accessible tools
     const listRes = await app.mcp('tools/list', {}, { bearer: readGrant.token.access_token });
     const names = new Set(listRes.data.result.tools.map(x => x.name));
-    assert.equal(names.has('read_file'), true);
+    assert.equal(names.has('read_files'), true);
     assert.equal(names.has('batch'), true);
     assert.equal(names.has('write_files'), false);
     assert.equal(names.has('execute_command'), false);
@@ -89,14 +89,14 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     // Pure-read batch succeeds
     const readBatchOk = await app.mcp('tools/call', {
       name: 'batch',
-      arguments: { calls: [{ tool: 'read_file', arguments: { path: 'hello.txt' } }, { tool: 'list_directory', arguments: { path: '.' } }] }
+      arguments: { calls: [{ tool: 'read_files', arguments: { path: 'hello.txt' } }, { tool: 'list_directory', arguments: { path: '.' } }] }
     }, { bearer: readGrant.token.access_token });
     assertMcpToolOk(readBatchOk);
 
     // Batch with write fails fast with 403 insufficient_scope on /call without writing
     const batchWriteDeny = await app.callTool('batch', {
       calls: [
-        { tool: 'read_file', arguments: { path: 'hello.txt' } },
+        { tool: 'read_files', arguments: { path: 'hello.txt' } },
         { tool: 'write_files', arguments: { files: [{ path: 'nope.txt', content: 'x' }] } }
       ]
     }, { bearer: readGrant.token.access_token });
@@ -200,7 +200,7 @@ describe('OAuth 2.1 scopes, discovery, SSE scope binding, dashboard gating, and 
     const shellOut = assertMcpToolOk(await app.mcp('tools/call', { name: 'execute_command', arguments: { command: 'echo shell_ok' } }, { bearer: shellGrant.token.access_token }));
     assert.match(shellOut, /shell_ok/);
 
-    const shellReadDeny = await app.callTool('read_file', { path: 'hello.txt' }, { bearer: shellGrant.token.access_token });
+    const shellReadDeny = await app.callTool('read_files', { path: 'hello.txt' }, { bearer: shellGrant.token.access_token });
     assert.equal(shellReadDeny.status, 403);
     assert.match(shellReadDeny.headers.get('www-authenticate') || '', /scope="mcp:read"/);
 

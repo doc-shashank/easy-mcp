@@ -61,7 +61,7 @@ describe('CLI server process E2E smoke tests', () => {
     const rpcRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'hello.txt' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_files', arguments: { path: 'hello.txt' } } })
     });
     assert.equal(rpcRes.status, 200);
     const rpcJson = await rpcRes.json();
@@ -171,7 +171,7 @@ describe('CLI server process E2E smoke tests', () => {
     const rpcRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'marker.txt' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_files', arguments: { path: 'marker.txt' } } })
     });
     assert.equal(rpcRes.status, 200);
     const rpcJson = await rpcRes.json();
@@ -355,7 +355,7 @@ describe('CLI server process E2E smoke tests', () => {
         const rpcRes = await fetch(`${baseUrl}/mcp`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'standby-check.txt' } } })
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_files', arguments: { path: 'standby-check.txt' } } })
         });
         if (rpcRes.status === 200) {
           const rpcJson = await rpcRes.json();

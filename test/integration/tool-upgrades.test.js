@@ -192,7 +192,7 @@ describe('tool upgrades integration suite', () => {
     assert.doesNotMatch(searchRes.text, /initial commit/);
   });
 
-  it('file_outline reports line spans and read_file/read_files support symbol reads', async (t) => {
+  it('file_outline reports line spans and read_files supports symbol reads', async (t) => {
     const { registry } = createTestRegistry(t, {
       files: {
         'math.js': [
@@ -214,7 +214,7 @@ describe('tool upgrades integration suite', () => {
     assert.match(outline.text, /1-3: function add\(a, b\)/);
     assert.match(outline.text, /5-8: function multiply\(a, b\)/);
 
-    const symRead = await registry.callToolDetailed('read_file', { path: 'math.js', symbol: 'multiply' });
+    const symRead = await registry.callToolDetailed('read_files', { path: 'math.js', symbol: 'multiply' });
     assert.equal(symRead.isError, false);
     assert.equal(symRead.meta.startLine, 5);
     assert.equal(symRead.meta.endLine, 8);
@@ -229,12 +229,12 @@ describe('tool upgrades integration suite', () => {
     assert.match(batchSym.text, /1\|function add/);
     assert.doesNotMatch(batchSym.text, /function multiply/);
 
-    await assertRejectsCode(() => registry.callToolDetailed('read_file', {
+    await assertRejectsCode(() => registry.callToolDetailed('read_files', {
       path: 'math.js',
       symbol: 'nonExistent'
     }), 'SYMBOL_NOT_FOUND');
 
-    await assertRejectsCode(() => registry.callToolDetailed('read_file', {
+    await assertRejectsCode(() => registry.callToolDetailed('read_files', {
       path: 'math.js',
       symbol: 'add',
       start_line: 1

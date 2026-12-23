@@ -86,7 +86,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     await registry.callTool('background_job', { action: 'stop', id: slowJob.meta.id });
   });
 
-  it('read_file supports multi-slice ranges and symbols with mutual exclusion and 60 KB budget', async (t) => {
+  it('read_files supports multi-slice ranges with default top-level path, mutual exclusion, and 60 KB budget', async (t) => {
     const src = [
       'function alpha() {',
       '  return "ALPHA_VAL";',
@@ -102,7 +102,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     ].join('\n');
     const { registry } = createTestRegistry(t, { files: { 'mod.js': src } });
 
-    const byRanges = await registry.callToolDetailed('read_file', {
+    const byRanges = await registry.callToolDetailed('read_files', {
       path: 'mod.js',
       ranges: [{ start_line: 1, end_line: 3 }, { symbol: 'gamma' }]
     });
@@ -110,23 +110,23 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.match(byRanges.text, /ALPHA_VAL/);
     assert.match(byRanges.text, /GAMMA_VAL/);
     assert.doesNotMatch(byRanges.text, /BETA_VAL/);
-    assert.equal(byRanges.meta.sliceCount, 2);
+    assert.equal(byRanges.meta.files.length, 2);
 
-    const bySymbols = await registry.callToolDetailed('read_file', {
+    const bySymbols = await registry.callToolDetailed('read_files', {
       path: 'mod.js',
-      symbols: ['alpha', 'beta']
+      ranges: [{ symbol: 'alpha' }, { symbol: 'beta' }]
     });
     assert.equal(bySymbols.isError, false);
     assert.match(bySymbols.text, /ALPHA_VAL/);
     assert.match(bySymbols.text, /BETA_VAL/);
-    assert.equal(bySymbols.meta.sliceCount, 2);
+    assert.equal(bySymbols.meta.files.length, 2);
 
     await assertRejectsCode(
-      () => registry.callTool('read_file', { path: 'mod.js', start_line: 1, ranges: [{ start_line: 1, end_line: 2 }] }),
+      () => registry.callTool('read_files', { path: 'mod.js', start_line: 1, ranges: [{ start_line: 1, end_line: 2 }] }),
       'VALIDATION_ERROR'
     );
     await assertRejectsCode(
-      () => registry.callTool('read_file', { path: 'mod.js', ranges: [{ start_line: 1, end_line: 2 }], symbols: ['alpha'] }),
+      () => registry.callTool('read_files', { path: 'mod.js', paths: ['mod.js'] }),
       'VALIDATION_ERROR'
     );
   });
@@ -177,7 +177,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     );
   });
 
-  it('search_files supports context_lines up to 15, include_symbol, expand_symbol, and meta.matchedPaths', async (t) => {
+  it('search_files supports context_lines up to 15, include_symbol, and meta.matchedPaths', async (t) => {
     const lines = [];
     for (let i = 1; i <= 12; i++) lines.push(`// header ${i}`);
     lines.push('function computeInvoice(x) {');
@@ -210,19 +210,6 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.equal(incSym.isError, false);
     assert.match(incSym.text, /\[in computeInvoice \(L13-L16\)\]/);
 
-    const expSym = await registry.callToolDetailed('search_files', {
-      query: 'MAGIC_NEEDLE',
-      expand_symbol: true
-    });
-    assert.equal(expSym.isError, false);
-    assert.match(expSym.text, /--- computeInvoice \(L13-L16\) ---/);
-    assert.match(expSym.text, /14\|  const rate = 2;/);
-    assertWithinBudget(expSym.text, 25000);
-
-    await assertRejectsCode(
-      () => registry.callTool('search_files', { query: 'MAGIC_NEEDLE', files_only: true, expand_symbol: true }),
-      'VALIDATION_ERROR'
-    );
     await assertRejectsCode(
       () => registry.callTool('search_files', { query: 'MAGIC_NEEDLE', context_lines: 16 }),
       'VALIDATION_ERROR'
@@ -349,10 +336,10 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     const condBatch = await registry.callToolDetailed('batch', {
       stop_on_error: true,
       calls: [
-        { id: 'fail', tool: 'read_file', arguments: { path: 'missing_file.js' } },
-        { id: 'skip_ok', tool: 'read_file', arguments: { path: 'src/one.js' }, run_if: 'on_success' },
+        { id: 'fail', tool: 'read_files', arguments: { path: 'missing_file.js' } },
+        { id: 'skip_ok', tool: 'read_files', arguments: { path: 'src/one.js' }, run_if: 'on_success' },
         { id: 'diag', tool: 'find_files', arguments: { pattern: '*.js' }, run_if: 'on_error' },
-        { id: 'cleanup', tool: 'get_file_info', arguments: { path: 'src/one.js' }, run_if: 'always' }
+        { id: 'cleanup', tool: 'list_directory', arguments: { path: 'src/one.js' }, run_if: 'always' }
       ]
     });
     assert.equal(condBatch.meta.failedCount, 1);

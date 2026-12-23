@@ -120,36 +120,35 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       if (act) r(': ' + act);
       break;
     }
-    case 'read_file': {
-      const p = _sumBaseOf(m.path || a.path || '(unknown)');
-      const sliceCount = m.sliceCount != null
-        ? Number(m.sliceCount)
-        : (Array.isArray(a.ranges) ? a.ranges.length : (Array.isArray(a.symbols) ? a.symbols.length : 0));
-      v('Read');
-      sp();
-      r(p);
-      if (sliceCount > 0) {
-        r(' (' + sliceCount + ' slice' + (sliceCount === 1 ? '' : 's') + ')');
-      } else {
-        const hasRange = (m.startLine != null && m.endLine != null && (m.ranged || a.start_line != null || a.end_line != null))
-          || (a.start_line != null || a.end_line != null);
-        if (hasRange) {
-          const s = m.startLine ?? a.start_line ?? 1;
-          const e = m.endLine ?? a.end_line ?? m.totalLines ?? 'end';
-          sp();
-          range('#' + s + ' - #' + e);
-        }
-      }
-      break;
-    }
     case 'read_files': {
       const items = Array.isArray(m.files) && m.files.length
         ? m.files
         : (Array.isArray(m.paths) && m.paths.length
           ? m.paths.map(p => ({ path: p }))
           : (Array.isArray(a.ranges)
-            ? a.ranges.map(x => ({ path: x?.path, startLine: x?.start_line, endLine: x?.end_line, ranged: x?.start_line != null || x?.end_line != null })).filter(x => x.path)
-            : (Array.isArray(a.paths) ? a.paths.map(p => ({ path: p })) : [])));
+            ? a.ranges.map(x => ({
+                path: x?.path || a.path,
+                startLine: x?.start_line,
+                endLine: x?.end_line,
+                ranged: x?.start_line != null || x?.end_line != null || x?.symbol != null
+              })).filter(x => x.path)
+            : (Array.isArray(a.paths)
+              ? a.paths.map(p => ({ path: p }))
+              : (a.path
+                ? [{ path: a.path, startLine: m.startLine ?? a.start_line, endLine: m.endLine ?? a.end_line, ranged: !!(m.ranged || a.start_line != null || a.end_line != null || a.symbol != null) }]
+                : []))));
+      if (items.length === 1) {
+        const it = items[0];
+        v('Read');
+        sp();
+        r(_sumBaseOf(it.path || '?'));
+        const ranged = it.ranged !== false && (it.ranged === true || it.startLine != null || it.endLine != null);
+        if (ranged && (it.startLine != null || it.endLine != null)) {
+          sp();
+          range('#' + (it.startLine ?? 1) + ' - #' + (it.endLine ?? m.totalLines ?? 'end'));
+        }
+        break;
+      }
       v('Read ' + items.length + ' file' + (items.length === 1 ? '' : 's'));
       if (items.length) {
         r(' : ');
@@ -182,10 +181,6 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
       }
       break;
     }
-    case 'get_file_info':
-      v('Checked file info');
-      r(' of ' + _sumBaseOf(m.path || a.path || '(unknown)'));
-      break;
     case 'search_files': {
       const q = String(m.query ?? a.query ?? '').slice(0, 60);
       const p = m.path || a.path || '.';

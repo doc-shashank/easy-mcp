@@ -55,8 +55,8 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.equal(dashB.data.localPort, app.port);
 
     // MCP isolation: default reads default only, B reads B & @specs, URL-token route works
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'default-only.txt' } })), /from-default/);
-    assertMcpToolError(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'beta-only.txt' } }));
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'default-only.txt' } })), /from-default/);
+    assertMcpToolError(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'beta-only.txt' } }));
     assertMcpToolOk(await app.mcp('tools/call', { name: 'write_files', arguments: { files: [{ path: 'def-write.txt', content: 'ok' }] } }));
     assert.equal(fs.readFileSync(path.join(dirDefault, 'def-write.txt'), 'utf8'), 'ok');
 
@@ -64,13 +64,13 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.ok(initB.data.result.instructions.includes(path.resolve(dirB)));
     assert.match(initB.data.result.instructions, /@specs/);
 
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'beta-only.txt' } }, { workspaceId: wsBId, bearer: wsBToken })), /from-beta/);
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: '@specs/spec.md' } }, { workspaceId: wsBId, bearer: wsBToken })), /shared-spec-content/);
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'beta-only.txt' } }, { workspaceId: wsBId, bearer: wsBToken })), /from-beta/);
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: '@specs/spec.md' } }, { workspaceId: wsBId, bearer: wsBToken })), /shared-spec-content/);
 
     const urlTokRes = await fetch(`${app.baseUrl}/w/${wsBId}/mcp/${wsBToken}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: '@specs/spec.md' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_files', arguments: { path: '@specs/spec.md' } } })
     });
     assert.equal(urlTokRes.status, 200);
     assert.match((await urlTokRes.json()).result.content[0].text, /shared-spec-content/);
@@ -86,7 +86,7 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     const ssePost = await fetch(`${app.baseUrl}${ep}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${wsBToken}` },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'beta-only.txt' } } })
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'read_files', arguments: { path: 'beta-only.txt' } } })
     });
     assert.equal(ssePost.status, 202);
     const sseMsg = await sse.nextEvent('message');
@@ -123,7 +123,7 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
         assert.equal(pending.workspaceId, wsBId);
       }
     });
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'beta-only.txt' } }, { workspaceId: wsBId, bearer: oauthB.token.access_token })), /from-beta/);
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'beta-only.txt' } }, { workspaceId: wsBId, bearer: oauthB.token.access_token })), /from-beta/);
     assert.equal((await app.mcp('ping', {}, { workspaceId: 'default', bearer: oauthB.token.access_token })).status, 401);
     assert.equal((await app.mcp('ping', {}, { workspaceId: wsCId, bearer: oauthB.token.access_token })).status, 401);
 
@@ -132,7 +132,7 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
 
     // Folder switch preserves OAuth token
     assert.equal((await app.admin('/api/set-project', { method: 'POST', body: { workspaceId: wsBId, path: dirB2 } })).status, 200);
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'beta2-only.txt' } }, { workspaceId: wsBId, bearer: oauthB.token.access_token })), /from-beta-v2/);
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'beta2-only.txt' } }, { workspaceId: wsBId, bearer: oauthB.token.access_token })), /from-beta-v2/);
 
     // Scoped revocation & workspace deletion
     assert.equal((await app.admin('/api/revoke-oauth-client', { method: 'POST', body: { clientId: oauthC.client.client_id, workspaceId: 'default' } })).status, 404);
@@ -238,7 +238,7 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     const init = await app.mcp('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fl', version: '1.0' } }, { workspaceId: created.id, bearer: created.workspaceToken });
     assert.match(init.data.result.instructions, /No active folder is currently set/i);
 
-    for (const [tool, args] of [['read_file', { path: 'one.txt' }], ['list_directory', { path: '.' }], ['project_summary', {}], ['fetch_url', { url: 'https://example.com' }]]) {
+    for (const [tool, args] of [['read_files', { path: 'one.txt' }], ['list_directory', { path: '.' }], ['project_summary', {}], ['fetch_url', { url: 'https://example.com' }]]) {
       assertMcpToolError(
         await app.mcp('tools/call', { name: tool, arguments: args }, { workspaceId: created.id, bearer: created.workspaceToken }),
         /No active folder is set/i
@@ -254,16 +254,16 @@ describe('multi-workspace routing, isolation, OAuth, dual tunnels, and folder-le
     assert.equal(add2.data.folders.length, 2);
     assert.equal((await app.admin('/api/workspaces/folders/add', { method: 'POST', body: { workspaceId: created.id, path: dirOne } })).status, 400);
 
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'one.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken })), /folder-one/);
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'one.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken })), /folder-one/);
 
     // Remove index 0 -> promotes dirTwo to primaryRoot
     const rem0 = await app.admin('/api/workspaces/folders/remove', { method: 'POST', body: { workspaceId: created.id, index: 0 } });
     assert.equal(rem0.data.project, path.resolve(dirTwo));
-    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'two.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken })), /folder-two/);
+    assert.match(assertMcpToolOk(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'two.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken })), /folder-two/);
 
     // Remove last folder -> back to folder-less, tools blocked again
     assert.equal((await app.admin('/api/workspaces/folders/remove', { method: 'POST', body: { workspaceId: created.id, index: 0 } })).data.project, '');
-    assertMcpToolError(await app.mcp('tools/call', { name: 'read_file', arguments: { path: 'two.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken }), /No active folder is set/i);
+    assertMcpToolError(await app.mcp('tools/call', { name: 'read_files', arguments: { path: 'two.txt' } }, { workspaceId: created.id, bearer: created.workspaceToken }), /No active folder is set/i);
   });
 
   it('refreshes rootMissing across all workspace summaries and requires a live URL for tunnelExposed', async (t) => {
