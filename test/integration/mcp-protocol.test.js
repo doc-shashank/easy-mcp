@@ -162,7 +162,9 @@ describe('MCP protocol validation, sessions, prompts/resources, idempotency, and
     const e1Replay = await app.mcp('tools/call', { name: 'edit_files', arguments: { path: 'dedup.txt', edits: [{ old_text: 'beta', new_text: 'BETA_1' }] } }, { sessionId: sid, id: 301 });
     assert.match(assertMcpToolOk(e1Replay), /Edited dedup\.txt/);
     const e1NewId = await app.mcp('tools/call', { name: 'edit_files', arguments: { path: 'dedup.txt', edits: [{ old_text: 'beta', new_text: 'BETA_1' }] } }, { sessionId: sid, id: 302 });
-    assertMcpToolError(e1NewId, /old_text not found/);
+    assert.match(assertMcpToolOk(e1NewId), /Idempotent retry/);
+    const e1Bad = await app.mcp('tools/call', { name: 'edit_files', arguments: { path: 'dedup.txt', edits: [{ old_text: 'nonexistent_token_xyz', new_text: 'Z' }] } }, { sessionId: sid, id: 3020 });
+    assertMcpToolError(e1Bad, /old_text not found/);
 
     // Soft-detach slow execute_command to background_job
     const slowOut = assertMcpToolOk(await app.mcp('tools/call', {

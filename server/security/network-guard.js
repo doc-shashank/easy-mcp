@@ -194,15 +194,30 @@ function isLocalAdminRequest(req, port) {
   return isLoopbackHost(req?.headers?.host, port) && !hasTunnelHeaders(req);
 }
 
+function normalizeHostPort(hostStr, defaultPort = '') {
+  const h = String(hostStr || '').trim().toLowerCase();
+  if (!h) return '';
+  if (defaultPort && h.endsWith(':' + defaultPort)) {
+    return h.slice(0, -(defaultPort.length + 1));
+  }
+  return h;
+}
+
 function hostAllowed(req, port, publicUrls) {
   if (isLoopbackHost(req?.headers?.host, port)) return true;
   const list = Array.isArray(publicUrls) ? publicUrls : (publicUrls ? [publicUrls] : []);
-  const reqHost = String(req?.headers?.host || '').toLowerCase();
+  const reqHost = String(req?.headers?.host || '').trim().toLowerCase();
   if (!reqHost) return false;
   for (const candidate of list) {
     if (!candidate) continue;
     try {
-      if (reqHost === new URL(candidate).host.toLowerCase()) return true;
+      const u = new URL(candidate);
+      const candHost = u.host.toLowerCase();
+      if (reqHost === candHost) return true;
+      const defPort = u.protocol === 'https:' ? '443' : (u.protocol === 'http:' ? '80' : '');
+      if (defPort && normalizeHostPort(reqHost, defPort) === normalizeHostPort(candHost, defPort)) {
+        return true;
+      }
     } catch {}
   }
   return false;

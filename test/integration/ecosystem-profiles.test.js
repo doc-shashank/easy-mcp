@@ -248,7 +248,7 @@ describe('structured ecosystem profiles (C#, Rust, Node.js, Python)', () => {
     // node_typecheck via local node_modules/.bin/tsc
     const localBinDir = path.join(dir, 'node_modules', '.bin');
     require('node:fs').mkdirSync(localBinDir, { recursive: true });
-    writeMockToolBinary(localBinDir, 'tsc', 'MOCK_LOCAL_TSC');
+    writeMockToolBinary(localBinDir, 'tsc', 'MOCK_LOCAL_TSC', { noPosixExt: true });
     const tcLocal = await registry.callToolDetailed('node_typecheck', { project: 'tsconfig.json', force: true });
     assert.equal(tcLocal.isError, false);
     assert.match(tcLocal.text, /MOCK_LOCAL_TSC:\["--noEmit","-p","tsconfig\.json"\]/);

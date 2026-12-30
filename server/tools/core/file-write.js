@@ -49,8 +49,8 @@ const tools = [
   {
     name: 'write_files',
     friendlyName: 'Write Files',
-    summary: 'Create or overwrite one or more text files atomically in one call.',
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    summary: 'Create new text files atomically (requires overwrite: true to replace existing files).',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     compactMeta(meta) {
       if (!Array.isArray(meta.files)) return meta;
       return {
@@ -59,19 +59,24 @@ const tools = [
       };
     },
     category: 'File Write',
-    description: 'Create or overwrite one or more text files atomically in the project folder or mounted @alias root (rolls back earlier writes if a later write fails). Automatically creates missing parent directories and records an Undo snapshot. Overwrites full files; use edit_files for partial modifications.',
+    description: 'Create new text files atomically in the project folder or mounted @alias root (rolls back earlier writes if a later write fails). Automatically creates missing parent directories and records an Undo snapshot. Rejects existing files unless overwrite: true is set; prefer edit_files for partial modifications.',
     inputSchema: {
       type: 'object',
       properties: {
+        overwrite: {
+          type: 'boolean',
+          description: 'Allow replacing existing files (default false).'
+        },
         files: {
           type: 'array',
           minItems: 1,
-          description: 'Non-empty list of { path, content } files to create or overwrite.',
+          description: 'Non-empty list of { path, content, overwrite? } files to write.',
           items: {
             type: 'object',
             properties: {
               path: { type: 'string', minLength: 1, description: 'Relative destination file path (or @alias/path).' },
-              content: { type: 'string', description: 'Full UTF-8 text content to write.' }
+              content: { type: 'string', description: 'Full UTF-8 text content to write.' },
+              overwrite: { type: 'boolean', description: 'Per-file overwrite override (defaults to top-level overwrite).' }
             },
             required: ['path', 'content']
           }
@@ -80,7 +85,7 @@ const tools = [
       required: ['files']
     },
     write: true,
-    async run({ files }, ctx, deps) {
+    async run({ files, overwrite = false }, ctx, deps) {
       const preChecked = [];
       const seenAbs = new Set();
       for (const f of files) {
@@ -90,12 +95,13 @@ const tools = [
           throw codedError('VALIDATION_ERROR', `Duplicate path in write_files: "${rel}"`);
         }
         seenAbs.add(normKey);
-        preChecked.push({ abs, rel, content: f.content });
+        const allowOverwrite = f.overwrite !== undefined ? !!f.overwrite : !!overwrite;
+        preChecked.push({ abs, rel, content: f.content, allowOverwrite });
       }
 
       return await deps.fs.withFileLock(preChecked.map(x => x.abs), async () => {
         let snapReason = '';
-        const validated = await Promise.all(preChecked.map(async ({ abs, rel, content }) => {
+        const validated = await Promise.all(preChecked.map(async ({ abs, rel, content, allowOverwrite }) => {
           let existed = false;
           let prevBuf = null;
           try {
@@ -112,8 +118,16 @@ const tools = [
           }
           const finalContent = deps.fs.normalizeEol(content, deps.fs.detectPreferredEol(prevBuf));
           const newBuf = Buffer.from(finalContent, 'utf8');
-          return { abs, rel, content: finalContent, newBuf, existed, prevBuf };
+          return { abs, rel, content: finalContent, newBuf, existed, prevBuf, allowOverwrite };
         }));
+
+        const blocked = validated.filter(v => v.existed && !v.allowOverwrite);
+        if (blocked.length > 0) {
+          const msg = blocked.length === 1
+            ? `File already exists: ${blocked[0].rel}. Use edit_files for targeted changes, or pass overwrite: true to replace the entire file.`
+            : `${blocked.length} file(s) already exist (${blocked.slice(0, 4).map(b => b.rel).join(', ')}${blocked.length > 4 ? `, +${blocked.length - 4} more` : ''}). Use edit_files for targeted changes, or pass overwrite: true to replace existing files.`;
+          throw codedError('FILE_EXISTS', msg);
+        }
 
         await deps.fs.writeFilesAtomically(validated, ctx, { mkdir: true, snapReason });
 

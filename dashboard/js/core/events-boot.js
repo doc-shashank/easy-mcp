@@ -600,6 +600,7 @@ if (typeof document !== 'undefined') {
     if (isDrawerOpen('oauthDrawer')) { closeOAuthDrawer(); return; }
     if (isDrawerOpen('presetsDrawer')) { closePresetsDrawer(); return; }
     if (openTunnelDropdown && typeof closeTunnelSettingsDropdown === 'function') { closeTunnelSettingsDropdown(); return; }
+    if (document.querySelector('.app-dropdown.is-open') && typeof closeAllAppDropdowns === 'function') { closeAllAppDropdowns(); return; }
     if (wsSwitcherOpen && typeof closeWorkspaceSwitcher === 'function') { closeWorkspaceSwitcher(); return; }
   });
   document.addEventListener('mouseover', (e) => {
@@ -771,6 +772,56 @@ if (typeof document !== 'undefined') {
     }
   });
   document.addEventListener('click', (e) => {
+    const ddTrigger = e.target.closest('.app-dropdown-trigger');
+    if (ddTrigger) {
+      const dd = ddTrigger.closest('.app-dropdown');
+      if (!dd || dd.classList.contains('is-disabled') || ddTrigger.disabled) return;
+      const wasOpen = dd.classList.contains('is-open');
+      if (typeof closeAllAppDropdowns === 'function') closeAllAppDropdowns(wasOpen ? null : dd);
+      if (!wasOpen) {
+        dd.classList.remove('is-drop-up');
+        dd.classList.add('is-open');
+        ddTrigger.setAttribute('aria-expanded', 'true');
+        if (typeof window !== 'undefined' && typeof ddTrigger.getBoundingClientRect === 'function') {
+          const rect = ddTrigger.getBoundingClientRect();
+          const spaceBelow = (window.innerHeight || 800) - rect.bottom;
+          if (spaceBelow < 185 && rect.top > spaceBelow) {
+            dd.classList.add('is-drop-up');
+          }
+        }
+      } else {
+        dd.classList.remove('is-open', 'is-drop-up');
+        ddTrigger.setAttribute('aria-expanded', 'false');
+      }
+      return;
+    }
+    const ddOpt = e.target.closest('.app-dropdown-option');
+    if (ddOpt) {
+      const dd = ddOpt.closest('.app-dropdown');
+      if (!dd) return;
+      const val = ddOpt.dataset?.ddValue ?? ddOpt.getAttribute('data-dd-value') ?? '';
+      const selId = dd.dataset?.dropdownFor || dd.getAttribute('data-dropdown-for') || '';
+      const sel = (selId && document.getElementById(selId)) || dd.querySelector('.app-select-native');
+      if (sel && !sel.disabled) {
+        const changed = sel.value !== val;
+        sel.value = val;
+        if (typeof syncAppDropdownUi === 'function') syncAppDropdownUi(sel, val);
+        if (typeof closeAllAppDropdowns === 'function') closeAllAppDropdowns();
+        if (changed) {
+          try {
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+          } catch {
+            if (typeof sel.onchange === 'function') sel.onchange({ target: sel });
+          }
+        }
+      } else if (typeof closeAllAppDropdowns === 'function') {
+        closeAllAppDropdowns();
+      }
+      return;
+    }
+    if (!e.target.closest('.app-dropdown') && typeof closeAllAppDropdowns === 'function') {
+      closeAllAppDropdowns();
+    }
     const wsSwitchItem = e.target.closest('#wsSwitcherMenu button[data-ws-switch]');
     if (wsSwitchItem) {
       const targetWs = wsSwitchItem.dataset.wsSwitch;

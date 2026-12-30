@@ -922,10 +922,23 @@ function createTunnelManager({
   }
 
   function matchRequestProvider(req) {
-    const reqHost = String(req?.headers?.host || '').toLowerCase();
+    const rawHost = String(req?.headers?.host || '').trim().toLowerCase();
+    const rawXfh = String(req?.headers?.['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    const reqHosts = [rawHost, rawXfh].filter(Boolean);
+    const stripDefaultPort = (h, proto) => {
+      if (!h) return '';
+      if (proto === 'https:' && h.endsWith(':443')) return h.slice(0, -4);
+      if (proto === 'http:' && h.endsWith(':80')) return h.slice(0, -3);
+      return h;
+    };
     const matchUrl = (u) => {
-      if (!u || !reqHost) return false;
-      try { return reqHost === new URL(u).host.toLowerCase(); } catch { return false; }
+      if (!u || !reqHosts.length) return false;
+      try {
+        const parsed = new URL(u);
+        const candHost = parsed.host.toLowerCase();
+        const candNorm = stripDefaultPort(candHost, parsed.protocol);
+        return reqHosts.some(h => h === candHost || stripDefaultPort(h, parsed.protocol) === candNorm);
+      } catch { return false; }
     };
     const cfCandidate = (providers.cloudflare.active && providers.cloudflare.url) || overrideCloudflareUrl;
     const tsCandidate = (providers.funnel.active && providers.funnel.url) || overrideFunnelUrl;
@@ -936,6 +949,9 @@ function createTunnelManager({
     }
     if (req?.headers && (req.headers['cf-ray'] || req.headers['cf-connecting-ip'])) {
       return 'cloudflare';
+    }
+    if (req?.headers && (req.headers['tailscale-user-login'] || reqHosts.some(h => /\.ts\.net(?::\d+)?$/i.test(h)))) {
+      return 'funnel';
     }
     return null;
   }

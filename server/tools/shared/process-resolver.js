@@ -3,6 +3,18 @@
 const fs = require('fs');
 const path = require('path');
 
+const BINARY_LOOKUP_CACHE_TTL_MS = 10 * 60_000;
+const BINARY_LOOKUP_CACHE_MAX = 256;
+const binaryLookupCache = new Map();
+const binaryLookupInFlight = new Map();
+let binaryLookupCacheGen = 0;
+
+function clearBinaryLookupCache() {
+  binaryLookupCacheGen++;
+  binaryLookupCache.clear();
+  binaryLookupInFlight.clear();
+}
+
 async function isRegularFileAsync(p) {
   try {
     const st = await fs.promises.stat(p);
@@ -56,8 +68,45 @@ async function searchSystemPathForBinary(binName, projectRoot, exts) {
  * CWD and projectRoot so a cloned repo cannot hijack `rg` or `git`.
  */
 async function findSystemBinaryAsync(binName, projectRoot) {
+  const normKey = (p) => {
+    if (!p) return '';
+    const r = path.resolve(p);
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const cacheKey = `${String(binName || '')}\0${normKey(projectRoot)}\0${normKey(process.cwd())}\0${pathEnv}`;
+  const now = Date.now();
+  const cached = binaryLookupCache.get(cacheKey);
+  if (cached && (now - cached.ts) < BINARY_LOOKUP_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const pending = binaryLookupInFlight.get(cacheKey);
+  if (pending) {
+    return pending;
+  }
+  const gen = binaryLookupCacheGen;
   const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
-  return searchSystemPathForBinary(binName, projectRoot, exts);
+  const lookupPromise = searchSystemPathForBinary(binName, projectRoot, exts).then((value) => {
+    if (gen === binaryLookupCacheGen) {
+      if (binaryLookupCache.size >= BINARY_LOOKUP_CACHE_MAX) {
+        const oldestKey = binaryLookupCache.keys().next().value;
+        if (oldestKey !== undefined) binaryLookupCache.delete(oldestKey);
+      }
+      binaryLookupCache.set(cacheKey, { value, ts: Date.now() });
+    }
+    return value;
+  }).finally(() => {
+    if (binaryLookupInFlight.get(cacheKey) === lookupPromise) {
+      binaryLookupInFlight.delete(cacheKey);
+    }
+  });
+  binaryLookupInFlight.set(cacheKey, lookupPromise);
+  return lookupPromise;
+}
+
+function prewarmSystemBinariesAsync(binNames = ['rg', 'fd', 'fdfind', 'git'], projectRoot = '') {
+  const list = Array.isArray(binNames) ? binNames : [];
+  return Promise.allSettled(list.map((b) => findSystemBinaryAsync(b, projectRoot)));
 }
 
 async function resolveShellCommandAsync(command, shellOpt = 'auto', projectRoot = '') {
@@ -186,9 +235,12 @@ async function resolveProfileBinary(rawPath, fallbackBin, profileLabel, { settin
 }
 
 module.exports = {
+  BINARY_LOOKUP_CACHE_TTL_MS,
+  clearBinaryLookupCache,
   isRegularFileAsync,
   searchSystemPathForBinary,
   findSystemBinaryAsync,
+  prewarmSystemBinariesAsync,
   resolveShellCommandAsync,
   resolveWin32PresetSpawn,
   resolveProfileBinary

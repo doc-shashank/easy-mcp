@@ -258,45 +258,42 @@ function renderOAuthDrawer(d, focusClientId){
   const g = (d && d.globalOAuth) || null;
   const list = isGlobal ? ((g && g.clients) || []) : ((d && d.oauthClients) || []);
   const oc = isGlobal ? ((g && g.approvedClients) || list.length) : ((d && d.oauthApprovedClients) || list.length);
-  const at = isGlobal ? ((g && g.activeAccessTokens) ?? 0) : ((d && d.oauthActiveAccessTokens) ?? 0);
-  const rt = isGlobal ? ((g && g.activeRefreshTokens) ?? 0) : ((d && d.oauthActiveRefreshTokens) ?? 0);
-  const summaryHtml = '<div class="muted mono" style="margin-bottom:12px;">' +
-    oc + ' approved client' + (oc === 1 ? '' : 's') + (isGlobal ? ' (all workspaces)' : '') + ' · ' + at + ' access · ' + rt + ' refresh</div>';
+  const revokeAllBtn = document.getElementById('oauthDrawerRevokeBtn');
+  if (revokeAllBtn) revokeAllBtn.style.display = list.length ? '' : 'none';
   if (!list.length) {
-    body.innerHTML = summaryHtml + '<div class="muted" style="font-size:12px;">No approved OAuth clients.</div>';
+    body.innerHTML = '<div class="oauth-drawer-empty">No approved OAuth clients.</div>';
     return;
   }
+  const summaryHtml = '<div class="oauth-drawer-summary">' +
+    oc + ' approved' + (isGlobal ? ' across workspaces' : '') + '</div>';
   const itemsHtml = list.map(c => {
     const hosts = Array.isArray(c.redirectHosts) ? c.redirectHosts.filter(Boolean) : [];
-    const hostsHtml = hosts.length
-      ? '<div class="oauth-client-hosts">' + hosts.map(h => '<span class="oauth-host-chip">' + esc(h) + '</span>').join('') + '</div>'
-      : '';
-    const statsHtml = [
-      '<span>Approved <span data-time-ago="' + esc(c.authorizedAt) + '">' + esc(timeAgo(c.authorizedAt)) + '</span></span>'
-    ];
+    const primaryHost = hosts[0] || '';
+    const extraHosts = hosts.length > 1 ? (' +' + (hosts.length - 1)) : '';
+    const subParts = [];
+    if (primaryHost) subParts.push('<span class="oauth-client-host" title="' + esc(hosts.join(', ')) + '">' + esc(primaryHost + extraHosts) + '</span>');
     if (c.lastUsedAt) {
-      statsHtml.push('<span>Used <span data-time-ago="' + esc(c.lastUsedAt) + '">' + esc(timeAgo(c.lastUsedAt)) + '</span></span>');
-    }
-    if (c.accessTokenExpiresAt) {
-      const remMs = new Date(c.accessTokenExpiresAt).getTime() - Date.now();
-      if (remMs > 0) statsHtml.push('<span>' + esc('Access expires in ' + formatAccessExpiryRemaining(remMs)) + '</span>');
-    }
-    if (c.hasRefreshToken) {
-      statsHtml.push('<span>Refresh active</span>');
+      subParts.push('<span>Active <span data-time-ago="' + esc(c.lastUsedAt) + '">' + esc(timeAgo(c.lastUsedAt)) + '</span></span>');
+    } else if (c.authorizedAt) {
+      subParts.push('<span>Approved <span data-time-ago="' + esc(c.authorizedAt) + '">' + esc(timeAgo(c.authorizedAt)) + '</span></span>');
     }
     const isFocused = effFocusId && c.id === effFocusId;
     const wsBadge = (isGlobal && c.workspaceName)
-      ? '<span class="pill info" style="font-size:10px;padding:1px 6px;">' + esc(c.workspaceName) + '</span>'
+      ? '<span class="oauth-client-ws-tag">' + esc(c.workspaceName) + '</span>'
       : '';
+    const provId = typeof detectClientProviderId === 'function' ? detectClientProviderId(c.name, hosts) : 'mcp';
+    const provIco = typeof clientProviderIconSvg === 'function' ? clientProviderIconSvg(provId, 14) : '';
     return '<div class="oauth-client-item' + (isFocused ? ' focused' : '') + '" data-oauth-drawer-id="' + esc(c.id) + '">' +
-      '<div class="oauth-client-head">' +
-      '<div class="oauth-client-title"><span class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</span>' +
-      wsBadge +
-      '<span class="oauth-client-id" title="' + esc(c.id) + '">' + esc(c.id.slice(0, 12) + '…') + '</span></div>' +
-      '<button type="button" class="btn btn-danger-ghost" style="padding:4px 9px;font-size:10.5px;flex-shrink:0;" data-revoke-client="' + esc(c.id) + '" data-revoke-client-ws="' + esc(c.workspaceId || '') + '">Revoke</button>' +
+      '<div class="oauth-client-row">' +
+        '<div class="oauth-client-main">' +
+          (provIco ? '<span class="oauth-client-ico is-provider-' + esc(provId) + '">' + provIco + '</span>' : '') +
+          '<div class="oauth-client-info">' +
+            '<div class="oauth-client-title"><span class="oauth-client-name" title="' + esc(c.name) + '">' + esc(c.name) + '</span>' + wsBadge + '</div>' +
+            (subParts.length ? '<div class="oauth-client-sub">' + subParts.join('<span class="oauth-sub-dot">·</span>') + '</div>' : '') +
+          '</div>' +
+        '</div>' +
+        '<button type="button" class="btn btn-danger-ghost oauth-client-revoke" data-revoke-client="' + esc(c.id) + '" data-revoke-client-ws="' + esc(c.workspaceId || '') + '">Revoke</button>' +
       '</div>' +
-      hostsHtml +
-      '<div class="oauth-client-stats">' + statsHtml.join('<span>·</span>') + '</div>' +
       '</div>';
   }).join('');
   body.innerHTML = summaryHtml + '<div class="oauth-drawer-list">' + itemsHtml + '</div>';

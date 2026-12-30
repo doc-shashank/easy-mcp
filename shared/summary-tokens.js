@@ -9,6 +9,12 @@ function _sumIsDot(v) {
   return !s || s === '.' || s === './';
 }
 
+function _sumClip(str, max) {
+  const s = String(str ?? '').replace(/\s+/g, ' ').trim();
+  if (!max || s.length <= max) return s;
+  return s.slice(0, Math.max(1, max - 1)).trimEnd() + '…';
+}
+
 function _sumBaseOf(p) {
   const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
   if (!s) return '(unknown)';
@@ -432,6 +438,101 @@ function buildCallSummaryTokens(tool, argsObj, metaObj, fallbackSummary) {
   return tokens;
 }
 
+function extractConciseErrorReason(errorStr) {
+  const raw = String(errorStr || '').trim();
+  if (!raw) return 'Error';
+  const cleaned = raw.replace(/^Error:\s*/i, '').trim();
+  const firstLine = cleaned.split(/\r?\n/).map(s => s.trim()).find(Boolean) || cleaned;
+  if (/\bFILE_EXISTS\b|already exists\. Use edit_files/i.test(cleaned)) {
+    return 'file already exists';
+  }
+  const multiMatch = /matched (\d+) times/i.exec(firstLine);
+  if (multiMatch) {
+    return 'old_text matched ' + multiMatch[1] + ' times';
+  }
+  if (/old_text not found/i.test(firstLine)) {
+    return 'old_text not found';
+  }
+  if (/^Rate limited:/i.test(firstLine)) {
+    return 'rate limited';
+  }
+  if (/^Stale pre-edit command/i.test(firstLine)) {
+    return 'stale pre-edit command running';
+  }
+  if (/Secret Guard/i.test(firstLine)) {
+    return 'blocked by Secret Guard';
+  }
+  if (/Read-only mode/i.test(firstLine)) {
+    return 'Read-only mode';
+  }
+  if (/Shell is off/i.test(firstLine)) {
+    return 'shell disabled';
+  }
+  if (/timed out/i.test(firstLine)) {
+    return 'timed out';
+  }
+  const exitMatch = /\bexit(?:ed with)?\s*(?:code\s*)?(-?\d+)\b|\(exit\s+(-?\d+)\)/i.exec(firstLine);
+  if (exitMatch) {
+    const code = exitMatch[1] ?? exitMatch[2];
+    return 'exit ' + code;
+  }
+  const stripped = firstLine.replace(/\s*Closest region on disk[\s\S]*$/i, '').trim();
+  return _sumClip(stripped || firstLine, 80);
+}
+
+const _ERROR_VERB_REWRITES = [
+  [/^Read\b/, 'Tried Reading'],
+  [/^Edited\b/, 'Tried Editing'],
+  [/^Created\b/, 'Tried Creating'],
+  [/^Overwrote\b/, 'Tried Overwriting'],
+  [/^Wrote\b/, 'Tried Writing'],
+  [/^Deleted\b/, 'Tried Deleting'],
+  [/^Moved\b/, 'Tried Moving'],
+  [/^Renamed\b/, 'Tried Renaming'],
+  [/^Searched\b/, 'Tried Searching'],
+  [/^Browsed\b/, 'Tried Browsing'],
+  [/^Listed\b/, 'Tried Listing'],
+  [/^Found\b/, 'Tried Finding'],
+  [/^Checked\b/, 'Tried Checking'],
+  [/^Started\b/, 'Tried Starting'],
+  [/^Stopped\b/, 'Tried Stopping'],
+  [/^Ran\b/, 'Tried Running'],
+  [/^Switched\b/, 'Tried Switching'],
+  [/^Batch Read\b/, 'Tried Batch Reading'],
+  [/^Batch\b/, 'Tried Running Batch'],
+  [/^Background job\b/, 'Tried Running background job']
+];
+
+function _toAttemptedVerb(label) {
+  const s = String(label || '').trim();
+  if (!s) return 'Tried Running';
+  if (/^Tried\b/i.test(s)) return s;
+  for (const [re, rep] of _ERROR_VERB_REWRITES) {
+    if (re.test(s)) return s.replace(re, rep);
+  }
+  return 'Tried Running ' + s;
+}
+
+function buildErrorSummaryTokens(tool, argsObj, metaObj, errorStr, fallbackSummary) {
+  const reason = extractConciseErrorReason(errorStr);
+  const name = String(tool || '').trim();
+  if (!name) {
+    return [{ t: 'err', s: reason }];
+  }
+  const m = (metaObj && typeof metaObj === 'object') ? metaObj : {};
+  const base = buildCallSummaryTokens(name, argsObj, m, fallbackSummary);
+  if (!base.length) {
+    return [{ t: 'v', s: _toAttemptedVerb(name) }, { t: 'r', s: ' — ' }, { t: 'err', s: reason }];
+  }
+  const attempted = base.map((tok, idx) => {
+    if (idx === 0 && tok && (tok.t === 'v' || tok.t === 'plain')) {
+      return { t: 'v', s: _toAttemptedVerb(tok.s) };
+    }
+    return tok;
+  });
+  return [...attempted, { t: 'r', s: ' — ' }, { t: 'err', s: reason }];
+}
+
 function summaryTokensToText(tokens) {
   if (!Array.isArray(tokens)) return '';
   return tokens.map(tok => (tok && tok.s != null) ? String(tok.s) : '').join('');
@@ -440,6 +541,8 @@ function summaryTokensToText(tokens) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     buildCallSummaryTokens,
+    buildErrorSummaryTokens,
+    extractConciseErrorReason,
     summaryTokensToText
   };
 }

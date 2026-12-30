@@ -10,28 +10,42 @@ function renderSummaryTokensHtml(tokens, cat){
       case 'range': return '<span class="sum-range">' + esc(s) + '</span>';
       case 'add': return '<span class="sum-add">' + esc(s) + '</span>';
       case 'del': return '<span class="sum-del">' + esc(s) + '</span>';
+      case 'err': return '<span class="sum-del">' + esc(s) + '</span>';
       case 'detach': return '<span class="sum-detach">' + esc(s) + '</span>';
       default: return esc(s);
     }
   }).join('');
 }
 
+function parseCallArgsObj(c){
+  if (!c || typeof c !== 'object') return {};
+  if (c.argsObj && typeof c.argsObj === 'object') return c.argsObj;
+  if (typeof c.args === 'string' && c.args.trim()) {
+    try { const parsed = JSON.parse(c.args); if (parsed && typeof parsed === 'object') return parsed; } catch {}
+  }
+  return {};
+}
+
 function formatCallTableSummaryHtml(c){
   if (!c) return '';
-  if (c.ok === false) {
-    return '<span class="sum-del">' + esc(c.error || c.summary || 'Error') + '</span>';
-  }
   const tool = c.tool || '';
+  const m = (c.meta && typeof c.meta === 'object') ? c.meta : {};
+  if (c.ok === false) {
+    if (Array.isArray(c.summaryTokens) && c.summaryTokens.some(tok => tok && tok.t === 'err')) {
+      return renderSummaryTokensHtml(c.summaryTokens, 'err');
+    }
+    const errText = c.error || c.errorFull || c.summary || 'Error';
+    if (tool && typeof buildErrorSummaryTokens === 'function') {
+      const a = parseCallArgsObj(c);
+      return renderSummaryTokensHtml(buildErrorSummaryTokens(tool, a, m, errText, c.summary), 'err');
+    }
+    return '<span class="sum-del">' + esc(typeof extractConciseErrorReason === 'function' ? extractConciseErrorReason(errText) : errText) + '</span>';
+  }
   const cat = TOOL_ICON_CAT[tool] || '';
   if (Array.isArray(c.summaryTokens) && c.summaryTokens.length) {
     return renderSummaryTokensHtml(c.summaryTokens, cat);
   }
-  let a = {};
-  if (c.argsObj && typeof c.argsObj === 'object') a = c.argsObj;
-  else if (typeof c.args === 'string' && c.args.trim()) {
-    try { const parsed = JSON.parse(c.args); if (parsed && typeof parsed === 'object') a = parsed; } catch {}
-  }
-  const m = (c.meta && typeof c.meta === 'object') ? c.meta : {};
+  const a = parseCallArgsObj(c);
   const tokens = buildCallSummaryTokens(tool, a, m, c.summary);
   return renderSummaryTokensHtml(tokens, cat);
 }

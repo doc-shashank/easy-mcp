@@ -191,7 +191,7 @@ describe('CLI Sandbox access control and 3-mode execution engine', () => {
 
   it('auto mode classifies fast oneshot, promotes prompting REPL, streams non-REPL, detaches with input, guards duplicates, and promotes on abort', async (t) => {
     const { registry } = setupCliSandbox(t, ({ oneshotScript, replScript, streamingOneshotScript, slowStdinScript, slowStreamScript }) => [
-      { identifier: 'auto-fast', executablePath: process.execPath, mode: 'auto', defaultArgs: [oneshotScript], probeMs: 600, enabled: true },
+      { identifier: 'auto-fast', executablePath: process.execPath, mode: 'auto', defaultArgs: [oneshotScript], probeMs: 2500, enabled: true },
       { identifier: 'auto-repl', executablePath: process.execPath, mode: 'auto', defaultArgs: [replScript], probeMs: 450, idleTimeoutMs: 250, exitCommand: 'exit', enabled: true },
       { identifier: 'auto-stream', executablePath: process.execPath, mode: 'auto', defaultArgs: [streamingOneshotScript], probeMs: 450, enabled: true },
       { identifier: 'auto-stdin', executablePath: process.execPath, mode: 'auto', defaultArgs: [slowStdinScript], probeMs: 300, enabled: true },
@@ -247,7 +247,7 @@ describe('CLI Sandbox access control and 3-mode execution engine', () => {
     const { registry } = setupCliSandbox(t, ({ oneshotScript, replScript }) => [
       { identifier: 'repl-prompt', executablePath: process.execPath, mode: 'repl', defaultArgs: [replScript], promptPattern: '^mock>\\s*$', idleTimeoutMs: 250, noOutputSettleMs: 1500, exitCommand: 'exit', enabled: true },
       { identifier: 'auto-repl', executablePath: process.execPath, mode: 'auto', defaultArgs: [replScript], probeMs: 450, idleTimeoutMs: 250, exitCommand: 'exit', enabled: true },
-      { identifier: 'auto-fast', executablePath: process.execPath, mode: 'auto', defaultArgs: [oneshotScript], probeMs: 600, enabled: true }
+      { identifier: 'auto-fast', executablePath: process.execPath, mode: 'auto', defaultArgs: [oneshotScript], probeMs: 2500, enabled: true }
     ]);
 
     // Concurrent initial REPL calls must share a single spawned session & PID

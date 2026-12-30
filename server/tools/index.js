@@ -331,9 +331,12 @@ function createToolRegistry({
     return { text, meta, isError, error };
   }
 
+  const recentEditLedger = new Map();
+
   const deps = {
     pathGuard,
     snapshots,
+    recentEditLedger,
     getProjectRoot,
     getExtraRoots,
     setProjectAsync,
@@ -607,6 +610,7 @@ function createToolRegistry({
   return {
     TOOLS,
     jobs: runner.jobs,
+    normalizeJobId: runner.normalizeJobId,
     cliRunner,
     getJobLog: runner.getJobLog,
     pruneFinishedJobs: runner.pruneFinishedJobs,

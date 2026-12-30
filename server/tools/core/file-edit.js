@@ -1,8 +1,41 @@
 'use strict';
 
+const crypto = require('crypto');
 const { codedError } = require('../../security');
 const { applyFileEditBatch } = require('../shared/edit-engine');
 const { canonPathKey, readTextFileWithMetaAsync } = require('../shared/fs-helpers');
+
+const RECENT_EDIT_TTL_MS = 10000;
+const RECENT_EDIT_MAX = 50;
+
+function hashBuf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function buildEditBatchSig(fileGroups) {
+  const canonical = [...fileGroups.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)))
+    .map(([key, grp]) => [
+      key,
+      grp.items.map(({ item }) => [
+        String(item.old_text ?? ''),
+        String(item.new_text ?? ''),
+        !!item.replace_all
+      ])
+    ]);
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex').slice(0, 24);
+}
+
+function pruneRecentEditLedger(ledger, nowMs) {
+  for (const [k, entry] of ledger.entries()) {
+    if (nowMs - entry.ts > RECENT_EDIT_TTL_MS) ledger.delete(k);
+  }
+  while (ledger.size > RECENT_EDIT_MAX) {
+    const oldest = ledger.keys().next().value;
+    if (oldest === undefined) break;
+    ledger.delete(oldest);
+  }
+}
 
 const tools = [
   {
@@ -68,8 +101,10 @@ const tools = [
         grp.items.push({ globalIdx: i, item: it });
       }
 
+      const batchSig = buildEditBatchSig(fileGroups);
       const lockPaths = [...fileGroups.values()].map(g => g.abs);
       return await deps.fs.withFileLock(lockPaths, async () => {
+        const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
         const loadedFiles = await Promise.all([...fileGroups.values()].map(async (grp) => {
           try {
             const loaded = await readTextFileWithMetaAsync(grp.abs);
@@ -80,32 +115,56 @@ const tools = [
         }));
 
         const prepared = [];
-        for (const { grp, loaded, readErr } of loadedFiles) {
-          const { abs, rel, items } = grp;
-          if (readErr) {
-            if (readErr.code === 'ENOENT') {
-              throw codedError('ENOENT', `File "${rel}" does not exist yet. Use write_files to create it.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
+        try {
+          for (const { grp, loaded, readErr } of loadedFiles) {
+            const { abs, rel, items } = grp;
+            if (readErr) {
+              if (readErr.code === 'ENOENT') {
+                throw codedError('ENOENT', `File "${rel}" does not exist yet. Use write_files to create it.${await deps.fs.suggestNearbyFilesAsync(abs)}`);
+              }
+              throw deps.fs.wrapFsErr(readErr, rel);
             }
-            throw deps.fs.wrapFsErr(readErr, rel);
+
+            const { text: origText, rawBuf, hasBom } = loaded;
+            const { text, applied } = applyFileEditBatch(origText, items.map(e => e.item), rel, {
+              prefixOf: (idx) => `Edit #${items[idx].globalIdx + 1} (${rel}): `
+            });
+
+            const finalWithBom = hasBom ? ('\uFEFF' + text) : text;
+            const newBuf = Buffer.from(finalWithBom, 'utf8');
+            prepared.push({
+              abs,
+              rel,
+              existed: true,
+              prevBuf: rawBuf,
+              newBuf,
+              edits: applied,
+              addedLines: applied.reduce((s, e) => s + (e.addedLines || 0), 0),
+              removedLines: applied.reduce((s, e) => s + (e.removedLines || 0), 0)
+            });
           }
-
-          const { text: origText, rawBuf, hasBom } = loaded;
-          const { text, applied } = applyFileEditBatch(origText, items.map(e => e.item), rel, {
-            prefixOf: (idx) => `Edit #${items[idx].globalIdx + 1} (${rel}): `
-          });
-
-          const finalWithBom = hasBom ? ('\uFEFF' + text) : text;
-          const newBuf = Buffer.from(finalWithBom, 'utf8');
-          prepared.push({
-            abs,
-            rel,
-            existed: true,
-            prevBuf: rawBuf,
-            newBuf,
-            edits: applied,
-            addedLines: applied.reduce((s, e) => s + (e.addedLines || 0), 0),
-            removedLines: applied.reduce((s, e) => s + (e.removedLines || 0), 0)
-          });
+        } catch (err) {
+          if (err && err.code === 'EDIT_NOT_FOUND' && deps.recentEditLedger) {
+            pruneRecentEditLedger(deps.recentEditLedger, nowMs);
+            const prev = deps.recentEditLedger.get(batchSig);
+            if (prev && (nowMs - prev.ts <= RECENT_EDIT_TTL_MS)) {
+              const allMatchDisk = loadedFiles.every(({ grp, loaded, readErr }) =>
+                !readErr && loaded && prev.fileHashes.get(canonPathKey(grp.abs)) === hashBuf(loaded.rawBuf)
+              );
+              if (allMatchDisk) {
+                return {
+                  text: `${prev.linesOut.join('\n')}\n[Idempotent retry: exact same edit batch was already applied moments ago; no duplicate changes made.]`,
+                  meta: {
+                    files: prev.filesMeta,
+                    addedLines: 0,
+                    removedLines: 0,
+                    idempotent: true
+                  }
+                };
+              }
+            }
+          }
+          throw err;
         }
 
         await deps.fs.writeFilesAtomically(prepared, ctx);
@@ -121,6 +180,17 @@ const tools = [
           ).join(', ') + (f.edits.length > 6 ? `, +${f.edits.length - 6} more` : '');
           return `Edited ${f.rel} (${f.edits.length} edit${f.edits.length === 1 ? '' : 's'}${delta ? ', ' + delta : ''}; ${spans})`;
         });
+        if (deps.recentEditLedger) {
+          const fileHashes = new Map(prepared.map(f => [canonPathKey(f.abs), hashBuf(f.newBuf)]));
+          const filesMeta = prepared.map(f => ({
+            path: f.rel,
+            edits: f.edits,
+            addedLines: 0,
+            removedLines: 0
+          }));
+          deps.recentEditLedger.set(batchSig, { ts: nowMs, fileHashes, linesOut, filesMeta });
+          pruneRecentEditLedger(deps.recentEditLedger, nowMs);
+        }
         return {
           text: linesOut.join('\n'),
           meta: {

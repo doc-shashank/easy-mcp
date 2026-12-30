@@ -53,7 +53,7 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     assert.equal(jsSecond.match.startLine, 5);
   });
 
-  it('background_job(status) defaults wait_ms to 10s when running and supports wait_ms: 0 for instant check', async (t) => {
+  it('background_job(status) defaults wait_ms to 0 (non-blocking) and supports explicit wait_ms to wait for exit', async (t) => {
     const { registry } = createTestRegistry(t, { disableShell: false });
     const fastExit = await registry.callToolDetailed('background_job', {
       action: 'start',
@@ -62,14 +62,14 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     const jobId = fastExit.meta.id;
     assert.ok(jobId);
 
-    // Omitting wait_ms waits automatically and returns exited in a single call
-    const st = await registry.callToolDetailed('background_job', { action: 'status', id: jobId });
+    // Passing explicit wait_ms waits automatically and returns exited in a single call
+    const st = await registry.callToolDetailed('background_job', { action: 'status', id: jobId, wait_ms: 5000 });
     assert.equal(st.meta.status, 'exited');
     assert.equal(st.meta.exitCode, 0);
     assert.match(st.text, /WAIT_DEFAULT_DONE/);
     assert.equal(typeof st.meta.waitedMs, 'number');
 
-    // Explicit wait_ms: 0 returns immediately on a long-running job
+    // Omitting wait_ms defaults to 0 and returns immediately on a long-running job
     const slowJob = await registry.callToolDetailed('background_job', {
       action: 'start',
       command: `"${process.execPath}" -e "setTimeout(() => {}, 8000)"`
@@ -77,10 +77,9 @@ describe('agent-turn-saving tooling upgrades and bug fixes', () => {
     const t0 = Date.now();
     const inst = await registry.callToolDetailed('background_job', {
       action: 'status',
-      id: slowJob.meta.id,
-      wait_ms: 0
+      id: slowJob.meta.id
     });
-    assert.ok(Date.now() - t0 < 2000, 'wait_ms: 0 should return immediately');
+    assert.ok(Date.now() - t0 < 2000, 'default wait_ms: 0 should return immediately');
     assert.equal(inst.meta.status, 'running');
     assert.equal(inst.meta.waitedMs, undefined);
     await registry.callTool('background_job', { action: 'stop', id: slowJob.meta.id });

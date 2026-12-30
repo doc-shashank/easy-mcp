@@ -1,6 +1,7 @@
 'use strict';
 
 const { formatCallSummary, formatCallSummaryTokens } = require('../tools');
+const { buildErrorSummaryTokens, summaryTokensToText } = require('../../shared/summary-tokens');
 
 const MAX_RECENT_CALLS = 120;
 const RPC_DEDUP_TTL_MS = 60000;
@@ -97,8 +98,10 @@ function createCallHistory({
     const fullResult = (ok && RESULT_PREVIEW_TOOLS.has(tool) && extra.result != null)
       ? redactLogSecrets(String(extra.result)).slice(0, 20000)
       : '';
-    const summaryTokens = formatCallSummaryTokens(tool, extra.args, extra.meta);
-    const summary = extra.summary || formatCallSummary(tool, extra.args, extra.meta);
+    const summaryTokens = ok
+      ? formatCallSummaryTokens(tool, extra.args, extra.meta)
+      : buildErrorSummaryTokens(tool, extra.args, extra.meta, fullError, extra.summary);
+    const summary = extra.summary || (ok ? formatCallSummary(tool, extra.args, extra.meta) : summaryTokensToText(summaryTokens));
     const callId = extra.id || allocateCallId();
     const tsVal = extra.ts || new Date().toISOString();
     const startedAtVal = typeof extra.startedAt === 'number' && Number.isFinite(extra.startedAt)

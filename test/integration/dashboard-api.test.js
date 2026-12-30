@@ -106,8 +106,8 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
     await app.callTool('batch', {
       mode: 'sequential',
       calls: [
-        { tool: 'write_files', arguments: { files: [{ path: 'g1.txt', content: 'changed-1\n' }] } },
-        { tool: 'write_files', arguments: { files: [{ path: 'g2.txt', content: 'changed-2\n' }] } }
+        { tool: 'write_files', arguments: { overwrite: true, files: [{ path: 'g1.txt', content: 'changed-1\n' }] } },
+        { tool: 'write_files', arguments: { overwrite: true, files: [{ path: 'g2.txt', content: 'changed-2\n' }] } }
       ]
     });
     const batchCall = (await app.admin('/api/dashboard')).data.recentCalls.find(c => c.tool === 'batch' && c.canRevert);
@@ -131,7 +131,7 @@ describe('dashboard control-plane API, SSE push, granular revert, REPL logs, and
       mode: 'sequential',
       calls: [
         { tool: 'move_file', arguments: { from: 'move-src.txt', to: 'move-dst.txt' } },
-        { tool: 'write_files', arguments: { files: [{ path: 'g1.txt', content: 'after-move\n' }] } }
+        { tool: 'write_files', arguments: { overwrite: true, files: [{ path: 'g1.txt', content: 'after-move\n' }] } }
       ]
     });
     const moveBatch = (await app.admin('/api/dashboard')).data.recentCalls[0];

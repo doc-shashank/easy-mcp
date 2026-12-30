@@ -128,6 +128,7 @@ describe('tool registry metadata invariants', () => {
     assert.equal(editRes.isError, false);
 
     const writeRes = await registry.callToolDetailed('write_files', {
+      overwrite: true,
       files: [{ path: 'big.txt', content: 'overwritten content well over 16 bytes\n' }]
     });
     assert.equal(writeRes.isError, false);

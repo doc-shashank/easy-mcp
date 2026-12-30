@@ -11,7 +11,10 @@ const { createProfileManager } = require('../../server/profiles');
 const { createToolRegistry } = require('../../server/tools');
 
 function createTempDir(t, prefix = 'emcp-test-') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (process.platform === 'win32' && typeof fs.realpathSync.native === 'function') {
+    try { dir = fs.realpathSync.native(dir); } catch {}
+  }
   if (t && typeof t.after === 'function') {
     t.after(() => {
       try {

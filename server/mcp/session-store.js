@@ -74,14 +74,19 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
     return sessionId ? (sseSessions.get(sessionId) || null) : null;
   }
 
-  function registerMcpSession(sessionId, { authKind = '', clientId = null } = {}) {
+  function getMcpSessionMeta(sessionId) {
+    return sessionId ? (mcpSessions.get(sessionId) || null) : null;
+  }
+
+  function registerMcpSession(sessionId, { authKind = '', clientId = null, protocolVersion = '' } = {}) {
     const now = Date.now();
     mcpSessions.set(sessionId, {
       createdAt: now,
       lastActivity: now,
       calls: 0,
       authKind,
-      clientId
+      clientId,
+      protocolVersion: String(protocolVersion || '').trim().slice(0, 32)
     });
     logEvent('streamable-http', 'opened', sessionId);
   }
@@ -272,6 +277,7 @@ function createSessionStore({ scheduleDashboardPush = () => {} } = {}) {
     hasAnySession,
     getSseToken,
     getSseStream,
+    getMcpSessionMeta,
     registerMcpSession,
     registerSseSession,
     releaseSseSessionIfCurrent,

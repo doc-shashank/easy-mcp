@@ -416,20 +416,29 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     };
   }
 
-  async function walkFiles(dir, state = null, depth = 0, useGitignore = true, signal = null) {
+  async function walkFiles(dir, state = null, depth = 0, useGitignore = true, signal = null, opts = {}) {
     if (!state) {
       const owning = (typeof pathGuard.rootOf === 'function' ? pathGuard.rootOf(dir) : null);
       const root = owning ? owning.canonicalPath : pathGuard.realpathOrAncestor(getProjectRoot());
+      const deadline = opts && Number.isFinite(opts.deadline) ? opts.deadline : Infinity;
+      const excludeDir = opts && typeof opts.excludeDir === 'function' ? opts.excludeDir : null;
       state = {
         files: [],
         truncated: false,
         aborted: false,
+        timedOut: false,
+        deadline,
+        excludeDir,
         root,
         ignore: useGitignore ? await loadGitignoreMatcherAsync(root) : null
       };
     }
     if (signal?.aborted) {
       state.aborted = true;
+      return state;
+    }
+    if (state.deadline !== Infinity && Date.now() > state.deadline) {
+      state.timedOut = true;
       return state;
     }
     if (depth > MAX_WALK_DEPTH || state.files.length >= MAX_WALK_FILES) {
@@ -440,14 +449,17 @@ function createFsHelpers({ pathGuard, getProjectRoot, getExtraRoots = () => [], 
     try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return state; }
     for (const e of entries) {
       if (signal?.aborted) { state.aborted = true; break; }
+      if (state.deadline !== Infinity && Date.now() > state.deadline) { state.timedOut = true; break; }
       if (state.files.length >= MAX_WALK_FILES) { state.truncated = true; break; }
-      if (e.isDirectory() && SKIP_DIRS.has(e.name)) continue;
-      const full = path.join(dir, e.name);
       const isDir = e.isDirectory();
-      if (state.ignore) {
-        const relPosix = path.relative(state.root, full).split(path.sep).join('/');
-        if (relPosix && !relPosix.startsWith('..') && state.ignore(relPosix, isDir)) continue;
+      if (isDir && SKIP_DIRS.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      let relPosix = null;
+      if (state.ignore || (isDir && state.excludeDir)) {
+        relPosix = path.relative(state.root, full).split(path.sep).join('/');
       }
+      if (state.ignore && relPosix && !relPosix.startsWith('..') && state.ignore(relPosix, isDir)) continue;
+      if (isDir && state.excludeDir && state.excludeDir(full, relPosix || e.name, e.name)) continue;
       if (isDir) await walkFiles(full, state, depth + 1, useGitignore, signal);
       else if (e.isFile()) state.files.push(full);
     }

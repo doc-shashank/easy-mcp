@@ -698,7 +698,15 @@ function formatAuditLogMarkdown(calls, { project = '', filterMode = 'all', expor
     '| # | Time | Source | Duration | Status | Summary |',
     '|---|---|---|---|---|---|',
     ...ordered.map(c => {
-      let rawSum = String(c.ok ? (c.summary || c.tool) : (c.error || c.summary || 'Error'));
+      let rawSum = '';
+      if (c.ok) {
+        rawSum = String(c.summary || c.tool);
+      } else if (c.tool && typeof buildErrorSummaryTokens === 'function' && typeof summaryTokensToText === 'function') {
+        const m = (c.meta && typeof c.meta === 'object') ? c.meta : {};
+        rawSum = summaryTokensToText(buildErrorSummaryTokens(c.tool, parseCallArgsObj(c), m, c.error || c.errorFull || '', c.summary));
+      } else {
+        rawSum = String(c.error || c.summary || 'Error');
+      }
       if (c.ok && c.meta && c.meta.detached && c.meta.jobId && !rawSum.includes('Dispatched to ')) {
         rawSum += ' · Dispatched to ' + formatDetachedJobLabel(c.meta.jobId);
       }

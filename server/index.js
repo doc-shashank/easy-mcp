@@ -677,8 +677,8 @@ function createServer(options = {}) {
       if (corsPath) {
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-easy-mcp-token, mcp-protocol-version, mcp-method, mcp-name, *');
-        res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, *');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-easy-mcp-token, mcp-protocol-version, MCP-Protocol-Version, mcp-method, mcp-name, *');
+        res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate, MCP-Protocol-Version, *');
         res.setHeader('Access-Control-Max-Age', '86400');
       }
       if (req.method === 'OPTIONS') {

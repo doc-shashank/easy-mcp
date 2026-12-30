@@ -11,6 +11,7 @@ const {
   parseExecOptions,
   formatCommandRunResult
 } = require('../shared/runner');
+const { normalizeJobId } = require('../shared/job-store');
 
 async function resolveShellCwdAsync(deps, rawCwd) {
   if (rawCwd === undefined || rawCwd === null || !String(rawCwd).trim()) {
@@ -138,8 +139,20 @@ const tools = [
         const cmd = String(m.command ?? a.command ?? '').slice(0, 80);
         return `Started a job${m.id ? ': ' + m.id : (cmd ? ': ' + cmd : '')}`;
       }
-      if (act === 'stop') return `Stopped ${m.id || a.id || '(unknown)'}`;
-      if (act === 'status') return `Checked job status for ${m.id || a.id || '(unknown)'}`;
+      if (act === 'stop') {
+        const stopId = m.id ?? a.id;
+        const label = stopId !== undefined && stopId !== null && stopId !== ''
+          ? (normalizeJobId(stopId) || String(stopId))
+          : '(unknown)';
+        return `Stopped ${label}`;
+      }
+      if (act === 'status') {
+        const stId = m.id ?? a.id;
+        const label = stId !== undefined && stId !== null && stId !== ''
+          ? (normalizeJobId(stId) || String(stId))
+          : '(unknown)';
+        return `Checked job status for ${label}`;
+      }
       if (act === 'list') {
         if (m.count === 0) return 'Listed jobs : found none';
         if (m.count != null) return `Listed jobs : found ${m.count} job${m.count === 1 ? '' : 's'}`;
@@ -149,16 +162,22 @@ const tools = [
 
       },
       category: 'Shell',
-      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers (optional cwd); use action: "status" (with id, optional wait_ms up to 25s — defaults to 10000ms when the job is still running, pass wait_ms: 0 for an instant non-blocking check — plus incremental offset and max_output_chars) to wait for or tail detached commands; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
+      description: 'Manage long-running or auto-detached background jobs. Use action: "start" directly for dev servers/watchers (optional cwd); use action: "status" (with id such as 1 or "job#1", optional wait_ms up to 25s — defaults to 0 for instant non-blocking status — plus incremental offset and max_output_chars) to wait for or tail detached commands; use action: "stop" (with id) to terminate; use action: "list" to inspect active/recent jobs.',
       inputSchema: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['start', 'status', 'stop', 'list'], description: 'Operation to perform: start, status, stop, or list.' },
           command: { type: 'string', minLength: 1, description: 'Shell command to launch (required when action="start").' },
           cwd: { type: 'string', description: 'Optional working directory relative to the project root or a mounted @alias root when action="start" (jail-checked).' },
-          id: { type: 'string', minLength: 1, description: 'Job identifier such as "job#1" (required when action="status" or "stop").' },
+          id: {
+            oneOf: [
+              { type: 'integer', minimum: 1 },
+              { type: 'string', minLength: 1 }
+            ],
+            description: 'Job number or identifier such as 1 or "job#1" (required when action="status" or "stop").'
+          },
           shell: { type: 'string', enum: ['auto', 'powershell', 'cmd', 'sh', 'bash'], description: 'Optional shell override when action="start".' },
-          wait_ms: { type: 'number', minimum: 0, maximum: 25000, description: 'When action="status", optional milliseconds to wait for a running job to exit before returning (0–25000; defaults to 10000 when running, 0 when finished; pass 0 for an instant non-blocking check).' },
+          wait_ms: { type: 'number', minimum: 0, maximum: 25000, description: 'When action="status", optional milliseconds to wait for a running job to exit before returning (0–25000; defaults to 0 for instant non-blocking status).' },
           offset: { type: 'number', minimum: 0, description: 'When action="status", optional character offset from a previous log_offset to read only newly appended output.' },
           max_output_chars: { type: 'number', minimum: 2000, maximum: 60000, description: 'When action="status", optional max output chars before diagnostic-preserving slicing (2000–60000, default 20000).' },
           active_only: { type: 'boolean', description: 'When action="list", return only currently running jobs.' },
@@ -185,25 +204,31 @@ const tools = [
           return { text: deps.redactSecrets(`${warnPrefix}Started ${job.id} (pid ${job.pid}): ${command}`), meta: { action: 'start', ...cwdMeta, id: job.id, pid: job.pid, command, shell: shell || 'auto' } };
         }
         if (action === 'status') {
-          if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="status"');
+          const normId = normalizeJobId(id);
+          if (!normId) throw codedError('VALIDATION_ERROR', 'id must be a positive job number (e.g. 1) or job identifier (e.g. "job#1") for action="status"');
           if (wait_ms !== undefined && (!Number.isFinite(wait_ms) || wait_ms < 0 || wait_ms > 25000)) {
-            throw new Error('wait_ms must be a number between 0 and 25000');
+            throw codedError('VALIDATION_ERROR', 'wait_ms must be a number between 0 and 25000');
           }
           if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
-            throw new Error('offset must be a non-negative integer');
+            throw codedError('VALIDATION_ERROR', 'offset must be a non-negative integer');
           }
           if (max_output_chars !== undefined && (!Number.isInteger(max_output_chars) || max_output_chars < 2000 || max_output_chars > 60000)) {
-            throw new Error('max_output_chars must be an integer between 2000 and 60000');
+            throw codedError('VALIDATION_ERROR', 'max_output_chars must be an integer between 2000 and 60000');
           }
-          const job = deps.runner.jobs.get(id);
-          if (!job) throw new Error(`Unknown job: ${id}`);
-          const effWaitMs = wait_ms !== undefined ? wait_ms : (job.status === 'running' ? 10000 : 0);
+          const job = deps.runner.jobs.get(normId);
+          if (!job) throw codedError('UNKNOWN_JOB', `Unknown job: ${normId}`);
+          const effWaitMs = wait_ms !== undefined ? wait_ms : 0;
+          const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
           const waitStart = Date.now();
-          if (effWaitMs > 0 && job.status === 'running' && typeof deps.runner.waitForJob === 'function') {
-            await deps.runner.waitForJob(id, effWaitMs, ctx?.signal || null);
+          if (effWaitMs > 0 && job.status === 'running') {
+            if (typeof deps.runner.waitForJobCoalesced === 'function') {
+              const waiterKey = `${normId}:${offset ?? ''}:${effMaxOut}`;
+              await deps.runner.waitForJobCoalesced(normId, effWaitMs, waiterKey, ctx?.signal || null);
+            } else if (typeof deps.runner.waitForJob === 'function') {
+              await deps.runner.waitForJob(normId, effWaitMs, ctx?.signal || null);
+            }
           }
           const waitedMs = effWaitMs > 0 ? (Date.now() - waitStart) : 0;
-          const effMaxOut = max_output_chars !== undefined ? max_output_chars : 20000;
           const logOffsetBase = Number(job.logOffsetBase) || 0;
           const logEndOffset = logOffsetBase + job.log.length;
           const finLine = job.finishedAt ? `\nFinished: ${job.finishedAt}` : '';
@@ -239,15 +264,16 @@ const tools = [
           };
         }
         if (action === 'stop') {
-          if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string for action="stop"');
-          const res = deps.runner.stopJob(id);
+          const normId = normalizeJobId(id);
+          if (!normId) throw codedError('VALIDATION_ERROR', 'id must be a positive job number (e.g. 1) or job identifier (e.g. "job#1") for action="stop"');
+          const res = deps.runner.stopJob(normId);
           if (res.alreadyFinished) {
             return {
-              text: `Job ${id} already ${res.status}${res.exitCode != null ? ` (exit ${res.exitCode})` : ''}`,
-              meta: { action: 'stop', id, status: res.status, exitCode: res.exitCode, alreadyFinished: true }
+              text: `Job ${normId} already ${res.status}${res.exitCode != null ? ` (exit ${res.exitCode})` : ''}`,
+              meta: { action: 'stop', id: normId, status: res.status, exitCode: res.exitCode, alreadyFinished: true }
             };
           }
-          return { text: `Stopped ${id}`, meta: { action: 'stop', id } };
+          return { text: `Stopped ${normId}`, meta: { action: 'stop', id: normId } };
         }
         if (action === 'list') {
           const allJobs = [...deps.runner.jobs.values()];

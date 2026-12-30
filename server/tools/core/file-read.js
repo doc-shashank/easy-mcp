@@ -133,6 +133,7 @@ function resolveSliceBounds(cached, item) {
   }
 
   const ranged = effStart != null || effEnd != null;
+  const hasExplicitEnd = effEnd != null;
   const start = parsePositiveLineNum(effStart, 1);
   const rawEnd = effEnd != null ? parsePositiveLineNum(effEnd, cached.total) : cached.total;
   if (effEnd != null && rawEnd < start) {
@@ -140,7 +141,7 @@ function resolveSliceBounds(cached, item) {
   }
   const pastEof = start > cached.total;
   const end = pastEof ? start : Math.min(cached.total, rawEnd);
-  return { start, end, ranged, pastEof, matchedSymbol };
+  return { start, end, ranged, hasExplicitEnd, pastEof, matchedSymbol };
 }
 
 function normalizeReadItems({ path: topPath, start_line, end_line, symbol, paths, ranges }) {
@@ -153,8 +154,8 @@ function normalizeReadItems({ path: topPath, start_line, end_line, symbol, paths
   if (hasTopPath && (typeof topPath !== 'string' || !topPath.trim())) {
     throw codedError('VALIDATION_ERROR', 'path must be a non-empty string');
   }
-  if (hasPaths && (hasTopPath || hasRanges || hasSingleRange || hasSymbol)) {
-    throw codedError('VALIDATION_ERROR', 'paths cannot be combined with path, ranges, start_line, end_line, or symbol');
+  if (hasPaths && (hasTopPath || hasRanges)) {
+    throw codedError('VALIDATION_ERROR', 'paths cannot be combined with path or ranges');
   }
   if (hasRanges && (hasSingleRange || hasSymbol)) {
     throw codedError('VALIDATION_ERROR', 'ranges cannot be combined with start_line, end_line, or symbol');
@@ -189,7 +190,7 @@ function normalizeReadItems({ path: topPath, start_line, end_line, symbol, paths
       if (typeof p !== 'string' || !p.trim()) {
         throw codedError('VALIDATION_ERROR', 'Each entry in paths must be a non-empty string');
       }
-      items.push({ path: p });
+      items.push({ path: p, start_line, end_line, symbol });
     }
   }
   if (items.length > MAX_READ_FILES_BATCH) {
@@ -315,7 +316,7 @@ const tools = [
           deps.pathGuard.assertNotSensitive(abs);
           const rel = deps.pathGuard.relOf(abs);
           const cached = await loadCachedTextFile(abs, rel, fileCache, state, { checkCumulative: !isSingle, rawPath: item.path }, deps);
-          const { start, end, ranged, pastEof, matchedSymbol } = resolveSliceBounds(cached, item);
+          const { start, end, ranged, hasExplicitEnd, pastEof, matchedSymbol } = resolveSliceBounds(cached, item);
 
           successCount++;
           readPaths.push(rel);
@@ -326,7 +327,7 @@ const tools = [
             const block = isSingle
               ? `File: ${rel} (${cached.total} lines — requested start_line ${start} is past end of file)`
               : `===== ${rel} (${cached.total} lines — requested start_line ${start} is past end of file) =====`;
-            entries.push({ kind: 'fixed', block, fullLen: block.length, total: cached.total, ranged, matchedSym: matchedSymbol, metaObj });
+            entries.push({ kind: 'fixed', block, fullLen: block.length, total: cached.total, ranged, hasExplicitEnd, matchedSym: matchedSymbol, metaObj });
             continue;
           }
 
@@ -342,6 +343,7 @@ const tools = [
             start,
             end,
             ranged,
+            hasExplicitEnd,
             matchedSym: matchedSymbol,
             metaObj,
             fullLen: 64 + rel.length + bodyLen,
@@ -358,8 +360,9 @@ const tools = [
       }
 
       const singleEntry = isSingle ? entries[0] : null;
-      const totalChars = isSingle ? (singleEntry.ranged ? 60000 : 25000) : 60000;
-      const maxLines = isSingle ? (singleEntry.ranged ? 1000 : 350) : Infinity;
+      const useExpandedRangeCap = !!(singleEntry && singleEntry.hasExplicitEnd);
+      const totalChars = isSingle ? (useExpandedRangeCap ? 60000 : 25000) : 60000;
+      const maxLines = isSingle ? (useExpandedRangeCap ? 1000 : 350) : Infinity;
       const header = (!isSingle && failedCount > 0 && successCount > 0)
         ? `read_files: ${successCount} succeeded, ${failedCount} failed (see [error] entries below)\n\n`
         : '';

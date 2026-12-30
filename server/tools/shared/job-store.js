@@ -7,6 +7,27 @@ const { killProcessTree } = require('./process-primitives');
 const MAX_FINISHED_JOBS = 20;
 const MAX_RUNNING_JOBS = 10;
 
+function normalizeJobId(rawId) {
+  if (typeof rawId === 'number') {
+    if (Number.isInteger(rawId) && rawId >= 1) return `job#${rawId}`;
+    return '';
+  }
+  if (typeof rawId !== 'string') return '';
+  const trimmed = rawId.trim();
+  if (!trimmed) return '';
+  const numOnly = /^#?(\d+)$/.exec(trimmed);
+  if (numOnly) {
+    const n = Number(numOnly[1]);
+    return (Number.isInteger(n) && n >= 1) ? `job#${n}` : '';
+  }
+  const prefixed = /^job#(\d+)$/i.exec(trimmed);
+  if (prefixed) {
+    const n = Number(prefixed[1]);
+    return (Number.isInteger(n) && n >= 1) ? `job#${n}` : '';
+  }
+  return '';
+}
+
 function createJobStore({
   redactSecrets = (s) => String(s ?? ''),
   onJobsChanged = null,
@@ -49,8 +70,9 @@ function createJobStore({
   }
 
   async function waitForJob(id, waitMs = 0, signal = null) {
+    const resolvedId = normalizeJobId(id) || String(id || '');
     const clamped = Math.max(0, Math.min(25000, Math.floor(Number(waitMs) || 0)));
-    const job = jobs.get(id);
+    const job = jobs.get(resolvedId);
     if (!job || job.status !== 'running' || clamped <= 0) return job || null;
     if (signal && signal.aborted) return job;
     await new Promise((resolve) => {
@@ -61,20 +83,20 @@ function createJobStore({
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        const set = jobWaiters.get(id);
+        const set = jobWaiters.get(resolvedId);
         if (set) {
           set.delete(done);
-          if (set.size === 0) jobWaiters.delete(id);
+          if (set.size === 0) jobWaiters.delete(resolvedId);
         }
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
         }
         resolve();
       };
-      let set = jobWaiters.get(id);
+      let set = jobWaiters.get(resolvedId);
       if (!set) {
         set = new Set();
-        jobWaiters.set(id, set);
+        jobWaiters.set(resolvedId, set);
       }
       set.add(done);
       timer = setTimeout(done, clamped);
@@ -85,7 +107,7 @@ function createJobStore({
       }
       if (job.status !== 'running') done();
     });
-    return jobs.get(id) || job;
+    return jobs.get(resolvedId) || job;
   }
 
   function countRunningJobs() {
@@ -146,16 +168,17 @@ function createJobStore({
   }
 
   function stopJob(id) {
-    const job = jobs.get(id);
-    if (!job) throw codedError('UNKNOWN_JOB', `Unknown job: ${id}`);
+    const resolvedId = normalizeJobId(id) || String(id || '');
+    const job = jobs.get(resolvedId);
+    if (!job) throw codedError('UNKNOWN_JOB', `Unknown job: ${resolvedId}`);
     if (job.status !== 'running') {
-      return { alreadyFinished: true, id, status: job.status, exitCode: job.exitCode ?? null };
+      return { alreadyFinished: true, id: resolvedId, status: job.status, exitCode: job.exitCode ?? null };
     }
     job.status = 'stopped';
     job.finishedAt = new Date().toISOString();
     killJob(job);
     pruneFinishedJobs();
-    return { alreadyFinished: false, id, status: job.status, exitCode: job.exitCode ?? null };
+    return { alreadyFinished: false, id: resolvedId, status: job.status, exitCode: job.exitCode ?? null };
   }
 
   function stopAllJobs() {
@@ -180,13 +203,15 @@ function createJobStore({
   }
 
   function deleteJob(id) {
-    const existed = jobs.delete(id);
+    const resolvedId = normalizeJobId(id) || String(id || '');
+    const existed = jobs.delete(resolvedId);
     if (existed && jobs.size === 0) notifyJobsChanged();
     return existed;
   }
 
   function getJobLog(id) {
-    const job = jobs.get(String(id || ''));
+    const resolvedId = normalizeJobId(id) || String(id || '');
+    const job = jobs.get(resolvedId);
     if (!job) return null;
     return {
       id: job.id,
@@ -202,6 +227,7 @@ function createJobStore({
 
   return {
     jobs,
+    normalizeJobId,
     appendJobLog,
     notifyJobFinished,
     waitForJob,
@@ -221,5 +247,6 @@ function createJobStore({
 module.exports = {
   MAX_FINISHED_JOBS,
   MAX_RUNNING_JOBS,
+  normalizeJobId,
   createJobStore
 };

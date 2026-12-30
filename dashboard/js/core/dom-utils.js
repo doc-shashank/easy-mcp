@@ -45,6 +45,82 @@ function detailMetaGrid(items){
   return '<div class="detail-meta-grid">' + cells + '</div>';
 }
 
+function renderAppDropdownHtml({ id, value, options, disabled = false, ariaLabel = '', compact = false, alignRight = false, block = true, onchange = '' }){
+  const list = Array.isArray(options) ? options : [];
+  const curVal = String(value ?? (list[0] ? list[0].value : ''));
+  const selectedOpt = list.find(o => String(o.value) === curVal) || list[0] || { value: curVal, label: curVal };
+  const disAttr = disabled ? ' disabled' : '';
+  const wrapCls = 'app-dropdown' +
+    (block && !compact ? ' app-dropdown-block' : '') +
+    (compact ? ' app-dropdown-compact' : '') +
+    (alignRight ? ' app-dropdown-right' : '') +
+    (disabled ? ' is-disabled' : '');
+  const checkSvg = '<svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+  const menuOptsHtml = list.map(o => {
+    const isSel = String(o.value) === curVal;
+    return '<button type="button" role="option" class="app-dropdown-option' + (isSel ? ' is-selected' : '') + '" data-dd-value="' + esc(o.value) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
+      '<span class="app-dropdown-opt-text">' +
+        '<span class="app-dropdown-opt-label">' + esc(o.label) + '</span>' +
+        (o.desc ? '<span class="app-dropdown-opt-desc">' + esc(o.desc) + '</span>' : '') +
+      '</span>' +
+      checkSvg +
+    '</button>';
+  }).join('');
+  return '<div class="' + wrapCls + '" data-dropdown-for="' + esc(id) + '">' +
+    '<input type="hidden" class="app-select-native" id="' + esc(id) + '" value="' + esc(selectedOpt.value) + '"' +
+      (ariaLabel ? ' aria-label="' + esc(ariaLabel) + '"' : '') +
+      (onchange ? ' onchange="' + esc(onchange) + '"' : '') +
+      disAttr + '>' +
+    '<button type="button" class="app-dropdown-trigger" aria-haspopup="listbox" aria-expanded="false"' +
+      (ariaLabel ? ' aria-label="' + esc(ariaLabel) + '"' : '') + disAttr + '>' +
+      '<span class="app-dropdown-label">' + esc(selectedOpt.label) + '</span>' +
+      '<svg class="app-dropdown-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>' +
+    '</button>' +
+    '<div class="app-dropdown-menu" role="listbox"' + (ariaLabel ? ' aria-label="' + esc(ariaLabel) + '"' : '') + '>' +
+      menuOptsHtml +
+    '</div>' +
+  '</div>';
+}
+
+function syncAppDropdownUi(selectOrId, nextValue){
+  if (typeof document === 'undefined') return;
+  const sel = typeof selectOrId === 'string' ? document.getElementById(selectOrId) : selectOrId;
+  if (!sel) return;
+  const val = nextValue !== undefined ? String(nextValue) : String(sel.value ?? '');
+  if (nextValue !== undefined && sel.value !== val) {
+    sel.value = val;
+  }
+  const wrap = sel.closest ? sel.closest('.app-dropdown') : null;
+  if (!wrap) return;
+  const opts = [...wrap.querySelectorAll('.app-dropdown-option')];
+  let activeLabel = val;
+  for (const opt of opts) {
+    const optVal = opt.dataset?.ddValue ?? opt.getAttribute('data-dd-value') ?? '';
+    const isSel = optVal === val;
+    opt.classList.toggle('is-selected', isSel);
+    opt.setAttribute('aria-selected', isSel ? 'true' : 'false');
+    if (isSel) {
+      const lblEl = opt.querySelector('.app-dropdown-opt-label');
+      activeLabel = lblEl ? lblEl.textContent : opt.textContent.trim();
+    }
+  }
+  const triggerLbl = wrap.querySelector('.app-dropdown-label');
+  if (triggerLbl) triggerLbl.textContent = activeLabel;
+  const trigger = wrap.querySelector('.app-dropdown-trigger');
+  if (trigger) trigger.disabled = !!sel.disabled;
+  wrap.classList.toggle('is-disabled', !!sel.disabled);
+}
+
+function closeAllAppDropdowns(exceptWrap){
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('.app-dropdown.is-open').forEach(dd => {
+    if (exceptWrap && dd === exceptWrap) return;
+    dd.classList.remove('is-open', 'is-drop-up');
+    const trg = dd.querySelector('.app-dropdown-trigger');
+    if (trg) trg.setAttribute('aria-expanded', 'false');
+  });
+}
+
 function textareaRowMarkup(value, opts){
   const str = String(value ?? '');
   let rows;
@@ -406,17 +482,35 @@ function reconcileTableRows(tbody, items, getKey, emptyRowHtml, opts){
     return;
   }
   const animateShift = !!(opts && opts.animateShift);
+  const pacedReveal = !!(opts && opts.pacedReveal);
   const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const nowMs = Date.now();
+  const prevReconcileAt = Number(tbody._lastReconcileAt) || 0;
+  const isRapidBurst = !pacedReveal && prevReconcileAt > 0 && (nowMs - prevReconcileAt) < 280;
+  tbody._lastReconcileAt = nowMs;
   const doAnim = animateShift && !reducedMotion;
+
+  const scrollBox = typeof tbody.closest === 'function' ? tbody.closest('.scroll-box') : null;
+  const preserveScroll = !!(scrollBox && (scrollBox.scrollTop || 0) > 8);
+  const prevScrollHeight = preserveScroll ? (scrollBox.scrollHeight || 0) : 0;
+  const prevScrollTop = preserveScroll ? (scrollBox.scrollTop || 0) : 0;
 
   const prevTops = new Map();
   let hadDataRows = false;
-  if (doAnim) {
-    for (const child of [...tbody.children]) {
-      const k = getKey(child);
-      if (k) {
-        hadDataRows = true;
+  for (const child of [...tbody.children]) {
+    if (child._shiftTimer) {
+      clearTimeout(child._shiftTimer);
+      child._shiftTimer = null;
+    }
+    if (child.style && (child.style.transform || child.style.transition)) {
+      child.style.transition = '';
+      child.style.transform = '';
+    }
+    const k = getKey(child);
+    if (k) {
+      hadDataRows = true;
+      if (doAnim && !isRapidBurst && !preserveScroll) {
         prevTops.set(k, child.getBoundingClientRect().top);
       }
     }
@@ -511,41 +605,56 @@ function reconcileTableRows(tbody, items, getKey, emptyRowHtml, opts){
     }
   }
 
-  if (doAnim && hadDataRows) {
-    for (const tr of insertedRows) {
-      tr.classList.add('call-row-enter');
-      if (tr._enterTimer) clearTimeout(tr._enterTimer);
-      tr._enterTimer = setTimeout(() => {
-        tr.classList.remove('call-row-enter');
-        tr._enterTimer = null;
-      }, 300);
+  if (preserveScroll && scrollBox) {
+    const nextScrollHeight = scrollBox.scrollHeight || 0;
+    const heightDelta = nextScrollHeight - prevScrollHeight;
+    if (heightDelta > 0) {
+      scrollBox.scrollTop = prevScrollTop + heightDelta;
     }
-    const shifted = [];
-    for (const child of [...tbody.children]) {
-      const k = getKey(child);
-      if (!k || !prevTops.has(k)) continue;
-      const oldTop = prevTops.get(k);
-      const newTop = child.getBoundingClientRect().top;
-      const deltaY = oldTop - newTop;
-      if (Math.abs(deltaY) >= 1) {
-        shifted.push({ el: child, deltaY });
+  }
+
+  if (doAnim && hadDataRows && !preserveScroll) {
+    const animateInserts = insertedRows.length <= 4;
+    if (animateInserts) {
+      for (const tr of insertedRows) {
+        tr.classList.add('call-row-enter');
+        if (tr._enterTimer) clearTimeout(tr._enterTimer);
+        tr._enterTimer = setTimeout(() => {
+          tr.classList.remove('call-row-enter');
+          tr._enterTimer = null;
+        }, 280);
       }
     }
-    if (shifted.length) {
-      for (const s of shifted) {
-        if (s.el._shiftTimer) { clearTimeout(s.el._shiftTimer); s.el._shiftTimer = null; }
-        s.el.style.transition = 'none';
-        s.el.style.transform = 'translateY(' + s.deltaY + 'px)';
+    if (!isRapidBurst && insertedRows.length <= 3 && prevTops.size > 0) {
+      const shifted = [];
+      for (const child of [...tbody.children]) {
+        const k = getKey(child);
+        if (!k || !prevTops.has(k)) continue;
+        const oldTop = prevTops.get(k);
+        const newTop = child.getBoundingClientRect().top;
+        const deltaY = oldTop - newTop;
+        if (Math.abs(deltaY) >= 1) {
+          shifted.push({ el: child, deltaY });
+        }
       }
-      void tbody.offsetHeight;
-      for (const s of shifted) {
-        s.el.style.transition = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
-        s.el.style.transform = '';
-        s.el._shiftTimer = setTimeout(() => {
-          s.el.style.transition = '';
+      if (shifted.length) {
+        for (const s of shifted) {
+          if (s.el._shiftTimer) { clearTimeout(s.el._shiftTimer); s.el._shiftTimer = null; }
+          s.el.style.transition = 'none';
+          s.el.style.transform = 'translateY(' + s.deltaY + 'px)';
+        }
+        void tbody.offsetHeight;
+        const shiftDurMs = pacedReveal ? 140 : 220;
+        const shiftCleanupMs = pacedReveal ? 165 : 250;
+        for (const s of shifted) {
+          s.el.style.transition = 'transform ' + shiftDurMs + 'ms cubic-bezier(0.22, 1, 0.36, 1)';
           s.el.style.transform = '';
-          s.el._shiftTimer = null;
-        }, 290);
+          s.el._shiftTimer = setTimeout(() => {
+            s.el.style.transition = '';
+            s.el.style.transform = '';
+            s.el._shiftTimer = null;
+          }, shiftCleanupMs);
+        }
       }
     }
   }

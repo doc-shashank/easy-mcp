@@ -128,8 +128,8 @@ function writeCliFixtures(dir) {
  * Creates a cross-platform mock CLI binary (.cmd on Windows, #!/bin/sh on POSIX)
  * that prints `<tag>:<JSON argv>` and exits 0.
  */
-function writeMockToolBinary(dir, baseName, tag = 'MOCK_ARGS') {
-  const filePath = path.join(dir, process.platform === 'win32' ? `${baseName}.cmd` : `${baseName}.sh`);
+function writeMockToolBinary(dir, baseName, tag = 'MOCK_ARGS', { noPosixExt = false } = {}) {
+  const filePath = path.join(dir, process.platform === 'win32' ? `${baseName}.cmd` : (noPosixExt ? baseName : `${baseName}.sh`));
   if (process.platform === 'win32') {
     fs.writeFileSync(
       filePath,

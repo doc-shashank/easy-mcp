@@ -21,7 +21,7 @@ const {
   resolveWin32PresetSpawn,
   resolveProfileBinary
 } = require('./process-resolver');
-const { MAX_FINISHED_JOBS, MAX_RUNNING_JOBS, createJobStore } = require('./job-store');
+const { MAX_FINISHED_JOBS, MAX_RUNNING_JOBS, normalizeJobId, createJobStore } = require('./job-store');
 const { normalizeShellCmd, canonKeyPath, createRunCoalescer } = require('./run-coalescer');
 
 function buildExecSchemaProps({ minTimeoutMs = 1000, includeDetach = true, subject = 'command' } = {}) {
@@ -148,14 +148,67 @@ function createProcessRunner({
     }
   });
 
+  const activeStatusWaiters = new Map();
+
   const jobStore = createJobStore({
     redactSecrets,
     onJobsChanged,
     onJobActivity,
     onJobKilled: (jobId) => coalescer.releaseByJobId(jobId),
-    onReset: () => coalescer.clearActiveRuns(),
+    onReset: () => {
+      coalescer.clearActiveRuns();
+      activeStatusWaiters.clear();
+    },
     now
   });
+
+  function normalizeShellKey(shellOpt) {
+    const s = String(shellOpt || 'auto').trim().toLowerCase();
+    if (!s || s === 'auto') return process.platform === 'win32' ? 'cmd' : 'sh';
+    return s;
+  }
+
+  async function waitForJobCoalesced(id, waitMs = 0, waiterKey = '', signal = null) {
+    const resolvedId = normalizeJobId(id) || String(id || '');
+    const clamped = Math.max(0, Math.min(25000, Math.floor(Number(waitMs) || 0)));
+    const key = waiterKey || `${resolvedId}:default`;
+    const existing = activeStatusWaiters.get(key);
+    if (existing) {
+      if (clamped <= 0 || (signal && signal.aborted)) {
+        return { job: jobStore.jobs.get(resolvedId) || null, coalesced: true };
+      }
+      await new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        let onAbort = null;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (signal && onAbort) {
+            try { signal.removeEventListener('abort', onAbort); } catch {}
+          }
+          resolve();
+        };
+        timer = setTimeout(done, clamped);
+        if (typeof timer.unref === 'function') timer.unref();
+        if (signal) {
+          onAbort = () => done();
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        existing.promise.then(done, done);
+      });
+      return { job: jobStore.jobs.get(resolvedId) || null, coalesced: true };
+    }
+    const p = jobStore.waitForJob(resolvedId, clamped, signal).finally(() => {
+      if (activeStatusWaiters.get(key)?.promise === p) {
+        activeStatusWaiters.delete(key);
+      }
+    });
+    activeStatusWaiters.set(key, { promise: p });
+    const job = await p;
+    return { job, coalesced: false };
+  }
 
   function ensureEntryPromoted(entry) {
     if (entry && !entry.jobId && typeof entry.promoteNow === 'function') {
@@ -229,7 +282,7 @@ function createProcessRunner({
       throw new Error(`Too many concurrent background jobs (limit ${MAX_RUNNING_JOBS}); stop an existing job first`);
     }
     const effCwd = cwd || getProjectRoot();
-    const normCmd = `${canonKeyPath(effCwd)}::shell:${shellOpt || 'auto'}::${normalizeShellCmd(command)}`;
+    const normCmd = `${canonKeyPath(effCwd)}::shell:${normalizeShellKey(shellOpt)}::${normalizeShellCmd(command)}`;
     const reg = acquireRunSlot(normCmd, command, { force, allowCompletedCache: false });
     if (reg.coalesced && reg.running) {
       return {
@@ -278,6 +331,8 @@ function createProcessRunner({
 
     return await new Promise((resolve, reject) => {
       let settled = false;
+      let closed = false;
+      let exitGraceTimer = null;
       const settleOk = () => {
         if (settled) return;
         settled = true;
@@ -286,7 +341,10 @@ function createProcessRunner({
       const timer = setTimeout(settleOk, 250);
       if (typeof timer.unref === 'function') timer.unref();
 
-      child.on('close', code => {
+      const finalizeClose = (code) => {
+        if (closed) return;
+        closed = true;
+        if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
         coalescer.releaseRun(runId);
         if (job.status === 'running') job.status = 'exited';
         if (!job.finishedAt) job.finishedAt = new Date().toISOString();
@@ -304,8 +362,24 @@ function createProcessRunner({
           return resolve(job);
         }
         jobStore.pruneFinishedJobs();
+      };
+      child.on('exit', code => {
+        if (closed || exitGraceTimer) return;
+        exitGraceTimer = setTimeout(() => {
+          exitGraceTimer = null;
+          if (closed) return;
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          finalizeClose(code);
+        }, 1000);
+        if (typeof exitGraceTimer.unref === 'function') exitGraceTimer.unref();
+      });
+      child.on('close', code => {
+        finalizeClose(code);
       });
       child.on('error', err => {
+        if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
+        closed = true;
         coalescer.releaseRun(runId);
         if (job.status === 'running') job.status = 'error';
         if (!job.finishedAt) job.finishedAt = new Date().toISOString();
@@ -464,7 +538,12 @@ function createProcessRunner({
         };
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      child.on('close', code => {
+      let closed = false;
+      let exitGraceTimer = null;
+      const finalizeClose = (code) => {
+        if (closed) return;
+        closed = true;
+        if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
         coalescer.releaseRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
@@ -488,8 +567,24 @@ function createProcessRunner({
         }
         const effectiveCode = (didTimeout || wasAborted) ? -1 : code;
         done({ exitCode: effectiveCode, ...(didTimeout ? { timedOut: true } : {}), ...(wasAborted ? { aborted: true } : {}), output: out.trim() });
+      };
+      child.on('exit', code => {
+        if (closed || exitGraceTimer) return;
+        exitGraceTimer = setTimeout(() => {
+          exitGraceTimer = null;
+          if (closed) return;
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          finalizeClose(code);
+        }, 1000);
+        if (typeof exitGraceTimer.unref === 'function') exitGraceTimer.unref();
+      });
+      child.on('close', code => {
+        finalizeClose(code);
       });
       child.on('error', err => {
+        if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
+        closed = true;
         coalescer.releaseRun(runId);
         clearTimeout(timer);
         if (detachedJob) {
@@ -574,7 +669,7 @@ function createProcessRunner({
 
   async function runCommand(command, timeoutMs = 120000, detachAfterMs = DEFAULT_DETACH_AFTER_MS, keepTimeoutAfterDetach = false, { signal = null, shell = 'auto', appendLiveOutput = null, onDetachedJob = null, force = false, cwd = null, cwdRel = '.' } = {}) {
     const effCwd = cwd || getProjectRoot();
-    const normCmd = `${canonKeyPath(effCwd)}::shell:${shell || 'auto'}::${normalizeShellCmd(command)}`;
+    const normCmd = `${canonKeyPath(effCwd)}::shell:${normalizeShellKey(shell)}::${normalizeShellCmd(command)}`;
     return await executeManagedRun({
       cmdNorm: normCmd,
       rawCmd: command,
@@ -688,8 +783,10 @@ function createProcessRunner({
 
   return {
     jobs: jobStore.jobs,
+    normalizeJobId,
     getJobLog: jobStore.getJobLog,
     waitForJob: jobStore.waitForJob,
+    waitForJobCoalesced,
     pruneFinishedJobs: jobStore.pruneFinishedJobs,
     stopJob: jobStore.stopJob,
     killJob: jobStore.killJob,

@@ -26,13 +26,13 @@
 1. **Start Easy MCP** on your project folder (requires Node.js 18+):
 
    ```bash
-   npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v3.0.0.tar.gz /path/to/your/project
+   npx -y https://github.com/doc-shashank/easy-mcp/archive/refs/tags/v3.0.1.tar.gz /path/to/your/project
    ```
 
    - Leave out the folder path to pick one from the dashboard instead.
    - Or clone this repo and run `node easy-mcp.js /path/to/your/project`.
    - On Windows, you can double-click `easy-mcp.bat` (or `easy-mcp-headless.bat` to run in the background).
-   - The previous version is still available: replace `v3.0.0` with `v2.7.1` in the link.
+   - Previous versions are still available: replace `v3.0.1` with `v3.0.0` or `v2.7.1` in the link.
 
 2. **Copy your MCP link** from the dashboard, which opens automatically.
    - Choose a workspace on the home page, or click **New Workspace**.
@@ -69,7 +69,7 @@
 
 ## Documentation
 
-- [Release Notes](RELEASE_NOTES.md): what's new in v3.0.0, breaking changes, and bug fixes.
+- [Release Notes](RELEASE_NOTES.md): fixes applied in v3.0.1.
 - [Tools Reference](docs/TOOLS.md): every tool and what it does.
 - [Profiles & CLI Sandbox](docs/PROFILES.md): built-in profiles and how to create your own.
 - [Security Model](docs/SECURITY.md): how folders, secrets, and access are protected.

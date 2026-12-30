@@ -60,10 +60,17 @@ function hasGitInternalSegment(relPosix) {
 // Path jail & Secret Guard factory
 // ---------------------------------------------------------------------------
 
+function realpathCanonical(p) {
+  if (process.platform === 'win32' && typeof fs.realpathSync.native === 'function') {
+    try { return fs.realpathSync.native(p); } catch {}
+  }
+  return fs.realpathSync(p);
+}
+
 function realpathOrAncestor(abs) {
   let cur = abs;
   for (;;) {
-    try { return fs.realpathSync(cur); } catch {}
+    try { return realpathCanonical(cur); } catch {}
     const parent = path.dirname(cur);
     if (parent === cur) return cur;
     cur = parent;
@@ -76,7 +83,7 @@ function realpathOrAncestor(abs) {
  * smuggle writes outside the folder jail.
  */
 function resolveCanonicalPath(absPath) {
-  try { return fs.realpathSync(absPath); } catch {}
+  try { return realpathCanonical(absPath); } catch {}
   let parsed = path.parse(absPath);
   let cur = parsed.root;
   let queue = absPath.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
@@ -180,7 +187,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
       try {
         const st = fs.statSync(resolvedPrimary);
         if (st.isDirectory()) {
-          primaryCanonical = fs.realpathSync(resolvedPrimary);
+          primaryCanonical = realpathCanonical(resolvedPrimary);
         } else {
           primaryMissing = true;
         }
@@ -211,7 +218,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
         try {
           const st = fs.statSync(resolvedPath);
           if (st.isDirectory()) {
-            canonicalPath = fs.realpathSync(resolvedPath);
+            canonicalPath = realpathCanonical(resolvedPath);
           } else {
             missing = true;
           }
@@ -320,7 +327,7 @@ function createPathGuard({ getProjectRoot, getExtraRoots = () => [], isPrimaryRe
           throw codedError('ROOT_UNAVAILABLE', `Mounted root "@${matched.alias}" is unavailable (folder does not exist on disk).`, { alias: matched.alias });
         }
         const sub = aliasMatch[2] || '.';
-        if (path.isAbsolute(sub) || (process.platform === 'win32' && /^[a-zA-Z]:/.test(sub))) {
+        if (path.isAbsolute(sub) || /^[a-zA-Z]:/.test(sub)) {
           throw codedError('INVALID_PATH', `Invalid path inside mounted root "@${matched.alias}": ${p}`, { alias: matched.alias });
         }
         if (skipJail) {

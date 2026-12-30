@@ -281,7 +281,6 @@ function createFolderPicker({ spawnFn = spawn, platform = process.platform, env 
         signal.addEventListener('abort', onAbort, { once: true });
       }
       const timer = setTimeout(() => { timedOut = true; killChild(); finish({ status: 'timeout', path: null }); }, timeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
 
       const launchCandidate = (idx) => {
         if (settled) return;

@@ -239,7 +239,8 @@ async function handleRuntimeAdminRoute(req, res, url, ctx) {
   if (req.method === 'POST' && url.pathname === '/api/stop-job') {
     const body = await readJsonBody(req);
     const ws = resolveAdminWorkspace(url, body);
-    const job = ws.toolRegistry.jobs.get(body.id);
+    const normId = (typeof ws.toolRegistry.normalizeJobId === 'function' ? ws.toolRegistry.normalizeJobId(body.id) : '') || body.id;
+    const job = ws.toolRegistry.jobs.get(normId);
     if (!job) { sendJson(res, 404, { success: false, error: 'Unknown job' }); return true; }
     if (job.status !== 'running') {
       sendJson(res, 200, { success: true, alreadyFinished: true, status: job.status });

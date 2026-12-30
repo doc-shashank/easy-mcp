@@ -881,15 +881,22 @@
               </div>
               <div>
                 <label class="profile-field-label" for="newProfileKindSelect">Profile Type</label>
-                <select class="input-text profile-select" id="newProfileKindSelect" style="width:100%;">
-                  <option value="standard">Standard</option>
-                  <option value="csharp">C# / .NET</option>
-                  <option value="rust">Rust / Cargo</option>
-                  <option value="node">Node.js / TS</option>
-                  <option value="python">Python</option>
-                  <option value="cli_restricted">CLI Sandbox</option>
-                  <option value="custom">Blank Custom (Empty Allowlist)</option>
-                </select>
+                <div class="app-dropdown app-dropdown-block" data-dropdown-for="newProfileKindSelect">
+                  <input type="hidden" class="app-select-native" id="newProfileKindSelect" value="standard" aria-label="Profile Type">
+                  <button type="button" class="app-dropdown-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="Profile Type">
+                    <span class="app-dropdown-label">Standard</span>
+                    <svg class="app-dropdown-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div class="app-dropdown-menu" role="listbox" aria-label="Profile Type">
+                    <button type="button" role="option" class="app-dropdown-option is-selected" data-dd-value="standard" aria-selected="true"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">Standard</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" role="option" class="app-dropdown-option" data-dd-value="csharp" aria-selected="false"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">C# / .NET</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" role="option" class="app-dropdown-option" data-dd-value="rust" aria-selected="false"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">Rust / Cargo</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" role="option" class="app-dropdown-option" data-dd-value="node" aria-selected="false"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">Node.js / TS</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" role="option" class="app-dropdown-option" data-dd-value="python" aria-selected="false"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">Python</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" role="option" class="app-dropdown-option" data-dd-value="cli_restricted" aria-selected="false"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">CLI Sandbox</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                    <button type="button" role="option" class="app-dropdown-option" data-dd-value="custom" aria-selected="false"><span class="app-dropdown-opt-text"><span class="app-dropdown-opt-label">Blank Custom (Empty Allowlist)</span></span><svg class="app-dropdown-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+                  </div>
+                </div>
               </div>
               <div class="key-form-foot">
                 <span class="muted" style="font-size:11px;">Stored in <code>~/.easy-mcp/profiles.json</code></span>

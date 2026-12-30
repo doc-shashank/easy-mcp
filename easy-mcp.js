@@ -97,23 +97,65 @@ function findPositionalArg(argv) {
       if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) i++;
       continue;
     }
-    if (a.startsWith('--')) continue;
+    if (a.startsWith('-')) continue;
     return a;
   }
   return '';
 }
 
+function formatHelpText(version = VERSION) {
+  return [
+    `Easy MCP v${version}`,
+    'Connect a local project folder to web AI clients over MCP.',
+    '',
+    'Usage:',
+    '  easy-mcp [folder] [options]',
+    '  easy-mcp status',
+    '  easy-mcp stop',
+    '',
+    'Subcommands:',
+    '  status                   Show running server status, dashboard URL, PID, and log path',
+    '  stop                     Stop any running Easy MCP server, standby, and tunnel processes',
+    '  help                     Show this help message',
+    '',
+    'Options:',
+    '  --port <n>               Local dashboard & server bind port (default: 9494)',
+    '  --cloudflare             Expose via Cloudflare Quick Tunnel (default)',
+    '  --funnel                 Expose via Tailscale Funnel (persistent URL)',
+    '  --no-tunnel              Localhost-only mode (no public tunnel)',
+    '  --headless               Run detached in the background (--background, --daemon)',
+    '  --read-only              Block file writes, deletions, and command execution',
+    '  --enable-shell           Start with arbitrary Shell execution enabled (OFF by default)',
+    '  --allow-secrets          Start with Secret Guard disabled (ON by default)',
+    '  --token <token>          Use an explicit master token (12-256 safe chars)',
+    '  --rotate-token           Mint a new master token and revoke existing OAuth sessions',
+    '  --dangerously-skip-jail  Disable folder jail (allows machine-wide access)',
+    '  --no-open                Do not auto-open the dashboard in your browser',
+    '  -v, --version            Print version and exit',
+    '  -h, --help               Show this help message and exit'
+  ].join('\n');
+}
+
 function parseCliArgs(argv, cwd = process.cwd()) {
   const list = Array.isArray(argv) ? argv : [];
   const first = list[0];
-  const command = (first === 'status' || first === 'stop') ? first : '';
-  const argList = command ? list.slice(1) : list;
-  const rawPort = argValueFrom(argList, '--port', '9494');
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    const err = new Error(`Invalid --port value: ${rawPort}`);
-    err.code = 'INVALID_PORT';
-    throw err;
+  const isHelp = list.includes('--help') || list.includes('-h') || first === 'help';
+  const isVersion = !isHelp && (list.includes('--version') || list.includes('-v'));
+  const command = isHelp
+    ? 'help'
+    : isVersion
+      ? 'version'
+      : ((first === 'status' || first === 'stop') ? first : '');
+  const argList = (first === 'status' || first === 'stop' || first === 'help') ? list.slice(1) : list;
+  let port = 9494;
+  if (command !== 'help' && command !== 'version') {
+    const rawPort = argValueFrom(argList, '--port', '9494');
+    port = Number(rawPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      const err = new Error(`Invalid --port value: ${rawPort}`);
+      err.code = 'INVALID_PORT';
+      throw err;
+    }
   }
   const noTunnel = argList.includes('--no-tunnel');
   const tunnelMode = noTunnel ? 'none' : argList.includes('--funnel') ? 'funnel' : argList.includes('--cloudflare') ? 'cloudflare' : '';
@@ -478,6 +520,16 @@ function buildRestartArgs(origArgs, resolvedPort) {
 
 async function main() {
   initCliState();
+  if (COMMAND === 'help') {
+    console.log(formatHelpText(VERSION));
+    process.exit(0);
+    return;
+  }
+  if (COMMAND === 'version') {
+    console.log(`easy-mcp v${VERSION}`);
+    process.exit(0);
+    return;
+  }
   if (COMMAND === 'status') {
     process.exit(runStatusCommand());
     return;
@@ -678,6 +730,7 @@ module.exports = {
   VALUE_FLAGS,
   isNewerSemver,
   findPositionalArg,
+  formatHelpText,
   parseCliArgs,
   buildRestartArgs,
   loadToken

@@ -4,7 +4,7 @@
 node easy-mcp.js [folder] [--port 9494] [--funnel] [--cloudflare] [--no-tunnel]
                           [--no-open] [--headless] [--read-only] [--enable-shell]
                           [--allow-secrets] [--token <token>] [--rotate-token]
-                          [--dangerously-skip-jail]
+                          [--dangerously-skip-jail] [--help] [--version]
 node easy-mcp.js status
 node easy-mcp.js stop
 ```
@@ -29,6 +29,8 @@ node easy-mcp.js stop
 | `--token <token>` / `--rotate-token` | Supply an explicit master token or mint a new one (revoking existing OAuth sessions). |
 | `--dangerously-skip-jail` | Disable folder jail (allows machine-wide access and enables `set_project`). |
 | `--no-open` | Skip auto-opening the dashboard in the browser. |
+| `--help` / `-h` | Print CLI usage and options, then exit `0`. |
+| `--version` / `-v` | Print the installed Easy MCP version, then exit `0`. |
 
 ## Local Configuration Files
 
